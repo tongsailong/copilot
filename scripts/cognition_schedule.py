@@ -33,7 +33,7 @@ STATS_SCHEMA = "copilot-cognition-stats/v2"
 # 材料口径版本。v2：合同正文改读 `contract["done_criteria_text"]`（`body` 兼容回退），
 # 正文缺失时显式标注“（未登记）”。该版本参与 `closure_verification_digest`，所以
 # 材料内容变化会让旧收口判断停止覆盖新结果，而不是靠“代码改过了”想当然。
-MATERIALS_SCHEMA = "copilot-cognition-schedule-materials/v4"
+MATERIALS_SCHEMA = "copilot-cognition-schedule-materials/v5"
 
 # 义务状态：due 未执行 / claimed 已被本进程领取 / in_flight 已发出请求未落盘 /
 # satisfied 已满足（含复用）/ failed 真实失败 / skipped 显式跳过（须有理由）。
@@ -1222,14 +1222,68 @@ def _outcome_rows(state: dict) -> list[str]:
     return rows
 
 
+def _site_block(state: dict, out: dict | None = None,
+                exclude: list[str] | None = None) -> list[str]:
+    """工程现场事实（只读、确定性、可降级）：让认知看到判断所依赖的现场是否仍成立。
+
+    失败不允许阻断认知材料生成：采集不可用时显式写明“未采集”，而不是让材料里
+    悄悄缺少现场、被当成“现场没有问题”。`out`（可选）回填采集状态与摘要，供调用
+    方登记到认知记录里，避免为了拿摘要而二次采集。
+    """
+    workspace = _text(state.get("workspace"))
+    header = ["## 工程现场事实（Copilot 自动采集）", ""]
+
+    def _fill(status: str, digest: str = "", chars: int = 0) -> None:
+        if out is not None:
+            out["site_status"] = status
+            out["site_digest"] = digest
+            out["site_chars"] = chars
+
+    if not workspace or not os.path.isdir(workspace):
+        _fill("no-workspace")
+        return header + [
+            "- 未采集：任务未绑定工作区或工作区不可读；不得据此假定现场状态。",
+            "",
+        ]
+    try:
+        import context_engine as CE  # 惰性导入：只有生成材料时才付加载成本
+        result = CE.site_digest(workspace, state=state, include_recall=True,
+                                exclude=exclude)
+    except Exception as exc:  # noqa: BLE001 - 现场采集是增益能力，不是材料准入
+        _fill("failed")
+        return header + [
+            f"- 采集失败（{type(exc).__name__}）：不得据此假定现场状态；"
+            "需要时由主代理在 --materials 中补充现场事实。",
+            "",
+        ]
+    if str(result.get("text") or "").strip().startswith("## "):
+        # site_digest 自带同级标题（含“确定性采集”口径）：直接沿用，避免材料里
+        # 出现两个相邻标题把同一件事说两遍。
+        lines = str(result["text"]).rstrip().splitlines()
+    else:
+        lines = header + [str(result.get("text") or "").rstrip()]
+    for note in (result.get("notes") or [])[:3]:
+        lines.append(f"- 采集说明：{note}")
+    lines.append("")
+    _fill(str(result.get("status") or ""), str(result.get("digest") or ""),
+          len("\n".join(lines)))
+    return lines
+
+
 def build_materials(state: dict, obligation: dict, *,
                     max_chars: int = DEFAULT_MATERIALS_CHARS,
-                    readiness: dict | None = None) -> str:
+                    readiness: dict | None = None,
+                    site: bool = False,
+                    site_out: dict | None = None,
+                    site_exclude: list[str] | None = None) -> str:
     """从状态生成认知材料：结构化、确定性排序、限长、不含敏感载荷。
 
     材料不是状态转储：它必须回答“本次需要判断什么、相对上次变了什么”。信息不足
     时显式标注，而不是用套话制造形式化覆盖。`readiness`（最终工程验证准入事实）
-    由调用方算好后传入，收口材料据此写明验证摘要与各项验证状态。
+    由调用方算好后传入，收口材料据此写明验证摘要与各项验证状态。`site=True` 时
+    追加确定性现场事实（Git 基线/改动内容摘要/证据一致性/历史线索）；现场是
+    “判断所依赖的事实”，不是新的任务状态，也不改变任何门禁。`site_out` 回填现场
+    采集状态与摘要，供调用方登记到认知记录（不二次采集）。
     """
     event = _text(obligation.get("event")) or "startup"
     family = _text(obligation.get("family")) or "C"
@@ -1275,6 +1329,7 @@ def build_materials(state: dict, obligation: dict, *,
         "",
         *_intent_lines(state),
         "",
+        *(_site_block(state, site_out, site_exclude) if site else []),
         "## 任务目标与合同约束",
         "",
         f"- 目标：{_text(state.get('goal'))}",

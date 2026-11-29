@@ -540,7 +540,13 @@ findings 按严重度排序；没有问题用空数组。你的结论是建议�
 _COGNITIVE_RULES = """- 你不承担工程工作：不写代码、不阅读仓库、不跑测试、不维护台账、不做机械式逐行审查。
 - 不要输出逐文件改动清单、实施步骤流水账或重复的检查流程；只给判断与可采用的认知结果。
 - 你的建议是认知输入：ZCode 主代理决定是否采纳、如何实现、如何验证。
-- 不要要求 ZCode 必须服从；也不要把“建议调用更多工具/模型”当作结论。"""
+- 不要要求 ZCode 必须服从；也不要把“建议调用更多工具/模型”当作结论。
+- 严格区分三种信息：`## 工程现场事实` 与材料中标注为已采集/已核对的内容是确定性
+  事实；主代理写在材料里的描述是“声明”（可能已过时或不准）；你的推断属于“推断”。
+  不得把声明或推断当成已验证证据，也不得宣称做过材料之外的检查。依赖未证实前提
+  的结论必须写入 assumptions / unverified。
+- 对当前方案保持独立：主动挑战未证实的前提、不必要的复杂度、边界条件、回归面与
+  测试缺口，但只在有价值时提出，不为形式完整而制造异议。"""
 
 CONSULT_INSTRUCTIONS = """你是 Copilot 的默认认知引擎（认知 CONSULT）。你只做一次性高价值判断：
 """ + _COMMON_RULES + "\n" + _COGNITIVE_RULES + """
@@ -558,6 +564,7 @@ JSON 结构（所有字段都必须出现；不适用的数组用空数组）：
   "priority": ["优先级与下一步重点"],
   "investigation": ["建议优先核实的调查方向"],
   "assumptions": ["结论依赖但尚未证实的假设"],
+  "challenges": ["对当前方案/隐含前提的挑战：更简单的替代、边界条件、回归面、数据一致性、测试缺口或过度设计；没有可挑战处给空数组"],
   "decisions": ["需要用户决定的事项（产品方向/优先级/授权）"],
   "verify": ["需要重点关注的验证结果或信号"],
   "reconsult": ["出现哪些新事实时应重新咨询"],
@@ -599,6 +606,7 @@ JSON 结构（所有字段都必须出现；不适用的数组用空数组）：
   "phase_goals": ["阶段目标与每阶段的完成标志"],
   "assumptions": ["方案成立所依赖的关键假设"],
   "omissions": ["调查或方案中可能遗漏的问题"],
+  "challenges": ["对当前方案的挑战：是否过度设计、是否忽略了更简单路线、边界条件/回归面/数据一致性与测试缺口；没有可挑战处给空数组"],
   "decisions": ["需要用户决定的事项"],
   "verify": ["验收关注点与关键验证信号"],
   "reconsult": ["出现哪些新事实时应重新规划"],
@@ -621,17 +629,20 @@ MODE_INSTRUCTIONS = {
 # 阶段专属提示：只改变输出重点，不改变 JSON 契约。
 STAGE_FOCUS = {
     "understanding": ("本次是任务启动理解：重点给出目标理解、问题判断、关键矛盾、"
-                      "初步策略、主要风险与优先调查方向；不要假装已经掌握现场事实。"),
+                      "初步策略、主要风险与优先调查方向；不要假装已经掌握现场事实。"
+                      "在 challenges 中指出目标或方案里最可疑的前提。"),
     "planning": ("本次是方案规划：重点比较可行路线、推荐方案、阶段目标、优先级、"
-                 "验收关注点与可能遗漏。"),
+                 "验收关注点与可能遗漏。在 challenges 中明确挑战当前候选方案："
+                 "是否有更简单的路线、哪些边界条件/回归面未覆盖、是否存在过度设计。"),
     "development": ("本次是执行期动态判断：重点判断新证据是否改变目标理解、方案方向、"
-                    "优先级或关键风险，并给出下一步策略调整。"),
+                    "优先级或关键风险，并给出下一步策略调整；若现场事实与主代理声明"
+                    "存在冲突，先指出现场事实，再给判断。"),
     "stage": ("本次是阶段成果复盘：判断是否偏离最初目标、哪些问题仍未解决、"
-              "下一阶段应优先做什么。"),
+              "下一阶段应优先做什么；在 challenges 中列出被“完成”掩盖的未验证项。"),
     "closure": ("本次是收口前综合判断：判断真实目标是否达成（测试与自检通过不等于"
                 "业务成功）、是否还有未解决的关键风险或能推翻结论的反例、证据是否"
                 "支持结论、此前的认知判断哪些已不再成立；工程验收仍由 ZCode 依据"
-                "真实证据完成。"),
+                "真实证据完成。challenges 用于指出证据链缺口与不应据此收口的理由。"),
 }
 
 
@@ -1480,7 +1491,8 @@ def parse_review_output(text: str) -> dict:
 THINK_TEXT_FIELDS = ("judgment", "goal_understanding", "essence", "strategy")
 THINK_LIST_FIELDS = ("alternatives", "tradeoffs", "risks", "priority",
                      "investigation", "phase_goals", "assumptions", "omissions",
-                     "decisions", "verify", "reconsult", "unverified")
+                     "decisions", "verify", "reconsult", "unverified",
+                     "challenges")
 
 
 def normalize_think(data: dict) -> dict:
@@ -1932,6 +1944,7 @@ def run_cognition(materials: str, *, mode: str = "CONSULT", audit_log: str = "",
             "phase_goals": parsed["phase_goals"],
             "assumptions": parsed["assumptions"],
             "omissions": parsed["omissions"],
+            "challenges": parsed["challenges"],
             "decisions": parsed["decisions"],
             "verify": parsed["verify"],
             "reconsult": parsed["reconsult"],
@@ -1942,8 +1955,8 @@ def run_cognition(materials: str, *, mode: str = "CONSULT", audit_log: str = "",
             key: len(parsed[key])
             for key in ("alternatives", "tradeoffs", "risks", "priority",
                         "investigation", "phase_goals", "assumptions",
-                        "omissions", "decisions", "verify", "reconsult",
-                        "agenda")
+                        "omissions", "challenges", "decisions", "verify",
+                        "reconsult", "agenda")
         }
     audit_error = _audit_safe(audit_log, {**audit_base, **common_audit,
                                           **audit_extra, "ok": True,
@@ -2009,7 +2022,7 @@ def _audit_safe(path: str, record: dict) -> str | None:
 # ── 材料、单轮判定与准入 ───────────────────────────────────────────────────
 # 提示词/策略版本：进入单轮判定键。提示词、共享上下文或判定规则实质变化时，
 # 旧结论不再被当成同一审查对象复用（缓存失效条件见 review_subject_sha256）。
-PROMPT_VERSION = "cognition-prompt-v6"
+PROMPT_VERSION = "cognition-prompt-v7"
 
 _EVIDENCE_LIMIT = 80
 _EVIDENCE_MAX_CHARS = 6000

@@ -14,7 +14,13 @@ Copilot 是运行于 ZCode 内的**轻量协作治理 Skill**：负责任务承�
 归因**的模型级/传输级故障时唯一的单次兜底目标）。没有第二认知通道、没有 `--model` 切换；
 兜底只有一次、同一认知对象、不写默认模型、不切 Provider、不产生第三次尝试。
 
-当前基线 **v9.15.0**（SOL 主导认知 + Astra 单次兜底：可归因故障由 Astra 接管同一次调用并
+当前基线 **v9.16.0**（现场认知：认知材料自动附确定性工程现场事实 + 方案挑战。`context_engine.py
+site` 只读采集 Git 基线、改动清单、工作树内容摘要、文件型证据 sha256 复核与有限历史召回
+（`copilot-site-digest/v1`），零模型调用、零写入、不含时间戳与账本计数，同一现场逐字节相同；
+Copilot 自身产物（`state.json`、`SC*.raw.txt`、审计日志）不计入现场，凭据类文件不读；口径
+区分采集事实 / 主代理声明 / SOL 推断，推断必须写入 `assumptions`/`unverified`/`challenges`；
+`challenges` 与阶段重点只作 advisory，不是门禁、不派生工作项；手动认知默认带现场，`--site off`
+关闭。v9.15.0 的 SOL 主导 + Astra 单次兜底不变：可归因故障由 Astra 接管同一次调用并
 如实记录 `requested_model` / `actual_model` / `fallback_used` / `primary_error` /
 `attempt_count`；认证、凭据冷却、账户额度、请求构造 4xx、安全终止/用户取消、回答质量不回退
 （账户/认证/终止类结构化错误码被包进 5xx 外壳时同样按禁止类归类）；显式 Astra 不

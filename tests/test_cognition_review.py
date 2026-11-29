@@ -846,7 +846,10 @@ class CliTests(unittest.TestCase):
         args = argparse.Namespace(
             state=self.state, materials=self.materials, reason="", trigger="",
             force=False, dry_run=False, list=False, json=True, timeout=5,
-            max_output_tokens=100, audit_log="", output_dir="")
+            max_output_tokens=100, audit_log="", output_dir="",
+            # 本用例只用原始材料构造既有结论（现场事实块另有专门用例）：
+            # 关闭 site 才能让两次调用是同一认知对象（现场块另有专门用例）。
+            site="off")
         out = io.StringIO()
         with mock.patch("cognition_call.run_review",
                         side_effect=AssertionError("must not call")) as call, \
@@ -993,7 +996,7 @@ class PendingRecoveryTests(unittest.TestCase):
         with mock.patch.object(CC, "run_review",
                                side_effect=AssertionError("不应再次请求")):
             code = D.main(["cognition-review", "--state", self.state_path,
-                           "--materials", self.mat_path])
+                           "--materials", self.mat_path, "--site", "off"])
         self.assertEqual(code, 0)
         record = G.load_state(self.state_path)["cognition_calls"][-1]
         self.assertEqual(record["status"], "completed")
@@ -1031,7 +1034,7 @@ class PendingRecoveryTests(unittest.TestCase):
         with mock.patch.object(CC, "run_review",
                                side_effect=AssertionError("不应再次请求")):
             code = D.main(["cognition-review", "--state", self.state_path,
-                           "--materials", self.mat_path])
+                           "--materials", self.mat_path, "--site", "off"])
         self.assertEqual(code, 0)
         record = G.load_state(self.state_path)["cognition_calls"][-1]
         self.assertTrue(record["recovered_from_pending"])

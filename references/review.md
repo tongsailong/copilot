@@ -121,7 +121,11 @@ python3 -B scripts/copilot_dispatch.py cognition-plan --state <state.json> \
 - `copilot-cognition-consult/v2` 超集：`judgment`、`goal_understanding`、`essence`、`strategy`
   为字符串；`alternatives`、`tradeoffs`、`risks`、`priority`、`investigation`、
   `phase_goals`、`assumptions`、`omissions`、`decisions`、`verify`、`reconsult`、
-  `unverified` 为字符串数组。schema 不一致、字段类型不符或没有判断内容时拒绝消费。
+  `unverified`、`challenges` 为字符串数组（`challenges` 为 v9.16.0 新增，可省略）。schema
+  不一致、字段类型不符或没有判断内容时拒绝消费。
+- 材料默认附带确定性工程现场事实（`copilot-site-digest/v1`）：`## 工程现场事实` 是采集事实，
+  主代理材料是**声明**，模型的推断必须写入 `assumptions` / `unverified` / `challenges`，
+  不得当作已核实证据或测试结果。
 - 结果写入状态 `cognition_calls`（`mode=CONSULT|PLAN`，含 `stage` / `question` /
   `progress_digest` / `complexity_signals` / `acceptance`），原始输出存 `cognition-consult/` 或
   `cognition-plans/`，审计写同一份 `cognition-audit.jsonl`（仅脱敏元数据）。

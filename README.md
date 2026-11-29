@@ -193,7 +193,7 @@ copilot/
 ## 开发
 
 ```bash
-python3 -B -m unittest discover -s tests -p 'test_*.py'          # 当前套件（849 项）
+python3 -B -m unittest discover -s tests -p 'test_*.py'          # 当前套件（1237 项）
 python3 -B -m unittest discover -s legacy/tests -p 'test_*.py'   # 历史回归（已知非全绿）
 python3 -B scripts-sync/sync_runtime.py --apply                  # 改动后单向下发
 python3 -B scripts-sync/sync_runtime.py --baseline --verify-baseline
@@ -206,6 +206,7 @@ python3 -B scripts-sync/sync_runtime.py --baseline --verify-baseline
 
 | 版本 | 要点 |
 |---|---|
+| **v9.16.0** | 现场认知：认知材料自动附**确定性工程现场事实**（`copilot-site-digest/v1`）——Git 基线、改动清单、工作树内容摘要（未跟踪文件按**内容** sha256，跳过/不完整状态显式标注）、文件型证据 SHA 复核（只读 sha，不读正文）、有限历史召回（≤3 条）；零模型调用、零写入、无时间戳与账本计数，同一现场逐字节相同，复用键不受影响；Copilot 自身任务产物不计入现场，凭据类文件不读；口径区分采集事实 / 主代理声明 / SOL 推断，推断必须写入 `assumptions`/`unverified`/`challenges`；新增可选 `challenges`（未验证前提、更简单替代、边界、回归面、测试缺口、过度设计）与 `cognition-prompt-v7`，只作 advisory、不是门禁；SessionStart 只读简报附最近一次 CONSULT/PLAN 判断与 ≤2 条议程；手动认知 `--site auto\|off` 默认带现场 |
 | **v9.15.0** | SOL 主导认知 + Astra 单次兜底：默认模型发生**可明确归因**的模型级/传输级故障时，同一认知对象由 `gpt-6.2-astra` 接管**一次**（最多两次请求、同 Provider、零工具、`effort=high`），如实记录 `requested_model` / `actual_model` / `fallback_used` / `primary_error` / `attempt_count` 与两条 trace；认证/凭据冷却/账户额度/请求构造 4xx/回答质量**不**回退，显式 Astra 不反向回退，`COPILOT_COGNITION_FALLBACK=off` 可关闭；退避与复用按模型隔离（兜底结论不复用，缺 `actual_model` 的旧记录按未命中），失败尝试同样计入各自模型的退避窗口 |
 | **v9.14.0** | 默认认知模型回切 SOL：一次真实 `gpt-6.2-sol` 诊断调用（HTTP 200、模型回显一致、`effort=high`、零工具、`SOL_CALL_OK`）验证可用后，默认模型由 `gpt-6.2-astra` 改为 `gpt-6.2-sol`；Astra 保留为显式可选（`COPILOT_COGNITION_MODEL`），认知窗口/调度/零工具单轮不变 |
 | **v9.11.0** | 认知自动调度与调用率优化：复杂度按**合同内容**判定，新增 `high-impact-scope` 信号（治理/规则/架构/协作/门禁类文字），`docs`/`mechanical` 任务不因文件类型被跳过；策略**随任务生效**（命令行显式 > `COPILOT_COGNITION` > 任务快照 > 命令默认，`start` 记录的 `auto` 对整条任务有效，任务级 `off` 对 `drive` 也生效）；调度点收敛为生命周期命令，纯记录命令不隐式付费；义务记录 `opened_by`，`cognition-stats` 输出 `lifecycle`（触发/调用/成功/失败/跳过/漏调/延后 + 跳过原因 + 漏调归因）；窗口关闭动作计入 `changes` 并落盘 |

@@ -11,9 +11,11 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -664,3 +666,376 @@ class HardeningTests(ContextEngineBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class SourceBudgetIsolationTests(ContextEngineBase):
+    """共享扫描预算下，一个来源不得把另一个来源挤到「一个文件都没读」。
+
+    旧实现只用一个 collect_cap（max_lines*4）且顺序固定，命中密集的通用词会先填满它，
+    后面的来源 files=0 却仍被当成覆盖结论（189/190 次真实召回都是 budget_exhausted）。
+    """
+
+    FLOOD = "广告 插屏 回传 计数 %d"
+
+    def _vault_flood(self, cards=40):
+        for i in range(cards):
+            body = "\n".join(self.FLOOD % j for j in range(20))
+            self.make_card("10-Products/flood-%02d.md" % i, "# 产品\n\n" + body + "\n")
+
+    def _memory_flood(self, memory, cards=40):
+        for i in range(cards):
+            body = "\n".join(self.FLOOD % j for j in range(20))
+            with open(os.path.join(memory, "card-%02d.md" % i), "w", encoding="utf-8") as fh:
+                fh.write("---\nname: card-%02d\n---\n\n%s\n" % (i, body))
+
+    def test_memory_is_scanned_even_when_vault_hits_saturate(self):
+        ws = self.make_workspace("flood-vault")
+        self.make_memory(ws)
+        self._vault_flood()
+        result = self.recall(ws, "广告|插屏|回传", max_lines=10)
+        self.assertGreater(result["sources"]["memory"]["files"], 0,
+                           "Memory 被 Vault 的命中挤到完全没扫")
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["status"], "budget_exhausted")
+
+    def test_vault_is_scanned_even_when_memory_hits_saturate(self):
+        ws = self.make_workspace("flood-memory")
+        memory = self.make_memory(ws, index="# Memory Index\n\n- [广告](a.md)\n")
+        self._memory_flood(memory)
+        self.make_card("15-Engineering-Memory/demo/ad.md", "# 广告\n\n插屏 回传 结论\n")
+        result = self.recall(ws, "广告|插屏|回传", max_lines=10)
+        self.assertGreater(result["sources"]["vault"]["files"], 0,
+                           "Vault 被 Memory 的命中挤到完全没扫")
+
+    def test_per_source_coverage_flags_are_reported(self):
+        ws = self.make_workspace("coverage")
+        self.make_memory(ws)
+        self.make_card("15-Engineering-Memory/demo/deploy.md", "# 部署\n\n原子替换\n")
+        result = self.recall(ws, "原子替换")
+        for name in ("memory", "vault"):
+            self.assertIn("completed", result["sources"][name])
+            self.assertIn("truncated", result["sources"][name])
+        self.assertTrue(result["sources"]["memory"]["completed"])
+
+    def test_truncation_reason_is_never_blank(self):
+        ws = self.make_workspace("reason")
+        self.make_memory(ws)
+        self._vault_flood()
+        result = self.recall(ws, "广告|插屏|回传", max_lines=5)
+        self.assertTrue(result["truncated"])
+        self.assertNotIn("预算截断：；", " ".join(result["notes"]))
+
+
+class SiteDigestTests(ContextEngineBase):
+    """现场事实包：确定性、只读、有界、脱敏、可降级。"""
+
+    def ws(self) -> str:
+        ws = self.make_workspace("site")
+        with open(os.path.join(ws, "app.py"), "w", encoding="utf-8") as fh:
+            fh.write("VALUE = 1\n")
+        git(ws, "add", ".")
+        git(ws, "commit", "-qm", "code")
+        return ws
+
+    def digest(self, ws: str, **kwargs) -> dict:
+        kwargs.setdefault("memory_root", self.memory_root)
+        kwargs.setdefault("vault_root", self.vault_root)
+        return CE.site_digest(ws, **kwargs)
+
+    def test_text_and_digest_are_deterministic(self):
+        ws = self.ws()
+        first = self.digest(ws)
+        second = self.digest(ws)
+        self.assertEqual(first["text"], second["text"])
+        self.assertEqual(first["digest"], second["digest"])
+        self.assertEqual(first["status"], "ok")
+        # 采集时刻只出现在结构化字段里，不进文本（否则材料永远在变）。
+        self.assertNotIn(first["generated"], first["text"])
+
+    def test_same_filenames_with_edited_content_change_the_digest(self):
+        ws = self.ws()
+        before = self.digest(ws)
+        with open(os.path.join(ws, "app.py"), "w", encoding="utf-8") as fh:
+            fh.write("VALUE = 2\n")
+        after = self.digest(ws)
+        self.assertNotEqual(before["worktree_digest"], after["worktree_digest"])
+        self.assertNotEqual(before["digest"], after["digest"])
+        self.assertIn("app.py", after["text"])
+
+    def test_task_ledger_noise_does_not_change_the_digest(self):
+        ws = self.ws()
+        before = self.digest(ws)
+        ledger = os.path.join(ws, ".copilot-tasks", "task-a")
+        os.makedirs(os.path.join(ledger, "cognition-consult"))
+        with open(os.path.join(ledger, "state.json"), "w", encoding="utf-8") as fh:
+            fh.write("{}\n")
+        with open(os.path.join(ledger, "cognition-consult", "SC1.raw.txt"),
+                  "w", encoding="utf-8") as fh:
+            fh.write("judgment\n")
+        after = self.digest(ws)
+        self.assertEqual(before["digest"], after["digest"])
+        self.assertEqual(after["git"]["untracked"], 0)
+
+    def test_content_outside_excluded_task_dir_still_counts(self):
+        ws = self.ws()
+        bare = self.digest(ws)
+        os.makedirs(os.path.join(ws, ".audit"))
+        with open(os.path.join(ws, ".audit", "run.log"), "w", encoding="utf-8") as fh:
+            fh.write("log\n")
+        self.assertNotEqual(bare["git"]["untracked"],
+                            self.digest(ws)["git"]["untracked"])
+
+    # -- 未跟踪文件内容身份 ------------------------------------------------
+
+    def write(self, ws: str, name: str, text: str) -> str:
+        path = os.path.join(ws, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        return path
+
+    def test_untracked_same_size_edit_changes_the_digest(self):
+        """同文件名同尺寸、只改内容：元数据近似会漏掉，内容摘要必须看见。"""
+        ws = self.ws()
+        self.write(ws, "notes.txt", "AAAA\n")
+        before = self.digest(ws)
+        self.write(ws, "notes.txt", "BBBB\n")
+        after = self.digest(ws)
+        self.assertNotEqual(before["worktree_digest"], after["worktree_digest"])
+        self.assertNotEqual(before["digest"], after["digest"])
+        self.assertEqual(after["untracked_coverage"]["content"], 1)
+
+    def test_untracked_edit_with_unchanged_mtime_still_changes_the_digest(self):
+        """mtime_ns 未变也必须能识别：mtime 不是内容身份。"""
+        ws = self.ws()
+        path = self.write(ws, "notes.txt", "AAAA\n")
+        info = os.stat(path)
+        before = self.digest(ws)
+        self.write(ws, "notes.txt", "BBBB\n")
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+        after = self.digest(ws)
+        self.assertEqual(os.stat(path).st_mtime_ns, info.st_mtime_ns)
+        self.assertNotEqual(before["worktree_digest"], after["worktree_digest"])
+
+    def test_restoring_untracked_content_restores_the_digest(self):
+        """内容恢复原值 → 摘要回到原值（内容身份，而不是“变过就永久脏”）。"""
+        ws = self.ws()
+        path = self.write(ws, "notes.txt", "AAAA\n")
+        info = os.stat(path)
+        original = self.digest(ws)
+        self.write(ws, "notes.txt", "ZZZZ\n")
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+        self.assertNotEqual(self.digest(ws)["worktree_digest"],
+                            original["worktree_digest"])
+        self.write(ws, "notes.txt", "AAAA\n")
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+        restored = self.digest(ws)
+        self.assertEqual(original["worktree_digest"], restored["worktree_digest"])
+        self.assertEqual(original["digest"], restored["digest"])
+
+    def test_repeated_untracked_collection_is_stable(self):
+        ws = self.ws()
+        self.write(ws, "a.txt", "alpha\n")
+        self.write(ws, "sub/b.txt", "beta\n")
+        first = self.digest(ws)
+        second = self.digest(ws)
+        self.assertEqual(first["text"], second["text"])
+        self.assertEqual(first["worktree_digest"], second["worktree_digest"])
+        self.assertEqual(first["untracked_coverage"]["content"], 2)
+        self.assertEqual(first["status"], "ok")
+
+    def test_untracked_file_content_never_enters_the_site_text(self):
+        ws = self.ws()
+        self.write(ws, "notes.txt", "UNTRACKED_BODY_MARKER\n")
+        result = self.digest(ws)
+        self.assertNotIn("UNTRACKED_BODY_MARKER", result["text"])
+        self.assertEqual(result["untracked_coverage"]["content"], 1)
+
+    def test_unreadable_untracked_file_marks_collection_incomplete(self):
+        if os.geteuid() == 0:
+            self.skipTest("root 可读任意文件，无法模拟不可读")
+        ws = self.ws()
+        path = self.write(ws, "locked.txt", "secret body\n")
+        os.chmod(path, 0)
+        self.addCleanup(os.chmod, path, 0o600)
+        result = self.digest(ws)
+        self.assertEqual(result["untracked_coverage"]["incomplete"].get("unreadable"), 1)
+        self.assertEqual(result["status"], "partial")
+        self.assertIn("现场采集不完整", result["text"])
+        self.assertIn("不得据此认定对应文件未变化", result["text"])
+
+    def test_total_budget_exhaustion_marks_collection_incomplete(self):
+        ws = self.ws()
+        self.write(ws, "a.txt", "12345678")
+        self.write(ws, "b.txt", "12345678")
+        with mock.patch.object(CE, "SITE_UNTRACKED_MAX_TOTAL_BYTES", 10):
+            result = self.digest(ws)
+        coverage = result["untracked_coverage"]
+        self.assertEqual(coverage["content"], 1)
+        self.assertEqual(coverage["skipped"].get("budget"), 1)
+        self.assertEqual(coverage["incomplete"].get("budget"), 1)
+        self.assertEqual(result["status"], "partial")
+        self.assertIn("超出预算", result["text"])
+
+    def test_file_count_cap_is_bounded_and_marked_incomplete(self):
+        ws = self.ws()
+        for index in range(3):
+            self.write(ws, f"f{index}.txt", f"body-{index}\n")
+        with mock.patch.object(CE, "SITE_MAX_UNTRACKED_FILES", 2):
+            result = self.digest(ws)
+        coverage = result["untracked_coverage"]
+        self.assertEqual(coverage["total"], 3)
+        self.assertEqual(coverage["content"] + sum(coverage["skipped"].values()), 2)
+        self.assertEqual(coverage["omitted"], 1)
+        self.assertEqual(result["status"], "partial")
+        self.assertIn("未纳入", " ".join(result["notes"]) + result["text"])
+
+    def test_oversized_untracked_file_is_skipped_without_reading(self):
+        ws = self.ws()
+        self.write(ws, "big.bin", "x" * 32)
+        with mock.patch.object(CE, "SITE_UNTRACKED_MAX_FILE_BYTES", 8):
+            with mock.patch.object(CE, "_untracked_entry",
+                                   wraps=CE._untracked_entry) as spy:
+                result = self.digest(ws)
+        self.assertEqual(result["untracked_coverage"]["skipped"].get("large"), 1)
+        self.assertEqual(result["untracked_coverage"]["incomplete"], {})
+        self.assertEqual(result["status"], "ok")
+        self.assertIn("过大跳过", result["text"])
+        # 没有为超大文件打开内容读取：包装函数只被调用一次且没有 consumed。
+        self.assertEqual(spy.call_count, 1)
+
+    def test_sensitive_and_symlinked_untracked_files_are_not_read(self):
+        ws = self.ws()
+        self.write(ws, ".env", "TOKEN=abcdef\n")
+        target = self.write(ws, "target.txt", "SYMLINK_BODY_MARKER\n")
+        link = os.path.join(ws, "link.txt")
+        os.symlink(target, link)
+        result = self.digest(ws)
+        skipped = result["untracked_coverage"]["skipped"]
+        self.assertEqual(skipped.get("sensitive"), 1)
+        self.assertEqual(skipped.get("symlink"), 1)
+        self.assertEqual(result["untracked_coverage"]["content"], 1)  # target.txt
+        self.assertNotIn("abcdef", result["text"])
+        self.assertNotIn("SYMLINK_BODY_MARKER", result["text"])
+        self.assertEqual(result["status"], "ok")
+
+    def test_special_files_are_not_opened_and_untracked_dirs_are_expanded(self):
+        """FIFO 不在 git 未跟踪清单里，绝不能被打开（否则读会阻塞）；新目录展开。"""
+        ws = self.ws()
+        os.mkfifo(os.path.join(ws, "pipe.fifo"))
+        self.write(ws, os.path.join("newdir", "inside.txt"), "dir body\n")
+        result = self.digest(ws)
+        coverage = result["untracked_coverage"]
+        self.assertEqual(coverage["skipped"], {})
+        self.assertEqual(coverage["content"], 1)  # newdir/inside.txt 被逐个展开
+        self.assertEqual(result["status"], "ok")
+        self.assertNotIn("dir body", result["text"])
+
+    def test_copilot_ledger_untracked_content_is_excluded_from_identity(self):
+        ws = self.ws()
+        self.write(ws, ".copilot-tasks/task-a/pending-note.md", "one\n")
+        before = self.digest(ws)
+        self.write(ws, ".copilot-tasks/task-a/pending-note.md", "two\n")
+        after = self.digest(ws)
+        self.assertEqual(before["digest"], after["digest"])
+        self.assertEqual(after["untracked_coverage"]["total"], 0)
+
+    def test_non_git_workspace_degrades_instead_of_guessing(self):
+        plain = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, plain, True)
+        result = self.digest(plain)
+        self.assertEqual(result["status"], "partial")
+        self.assertIn("不可用", result["text"])
+        self.assertFalse(result["git"]["available"])
+
+    def test_missing_workspace_is_unavailable_not_clean(self):
+        result = self.digest(os.path.join(self.base, "nope"))
+        self.assertEqual(result["status"], "unavailable")
+        self.assertIn("无法采集现场", " ".join(result["notes"]))
+
+    def test_evidence_drift_and_missing_are_reported(self):
+        ws = self.ws()
+        target = os.path.join(ws, "result.txt")
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write("结果\n")
+        with open(target, "rb") as fh:
+            sha = hashlib.sha256(fh.read()).hexdigest()
+        state = {"evidence": [
+            {"id": "E1", "kind": "file", "path_hint": target, "sha256": sha},
+            {"id": "E2", "kind": "file", "path_hint": os.path.join(ws, "gone.txt"),
+             "sha256": "0" * 64},
+        ]}
+        ok = self.digest(ws, state=state)
+        status = {row["id"]: row["status"] for row in ok["evidence"]}
+        self.assertEqual(status["E1"], "consistent")
+        self.assertEqual(status["E2"], "missing")
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write("结果被改了\n")
+        drift = self.digest(ws, state=state)
+        self.assertEqual(
+            {row["id"]: row["status"] for row in drift["evidence"]}["E1"], "drift")
+        self.assertIn("漂移", drift["text"])
+        self.assertNotIn("结果被改了", drift["text"])
+
+    def test_evidence_beyond_cap_is_disclosed_not_silently_dropped(self):
+        ws = self.ws()
+        cap = CE.SITE_MAX_EVIDENCE
+        state = {"evidence": [{"id": "E%d" % (i + 1), "kind": "text",
+                               "path_hint": "<inline>", "sha256": "0" * 64}
+                              for i in range(cap + 3)]}
+        result = self.digest(ws, state=state)
+        self.assertEqual(len(result["evidence"]), cap)
+        self.assertEqual(result["evidence_omitted"], 3)
+        self.assertIn("其余 3 条证据未核对（超出 %d 条上限）" % cap, result["text"])
+        self.assertEqual(result["status"], "ok")
+
+    def test_sensitive_evidence_is_skipped_without_reading(self):
+        ws = self.ws()
+        secret = os.path.join(ws, ".env")
+        with open(secret, "w", encoding="utf-8") as fh:
+            fh.write("TOKEN=abcdef\n")
+        state = {"evidence": [{"id": "E1", "kind": "file", "path_hint": secret,
+                               "sha256": "0" * 64}]}
+        result = self.digest(ws, state=state)
+        rows = {row["id"]: row for row in result["evidence"]}
+        self.assertEqual(rows["E1"]["status"], "sensitive-skip")
+        self.assertNotIn("abcdef", result["text"])
+
+    def test_recall_hits_are_labeled_as_history_not_fact(self):
+        ws = self.ws()
+        memory = self.make_memory(
+            ws, index="# Memory Index\n\n- [部署约定](deploy.md)\n")
+        with open(os.path.join(memory, "deploy.md"), "w", encoding="utf-8") as fh:
+            fh.write("# 部署约定\n\n部署走原子替换。\n")
+        result = self.digest(
+            ws, include_recall=True, keywords="部署",
+            state={"goal": "部署改版", "workspace": ws})
+        self.assertLessEqual(len(result["recall"]["hits"]), CE.SITE_MAX_RECALL)
+        self.assertIn("非当前事实", result["text"])
+        self.assertTrue(result["recall"]["hits"])
+
+    def test_text_is_truncated_at_the_configured_limit(self):
+        ws = self.ws()
+        for index in range(40):
+            with open(os.path.join(ws, f"file-{index:02d}.py"),
+                      "w", encoding="utf-8") as fh:
+                fh.write("x = 1\n")
+        result = self.digest(ws, max_chars=400)
+        self.assertTrue(result["truncated"])
+        self.assertLessEqual(len(result["text"]), 500)
+        self.assertIn("截断", result["text"])
+
+    def test_collection_is_read_only(self):
+        ws = self.ws()
+        before = sorted(os.listdir(self.memory_root))
+        self.digest(ws, include_recall=True,
+                    state={"goal": "部署改版", "workspace": ws})
+        self.assertEqual(before, sorted(os.listdir(self.memory_root)))
+
+    def test_cli_site_writes_out_and_reports_json(self):
+        ws = self.ws()
+        out = os.path.join(self.base, "site.md")
+        code = CE.main(["site", "--workspace", ws, "--out", out, "--json"])
+        self.assertEqual(code, 0)
+        self.assertTrue(os.path.exists(out))
+        with open(out, encoding="utf-8") as fh:
+            self.assertIn("## 工程现场事实", fh.read())

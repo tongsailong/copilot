@@ -28,6 +28,7 @@ import json
 import os
 import re
 import shlex
+import stat as statmod
 import subprocess
 import sys
 import tempfile
@@ -398,6 +399,10 @@ def _sources(project: dict, vault_root: str, scope: list[str]) -> list[dict]:
             status, error = "unavailable", "未找到稳定项目记忆目录"
         sources.append({"name": "memory", "root": project["memory_root"], "paths": dirs,
                         "status": status, "error": error})
+    # 扫描预算是所有来源共享的：Vault 先扫时，命中密集的通用词（广告/插屏一类）会先填满
+    # collect_cap，Memory 连一个文件都读不到。项目 Memory 更贴近现场、体量也小，先扫它，
+    # Vault 使用剩余预算；最终排序仍按得分，不改变命中取舍口径。
+    sources.sort(key=lambda src: 0 if src["name"] == "memory" else 1)
     return sources
 
 
@@ -520,28 +525,44 @@ def recall(project: dict, terms: list[str], *, scope: list[str],
     truncated = False
     deadline = started + time_budget
     stop_reason = ""
-    for src in _sources(project, project["vault"]["root"], scope):
+    global_stop = False  # files/bytes/time 这类全局预算耗尽：后续来源确实没扫
+    src_list = _sources(project, project["vault"]["root"], scope)
+    available_srcs = sum(1 for s in src_list if s["status"] == "available")
+    seen_srcs = 0
+    for src in src_list:
         info = {"status": src["status"], "root": src["root"], "files": 0,
                 "bytes": 0, "errors": [], "skipped": 0, "frontmatter_unclosed": 0,
-                "link_skips": []}
+                "link_skips": [], "completed": False, "truncated": False}
         sources[src["name"]] = info
         if src["status"] != "available":
             if src.get("error"):
                 info["errors"].append(src["error"])
             continue
+        seen_srcs += 1
+        if global_stop:
+            # 全局预算（files/bytes/time）已耗尽：后面的来源确实没扫，标记为未扫描。
+            info["truncated"] = False
+            info["completed"] = False
+            continue
+        # 每个来源至少保留 max_lines 条命中额度，避免先扫的来源吃满共享预算、后面的来源
+        # 连一个文件都读不到（Vault-only / Memory-only 的结果会被误当成覆盖结论）。
+        reserve = max_lines * max(0, available_srcs - seen_srcs)
+        src_limit = max(max_lines, collect_cap - reserve)
+        src_before = len(hits)
+        src_stop = ""
         for path in src["paths"]:
             for file_path in _iter_markdown(path, info["errors"], src["root"],
                                             info["link_skips"]):
-                if stop_reason:
+                if global_stop or src_stop:
                     break
                 if files_scanned >= max_files:
-                    truncated, stop_reason = True, "files"
+                    truncated, stop_reason, global_stop = True, "files", True
                     break
                 if bytes_read >= max_bytes:
-                    truncated, stop_reason = True, "bytes"
+                    truncated, stop_reason, global_stop = True, "bytes", True
                     break
                 if time.monotonic() > deadline:
-                    truncated, stop_reason = True, "time"
+                    truncated, stop_reason, global_stop = True, "time", True
                     break
                 try:
                     size = os.path.getsize(file_path)
@@ -581,8 +602,8 @@ def recall(project: dict, terms: list[str], *, scope: list[str],
                         continue
                     if line.lstrip().startswith("#"):
                         score += 1  # 标题行优先：更可能是结论而非举例
-                    if len(hits) >= collect_cap:
-                        truncated, stop_reason = True, "lines"
+                    if len(hits) - src_before >= src_limit:
+                        truncated, src_stop = True, "lines"
                         break
                     if not meta:
                         meta = _frontmatter(file_path)
@@ -603,15 +624,24 @@ def recall(project: dict, terms: list[str], *, scope: list[str],
                     })
                     if sum(1 for h in hits if h["path"] == file_path) >= PER_FILE_HITS:
                         break
-                if stop_reason == "lines":
+                if global_stop or src_stop:
                     break
-            if stop_reason:
+            if global_stop or src_stop:
                 break
+        # 「本来源配额用尽」只影响本来源，后续来源仍有各自额度；全局预算耗尽则后续来源
+        # 确实没扫。两种都不等于零命中，但要能区分开。
+        if src_stop:
+            stop_reason = stop_reason or src_stop
+        # 区分「扫完没命中」与「预算被前面的来源用尽、根本没扫」：两者都是 files=0，
+        # 但只有前者能当作该来源的覆盖结论。
+        info["truncated"] = bool(src_stop or global_stop)
+        info["completed"] = not (src_stop or global_stop)
     hits.sort(key=lambda h: (-h["score"], h["source"], h["rel"], h["line"]))
     dropped = max(0, len(hits) - max_lines)
     del hits[max_lines:]
     if dropped:
         truncated = True  # 命中数超过预算：结果不完整，必须显式标注
+        stop_reason = stop_reason or "top_n"
     failed = [name for name, info in sources.items()
               if info["status"] not in ("available", "absent") and info["errors"]]
     error_files = sum(len(info["errors"]) for info in sources.values()
@@ -635,6 +665,8 @@ def recall(project: dict, terms: list[str], *, scope: list[str],
             notes.append(f"{name}: 不可读（不是零命中）")
         if info["errors"] and info["status"] == "available":
             notes.append(f"{name}: {len(info['errors'])} 个文件读取失败")
+        if info["status"] == "available" and not info["completed"] and not info["files"]:
+            notes.append(f"{name}: 未扫描（扫描预算被前面的来源用尽，不是该来源零命中）")
         if info.get("frontmatter_unclosed"):
             notes.append(f"{name}: {info['frontmatter_unclosed']} 个文件 frontmatter 未闭合"
                          "（超过 40 行），已按正文检索")
@@ -675,6 +707,702 @@ def recall(project: dict, terms: list[str], *, scope: list[str],
         except OSError:
             result["notes"].append("缓存写入失败（不影响本次结果）")
     return result
+
+
+# ---------------------------------------------------------------------------
+# 工程现场事实（认知材料用）
+
+
+# 现场事实包：把“认知判断依赖的现场是否仍成立”变成确定性、只读、有界的事实。
+# 它不是第二次 recall/pack：只回答四个问题——工程基线是什么、哪些文件变了、
+# 已登记证据是否仍与磁盘一致、有哪些相关历史线索。推断与未知一律显式标注。
+SITE_SCHEMA = "copilot-site-digest/v1"
+SITE_MAX_CHARS = 3000
+SITE_MAX_CHANGED = 12
+SITE_MAX_EVIDENCE = 20
+SITE_EVIDENCE_MAX_BYTES = 8 * 1024 * 1024
+SITE_MAX_RECALL = 3
+SITE_MAX_UNTRACKED_FILES = 50
+SITE_UNTRACKED_MAX_FILE_BYTES = 1024 * 1024
+SITE_UNTRACKED_MAX_TOTAL_BYTES = 8 * 1024 * 1024
+SITE_DIFF_MAX = 4 * 1024 * 1024
+# 未跟踪条目状态：ok = 内容摘要已采信；其余为显式跳过或采集不完整。
+SITE_UNTRACKED_SKIP_LABELS = {
+    "sensitive": "敏感跳过",
+    "large": "过大跳过",
+    "dir": "目录跳过",
+    "special": "非普通文件",
+    "symlink": "符号链接",
+    "unreadable": "读取失败",
+    "changed": "读取中变化",
+    "budget": "超出预算",
+}
+_TASKS_DIR = ".copilot-tasks"
+
+
+def _run_git_raw(args: list[str], cwd: str, timeout: float = 3.0) -> tuple[int, bytes]:
+    """git 原始输出：`-z` 的 NUL 分隔与行尾不能经过 strip。"""
+    try:
+        proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True,
+                              timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return 127, b""
+    return proc.returncode, proc.stdout or b""
+
+
+def _git_status_rows(root: str, timeout: float) -> tuple[list[dict] | None, str]:
+    """解析 `git status --porcelain -z`；返回 None 表示状态不可用（不是 clean）。"""
+    rc, raw = _run_git_raw(["status", "--porcelain", "-z",
+                            "--untracked-files=normal"], root, timeout)
+    if rc != 0:
+        return None, "git status 不可用"
+    entries = raw.decode("utf-8", "replace").split("\0")
+    rows: list[dict] = []
+    index = 0
+    while index < len(entries):
+        entry = entries[index]
+        index += 1
+        if not entry or len(entry) < 4:
+            continue
+        code, path = entry[:2], entry[3:]
+        row = {"code": code, "path": path}
+        if code[0] in ("R", "C") and index < len(entries):
+            row["old_path"] = entries[index]
+            index += 1
+        rows.append(row)
+    return rows, ""
+
+
+def _untracked_entry(root: str, rel: str, budget: int) -> tuple[list, int, str]:
+    """单个未跟踪文件的**内容身份**，不跟随符号链接。
+
+    返回 `(entry, consumed, incomplete)`：
+
+    - `entry[1] == "ok"` 时 `entry[2]` 是文件实际内容 SHA-256；
+    - 其余状态只记路径与原因（敏感/过大/目录/非普通文件/符号链接/读取失败/
+      读取中变化/超出预算），**绝不用大小或 mtime_ns 冒充内容身份**；
+    - `incomplete` 非空表示“本次摘要在该文件上不完整”：内容未被采信，调用方
+      必须按不完整现场处理，不得据此断定该文件未变化。
+
+    文件在读取期间被改写或被替换时，读到的是不确定内容，一律标 `changed`；
+    mtime 与 size 只用于这一步一致性复核，不参与内容身份。
+    """
+    path = os.path.join(root, rel)
+    if C.is_sensitive_path(path):
+        return [rel, "sensitive"], 0, ""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return [rel, "unreadable"], 0, "unreadable"
+    if statmod.S_ISLNK(info.st_mode):
+        return [rel, "symlink"], 0, ""
+    if statmod.S_ISDIR(info.st_mode):
+        return [rel, "dir"], 0, ""
+    if not statmod.S_ISREG(info.st_mode):
+        return [rel, "special"], 0, ""
+    if info.st_size > SITE_UNTRACKED_MAX_FILE_BYTES:
+        return [rel, "large"], 0, ""
+    if info.st_size > budget:
+        return [rel, "budget"], 0, "budget"
+    try:
+        digest = hashlib.sha256()
+        size = 0
+        with open(path, "rb") as fh:
+            before = os.fstat(fh.fileno())
+            if not statmod.S_ISREG(before.st_mode):
+                return [rel, "special"], 0, ""
+            while True:
+                chunk = fh.read(256 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > SITE_UNTRACKED_MAX_FILE_BYTES or size > budget:
+                    return [rel, "budget"], 0, "budget"
+                digest.update(chunk)
+            after = os.fstat(fh.fileno())
+        current = os.lstat(path)
+    except OSError:
+        return [rel, "unreadable"], 0, "unreadable"
+    if (after.st_size != before.st_size or after.st_mtime_ns != before.st_mtime_ns
+            or current.st_ino != before.st_ino or current.st_size != size
+            or current.st_mtime_ns != before.st_mtime_ns):
+        return [rel, "changed"], 0, "changed"
+    return [rel, "ok", digest.hexdigest()], size, ""
+
+
+def _untracked_files(root: str, timeout: float) -> list[str] | None:
+    """未跟踪**文件**清单（逐个文件，不把新目录折叠成一行）。
+
+    `git status --untracked-files=normal` 只给 `?? dir/`，目录里的文件无法取内容
+    身份；这里用 `ls-files --others` 展开。返回 None 表示清单不可用（不是“无文件”）。
+    """
+    rc, raw = _run_git_raw(["ls-files", "--others", "--exclude-standard", "-z"],
+                           root, timeout)
+    if rc != 0:
+        return None
+    return [item for item in raw.decode("utf-8", "replace").split("\0") if item]
+
+
+def _worktree_digest(root: str, rows: list[dict] | None, head: str,
+                     timeout: float,
+                     untracked_files: list[str] | None = None) -> tuple[str, str, dict]:
+    """现场内容摘要：HEAD + 已跟踪改动内容 + 未跟踪文件内容 SHA-256。
+
+    只比较 HEAD 与脏文件数量无法识别“同一文件再次被编辑”（文件名、计数都不变），
+    所以已跟踪改动取 `git diff HEAD` 内容摘要；未跟踪文件逐个取**内容**摘要——
+    大小与 mtime_ns 不能代表内容，同尺寸同时间的改写必须被看见。两者都不含文件
+    正文，摘要只用于判断旧认知结论是否仍适用于当前现场。
+
+    返回 `(digest, note, coverage)`；`coverage` 记录内容采信/策略跳过/不完整条数，
+    供文本显式标注“哪些条目没有内容身份”。
+    """
+    parts: dict = {"head": head, "tracked_diff": "", "untracked": [],
+                   "status_rows": []}
+    note = ""
+    coverage: dict = {"total": 0, "content": 0, "skipped": {}, "incomplete": {},
+                      "omitted": 0, "list_error": False}
+    if not head:
+        note = "HEAD 不可用：无法计算内容级摘要"
+    else:
+        rc, raw = _run_git_raw(["diff", "HEAD", "--no-color", "--no-ext-diff"], root, timeout)
+        if rc != 0:
+            note = "git diff 不可用：内容级摘要缺失"
+        else:
+            if len(raw) > SITE_DIFF_MAX:
+                note = "git diff 超过 4MB：摘要只覆盖前 4MB"
+                raw = raw[:SITE_DIFF_MAX]
+            parts["tracked_diff"] = hashlib.sha256(raw).hexdigest()
+    if rows is not None:
+        parts["status_rows"] = sorted(
+            [row["code"], row["path"], row.get("old_path", "")] for row in rows)
+        if untracked_files is None:
+            coverage["list_error"] = True
+            entries: list[str] = []
+        else:
+            entries = sorted(untracked_files)
+        coverage["total"] = len(entries)
+        # 按路径排序后再消耗预算：预算/上限的命中结果必须可复现，不能取决于
+        # git 的偶然输出顺序。
+        untracked: list[list] = []
+        budget = SITE_UNTRACKED_MAX_TOTAL_BYTES
+        for index, path in enumerate(entries):
+            if index >= SITE_MAX_UNTRACKED_FILES:
+                coverage["omitted"] = len(entries) - index
+                break
+            entry, consumed, incomplete = _untracked_entry(root, path, budget)
+            budget -= consumed
+            untracked.append(entry)
+            state = entry[1]
+            if state == "ok":
+                coverage["content"] += 1
+            else:
+                coverage["skipped"][state] = coverage["skipped"].get(state, 0) + 1
+            if incomplete:
+                coverage["incomplete"][incomplete] = (
+                    coverage["incomplete"].get(incomplete, 0) + 1)
+        parts["untracked"] = sorted(untracked)
+    blob = json.dumps(parts, ensure_ascii=False, sort_keys=True)
+    if coverage["incomplete"] or coverage["omitted"] or coverage["list_error"]:
+        note = "未跟踪文件内容摘要不完整：部分条目未采信内容"
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest(), note, coverage
+
+
+def _sha256_file(path: str, max_bytes: int) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > max_bytes:
+                raise ValueError("too_large")
+            digest.update(chunk)
+    return digest.hexdigest(), size
+
+
+def _evidence_check(root: str, state: dict) -> tuple[list[dict], int]:
+    """重算已登记文件证据的 SHA-256，区分一致/漂移/丢失/跳过。
+
+    只核对身份与完整性，不读取内容进输出；漂移与丢失都必须显式呈现——认知不能把
+    登记时的摘要当成当前磁盘状态。
+    """
+    rows: list[dict] = []
+    evidence = [item for item in state.get("evidence") or [] if isinstance(item, dict)]
+    # 总数必须按登记集合一次算出：若在循环里累加，`break` 之后会把“未核对”当成 0，
+    # 现场块就会在“采集状态：完整”下静默漏掉超出上限的证据。
+    total = len(evidence)
+    for item in evidence:
+        eid = str(item.get("id") or "")
+        hint = str(item.get("path_hint") or "")
+        row = {"id": eid, "status": "", "registered": str(item.get("sha256") or "")[:12],
+               "current": "", "size": 0}
+        if item.get("dropped"):
+            row["status"] = "archived"
+        elif not hint or hint == "<inline>":
+            row["status"] = "no-file"
+        else:
+            path = hint if os.path.isabs(hint) else os.path.join(root, hint)
+            if C.is_sensitive_path(path):
+                row["status"] = "sensitive-skip"
+            elif not os.path.isfile(path):
+                row["status"] = "missing"
+            else:
+                try:
+                    sha, size = _sha256_file(path, SITE_EVIDENCE_MAX_BYTES)
+                except ValueError:
+                    row["status"] = "too-large"
+                except OSError:
+                    row["status"] = "unreadable"
+                else:
+                    row["current"] = sha[:12]
+                    row["size"] = size
+                    row["status"] = ("consistent"
+                                     if str(item.get("sha256") or "") == sha
+                                     else "drift")
+        rows.append(row)
+        if len(rows) >= SITE_MAX_EVIDENCE:
+            break
+    return rows, max(0, total - len(rows))
+
+
+def _recall_terms(text: str, *, limit: int = 6) -> list[str]:
+    """从目标/意图派生检索词；失败时退化为简单确定性抽取（不阻断采集）。"""
+    value = str(text or "").strip()
+    if not value:
+        return []
+    try:
+        import prompt_recall as PR  # 惰性导入：只有需要召回时才付加载成本
+        terms, strong = PR.extract_terms(value, limit=limit * 2)
+        picked = [term for term in terms if term in strong][:limit]
+        return picked or terms[:limit]
+    except Exception:  # noqa: BLE001 - 词表能力可选
+        words = re.findall(r"[A-Za-z][A-Za-z0-9_.-]{3,}", value)
+        cjk = re.findall(r"[\u4e00-\u9fff]{2,6}", value)
+        out: list[str] = []
+        for term in words + cjk:
+            if term.lower() in ("with", "this", "that", "from"):
+                continue
+            if term not in out:
+                out.append(term)
+            if len(out) >= limit:
+                break
+        return out
+
+
+def _site_recall(workspace: str, terms: list[str], *, memory_root: str,
+                 vault_root: str, time_budget: float) -> dict:
+    """有界召回；零写入（不写缓存、不写台账），失败只登记不抛出。"""
+    if not terms:
+        return {"status": "skipped", "terms": [], "hits": [], "notes": []}
+    try:
+        project = resolve(workspace, cwd=workspace, memory_root=memory_root,
+                          vault_root=vault_root, git_timeout=1.0)
+        result = recall(project, terms, scope=["memory", "vault"], max_lines=SITE_MAX_RECALL,
+                        max_files=600, max_bytes=6 * 1024 * 1024,
+                        time_budget=time_budget, cache_dir="")
+    except Exception as exc:  # noqa: BLE001 - 召回是增益能力，不是采集准入
+        return {"status": "failed", "terms": terms, "hits": [],
+                "error": True,
+                "notes": [f"召回失败：{type(exc).__name__}"]}
+    return {"status": result.get("status"), "terms": terms,
+            "hits": list(result.get("hits") or [])[:SITE_MAX_RECALL],
+            "notes": list(result.get("notes") or [])[:3]}
+
+
+def _site_recall_lines(recall_info: dict) -> list[str]:
+    hits = recall_info.get("hits") or []
+    if not hits:
+        status = str(recall_info.get("status") or "skipped")
+        if status == "skipped":
+            return ["- 历史线索：未检索（没有可用的检索词）"]
+        if status in ("zero_hit",):
+            return ["- 历史线索：零命中（不等于不存在；可换关键词复核）"]
+        if recall_info.get("error"):
+            return ["- 历史线索：检索失败（不完整；不得据此断言没有历史经验）"]
+        # 来源未就绪（新项目还没有 Memory/Vault 目录）不是检索失败：
+        # 如实标注，但不把现场整体降级为“部分”。
+        return ["- 历史线索：暂无可用来源（Memory/Vault 未就绪；不等于没有历史经验）"]
+    lines = ["- 历史线索（Memory/Vault 有界召回，非当前事实）："]
+    for hit in hits[:SITE_MAX_RECALL]:
+        meta = hit.get("meta") or {}
+        registry = _registry(meta)
+        rel = str(hit.get("rel") or "").replace(os.sep, "/")
+        if hit.get("source") == "vault":
+            label = f"Vault/{rel}"
+        else:
+            label = "Memory/" + (rel[len("memory/"):] if rel.startswith("memory/") else rel)
+        snippet = str(hit.get("snippet") or "")[:180]
+        lines.append(f"  - `{label}`:L{hit.get('line')}（{registry}）{snippet}")
+    return lines
+
+
+def _site_status_label(status: str) -> str:
+    return {"ok": "完整", "partial": "部分", "unavailable": "不可用"}.get(status, status)
+
+
+_SITE_ARTIFACT_DIRS = ("cognition-consult", "cognition-plans",
+                       "cognition-reviews", "context")
+_SITE_ARTIFACT_FILES = ("state.json", "cognition-audit.jsonl",
+                        "review-attempts.jsonl", "metadata.json")
+_SITE_ARTIFACT_PREFIXES = ("pending-",)
+
+
+def _site_row_is_artifact(root: str, row: dict, task_dir: str) -> bool:
+    """任务目录内的 Copilot 产物：状态、锁、原始输出、审计、待恢复结果。
+
+    任务目录等于工作区根时（小型仓库/测试夹具）不能整棵树排除，只能按名字识别
+    这些由 Copilot 自己反复改写的产物；工程文件照常计入现场。
+    """
+    if not task_dir:
+        return False
+    base = os.path.abspath(task_dir)
+    for key in ("path", "old_path"):
+        value = str(row.get(key) or "").strip()
+        if not value:
+            continue
+        target = os.path.abspath(value if os.path.isabs(value)
+                                 else os.path.join(root, value))
+        if not (target == base or target.startswith(base + os.sep)):
+            continue
+        rel = os.path.relpath(target, base)
+        parts = [part for part in rel.split(os.sep) if part]
+        if not parts:
+            continue
+        if parts[0] in _SITE_ARTIFACT_DIRS:
+            return True
+        name = parts[-1]
+        if len(parts) == 1 and (name in _SITE_ARTIFACT_FILES
+                                or name.startswith(_SITE_ARTIFACT_PREFIXES)
+                                or name.endswith(".lock")):
+            return True
+    return False
+
+
+def _site_row_excluded(root: str, row: dict, exclude: list[str]) -> bool:
+    """Copilot 自己的账本不是“工程现场”：任务目录产物不参与现场摘要。
+
+    状态、原始输出、审计日志都在工作区内反复改写；若把它们算进现场，任何一次
+    认知调用都会让现场的“内容摘要”变化，同一对象永远无法复用（重复付费），
+    而且现场变化会被自己的记账噪声掩盖。
+    """
+    for key in ("path", "old_path"):
+        value = str(row.get(key) or "").strip()
+        if not value:
+            continue
+        candidates = [value] if os.path.isabs(value) else [os.path.join(root, value)]
+        for candidate in candidates:
+            target = os.path.abspath(candidate)
+            for prefix in exclude:
+                if not prefix:
+                    continue
+                base = os.path.abspath(prefix)
+                if target == base or target.startswith(base + os.sep):
+                    return True
+    return False
+
+
+def site_digest(workspace: str, *, state: dict | None = None, state_path: str = "",
+                keywords: str = "", include_recall: bool = False,
+                max_chars: int = SITE_MAX_CHARS, git_timeout: float = 2.0,
+                recall_time_budget: float = 0.7,
+                exclude: list[str] | None = None,
+                memory_root: str = DEFAULT_MEMORY_ROOT,
+                vault_root: str = DEFAULT_VAULT_ROOT) -> dict:
+    """确定性现场事实包：Git 基线、改动文件、证据一致性、相关历史线索。
+
+    只读、零模型调用；任何单点失败都降级为 `partial`/`unavailable` 并写明原因，
+    不抛异常给调用方（认知材料装配不能因现场不可读而中断）。返回 `text` 可直接
+    追加到认知材料，`digest` 是文本摘要（现场变化即新的认知对象）。
+
+    `exclude` 是“不属于工程现场”的路径前缀（默认含工作区内的 `.copilot-tasks`）：
+    任务账本、原始输出与审计日志随每次调用改写，算进现场会让复用永远不命中。
+    """
+    if state is None and state_path:
+        try:
+            with open(state_path, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                state = loaded
+        except (OSError, ValueError):
+            state = None
+    if not workspace and state:
+        workspace = str(state.get("workspace") or "")
+    notes: list[str] = []
+    generated = C.now_iso()
+    ws = ""
+    git: dict = {}
+    rows: list[dict] | None = None
+    untracked_files: list[str] | None = None
+    evidence_rows: list[dict] = []
+    evidence_rest = 0
+    recall_info: dict = {"status": "skipped", "terms": [], "hits": [], "notes": []}
+    status = "ok"
+
+    if not workspace or not os.path.isdir(os.path.expanduser(workspace)):
+        status = "unavailable"
+        notes.append("工作区不存在或不是目录：无法采集现场")
+        ws = str(workspace or "")
+    else:
+        ws = _real(workspace)
+        git = _git_snapshot(ws, git_timeout)
+        if not git.get("available"):
+            status = "partial"
+            notes.append("非 Git 工作区或 git 不可用：无法确认工程基线")
+        else:
+            rows, row_error = _git_status_rows(git["root"], git_timeout)
+            if rows is None:
+                status = "partial"
+                notes.append(row_error)
+            else:
+                task_dirs = [os.path.join(git["root"], _TASKS_DIR)]
+                root_abs = os.path.abspath(git["root"])
+                for item in exclude or []:
+                    value = str(item or "").strip()
+                    if value:
+                        task_dirs.append(value)
+                # 两条判据并用：整棵任务子目录排除；任务目录等于工作区根时，
+                # 只按产物名排除 Copilot 自己反复改写的文件。
+                ignore = [dir_ for dir_ in task_dirs
+                          if os.path.abspath(dir_) != root_abs]
+                kept = [row for row in rows
+                        if not _site_row_excluded(git["root"], row, ignore)
+                        and not any(_site_row_is_artifact(git["root"], row, dir_)
+                                    for dir_ in task_dirs)]
+                # 未跟踪文件逐个展开（status 会把新目录折叠成一项），账本过滤同源。
+                listed = _untracked_files(git["root"], git_timeout)
+                if listed is not None:
+                    untracked_files = [
+                        path for path in listed
+                        if not _site_row_excluded(git["root"], {"path": path}, ignore)
+                        and not any(_site_row_is_artifact(git["root"], {"path": path}, dir_)
+                                    for dir_ in task_dirs)]
+                # 账本过滤不写“已排除 N 项”这类计数：计数会随 Copilot 自己的
+                # 写入而变化，材料文本就会跟着变、复用键随之失效。口径用固定
+                # 一行说明，始终成立。
+                rows = kept
+                # 计数必须与现场摘要同源（过滤后），否则“未跟踪 1→3”这类账本
+                # 噪声会单独改变材料文本，复用键随之失效。
+                git = dict(git)
+                git["dirty"] = sum(1 for row in rows
+                                   if not row["code"].startswith("??"))
+                # 未跟踪计数与内容摘要同源：按“文件”而不是 status 的目录折叠项
+                # （否则“未跟踪 1”与“3 / 3 项按内容采信”会互相矛盾）。
+                git["untracked"] = (len(untracked_files)
+                                    if untracked_files is not None else
+                                    sum(1 for row in rows
+                                        if row["code"].startswith("??")))
+        if state is not None:
+            evidence_rows, evidence_rest = _evidence_check(git.get("root") or ws, state)
+        else:
+            notes.append("未提供任务状态：未核对已登记证据")
+
+    terms: list[str] = []
+    if include_recall:
+        if keywords:
+            terms = _keywords(keywords)
+        elif state:
+            intent = state.get("intent") or {}
+            intent_text = intent.get("text") if isinstance(intent, dict) else ""
+            terms = _recall_terms(f"{state.get('goal') or ''}\n{intent_text or ''}")
+        recall_info = _site_recall(ws or workspace, terms, memory_root=memory_root,
+                                   vault_root=vault_root, time_budget=recall_time_budget)
+        # 召回是有界增益：截断/零命中/来源未就绪都不改变现场事实的完整性
+        # （分节已如实标注），只有召回自身抛错才降级为部分。
+        if recall_info.get("error"):
+            status = "partial" if status == "ok" else status
+
+    root = str(git.get("root") or ws)
+    head = str(git.get("head") or "")
+    worktree_digest, worktree_note, untracked_coverage = ("", "", {})
+    if git.get("available"):
+        worktree_digest, worktree_note, untracked_coverage = _worktree_digest(
+            root, rows, head, git_timeout, untracked_files)
+        if worktree_note:
+            status = "partial" if status == "ok" else status
+            notes.append(worktree_note)
+
+    lines: list[str] = [
+        f"## 工程现场事实（Copilot 确定性采集 · {SITE_SCHEMA}）",
+        "",
+        f"- 采集状态：{_site_status_label(status)}（只读、零模型调用；采集时刻记在"
+        "返回的 generated 字段，不进入文本与复用键）",
+        f"- 现场根：`{root or '(未知)'}`",
+    ]
+    if git.get("available"):
+        dirty, untracked = git.get("dirty"), git.get("untracked")
+        if dirty is None or untracked is None:
+            dirty_text = "未知（git status 失败，不是 clean）"
+        elif not dirty and not untracked:
+            dirty_text = "clean"
+        else:
+            dirty_text = f"已修改 {dirty} · 未跟踪 {untracked}"
+        lines.append(f"- 工程基线：分支 {git.get('branch') or '未知'} · "
+                     f"HEAD {(head or '未知')[:12]} · 工作区 {dirty_text}")
+        if worktree_digest:
+            lines.append(f"- 现场内容摘要：`{worktree_digest[:16]}`"
+                         "（HEAD＋已跟踪改动内容＋未跟踪文件内容 SHA-256；"
+                         "用于判断旧结论是否仍适用）")
+        lines.extend(_site_untracked_lines(untracked_coverage))
+        change_lines = _site_change_lines(root, rows or [])
+        lines.extend(change_lines)
+        lines.append("- 口径：Copilot 任务账本（状态/原始输出/审计）不计入现场摘要")
+    else:
+        lines.append("- 工程基线：不可用（非 Git 工作区或 git 失败；不得据此假定 clean）")
+
+    if evidence_rows:
+        counts: dict[str, int] = {}
+        for row in evidence_rows:
+            counts[row["status"]] = counts.get(row["status"], 0) + 1
+        summary = " ".join(
+            f"{name} {counts.get(key, 0)}"
+            for key, name in (("consistent", "一致"), ("drift", "漂移"),
+                              ("missing", "丢失"), ("too-large", "过大跳过"),
+                              ("unreadable", "不可读"), ("archived", "已归档"),
+                              ("no-file", "非文件"), ("sensitive-skip", "敏感跳过"))
+            if counts.get(key))
+        lines.append("")
+        lines.append(f"- 证据文件核对（重算 SHA-256；{summary or '无文件证据'}）：")
+        for row in evidence_rows:
+            lines.append("  - " + _site_evidence_line(row))
+        if evidence_rest:
+            lines.append(f"  - 其余 {evidence_rest} 条证据未核对（超出 {SITE_MAX_EVIDENCE} 条上限）")
+        if counts.get("drift") or counts.get("missing") or counts.get("unreadable"):
+            status = "partial" if status == "ok" else status
+
+    if include_recall:
+        lines.extend(_site_recall_lines(recall_info))
+
+    lines.extend([
+        "",
+        "- 未采集：运行日志、构建产物、真机截图、外部系统状态（这些需要主代理在材料中提供）",
+        "- 口径：本块是确定性采集事实；主代理材料中的描述属于声明；"
+        "SOL 的推断必须写入 assumptions / unverified，不得当作现场证据。",
+    ])
+    # 采集状态可能在证据核对/召回降级后才变为 partial：统一在成文前刷新。
+    lines[2] = (f"- 采集状态：{_site_status_label(status)}（只读、零模型调用；采集时刻记在"
+                "返回的 generated 字段，不进入文本与复用键）")
+    text = "\n".join(lines).strip() + "\n"
+    truncated = False
+    if len(text) > max_chars:
+        text = text[:max_chars] + \
+            f"\n[现场事实已按 {max_chars} 字符上限截断：完整结论需主代理补充材料]\n"
+        truncated = True
+        status = "partial" if status == "ok" else status
+        notes.append(f"文本按 {max_chars} 字符上限截断")
+    return {
+        "schema": SITE_SCHEMA,
+        "generated": generated,
+        "status": status,
+        "workspace": ws,
+        "root": root if git.get("available") else ws,
+        "git": {"available": bool(git.get("available")),
+                "branch": git.get("branch") or "", "head": head,
+                "dirty": git.get("dirty"), "untracked": git.get("untracked")},
+        "changed": _site_changed_rows(root, rows or []),
+        "worktree_digest": worktree_digest,
+        "untracked_coverage": untracked_coverage,
+        "evidence": evidence_rows,
+        "evidence_omitted": evidence_rest,
+        "recall": recall_info,
+        "truncated": truncated,
+        "notes": notes,
+        "digest": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
+        "text": text,
+    }
+
+
+def _site_changed_rows(root: str, rows: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    for row in rows[:SITE_MAX_CHANGED]:
+        path = str(row.get("path") or "")
+        sensitive = C.is_sensitive_path(os.path.join(root, path))
+        out.append({"code": row.get("code"), "path": "" if sensitive else path,
+                    "sensitive": sensitive,
+                    "old_path": "" if sensitive else str(row.get("old_path") or "")})
+    return out
+
+
+def _site_change_lines(root: str, rows: list[dict]) -> list[str]:
+    if not rows:
+        return ["- 改动文件：无（或工作区 clean）"]
+    shown = _site_changed_rows(root, rows)
+    parts = []
+    for row in shown:
+        if row["sensitive"]:
+            parts.append(f"{row['code'].strip() or '??'} [敏感路径已省略]")
+        elif row.get("old_path"):
+            parts.append(f"{row['code'].strip()} {row['old_path']} → {row['path']}")
+        else:
+            parts.append(f"{row['code'].strip() or '??'} {row['path']}")
+    line = f"- 改动文件（列出 {len(shown)} / 共 {len(rows)}）：" + "；".join(parts)
+    if len(rows) > len(shown):
+        line += f"；另有 {len(rows) - len(shown)} 个未列出（用 git status 查看）"
+    return [line]
+
+
+def _site_untracked_lines(coverage: dict) -> list[str]:
+    """未跟踪文件覆盖与完整性：哪些条目有内容身份、哪些只有跳过原因。
+
+    跳过与不完整都必须显式写出来：只有“内容摘要已采信”的条目才能用于判断
+    “现场没变”，跳过条目只能读作“未比较”，不完整条目必须触发主代理复核。
+    """
+    if not coverage:
+        return []
+    total = int(coverage.get("total") or 0)
+    content = int(coverage.get("content") or 0)
+    skipped = coverage.get("skipped") or {}
+    incomplete = coverage.get("incomplete") or {}
+    omitted = int(coverage.get("omitted") or 0)
+    if not total and not coverage.get("list_error"):
+        return []
+    if coverage.get("list_error"):
+        lines = ["- 未跟踪文件内容身份：不可用（未跟踪文件清单采集失败，"
+                 "不得据此假定未跟踪文件未变化）"]
+    else:
+        if skipped:
+            detail = " · ".join(
+                f"{SITE_UNTRACKED_SKIP_LABELS.get(key, key)} {count}"
+                for key, count in sorted(skipped.items()))
+            line = (f"- 未跟踪文件内容身份：{content} / {total} 项按内容 SHA-256 采信；"
+                    f"跳过 {sum(skipped.values())} 项（{detail}；只记路径与原因，未比较内容）")
+        else:
+            line = f"- 未跟踪文件内容身份：{content} / {total} 项按内容 SHA-256 采信"
+        lines = [line]
+    if omitted:
+        lines.append(f"- 另有 {omitted} 项未纳入内容摘要（超出 {SITE_MAX_UNTRACKED_FILES} "
+                     "项上限，未读取内容）：不得据此认定这些文件未变化")
+    if incomplete:
+        detail = " · ".join(
+            f"{SITE_UNTRACKED_SKIP_LABELS.get(key, key)} {count}"
+            for key, count in sorted(incomplete.items()))
+        lines.append(f"- 现场采集不完整：{detail}；这些条目内容未采信，"
+                     "不得据此认定对应文件未变化")
+    return lines
+
+
+def _site_evidence_line(row: dict) -> str:
+    status = row.get("status")
+    eid = row.get("id") or "E?"
+    if status == "consistent":
+        return f"{eid} 一致（sha {row.get('current')}…，{row.get('size')}B）"
+    if status == "drift":
+        return (f"{eid} 摘要漂移（登记 {row.get('registered')}… → 现场 "
+                f"{row.get('current')}…）：登记内容已变化，引用前必须重新核对")
+    if status == "missing":
+        return f"{eid} 文件丢失：登记的路径已不存在，不得当作有效证据"
+    if status == "too-large":
+        return f"{eid} 文件超过 8MB，未重算摘要"
+    if status == "unreadable":
+        return f"{eid} 文件不可读（不是一致）"
+    if status == "archived":
+        return f"{eid} 已归档，不参与收口（未核对）"
+    if status == "no-file":
+        return f"{eid} 非文件证据（内联文本/命令输出），未做磁盘核对"
+    if status == "sensitive-skip":
+        return f"{eid} 敏感路径，跳过核对（不读取）"
+    return f"{eid} {status or '未知状态'}"
 
 
 # ---------------------------------------------------------------------------
@@ -1379,6 +2107,30 @@ def cmd_capture(args) -> int:
     return 0
 
 
+def cmd_site(args) -> int:
+    """工程现场事实包：确定性、只读，供认知材料与人工核对使用。"""
+    if not (args.workspace or args.state):
+        _fail("WORKSPACE_REQUIRED", "site 需要 --workspace 或 --state（其中含工作区）。")
+    if args.max_chars < 200 or args.max_chars > 20000:
+        _fail("BUDGET_INVALID", "max_chars 必须在 200–20000 之间。")
+    result = site_digest(args.workspace, state_path=args.state,
+                         keywords=args.keywords, include_recall=args.recall,
+                         max_chars=args.max_chars, git_timeout=args.git_timeout,
+                         memory_root=args.memory_root, vault_root=args.vault_root)
+    if args.out:
+        _write_out(args.out, result["text"])
+        result["output"] = args.out
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    elif not args.out:
+        sys.stdout.write(result["text"])
+    else:
+        print(json.dumps({"schema": result["schema"], "status": result["status"],
+                          "digest": result["digest"], "output": args.out,
+                          "notes": result["notes"]}, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Copilot Context Engine（确定性、只读）")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1431,12 +2183,24 @@ def main(argv: list[str] | None = None) -> int:
     p_capture.add_argument("--out-dir", default="")
     p_capture.add_argument("--time-budget", type=float, default=DEFAULT_TIME_BUDGET)
 
+    p_site = sub.add_parser("site", parents=[common],
+                            help="工程现场事实包（Git/改动/证据一致性/历史线索）")
+    p_site.add_argument("--workspace", default="")
+    p_site.add_argument("--state", default="")
+    p_site.add_argument("--keywords", default="", help="历史召回关键词；省略时由目标/意图派生")
+    p_site.add_argument("--recall", action="store_true", help="同时做有界历史召回（零写入）")
+    p_site.add_argument("--max-chars", type=int, default=SITE_MAX_CHARS)
+    p_site.add_argument("--git-timeout", type=float, default=2.0)
+    p_site.add_argument("--out", default="")
+    p_site.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     try:
         if args.command == "pack" and not (args.workspace or args.state):
             _fail("WORKSPACE_REQUIRED", "pack 需要 --workspace 或 --state（其中含工作区）。")
         return {"resolve": cmd_resolve, "recall": cmd_recall,
-                "pack": cmd_pack, "capture": cmd_capture}[args.command](args)
+                "pack": cmd_pack, "capture": cmd_capture,
+                "site": cmd_site}[args.command](args)
     except EngineError as exc:
         print(json.dumps({"ok": False, "code": exc.code, "message": exc.message},
                          ensure_ascii=False, sort_keys=True))

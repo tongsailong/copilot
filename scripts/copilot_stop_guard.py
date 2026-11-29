@@ -583,6 +583,7 @@ def collect(root: str, *, session: str = "",
             "unattributed_criteria": list(cont.get("unattributed_criteria") or []),
             "unmet_criteria": _unmet_criteria(state),
             "blocks": _open_blocks(state),
+            "cognition": _cognition_brief(state),
             "pending_inputs": pending_inputs,
             "actionable_inputs": actionable_inputs,
             "next_command": cont.get("next_command") or "",
@@ -937,6 +938,48 @@ def _shorten(text: object, limit: int) -> str:
     return value[:max(limit - 1, 1)].rstrip() + "…"
 
 
+COGNITION_BRIEF_JUDGMENT_LIMIT = 200
+COGNITION_BRIEF_AGENDA_LIMIT = 2
+
+
+def _cognition_brief(state: dict) -> dict:
+    """最近一次已完成的认知判断与未处理议程（只读、有界）。
+
+    恢复会话最容易被丢掉的是“上一轮已经判断过什么”：重新推理会浪费调用、甚至
+    推翻仍然成立的结论。这里只取最近一条 completed CONSULT/PLAN 的核心判断、
+    采纳结论与至多两条议程，并标注“可能已过时，需按现场核对”；不写状态、不构成
+    授权、完成证明或新的工作项。
+    """
+    calls = [item for item in state.get("cognition_calls") or []
+             if isinstance(item, dict)
+             and str(item.get("status") or "") == "completed"
+             and str(item.get("mode") or "").upper() in ("CONSULT", "PLAN")
+             and str(item.get("judgment") or "").strip()]
+    if not calls:
+        return {}
+    latest = max(calls, key=lambda item: str(item.get("completed_at") or ""))
+    judgment = str(latest.get("judgment") or "").strip()
+    if not judgment:
+        return {}
+    agenda: list[dict] = []
+    for entry in latest.get("agenda") or []:
+        if not isinstance(entry, dict) or not str(entry.get("text") or "").strip():
+            continue
+        agenda.append({"kind": str(entry.get("kind") or ""),
+                       "text": str(entry.get("text") or "").strip()})
+    acceptance = latest.get("acceptance")
+    status = str((acceptance or {}).get("status") or "") \
+        if isinstance(acceptance, dict) else ""
+    return {
+        "mode": str(latest.get("mode") or "").upper(),
+        "stage": str(latest.get("stage") or ""),
+        "completed_at": str(latest.get("completed_at") or ""),
+        "judgment": judgment,
+        "acceptance_status": status,
+        "agenda": agenda[:COGNITION_BRIEF_AGENDA_LIMIT],
+    }
+
+
 def _block_line(block: dict, *, reason_limit: int = BLOCK_REASON_LIMIT,
                 needs_limit: int = BLOCK_NEEDS_LIMIT) -> str:
     """一条阻塞的单行摘要：作用对象 + 原因 + 需要什么才能解除（两项都封顶）。"""
@@ -1106,6 +1149,22 @@ def _session_start_text(rows: list[dict], anomalies: list[dict] | None = None,
         if row["next_command"]:
             lines.append("  下一步命令：" + row["next_command"].replace(
                 "<state>", row["state_path"]))
+        cognition = row.get("cognition") or {}
+        if cognition:
+            stamp = str(cognition.get("completed_at") or "")[:16]
+            tag = "/".join(part for part in (cognition.get("mode"),
+                                             cognition.get("stage")) if part)
+            accepted = str(cognition.get("acceptance_status") or "")
+            lines.append(
+                f"  最近认知判断（{tag}{' ' + stamp if stamp else ''}"
+                f"{' · 采纳 ' + accepted if accepted else ''}；可能已过时，"
+                "按现场核对）："
+                + _shorten(cognition.get("judgment"),
+                           COGNITION_BRIEF_JUDGMENT_LIMIT))
+            for entry in cognition.get("agenda") or []:
+                lines.append("  认知议程（advisory，不是工作项）："
+                             f"[{entry.get('kind') or '-'}] "
+                             + _shorten(entry.get("text"), 160))
         lines.append("  可粘贴续接命令：" + _resume_command(row))
     if rows and root:
         lines.extend(_project_context(root, rows[0]))
