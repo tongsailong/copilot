@@ -583,20 +583,26 @@ class ModelTruthTests(ReviewOptBase):
         self.assertNotEqual(row["status"], "satisfied")
 
     def test_reuse_gate_rejects_fallback_conclusion(self):
-        """同材料复用只在复用记录是真实主模型答复时核销义务。"""
-        self.record_call(requested=CC.DEFAULT_MODEL, actual="gpt-6.2-astra",
-                         fallback=True, obligation_id=self.obligation_id)
+        """同材料复用只在能证明真实主模型答复时核销：兜底与无记录都不算。"""
+        degraded = self.record_call(
+            requested=CC.DEFAULT_MODEL, actual="gpt-6.2-astra", fallback=True,
+            obligation_id=self.obligation_id)
+        primary = self.record_call(obligation_id="")
         state = self.state()
         # 重新打开同类义务（模拟兜底后仍未满足的窗口），复用判定必须拒绝降级结论。
         row = dict(self.obligations("A")[0])
         row.update({"window": "open", "status": "due", "finished_at": "",
-                    "obligation_id": "SO99"})
+                    "call_id": "", "reuse_of": "", "obligation_id": "SO99"})
         state.setdefault("cognition_schedule", {}).setdefault(
             "obligations", []).append(row)
+
+        # 1) 复用记录是兜底降级：即使给出可定位的 call_id 也不能核销。
         G.sync_cognition_schedule(
             state, advice={"action": "reuse", "family": "A",
                            "event": "startup", "review_optimization": True,
-                           "reuse_primary_ok": False, "covered": {"CONSULT": True}},
+                           "reuse_primary_ok": False,
+                           "call_id": degraded["call_id"],
+                           "covered": {"CONSULT": True}},
             policy="advise", auto_execution=False, origin="record")
         reopened = [item for item in SCH.obligations(state)
                     if item.get("window") == "open"
@@ -605,11 +611,23 @@ class ModelTruthTests(ReviewOptBase):
         for item in reopened:
             self.assertNotEqual(item.get("status"), "satisfied")
 
-        # 真实主模型答复后，同样口径的复用可以核销。
+        # 2) 复用没有可定位的调用记录（subject-reuse）：无法证明模型身份，不核销。
         G.sync_cognition_schedule(
             state, advice={"action": "reuse", "family": "A",
                            "event": "startup", "review_optimization": True,
                            "reuse_primary_ok": True, "covered": {"CONSULT": True}},
+            policy="advise", auto_execution=False, origin="record")
+        row = [item for item in SCH.obligations(state)
+               if item.get("obligation_id") == "SO99"][0]
+        self.assertNotEqual(row.get("status"), "satisfied")
+
+        # 3) 真实主模型答复（可定位 call_id 且模型身份一致）的复用可以核销。
+        G.sync_cognition_schedule(
+            state, advice={"action": "reuse", "family": "A",
+                           "event": "startup", "review_optimization": True,
+                           "reuse_primary_ok": True,
+                           "call_id": primary["call_id"],
+                           "covered": {"CONSULT": True}},
             policy="advise", auto_execution=False, origin="record")
         satisfied = [item for item in SCH.obligations(state)
                      if item.get("obligation_id") == "SO99"

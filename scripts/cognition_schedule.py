@@ -202,8 +202,14 @@ def _new_obligation(state: dict, advice: dict, *, now: str,
         # 评审优化任务（v9.17）：义务类别与模型要求随建议一起固化到义务上。
         # `require_primary_model` 表示该窗口只能由主模型真实答复满足；兜底
         # （Astra 接管）可以给出建议但不算满足，必须标记降级。
+        # `required_model` 是规范模型标识（v9.17.1 P1-B）：只有实际答复模型与它
+        # 逐字一致才算核销；显式替代模型的自身答复也不能冒充主模型。
         "review_optimization": bool(advice.get("review_optimization_required")),
         "require_primary_model": bool(advice.get("require_primary_model")),
+        "required_model": (_text(advice.get("required_model"))
+                           if (advice.get("require_primary_model")
+                               or advice.get("review_optimization_required"))
+                           else ""),
         # 收口周期：重开后新建的义务属于新周期，旧义务保持原周期与原始事实。
         "cycle": current_cycle(state),
         "opened_at": now,
@@ -273,6 +279,13 @@ def _refresh(obligation: dict, advice: dict, *, now: str) -> bool:
         if obligation.get("require_primary_model") is not True:
             obligation["require_primary_model"] = True
             upgraded = True
+        # 规范模型身份（v9.17.1 P1-B）：只在为空时回填，普通刷新绝不覆盖、绝不
+        # 清空已有身份——否则一次普通评估就能把“只认哪个模型答复”悄悄改掉。
+        model = _text(advice.get("required_model"))
+        if model and not _text(obligation.get("required_model")):
+            obligation["required_model"] = model
+            obligation["required_model_at"] = now
+            changed = True
         if upgraded:
             # 升级事实单独留痕：义务在什么时点从“普通建议”变成“只认主模型答复”。
             obligation["upgraded_at"] = now
@@ -287,23 +300,32 @@ def _refresh(obligation: dict, advice: dict, *, now: str) -> bool:
 def _satisfied_by_primary(state: dict, obligation: dict) -> bool:
     """已关闭义务的既有答复能否证明“真实主模型”（用于是否重开）。
 
-    只有能找回调用记录、且该记录通过 `review_policy.call_is_primary` 时才算证明；
-    复用满足但无法定位原始调用（如 `subject-reuse`）时保守地视为不能证明。
+    判定复用 `review_policy.obligation_answer_is_primary`（唯一权威口径）：义务
+    必须已固化 `required_model`，调用记录必须真实成功、无兜底、`actual_model`
+    与义务要求的模型逐字一致且任务归属一致。缺 `required_model` 的历史义务无法
+    证明身份，按失败关闭处理（不猜模型、不自动推断为已满足）；复用满足但定位
+    不到原始调用（`subject-reuse`）同样保守地视为不能证明。
     """
     refs = [_text(obligation.get("call_id")), _text(obligation.get("reuse_of"))]
     wanted = {ref for ref in refs if ref and ref != "subject-reuse"}
     if not wanted:
         return False
+    probe = {
+        "require_primary_model": True,
+        "required_model": _text(obligation.get("required_model")),
+        "task_id": _text(obligation.get("task_id")),
+    }
     calls = state.get("cognition_calls")
     for record in calls if isinstance(calls, list) else []:
         if not isinstance(record, dict):
             continue
         if _text(record.get("call_id")) in wanted:
-            return RP.call_is_primary(record)
+            return RP.obligation_answer_is_primary(probe, record)
     return False
 
 
-def _reopen_for_primary(obligation: dict, *, now: str) -> bool:
+def _reopen_for_primary(obligation: dict, *, now: str,
+                        required_model: str = "") -> bool:
     """把一个已关闭但**不能满足**强制主模型要求的义务重新打开（保留历史）。
 
     覆盖两种真实场景：普通义务已被非主模型答复满足（或已失败/跳过），之后用户
@@ -340,11 +362,97 @@ def _reopen_for_primary(obligation: dict, *, now: str) -> bool:
         obligation.pop(field, None)
     obligation["review_optimization"] = True
     obligation["require_primary_model"] = True
+    if required_model and not _text(obligation.get("required_model")):
+        obligation["required_model"] = required_model
+        obligation["required_model_at"] = now
     obligation["upgraded_at"] = now
     obligation["upgrade_reason"] = (
         "既有答复不能证明主模型身份：义务重新打开，等待真实主模型答复")
     obligation["refreshed_at"] = now
     return True
+
+
+def _primary_model_advice(state: dict, required_model: str) -> dict:
+    """构造“强制 A 窗口”的建议形状（供调度层兜底建立/升级义务使用）。
+
+    只在建议层没有给出 A 窗口时补位，因此材料里没有用户问题原文的要求：问题
+    用确定性模板，理由明确写成“调度层补齐”，避免与建议层产出的 A 义务混淆。
+    """
+    contract = _text(state.get("contract_sha256"))
+    instance = RP.sha256_text(RP.canonical_json([contract, "startup"]))[:16]
+    return {
+        "family": "A", "event": "startup", "instance": instance,
+        "mode": "CONSULT", "stage": "understanding", "level": "recommended",
+        "question": RP.question_for("startup"),
+        "reason": ("评审优化任务：A 窗口必须由真实主模型答复。该义务由调度层在"
+                   "事件入口（B/C/E 或手动路径）统一补齐，避免绕过启动义务；"
+                   "结论仍是 advisory，不进入 Finding 台账、不改 G1–G3。"),
+        "review_optimization_required": True,
+        "require_primary_model": True,
+        "required_model": required_model,
+    }
+
+
+def _ensure_primary_obligation(schedule: dict, state: dict, *, now: str,
+                               required_model: str, origin: str = "") -> str:
+    """确保当前合同存在一条**有效**的强制主模型 A 义务（兜底，不另建调度器）。
+
+    返回 `created` / `upgraded` / `reopened` / `""`（无需变化）。
+
+    这是 P1-A 的第二道防线：建议层已经保证评审优化任务在任何事件入口先返回 A，
+    但如果建议来自外部材料、手动路径或某条分支漏判，调度层仍要保证同一合同下
+    存在且只存在一条 A 义务，并且它带规范模型身份。已由真实主模型答复满足的
+    义务保持原样（不重开、不重复付费）；不能证明身份的历史义务按事实重开。
+    """
+    if not _text(required_model):
+        return ""
+    contract = _text(state.get("contract_sha256"))
+    cycle = current_cycle(state)
+    rows = [item for item in obligations(state)
+            if isinstance(item, dict)
+            and _text(item.get("family")) == "A"
+            and _text(item.get("event")) == "startup"
+            and _text(item.get("contract_sha256")) == contract]
+    open_rows = [item for item in rows if item.get("window") == "open"]
+    if open_rows:
+        item = sorted(open_rows, key=lambda r: _text(r.get("opened_at")))[-1]
+        needs_upgrade = (not obligation_requires_primary(item)
+                         or not _text(item.get("required_model")))
+        if needs_upgrade:
+            _refresh(item, _primary_model_advice(state, required_model), now=now)
+            return "upgraded"
+        return ""
+    if rows:
+        item = sorted(rows, key=lambda r: _text(r.get("opened_at")))[-1]
+        changed = False
+        if item.get("review_optimization") is not True:
+            item["review_optimization"] = True
+            changed = True
+        if not obligation_requires_primary(item):
+            item["require_primary_model"] = True
+            changed = True
+        if not _text(item.get("required_model")):
+            item["required_model"] = required_model
+            item["required_model_at"] = now
+            changed = True
+        if _satisfied_by_primary(state, item):
+            # 既有答复本身就是真实主模型：保持 satisfied，只补身份/标记事实。
+            return "upgraded" if changed else ""
+        if _reopen_for_primary(item, now=now, required_model=required_model):
+            return "reopened"
+        return "upgraded" if changed else ""
+    advice = _primary_model_advice(state, required_model)
+    obligation = _new_obligation(state, advice, now=now, origin=origin)
+    obligation["obligation_id"] = _next_obligation_id(schedule)
+    current_policy = policy_snapshot(schedule, cycle)
+    if _text(current_policy.get("value")):
+        obligation["policy_at_open"] = {
+            "value": _text(current_policy.get("value")),
+            "auto_execution": current_policy.get("auto_execution"),
+            "at": _text(current_policy.get("at")),
+        }
+    schedule["obligations"].append(obligation)
+    return "created"
 
 
 def due_obligations(state: dict, *, recommended_only: bool = True) -> list[dict]:
@@ -953,10 +1061,42 @@ def sync(schedule: dict, state: dict, advice: dict, *, now: str,
     # 评审优化要求：建议层可能在 consult / reuse 两种动作下都命中（已有真实主模型
     # 答复时走复用），因此升级判定不依赖 action。
     review_opt = advice.get("review_optimization")
+    if not isinstance(review_opt, dict):
+        # 建议可能来自外部材料或手动路径，不带评审优化命中标记；此时按状态事实
+        # 现算（确定性、零模型调用）。调度层不能因为“建议没写”就失去强制约束。
+        review_opt = RP.review_optimization(state)
     required = bool(advice.get("require_primary_model")
                     or advice.get("review_optimization_required")
                     or (isinstance(review_opt, dict) and review_opt.get("hit")))
-    if action in ("consult", "plan") and family in RP.COGNITION_FAMILIES and event:
+    required_model = (_text(advice.get("required_model"))
+                      or _text((review_opt or {}).get("required_model")
+                               if isinstance(review_opt, dict) else ""))
+    # 建议层若能自己给出 A 窗口（评审优化强制路径），就走常规创建路径，保留它的
+    # 问题与理由；其余事件入口（B/C/E、复用、手动材料）由调度层兜底保证 A 义务
+    # 存在——两条路径最终落到同一套义务契约，不存在“某个入口可以绕过 A”。
+    advice_is_primary_window = (action in ("consult", "plan") and family == "A"
+                               and bool(advice.get("require_primary_model")))
+    primary_change = ""
+    if required and not advice_is_primary_window:
+        primary_change = _ensure_primary_obligation(
+            schedule, state, now=now, required_model=required_model,
+            origin=origin)
+        if primary_change == "created":
+            changes.append("新增强制主模型 A 义务（事件入口统一补齐）")
+        elif primary_change == "upgraded":
+            changes.append("强制主模型 A 义务升级：固化规范模型身份")
+        elif primary_change == "reopened":
+            changes.append("强制主模型 A 义务重新打开：既有答复不能证明主模型身份")
+    # 兜底刚建立/重开 A，或 A 仍未核销时，本命令不再追加 B/C/E 义务：一条命令
+    # 最多一个义务、一次请求；A 结算后的下一次评估再按正常生命周期派生后续窗口。
+    open_primary = any(
+        isinstance(item, dict) and item.get("window") == "open"
+        and _text(item.get("family")) == "A"
+        and obligation_requires_primary(item)
+        for item in schedule["obligations"])
+    suppress_advice_window = (required and family != "A" and open_primary)
+    if action in ("consult", "plan") and family in RP.COGNITION_FAMILIES \
+            and event and not suppress_advice_window:
         existing = find_obligation(state, family=family, event=event,
                                    instance=instance)
         if existing is None or existing.get("contract_sha256") != \
@@ -979,13 +1119,15 @@ def sync(schedule: dict, state: dict, advice: dict, *, now: str,
                 f"（{family}/{event}）")
         else:
             # 评审优化要求是单向升级：同一窗口的义务升级，不另建付费对象。
-            proved = (obligation_requires_primary(existing)
-                      or _satisfied_by_primary(state, existing))
+            # “已证明”只认证据：义务必须有 required_model，且既有调用记录真实成功、
+            # 无兜底、实际模型与要求一致（旧记录缺模型身份不能自动推断为已满足）。
+            proved = _satisfied_by_primary(state, existing)
             if required and existing.get("window") == "closed" \
                     and not (existing.get("status") == "satisfied" and proved):
                 # 已关闭但不足以证明主模型答复：重新打开同一义务（幂等，
                 # 旧尝试/失败/原终态写入 reopen_history 供审计）。
-                if _reopen_for_primary(existing, now=now):
+                if _reopen_for_primary(existing, now=now,
+                                       required_model=required_model):
                     changes.append(
                         f"义务 {existing['obligation_id']} 重新打开："
                         "既有答复不能证明主模型身份")
@@ -1011,27 +1153,47 @@ def sync(schedule: dict, state: dict, advice: dict, *, now: str,
             if item.get("window") != "open":
                 # 已关闭义务只做单向升级（补录评审优化意图后的既有结论）。强制要求
                 # 只落在 A 窗口：B/C/E 是普通生命周期窗口，不因为评审优化被改成
-                # 只认主模型（否则一次识别会额外打开多次付费义务）。
+                # 只认主模型（否则一次识别会额外打开多次付费义务）。只处理当前
+                # 合同：旧合同的 A 义务保持原样（审计保留，不重新打开）。
                 if required and _text(item.get("family")) == "A" \
-                        and not obligation_requires_primary(item):
+                        and _text(item.get("contract_sha256")) == \
+                        _text(state.get("contract_sha256")):
+                    changed = False
+                    if not _text(item.get("required_model")) and required_model:
+                        item["required_model"] = required_model
+                        item["required_model_at"] = now
+                        changed = True
                     if item.get("status") == "satisfied" \
                             and _satisfied_by_primary(state, item):
-                        item["review_optimization"] = True
-                        item["require_primary_model"] = True
-                        item["upgraded_at"] = now
-                        item["upgrade_reason"] = (
-                            "补录评审优化意图：既有答复已是真实主模型，"
-                            "义务升级为强制主模型答复（只升不降）")
-                        changes.append(
-                            f"义务 {item['obligation_id']} 升级为强制主模型答复"
-                            "（既有答复已满足）")
-                    elif _reopen_for_primary(item, now=now):
+                        if not obligation_requires_primary(item):
+                            item["review_optimization"] = True
+                            item["require_primary_model"] = True
+                            item["upgraded_at"] = now
+                            item["upgrade_reason"] = (
+                                "补录评审优化意图：既有答复已是真实主模型，"
+                                "义务升级为强制主模型答复（只升不降）")
+                            changed = True
+                        if changed:
+                            changes.append(
+                                f"义务 {item['obligation_id']} 升级为强制主模型答复"
+                                "（既有答复已满足）")
+                    elif _reopen_for_primary(item, now=now,
+                                             required_model=required_model):
                         changes.append(
                             f"义务 {item['obligation_id']} 重新打开："
                             "既有答复不能证明主模型身份")
+                    elif changed:
+                        changes.append(
+                            f"义务 {item['obligation_id']} 补齐规范模型身份")
                 continue
-            if item.get("require_primary_model") and not reuse_primary_ok:
-                continue
+            if obligation_requires_primary(item):
+                # 复用同样受模型身份约束：必须能定位到真实调用记录，且该记录
+                # 通过唯一权威判定（成功、无兜底、实际模型 == 义务要求的模型）。
+                probe = dict(item)
+                probe["call_id"] = _text(advice.get("call_id"))
+                probe["reuse_of"] = ""
+                if not reuse_primary_ok or not _satisfied_by_primary(state, probe):
+                    continue
             row_family = _text(item.get("family"))
             if row_family in REUSE_FAMILIES and covered.get("CONSULT"):
                 pass
@@ -1180,6 +1342,10 @@ def audit_rows(state: dict) -> list[dict]:
             "resolution_condition": resolution,
             "missed": is_missed(item),
             "call_id": _text(item.get("call_id")),
+            # 强制义务的模型身份：null 表示无该要求。审计要说清“只认哪个模型”，
+            # 否则无法判断一条 satisfied 是否真的由主模型答复。
+            "require_primary_model": obligation_requires_primary(item),
+            "required_model": _text(item.get("required_model")),
             "failure": _text(item.get("failure")),
             "skip_by": _text(item.get("skip_by")),
             "skip_reason": _text(item.get("skip_reason")),

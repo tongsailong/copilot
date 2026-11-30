@@ -242,8 +242,8 @@ def review_optimization(state: dict) -> dict:
     3. 最后做评审动作词＋对象/请求的结构判断（见 `_review_action_evidence`）。
 
     命中只意味着“这类任务至少要一次真实主模型 CONSULT”，不是门禁，也不改变
-    等级判定的其它语义；`required_model="primary"` 表示义务只能由主模型真实
-    答复满足（兜底不算）。
+    等级判定的其它语义。`required_model` 的具体标识由调度层注入，核销判定见
+    `obligation_answer_is_primary`（显式替代模型与兜底都不核销）。
     """
     explicit = state.get("review_opt")
     intent = _text(state.get("intent"))
@@ -276,8 +276,41 @@ def review_optimization(state: dict) -> dict:
         "source": source,
         "phrases": matched,
         "intent_chars": len(intent),
-        "required_model": "primary" if hit else "",
+        # 具体的规范模型标识由建议/调度层经 `cognition_call.primary_model_identity()`
+        # 注入（模型常量只在唯一网络通道里定义）；这里只声明“是否要求主模型”。
+        "required_model": "",
     }
+
+
+def obligation_answer_is_primary(obligation: dict, record: dict) -> bool:
+    """强制义务的**唯一核销判定**：真实、成功、模型身份与义务一致。
+
+    所有核销入口（执行、失败、复用、重开证明）都必须走这一个函数，避免出现
+    “执行路径严格、复用路径宽松”的双重口径。
+
+    非强制义务恒为 True（普通建议不限制模型）。强制义务要求：
+
+    1. `required_model` 已固化；缺失即无法证明身份 → 不核销（失败关闭，不猜模型）；
+    2. 调用成功且未使用兜底、请求模型与实际模型一致（`call_is_primary`）；
+    3. `actual_model` 与 `required_model` 完全一致（显式 Astra 不能核销 SOL 义务）；
+    4. 调用记录带 `task_id` 时必须与义务任务一致（跨任务记录不能核销）。
+    """
+    if not isinstance(obligation, dict) or not isinstance(record, dict):
+        return False
+    if not obligation.get("require_primary_model"):
+        return True
+    required = _text(obligation.get("required_model"))
+    if not required:
+        return False
+    if not call_is_primary(record):
+        return False
+    if _text(record.get("actual_model")) != required:
+        return False
+    record_task = _text(record.get("task_id"))
+    obligation_task = _text(obligation.get("task_id"))
+    if record_task and obligation_task and record_task != obligation_task:
+        return False
+    return True
 
 # ── 生命周期事件（v9.6 主动调度）──────────────────────────────────────────
 # 事件是“认知窗口”的稳定身份，不是复杂度信号。每个事件必须有一条可归因的现场
@@ -1572,8 +1605,12 @@ def cognition_advice(state: dict, *, calls: list[dict] | None = None,
                triggers: list[str] | None = None, gates_passed: bool = False,
                closure_ready: dict | None = None,
                user_request: bool = False, review_requested: bool = False,
-               workspace: str = "") -> dict:
+               workspace: str = "", required_model: str = "") -> dict:
     """认知默认认知生命周期建议（只读建议，不是门禁，也不派生工作项）。
+
+    `required_model` 是评审优化强制义务应固化的规范模型标识（由调度层经
+    `cognition_call.primary_model_identity()` 注入）。它只参与“强制义务的覆盖
+    判定”，不是模型路由参数：建议层仍然不接触 Provider/凭据。
 
     生命周期与调用策略（事件驱动，认知按价值触发）：
 
@@ -1618,11 +1655,19 @@ def cognition_advice(state: dict, *, calls: list[dict] | None = None,
         "PLAN": bool(plan_calls),
         "REVIEW": bool(review_calls),
     }
-    # 评审优化任务：CONSULT 覆盖率只认“真实主模型答复”，兜底降级不算覆盖。
-    review_opt = profile.get("review_optimization") or review_optimization(state)
+    # 评审优化任务：CONSULT 覆盖率只认“真实主模型答复”，兜底降级/替代模型不算
+    # 覆盖。判定走唯一权威函数（`obligation_answer_is_primary`）：它同时要求
+    # `required_model` 已固化、实际模型与之一致、无 fallback、任务归属一致。
+    review_opt = dict(profile.get("review_optimization")
+                      or review_optimization(state))
     review_opt_hit = bool(review_opt.get("hit"))
+    primary_model = _text(required_model)
+    review_opt["required_model"] = primary_model if review_opt_hit else ""
+    primary_probe = {"require_primary_model": True,
+                     "required_model": primary_model,
+                     "task_id": _text(state.get("task_id"))}
     genuine_consult_calls = [item for item in consult_calls
-                             if call_is_primary(item)]
+                             if obligation_answer_is_primary(primary_probe, item)]
     consult_covered_ok = covered["CONSULT"] and (
         not review_opt_hit or bool(genuine_consult_calls))
     # 兼容旧输出：历史 THINK 记录视为 CONSULT 已覆盖。
@@ -1712,6 +1757,9 @@ def cognition_advice(state: dict, *, calls: list[dict] | None = None,
         "complexity": profile,
         "review_optimization": review_opt,
         "cognition_forced": bool(profile.get("cognition_forced")),
+        # 强制义务必须固化的规范模型标识（评审优化任务非空）；调度层原样写入
+        # 义务，核销时与该身份逐字比对。
+        "required_model": primary_model if review_opt_hit else "",
         "reuse_primary_ok": (not review_opt_hit) or bool(genuine_consult_calls),
         "covered": covered,
         "new_signals": new_codes,
@@ -1782,6 +1830,38 @@ def cognition_advice(state: dict, *, calls: list[dict] | None = None,
         })
         return base
 
+    # ── 评审优化：A 义务未由真实主模型答复前，任何事件入口都先补齐 A ──────
+    # v9.17.1 修复 P1-A：此前 A 分支要求 `not events` 且排在 E 之后，导致评审
+    # 优化任务从 C（已有事件）或 E（已到收口）进入时根本不会产生 A 义务，C/E
+    # 就替代了“必须完成的 A”。这里把 A 提到 E/C 之前作为唯一不变量：只要 A 还没
+    # 被真实主模型答复覆盖，就先返回 A；C/B/E 会在 A 满足后的后续评估中照常出现。
+    # 用户明确要求的正式 REVIEW 不受影响（上面的 review_requested 分支已返回）。
+    if review_opt_hit and not consult_covered_ok:
+        stage = "understanding" if not understood else "development"
+        if attempted["CONSULT"]:
+            trigger = "user-request" if user_request else "scope-changed"
+        else:
+            trigger = ""
+        base["second_round"] = attempted["CONSULT"]
+        base["trigger"] = trigger
+        base.update({
+            "action": "consult", "recommended_action": "recommended",
+            "mode": "CONSULT", "phase": stage, "stage": stage,
+            "family": "A", "event": "startup", "level": "recommended",
+            "instance": sha256_text(canonical_json(
+                [snapshot["contract_sha256"], "startup"]))[:16],
+            "question": question_for("startup", base),
+            "reason": ("评审优化任务（来源：" + str(review_opt.get("source") or "intent")
+                       + "）：A 窗口尚未得到真实主模型答复，先建立/补齐这条强制"
+                       "义务（兜底降级、替代模型与复用降级都不算）；结论仍是 "
+                       "advisory，不进入 Finding 台账、不改 G1–G3。"),
+            "command": command_for("CONSULT", stage, trigger),
+            "review_optimization_required": True,
+            "require_primary_model": True,
+            "required_model": primary_model,
+        })
+        return base
+
     # ── 阶段 E：收口前综合判断 ──────────────────────────────────────────
     # 准入只有一条：最终工程验证真的完成（`closure_readiness`）。工作项刚好全部
     # 终态、条件尚未核销或必要测试没有验证痕迹时，E 保持待执行而不是拿不完整的
@@ -1825,7 +1905,7 @@ def cognition_advice(state: dict, *, calls: list[dict] | None = None,
     # 启动变成范围变化，问题也应问“哪些旧结论仍成立”而不是“重新理解任务”）。
     # 没有中/高价值信号（level=low）时不会走到这里：普通局部修复不因“任务未声明
     # 为简单类型”就自动产生启动义务。
-    if not consult_covered_ok and not events and (tier != "T0" or review_opt_hit):
+    if not consult_covered_ok and not events and tier != "T0":
         stage = "understanding" if not understood else "development"
         if attempted["CONSULT"]:
             trigger = "user-request" if user_request else "scope-changed"
@@ -1845,16 +1925,6 @@ def cognition_advice(state: dict, *, calls: list[dict] | None = None,
                        "初步策略与主要风险；随后由 ZCode 自主调查并核实。"),
             "command": command_for("CONSULT", stage, trigger),
         })
-        if review_opt_hit:
-            # 评审优化任务：这次启动 CONSULT 是“至少一次真实主模型答复”的
-            # 承载义务，只能由主模型真实答复满足；Astra 兜底不算（标记降级）。
-            base["review_optimization_required"] = True
-            base["require_primary_model"] = True
-            base["reason"] = (
-                "评审优化任务（来源：" + str(review_opt.get("source") or "intent")
-                + "）：不受等级限制，至少需要一次由主模型真实答复的 CONSULT"
-                "（兜底降级不算）；结论仍是 advisory，不进入 Finding 台账、"
-                "不改 G1–G3。")
         if user_request:
             base["reason"] = ("用户明确要求认知判断：直接调用一次 CONSULT；"
                               "不受复杂度判断限制。")

@@ -2228,18 +2228,33 @@ def _run_cognition_channel(args, mode: str) -> int:
         if outcome is not None:
             if outcome == 0 and obligation is not None:
                 # 同一认知对象已有有效结论：义务由复用满足，不再付费。评审优化
-                # 义务只有“真实主模型答复”的复用才可满足；兜底降级结论不算。
+                # 义务只接受**模型身份与义务一致**的真实答复（唯一权威判定，
+                # 与执行路径同一口径）：兜底降级、显式替代模型或无法定位原始
+                # 调用（`subject-reuse`）都不核销。
                 current = G.load_state(path)
                 existing = decision.get("review") or {}
-                require_primary = bool(obligation.get("require_primary_model"))
-                if require_primary and not RP.call_is_primary(existing):
+                genuine = RP.obligation_answer_is_primary(obligation, existing)
+                if not genuine:
+                    required_model = str(obligation.get("required_model") or "")
+                    actual = str((existing or {}).get("actual_model") or "")
+                    if isinstance(existing, dict) and (existing.get("fallback_used")
+                                                      or (actual and actual != required_model)):
+                        source = "degraded-fallback"
+                    elif actual and required_model:
+                        source = "model-mismatch"
+                    elif not required_model:
+                        source = "required-model-missing"
+                    else:
+                        source = "reuse-unverifiable"
                     G.resolve_cognition_obligation(
                         current, obligation_id, status="failed",
-                        source="degraded-fallback",
+                        source=source,
                         call_id=(G.cognition_call_id(existing)
                                  if isinstance(existing, dict) else ""),
-                        reason=("评审优化要求真实主模型答复；可复用的既有结论为"
-                                "兜底降级，不核销该义务。"))
+                        reason=("评审优化要求真实主模型答复（"
+                                + (required_model or "-")
+                                + "）；可复用的既有结论不满足模型身份条件（原因 "
+                                + source + "），不核销该义务。"))
                 else:
                     G.resolve_cognition_obligation(
                         current, obligation_id, status="satisfied", source="reuse",
