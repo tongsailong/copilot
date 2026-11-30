@@ -199,6 +199,11 @@ def _new_obligation(state: dict, advice: dict, *, now: str,
         "tier": _text(advice.get("tier")),
         "question": _text(advice.get("question")),
         "reason": _text(advice.get("reason")),
+        # 评审优化任务（v9.17）：义务类别与模型要求随建议一起固化到义务上。
+        # `require_primary_model` 表示该窗口只能由主模型真实答复满足；兜底
+        # （Astra 接管）可以给出建议但不算满足，必须标记降级。
+        "review_optimization": bool(advice.get("review_optimization_required")),
+        "require_primary_model": bool(advice.get("require_primary_model")),
         # 收口周期：重开后新建的义务属于新周期，旧义务保持原周期与原始事实。
         "cycle": current_cycle(state),
         "opened_at": now,
@@ -239,8 +244,18 @@ def find_obligation(state: dict, *, family: str = "", event: str = "",
     return None
 
 
+def obligation_requires_primary(obligation: dict) -> bool:
+    """义务是否要求“真实主模型答复”（评审优化任务，v9.17）。"""
+    return bool(obligation.get("require_primary_model"))
+
+
 def _refresh(obligation: dict, advice: dict, *, now: str) -> bool:
-    """刷新同一义务的建议内容；不改变已有状态与窗口事实。"""
+    """刷新同一义务的建议内容；不改变已有状态与窗口事实。
+
+    评审优化要求是**单向升级**（v9.17.1 修复 P1-C）：任务先创建、用户之后才补录
+    评审优化原始意图时，同一个 A 窗口义务必须升级为 `require_primary_model`；
+    后续普通刷新绝不能把强制标记降级，否则一次普通评估就能让强制要求静默消失。
+    """
     changed = False
     for field, source in (("question", "question"), ("reason", "reason"),
                           ("level", "level"), ("mode", "mode")):
@@ -248,9 +263,88 @@ def _refresh(obligation: dict, advice: dict, *, now: str) -> bool:
         if value and obligation.get(field) != value:
             obligation[field] = value
             changed = True
+    required = bool(advice.get("require_primary_model")
+                    or advice.get("review_optimization_required"))
+    if required:
+        upgraded = False
+        if obligation.get("review_optimization") is not True:
+            obligation["review_optimization"] = True
+            upgraded = True
+        if obligation.get("require_primary_model") is not True:
+            obligation["require_primary_model"] = True
+            upgraded = True
+        if upgraded:
+            # 升级事实单独留痕：义务在什么时点从“普通建议”变成“只认主模型答复”。
+            obligation["upgraded_at"] = now
+            obligation["upgrade_reason"] = (
+                "补录评审优化意图：义务升级为强制主模型答复（只升不降）")
+            changed = True
     if changed:
         obligation["refreshed_at"] = now
     return changed
+
+
+def _satisfied_by_primary(state: dict, obligation: dict) -> bool:
+    """已关闭义务的既有答复能否证明“真实主模型”（用于是否重开）。
+
+    只有能找回调用记录、且该记录通过 `review_policy.call_is_primary` 时才算证明；
+    复用满足但无法定位原始调用（如 `subject-reuse`）时保守地视为不能证明。
+    """
+    refs = [_text(obligation.get("call_id")), _text(obligation.get("reuse_of"))]
+    wanted = {ref for ref in refs if ref and ref != "subject-reuse"}
+    if not wanted:
+        return False
+    calls = state.get("cognition_calls")
+    for record in calls if isinstance(calls, list) else []:
+        if not isinstance(record, dict):
+            continue
+        if _text(record.get("call_id")) in wanted:
+            return RP.call_is_primary(record)
+    return False
+
+
+def _reopen_for_primary(obligation: dict, *, now: str) -> bool:
+    """把一个已关闭但**不能满足**强制主模型要求的义务重新打开（保留历史）。
+
+    覆盖两种真实场景：普通义务已被非主模型答复满足（或已失败/跳过），之后用户
+    才补录评审优化意图。旧事实（尝试次数、失败原因、原终态）写入
+    `reopen_history`，义务回到 `due` 并保留同一 `obligation_id`，因此重复同步
+    不会再新建第二条义务（幂等）。
+    """
+    if obligation.get("window") != "closed":
+        return False
+    history = obligation.get("reopen_history")
+    history = list(history) if isinstance(history, list) else []
+    history.append({
+        "at": now,
+        "status": _text(obligation.get("status")),
+        "closed_reason": _text(obligation.get("closed_reason")),
+        "source": _text(obligation.get("source")),
+        "call_id": _text(obligation.get("call_id")),
+        "failure": _text(obligation.get("failure")),
+        "disposition": _text(obligation.get("disposition")),
+    })
+    obligation["reopen_history"] = history[-10:]
+    obligation["reopen_count"] = int(obligation.get("reopen_count") or 0) + 1
+    obligation["window"] = "open"
+    obligation["status"] = "due"
+    obligation["closed_at"] = ""
+    obligation["closed_reason"] = ""
+    obligation["finished_at"] = ""
+    obligation["call_id"] = ""
+    obligation["source"] = ""
+    obligation["reuse_of"] = ""
+    # 终态处置被推翻：清除后由下一次结算重新写入（旧值已进 reopen_history）。
+    for field in ("disposition", "disposition_reason", "disposition_at",
+                  "disposition_basis", "missed", "terminal"):
+        obligation.pop(field, None)
+    obligation["review_optimization"] = True
+    obligation["require_primary_model"] = True
+    obligation["upgraded_at"] = now
+    obligation["upgrade_reason"] = (
+        "既有答复不能证明主模型身份：义务重新打开，等待真实主模型答复")
+    obligation["refreshed_at"] = now
+    return True
 
 
 def due_obligations(state: dict, *, recommended_only: bool = True) -> list[dict]:
@@ -856,6 +950,12 @@ def sync(schedule: dict, state: dict, advice: dict, *, now: str,
     family = _text(advice.get("family"))
     event = _text(advice.get("event"))
     instance = _text(advice.get("instance"))
+    # 评审优化要求：建议层可能在 consult / reuse 两种动作下都命中（已有真实主模型
+    # 答复时走复用），因此升级判定不依赖 action。
+    review_opt = advice.get("review_optimization")
+    required = bool(advice.get("require_primary_model")
+                    or advice.get("review_optimization_required")
+                    or (isinstance(review_opt, dict) and review_opt.get("hit")))
     if action in ("consult", "plan") and family in RP.COGNITION_FAMILIES and event:
         existing = find_obligation(state, family=family, event=event,
                                    instance=instance)
@@ -878,16 +978,59 @@ def sync(schedule: dict, state: dict, advice: dict, *, now: str,
                 f"新增调度义务 {obligation['obligation_id']}"
                 f"（{family}/{event}）")
         else:
-            if _refresh(existing, advice, now=now):
-                existing["refreshed_at"] = now
+            # 评审优化要求是单向升级：同一窗口的义务升级，不另建付费对象。
+            proved = (obligation_requires_primary(existing)
+                      or _satisfied_by_primary(state, existing))
+            if required and existing.get("window") == "closed" \
+                    and not (existing.get("status") == "satisfied" and proved):
+                # 已关闭但不足以证明主模型答复：重新打开同一义务（幂等，
+                # 旧尝试/失败/原终态写入 reopen_history 供审计）。
+                if _reopen_for_primary(existing, now=now):
+                    changes.append(
+                        f"义务 {existing['obligation_id']} 重新打开："
+                        "既有答复不能证明主模型身份")
+                _refresh(existing, advice, now=now)
+            else:
+                upgrade = required and not obligation_requires_primary(existing)
+                if _refresh(existing, advice, now=now):
+                    existing["refreshed_at"] = now
+                if upgrade and obligation_requires_primary(existing):
+                    changes.append(
+                        f"义务 {existing['obligation_id']} 升级为强制主模型答复"
+                        "（单向，不降级）")
     elif action == "reuse":
         # 复用即满足：同一认知对象已有有效结论，不需要再付费。复用只能满足
         # “已被覆盖的模式”对应的义务：CONSULT 的 A/C/E 与 PLAN 的 B。
         covered = advice.get("covered") or {}
+        # 评审优化义务只认“真实主模型答复”的复用：兜底降级结论即使同材料也
+        # 不能用来核销这次要求（`reuse_primary_ok` 由建议层按调用记录判定）。
+        reuse_primary_ok = advice.get("reuse_primary_ok", True)
         for item in schedule["obligations"]:
             if not isinstance(item, dict):
                 continue
             if item.get("window") != "open":
+                # 已关闭义务只做单向升级（补录评审优化意图后的既有结论）。强制要求
+                # 只落在 A 窗口：B/C/E 是普通生命周期窗口，不因为评审优化被改成
+                # 只认主模型（否则一次识别会额外打开多次付费义务）。
+                if required and _text(item.get("family")) == "A" \
+                        and not obligation_requires_primary(item):
+                    if item.get("status") == "satisfied" \
+                            and _satisfied_by_primary(state, item):
+                        item["review_optimization"] = True
+                        item["require_primary_model"] = True
+                        item["upgraded_at"] = now
+                        item["upgrade_reason"] = (
+                            "补录评审优化意图：既有答复已是真实主模型，"
+                            "义务升级为强制主模型答复（只升不降）")
+                        changes.append(
+                            f"义务 {item['obligation_id']} 升级为强制主模型答复"
+                            "（既有答复已满足）")
+                    elif _reopen_for_primary(item, now=now):
+                        changes.append(
+                            f"义务 {item['obligation_id']} 重新打开："
+                            "既有答复不能证明主模型身份")
+                continue
+            if item.get("require_primary_model") and not reuse_primary_ok:
                 continue
             row_family = _text(item.get("family"))
             if row_family in REUSE_FAMILIES and covered.get("CONSULT"):
@@ -1532,7 +1675,10 @@ def task_stats(state: dict) -> dict:
         workspace=_text(state.get("workspace")))
     tier = admission.get("tier") or "T1"
     # 启动窗口对 T1/T2/T3 适用（A 是默认认知协作者的入口）；只有 T0 是 0 调用。
-    cognition_applicable = tier != "T0"
+    # 评审优化任务例外：即使 T0 也强制一次真实主模型 CONSULT（v9.17）。
+    review_opt_hit = bool(
+        (admission.get("review_optimization") or {}).get("hit"))
+    cognition_applicable = tier != "T0" or review_opt_hit
     progressed = RP.has_substantive_progress(state)
     # 收口窗口的适用条件必须与建议口径逐字一致（`cognition_advice` 的 E：复杂度
     # 中/高 + 有实质进展）。不沿用任务类别（`non_simple`）：真实信号决定复杂度，
@@ -1627,10 +1773,13 @@ def task_stats(state: dict) -> dict:
     coverage = {
         "startup": {
             # 与建议口径一致：启动窗口对 T1/T2/T3 适用（A 是默认认知入口）。
-            # 只有 T0（显式机械、无信号、无高影响范围）按设计 0 调用。
+            # 只有 T0（显式机械、无信号、无高影响范围）按设计 0 调用；评审优化
+            # 任务（含 T0）例外，强制一次真实主模型 CONSULT（v9.17）。
             "denominator": 1 if cognition_applicable else 0,
-            "reason": (f"启动 CONSULT 适用：认知等级 {tier}"
-                       "（按任务计 1 次）" if cognition_applicable else
+            "reason": ((f"启动 CONSULT 适用：认知等级 {tier}"
+                        + ("（评审优化任务强制调用）" if review_opt_hit
+                           else "（按任务计 1 次）"))
+                       if cognition_applicable else
                        f"启动 CONSULT 不适用：认知等级 {tier}（T0 保持 0 调用）"),
             "numerator": _window_covered(by_family["A"]),
             "skipped": by_family["A"]["skipped"],
@@ -1902,6 +2051,10 @@ def task_stats(state: dict) -> dict:
         "tier": tier,
         "tier_reason": _text(admission.get("tier_reason")),
         "windows": list(admission.get("windows") or ()),
+        "review_optimization": admission.get("review_optimization")
+        or RP.review_optimization(state),
+        "cognition_forced": bool(
+            (admission.get("review_optimization") or {}).get("hit")),
         "intent": RP.intent_routing(state),
         "task_kind": admission["task_kind"],
         "obligations": len(rows),

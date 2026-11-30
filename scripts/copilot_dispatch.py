@@ -53,7 +53,7 @@ import review_policy as RP  # noqa: E402
 import cognition_call as CC  # noqa: E402
 import cognition_schedule as SCH  # noqa: E402
 
-__version__ = "9.16.0"
+__version__ = "9.17.0"
 
 
 class CLIError(Exception):
@@ -895,6 +895,8 @@ def cmd_start(args) -> int:
         task_kind=args.task_kind or "",
         triggers=args.trigger or [],
         intent=intent,
+        # 评审优化标记：True 强制、False 关闭、None 按用户原始意图自动识别。
+        review_opt=getattr(args, "review_opt", None),
         # 任务级认知策略：`start --cognition` 是唯一创建入口（省略落默认 auto）。
         # 这是持久化动作，与后续命令的 `--cognition` 单次覆盖语义不同。
         cognition_policy=str(args.cognition or ""))
@@ -916,6 +918,10 @@ def cmd_start(args) -> int:
     print(f"认知等级：{profile['tier']}（{profile['tier_reason']}）；"
           f"窗口：{'、'.join(profile['windows']) or '无'}；"
           f"原始意图：{'已登记' if profile['intent']['available'] else '未登记（按目标与合同分类）'}")
+    review_opt = profile.get("review_optimization") or {}
+    if review_opt.get("hit"):
+        print(f"评审优化任务：是（来源：{review_opt.get('source')}）——"
+              "不受等级限制，至少一次真实主模型 CONSULT/PLAN（兜底降级不算）")
     # 生命周期调度（v9.6）：启动认知窗口在 start 自身事务内兑现——`--cognition auto` 时真的
     # 执行一次 CONSULT，而不是只打印命令等主代理记得跑；`advise` 给无占位符的可执行
     # 命令；`off` 明确静默。
@@ -2221,13 +2227,24 @@ def _run_cognition_channel(args, mode: str) -> int:
             subject=digest, stage=stage)
         if outcome is not None:
             if outcome == 0 and obligation is not None:
-                # 同一认知对象已有有效结论：义务由复用满足，不再付费。
+                # 同一认知对象已有有效结论：义务由复用满足，不再付费。评审优化
+                # 义务只有“真实主模型答复”的复用才可满足；兜底降级结论不算。
                 current = G.load_state(path)
                 existing = decision.get("review") or {}
-                G.resolve_cognition_obligation(
-                    current, obligation_id, status="satisfied", source="reuse",
-                    call_id=(G.cognition_call_id(existing)
-                             if isinstance(existing, dict) else ""))
+                require_primary = bool(obligation.get("require_primary_model"))
+                if require_primary and not RP.call_is_primary(existing):
+                    G.resolve_cognition_obligation(
+                        current, obligation_id, status="failed",
+                        source="degraded-fallback",
+                        call_id=(G.cognition_call_id(existing)
+                                 if isinstance(existing, dict) else ""),
+                        reason=("评审优化要求真实主模型答复；可复用的既有结论为"
+                                "兜底降级，不核销该义务。"))
+                else:
+                    G.resolve_cognition_obligation(
+                        current, obligation_id, status="satisfied", source="reuse",
+                        call_id=(G.cognition_call_id(existing)
+                                 if isinstance(existing, dict) else ""))
                 G.save_state(path, current)
             return outcome
         if (state.get("closure") or {}).get("closed"):
@@ -3303,6 +3320,13 @@ def build_parser() -> argparse.ArgumentParser:
                         "trivial/mechanical/docs/format 明确声明才跳过")
     p.add_argument("--trigger", action="append", default=[],
                    help="声明触发因素（可多次）：new-evidence/new-risk/scope-changed 等")
+    opt = p.add_mutually_exclusive_group()
+    opt.add_argument("--review-opt", dest="review_opt", action="store_true",
+                     default=None,
+                     help="显式标记为评审优化任务：不受 T0–T3 限制，至少一次真实"
+                          "主模型 CONSULT/PLAN（兜底降级不算）")
+    opt.add_argument("--no-review-opt", dest="review_opt", action="store_false",
+                     help="显式关闭评审优化识别（压掉文本误判）")
     p.add_argument("--mode", default="")
     p.add_argument("--note", default="")
     p.add_argument("--workspace", default="",

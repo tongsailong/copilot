@@ -2565,3 +2565,66 @@
       门禁。无新增 Provider、账户、常驻后台进程或轮询。
     - **证据边界**：现场采集只输出摘要/状态，不回显证据正文与敏感文件内容；凭据类路径跳过；
       召回失败记为 `failed` 并降级，不当成零命中。交付（提交/PR/发布）仍须用户单独授权。
+
+88. **评审优化任务强制真实 SOL 认知（2026-11-30，v9.17.0 功能分支，用户任务）。**
+    - **问题（已核实）**：现有调度按 T0–T3 决定窗口，认知为 advisory；用户明确要求“评审优化”
+      的任务可能被显式简单类型判成 T0 而保持 0 调用，或恰好触发 A 窗口但请求发生兜底、由
+      Astra 答复。前者把“用户要的正是评审”当成普通简单任务，后者把降级结论当成真实 SOL
+      评审，两者都与用户意图不符，且在记录上无法区分。
+    - **方案（已确认）**：在既有调度器上加一条强制入口，不新建第二个认知调度器——
+      `review_policy.review_optimization(state)` 确定性识别评审优化意图；命中时
+      `task_complexity` 在 `windows` 中强制加入 `"A"`（T0 也加入），`cognition_advice` 不再
+      走 T0 的 0 调用早退，A 建议带 `review_optimization_required` / `require_primary_model`，
+      义务与调用记录沿用 `cognition_schedule` / `cognition_calls` 既有字段。
+    - **识别口径（已确认；2026-11-30 补正为只读原始意图）**：只看 `start --intent` /
+      `intent --text|--file` 登记的原话，**不读 `--goal`、合同、文档正文或模型自述**——初版
+      把 `--goal` 也算进来，实际把“实现/介绍/更新评审优化机制”的任务当成评审请求（P1-B）。
+      判定三步：① 机制名（`评审优化`/`审查优化`/`优化评审`/`评审改进`/`认知能力升级`/
+      `治理能力升级`/`review-opt`/`review optimization` 等）先中性化；② 命中执行性短语
+      （`评审并优化`/`评审后优化`/`审查并优化`/`review and optimize` 等）；③ 否则要求
+      “评审动作（评审|审查|审阅|审核|检视|检查|review）+ 评审对象或请求语气”，且动作词
+      前 2 字（英文 14 字符）不是 `实现/修复/开发/设计/介绍/讨论/更新/如何/怎么` 这类元动词、
+      动作词后不是 `流程/机制/规则/策略/能力/文档` 这类名词复合词。不使用关键词计数阈值。
+      `source` 取 `explicit-on`/`explicit-off`/`intent-executional`/`intent-request`/`none`；
+      `start --review-opt` 强制、`--no-review-opt` 关闭；显式优先于文本识别。
+    - **义务升级（已确认；P1-C）**：强制是**单向升级**。`cognition_schedule._refresh`/`sync`
+      把既有义务（已打开、已关闭、已满足但仍缺主模型身份证明的）就地升级为
+      `require_primary_model=true`，记 `upgraded_at`/`upgrade_reason`；普通刷新永不降级，
+      重复刷新幂等，同一窗口不新建第二个付费对象。已关闭窗口若既有答复不能证明主模型身份，
+      按事实重新打开（`reopen_history`/`reopen_count` 留档、`cycle` 递增），不另建义务；
+      `failed`/`closed` 义务不得被核销成 `satisfied`。
+    - **模型真实性（已确认）**：满足口径 = 已完成、`requested_model == actual_model`、
+      `fallback_used` 为假；不写死模型名（显式 Astra 的主模型即 Astra）。`call_is_primary`
+      与 `cognition_call.reuse_identity_problem` 保持同一严格口径（缺 `actual_model` 的历史
+      记录按未命中）。Astra 兜底成功记录 `degraded` / `primary_model_confirmed=false` /
+      `review_optimization_degraded=true`，义务结算 `failed`（`source=degraded-fallback`）；
+      失败同样不核销。复用只在 `reuse_primary_ok=true`（同任务、同认知对象、真实主模型答复）
+      时满足义务；兜底结论不跨请求复用、不跨任务共享。
+    - **自然语言入口与 Stop 边界（已确认；真实 GUI 两轮实测后收敛）**：UserPromptSubmit
+      对当轮原话跑同一套确定性识别，命中即注入提示命令并写
+      `.copilot-tasks/.review-opt-pending/<session>.json`；Stop 在该标记仍在、且本会话没有
+      已核销的 `require_primary_model` 义务时 exit 2 机械提醒**至多 3 次**，用尽后放行但保留
+      标记供审计。提醒文本不留“可直接结束回合”的等价出口（首轮实测因此被自我豁免），也不写
+      “需单独授权”（第二、三轮实测因此拒绝建立任务与真实调用）；改为写明“识别口径是确定性
+      的、只读原话；已配置 Provider 内的正常调用属任务运行成本”。**用户明确取消/停止时立即
+      清除标记并放行**——机械提醒不得盖过用户控制权，也不得用重复阻断迫使授权。会话隔离：
+      标记按会话路径写入、Stop 只读本会话；**已核销即清除**要对已收口任务同样成立（真实 GUI
+      实测暴露：原实现只扫会话绑定行，任务 CLOSED 后不进 `rows`，核销后仍被提醒），现同时
+      扫描 `.copilot-tasks/*/state.json` 与会话记录。钩子不建任务、不写任务状态、不调用模型、
+      异常放行。
+    - **仍是 advisory（已确认）**：评审优化结论不进入 Finding 台账、不改 G1–G3、不派生
+      `authorize-review`、不形成正式裁决；正式 REVIEW 的准入（`review-admission
+      --review-request`）、fail-closed 契约、证据与授权要求完全不变。普通任务的 T0–T3 判定、
+      C/E 窗口、G1–G3 与 PARTIAL 续跑语义不变。
+    - **可观测（已确认）**：`task_complexity` / `plan_admission` / `cognition_advice` /
+      `task_stats` 输出 `review_optimization` 与 `cognition_forced`；`start` 打印识别来源；
+      `cognition-stats` 的启动分母按 `tier != "T0" or review_optimization.hit` 计算。
+    - **不新增系统（已确认）**：无第二个调度器、无重复 Context Engine、无新 Provider/模型/
+      常驻服务；模型名常量仍只在 `cognition_call.py`，`governance.py` 不导入网络客户端。
+    - **证据边界**：本决策由任务 `v917-review-opt-hardening-2026-11-30` 的合同、测试
+      (`tests/test_review_opt_forcing.py` 36 项、`tests/test_stop_guard.py` 104 项）与真实 GUI
+      单次验证（调用 `SC698b4a9e10001048664f4fb6`：`requested_model = actual_model =
+      gpt-6.2-sol`、`fallback_used=false`、`attempt_count=1`，义务 `SO1`
+      `status=satisfied`/`source=executed`）支撑；真实调用记录以 `cognition_calls` 的
+      `requested_model`/`actual_model`/`fallback_used` 为准，不以自报模型名为证据。功能分支的
+      提交与快进推送由用户在本任务内授权；PR、合并 main、Tag/Release 仍须单独授权。

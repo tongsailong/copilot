@@ -853,7 +853,8 @@ def start_state(path: str, goal: str, *, contract: str = "", criteria: object = 
                 contract_source: str = "", workspace: str = "",
                 test_policy: dict | None = None,
                 task_kind: str = "", triggers: object = None,
-                intent: str = "", cognition_policy: str = "") -> dict:
+                intent: str = "", cognition_policy: str = "",
+                review_opt: bool | None = None) -> dict:
     if os.path.exists(path):
         raise GovernanceError(f"任务状态已存在：{path}；续跑请直接使用，勿重建。")
     goal = (goal or "").strip()
@@ -909,6 +910,9 @@ def start_state(path: str, goal: str, *, contract: str = "", criteria: object = 
         "intent": intent_text,
         "intent_sha256": _sha256_text(intent_text) if intent_text else "",
         "intent_source": "explicit" if intent_text else "",
+        # 评审优化标记（v9.17）：None=按文本自动识别，True=显式强制，False=显式
+        # 关闭。只影响“是否至少一次真实主模型 CONSULT/PLAN”，不是门禁。
+        "review_opt": review_opt,
         "mode": (mode or "").strip().upper(),
         "note": (note or "").strip(),
         "risk": risk,
@@ -4968,6 +4972,13 @@ def record_cognition_call(path: str, call: dict, *, mode: str = "",
     record["call_id"] = str(record.get("call_id") or cognition_call_id(record)
                             or "SC" + secrets.token_hex(12))
     record["status"] = "completed"
+    # 模型真实性（v9.17）：记录“谁答的、是否降级”。评审优化要求真实主模型
+    # 答复，兜底（Astra 接管）必须如实标记为降级，不能冒充真实 SOL 评审。
+    _requested = str(record.get("requested_model") or "").strip()
+    _actual = str(record.get("actual_model") or "").strip()
+    record["degraded"] = bool(record.get("fallback_used")) or bool(
+        _requested and _actual and _requested != _actual)
+    record["primary_model_confirmed"] = RP.call_is_primary(record)
     # 用回复摘要作为台账去重键：同一份认知输出重复合并时只计一次 occurrence。
     if not record.get("result_sha256"):
         record["result_sha256"] = str(record.get("reply_sha256") or "")
@@ -5038,10 +5049,27 @@ def record_cognition_call(path: str, call: dict, *, mode: str = "",
             record["event"] = str(window_row.get("event") or "")
             record["cycle"] = SCH.obligation_cycle(window_row)
             record["window_opened_at"] = str(window_row.get("opened_at") or "")
+        # 评审优化义务：只接受真实主模型答复。兜底降级即使同材料成功，也只能
+        # 记录为“降级认知”，不核销义务（义务结算为 failed，可审计、非门禁）。
+        prestigious = bool(isinstance(window_row, dict)
+                           and window_row.get("require_primary_model"))
         try:
-            resolve_cognition_obligation(state, obligation_id, status="satisfied",
-                                   source="executed", call_id=record["call_id"])
-            record["obligation_link"] = "linked"
+            if prestigious and not record["primary_model_confirmed"]:
+                record["review_optimization_degraded"] = True
+                record["obligation_link"] = "degraded"
+                resolve_cognition_obligation(
+                    state, obligation_id, status="failed",
+                    source="degraded-fallback",
+                    call_id=record["call_id"],
+                    reason=("评审优化要求真实主模型答复，但本次为降级认知（请求 "
+                            + (_requested or "-")
+                            + " / 实际 "
+                            + (_actual or "-")
+                            + "）：不核销该义务。"))
+            else:
+                resolve_cognition_obligation(state, obligation_id, status="satisfied",
+                                       source="executed", call_id=record["call_id"])
+                record["obligation_link"] = "linked"
         except GovernanceError as exc:
             record["obligation_link"] = "unresolved"
             record["obligation_link_note"] = str(exc)[:300]

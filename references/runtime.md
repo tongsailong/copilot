@@ -288,6 +288,19 @@ BLOCKED/PASS 规避上限、以及新回合先 `status --json` 核实再继续�
 - 义务与建议都带 `tier` / `tier_reason` / `windows`，调用记录带 `tier` / `dispatch` /
   `cognition_family`，因此“建议但未执行”与“自动执行”可区分。
 
+**评审优化任务的强制窗口（v9.17）**：识别为评审优化的任务（只读原始意图的评审动作语义，
+机制名中性化；`--review-opt`/`--no-review-opt` 覆盖）**不受等级限制**：
+T0–T3 都强制打开 A 窗口，`task_complexity.windows` 追加 `"A"`（T0 也从空变为 `["A"]`），
+并在 `tier_reason` 注明“用户明确要求评审优化”。义务带 `review_optimization=true` 与
+`require_primary_model=true`：结算只接受已完成、`requested_model == actual_model`、
+`fallback_used=false` 的调用；Astra 兜底成功记录 `degraded` / `review_optimization_degraded`
+并把义务结算为 `failed`（`source=degraded-fallback`），不核销、不冒充真实 SOL。复用分支
+只认 `reuse_primary_ok=true`（同任务、同认知对象、既有结论是真实主模型答复）；兜底结论
+不跨请求复用、不跨任务共享。等级本身不变、C/E 口径不变、G1–G3 不变；它仍是 advisory，
+不进入 Finding 台账，也不自动派生正式 REVIEW。`cognition-stats` 的启动分母按
+`tier != "T0" or review_optimization.hit` 计算，并单列 `review_optimization` /
+`cognition_forced`。
+
 **历史调度只读兼容（v9.10）**：v9.10.0 之前的任务只有 `state.sol_schedule`。读取路径
 （`obligations` / `schedule_view` / `summary` / `task_stats`）在两键并存时以
 `cognition_schedule` 为准，只有旧键时回退到它；旧义务的 `copilot-sol-obligation/v1`
