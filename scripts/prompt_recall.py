@@ -75,6 +75,16 @@ LEXICON: dict[str, tuple[str, ...]] = {
     "docs": ("readme", "文档", "readme.md", "changelog", "注释", "docstring"),
     "install": ("安装", "install", "装包", "setup"),
     "python": ("python", "python3"),
+    # 产品工程高频领域：这些词在历史卡里出现频率高、区分度也高，但旧词表完全没有覆盖，
+    # 导致纯中文的产品任务（广告/计步/回传）在 classify() 阶段被判 no-signal，召回从不触发。
+    "ads": ("广告", "插屏", "激励视频", "激励", "开屏", "原生广告", "banner",
+            "gromore", "穿山甲", "优量汇", "广告位", "ecpm"),
+    "steps": ("计步", "步数", "步频", "计步器", "pedometer", "step_counter",
+              "step counter", "传感器", "走路"),
+    "attribution": ("回传", "归因", "cps", "cpa", "roas", "上报", "事件id",
+                    "event_id", "event name", "渠道包", "buyer"),
+    "app-release": ("包名", "签名", "上架", "审核", "应用市场", "versioncode",
+                    "versionname", "应用宝", "google play", "备案"),
 }
 
 STOPWORDS = {
@@ -93,7 +103,8 @@ PURE_QUESTION_RE = re.compile(
     r"如何理解|怎么理解)", re.I)
 ACTION_RE = re.compile(
     r"(帮我|请帮|请你|实现|修复|排查|检查|分析|重构|优化|升级|迁移|部署|安装|配置|"
-    r"生成|写一个|加一个|去掉|定位|复现|看看这个|看下这个|review|fix|implement|debug|"
+    r"生成|写一个|加一个|去掉|定位|复现|看看这个|看下这个|修改|改动|改成|加上|加个|"
+    r"接入|联调|验证|替换|review|fix|implement|debug|"
     r"investigate|add |update |change |refactor)", re.I)
 CODE_OR_PATH_RE = re.compile(
     r"(```|`[^`]{2,}`|\b[\w./-]+\.(?:py|js|ts|tsx|md|json|sh|bash|yml|yaml|java|kt|"
@@ -190,8 +201,14 @@ def extract_terms(prompt: str, *, limit: int = MAX_TERMS) -> tuple[list[str], se
             strong.add(term)
 
     for canonical, variants in LEXICON.items():
-        if any(v in lowered for v in variants):
+        matched = [v for v in variants if v in lowered]
+        if matched:
+            # 规范词只用于分类门槛；检索必须同时带上提示里真正出现的写法。
+            # 之前只加规范词（如 ads），中文提示去匹配中文卡片必然零命中。
             add(canonical, is_strong=True)
+            for variant in matched:
+                if variant != canonical:
+                    add(variant, is_strong=True)
     for token in ENGLISH_RE.findall(text):
         token = token.strip("/:.,;")
         if token.lower() in STOPWORDS or len(token) < 3:
@@ -268,6 +285,19 @@ def _label(hit: dict) -> str:
         rel = rel.removeprefix("memory/")
         return f"Memory/{rel}"
     return f"Vault/{rel}"
+
+
+def _source_digest(result: dict) -> dict:
+    """事件里记分源状态：截断/未扫/零命中必须可区分，否则事后审计只能看到一个总状态。"""
+    out = {}
+    for name, info in (result.get("sources") or {}).items():
+        if not isinstance(info, dict):
+            continue
+        out[name] = {"status": info.get("status"),
+                     "files": int(info.get("files") or 0),
+                     "completed": info.get("completed"),
+                     "truncated": info.get("truncated")}
+    return out
 
 
 def _render(result: dict, *, project: dict, mode: str) -> str:
@@ -478,7 +508,7 @@ def maybe_inject(payload: dict, *, memory_root: str = "", vault_root: str = "",
                 "project": project_key, "mode": mode,
                 "decision": outcome["reason"], "status": outcome["status"],
                 "terms": len(terms), "strong": len(strong), "hits": 0,
-                "injected_chars": 0,
+                "injected_chars": 0, "sources": _source_digest(result),
                 "elapsed_ms": int((time.monotonic() - started) * 1000),
             }, state_root=state_root)
             return outcome
@@ -506,7 +536,7 @@ def maybe_inject(payload: dict, *, memory_root: str = "", vault_root: str = "",
             "project": project_key, "mode": mode, "decision": "injected",
             "status": outcome["status"], "terms": len(terms),
             "strong": len(strong), "hits": len(kept),
-            "injected_chars": len(text),
+            "injected_chars": len(text), "sources": _source_digest(result),
             "elapsed_ms": int((time.monotonic() - started) * 1000),
         }, state_root=state_root)
         return outcome

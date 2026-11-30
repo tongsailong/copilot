@@ -128,6 +128,45 @@ class ClassifyTests(unittest.TestCase):
         self.assertFalse(any("0123456789abcdef" in term for term in terms))
 
 
+class ProductDomainClassifyTests(unittest.TestCase):
+    """真实产品任务提示词必须触发召回；闲聊与纯知识问答不得被新词表带偏。
+
+    旧词表只有 29 类工程/宿主词，广告、计步、回传这些主业词完全缺失，导致中文产品任务
+    在 classify() 就以 no-signal 退出（实测两条 11-27 计步提示均 no-signal）。
+    """
+
+    ENGINEERING_PROMPTS = (
+        "把计步器首次有效计步激活门槛改成二十步，检查回传是否只发一次",
+        "修改 pedometer STEP_COUNTER activation threshold 20 步并验证 GroMore 回传",
+        "插屏广告 8 秒等待窗口优化，检查 cached 回调",
+        "万年历激励视频领奖链路修复与真机验收",
+        "把包名换成正式签名再上架应用市场",
+    )
+    NON_ENGINEERING_PROMPTS = (
+        "你好", "继续", "谢谢", "什么是广告", "解释一下 CPA 是什么意思",
+    )
+
+    def test_product_prompts_trigger(self):
+        for prompt in self.ENGINEERING_PROMPTS:
+            self.assertTrue(PR.classify(prompt)["engineering"], prompt)
+
+    def test_chat_and_pure_questions_do_not_trigger(self):
+        for prompt in self.NON_ENGINEERING_PROMPTS:
+            self.assertFalse(PR.classify(prompt)["engineering"], prompt)
+
+    def test_new_action_words_are_recognised(self):
+        for prompt in ("把它改成 20 步", "接入这个 SDK", "验证一下回传"):
+            self.assertTrue(PR.ACTION_RE.search(prompt), prompt)
+
+    def test_chinese_variants_are_used_as_search_terms(self):
+        # 只加规范词（ads）会让中文提示去匹配中文卡片时必然零命中：
+        # 提示里实际出现的写法必须同时进入检索词与强词集合。
+        terms, strong = PR.extract_terms("把插屏广告改成 8 秒，验证回传")
+        for word in ("插屏", "广告", "回传"):
+            self.assertIn(word, terms)
+            self.assertIn(word, strong)
+
+
 class MaybeInjectTests(RecallBase):
     def test_engineering_prompt_injects_memory_and_vault(self):
         result = self.recall(ENGINEERING)
@@ -170,6 +209,20 @@ class MaybeInjectTests(RecallBase):
         capped = self.recall("看看 CI workflow 的构建配置", now=1002)
         self.assertFalse(capped["injected"])
         self.assertEqual(capped["reason"], "session-cap")
+
+    def test_event_records_per_source_scan_state(self):
+        # 总状态 budget_exhausted 无法区分“没命中”和“没扫到”，事件里必须带分源状态。
+        self.recall(ENGINEERING)
+        events = os.path.join(self.state_root, "events.jsonl")
+        with open(events, encoding="utf-8") as fh:
+            recs = [json.loads(line) for line in fh if line.strip()]
+        rec = next(r for r in recs if r.get("decision") == "injected")
+        sources = rec.get("sources") or {}
+        self.assertIn("memory", sources)
+        self.assertIn("vault", sources)
+        for info in sources.values():
+            self.assertIsInstance(info.get("completed"), bool)
+            self.assertIn("files", info)
 
     def test_non_engineering_prompt_does_not_write_state(self):
         result = self.recall("你好")
