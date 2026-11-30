@@ -161,6 +161,18 @@ REVIEW_PREFIX_WINDOW = 12
 REVIEW_META_WINDOW_ZH = 2
 REVIEW_META_WINDOW_EN = 14
 REVIEW_SUFFIX_WINDOW = 32
+# 引用/转述语境：被中文引号括起、且引导词表明“这是在引用/转述/举例”的一段
+# 评审请求，不是本轮要求执行的评审。开发“评审优化机制”时用户常常整段引用一段
+# 评审请求（例如作为验收输入示例），若不剥离就会误判成付费评审任务。只在引导词
+# 明确是引用/示例/回顾时剥离；用户直接说“请评审…”（引号内没有引导语或整句就是
+# 引号内容）仍按真实请求处理。
+REVIEW_REFERENCE_FRAMES = (
+    "引用", "参考", "例如", "示例", "比如", "原文", "转述", "消息",
+    "上一条", "上轮", "上一轮", "回顾", "历史", "之前", "会议纪要",
+    "提到", "说道", "写道", "说明是", "内容是", "原文为",
+)
+REVIEW_QUOTE_PAIRS = (("“", "”"), ("「", "」"), ("『", "』"))
+REVIEW_REFERENCE_PREFIX_CHARS = 10
 
 
 def call_is_primary(record: dict) -> bool:
@@ -184,6 +196,34 @@ def call_is_primary(record: dict) -> bool:
     if not requested or not actual:
         return False
     return requested == actual
+
+
+def _neutralize_quoted_references(text: str) -> str:
+    """把“引号引用/转述”的那段评审请求换成空白，避免误判为付费评审任务。
+
+    只处理中文引号（“”「」『』）：引导词（引用/示例/回顾/原文…）在开引号前一个
+    小窗口内出现时，整段引号内容不参与评审动作判定。用户直接引用一段评审请求
+    作为验收示例，不应因此触发一次真实主模型调用。
+    """
+    if not text or not any(text.count(open_q) for open_q, _ in REVIEW_QUOTE_PAIRS):
+        return text
+    chars = list(text)
+    for open_q, close_q in REVIEW_QUOTE_PAIRS:
+        start = 0
+        while True:
+            at = text.find(open_q, start)
+            if at < 0:
+                break
+            end = text.find(close_q, at + 1)
+            if end < 0:
+                break
+            start = end + 1
+            frame = text[max(0, at - REVIEW_REFERENCE_PREFIX_CHARS):at]
+            if not any(term in frame for term in REVIEW_REFERENCE_FRAMES):
+                continue
+            for index in range(at, end + 1):
+                chars[index] = " "
+    return "".join(chars)
 
 
 def _review_action_evidence(text: str) -> tuple[bool, str]:
@@ -288,7 +328,8 @@ def review_optimization(state: dict) -> dict:
     """
     explicit = state.get("review_opt")
     intent = _text(state.get("intent"))
-    text_intent = intent.lower()
+    # 引号引用/转述的评审请求不算本轮要求（先剥离，再做机制名中性化与动作判定）。
+    text_intent = _neutralize_quoted_references(intent.lower())
     hit = False
     source = "none"
     matched: list[str] = []

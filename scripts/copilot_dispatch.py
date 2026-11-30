@@ -660,8 +660,19 @@ def _cognition_schedule_step(path: str, args, *, gates_passed: bool = False,
             print("认知调度：可选义务 " + "、".join(result["optional"])
                   + "（`cognition-schedule` 查看命令）")
         return result
+    # 评审优化强制义务（`require_primary_model`）不受 `advise` 静默降级：
+    # `advise` 的语义是“普通义务只打印命令、不自动付费”，但强制主模型义务是评审
+    # 优化任务成立的条件本身。主代理常以 `--cognition advise`（任务级或命令级）
+    # 保守避免自动付费，结果这条义务只能被手工执行、dispatch 记成 manual-obligation。
+    # 因此 `advise` 下优先选中强制义务并自动执行；普通义务仍严格遵循 advise，
+    # 显式 `off` 与用户取消依旧完全阻止（off 不走这里）。
     target = due[0]
-    if policy == "auto" and execute and _auto_execution_allowed():
+    mandatory = [item for item in due if SCH.obligation_requires_primary(item)]
+    if policy == "advise" and mandatory:
+        target = mandatory[0]
+    force_primary = (policy == "advise"
+                     and SCH.obligation_requires_primary(target))
+    if (policy == "auto" or force_primary) and execute and _auto_execution_allowed():
         backoff = G.cognition_backoff_status(state, model=CC.model_key())
         if backoff.get("active"):
             # 上游要求等待：不发起请求、不结算义务，只留推迟痕迹。

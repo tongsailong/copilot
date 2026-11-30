@@ -275,6 +275,101 @@ class ForcedTriggerTests(ReviewOptBase):
         self.assertEqual(obligation["source"], "executed")
 
 
+# ── A4. 自动派发：强制义务不被 advise 静默降级 ──────────────────────────────
+class AutoDispatchTests(ReviewOptBase):
+    """评审优化强制义务必须真正进入 `auto-obligation` 路径（v9.17.1 P1-D）。
+
+    真实 GUI 暴露的缺口：主代理常用 `--cognition advise`（任务级或命令级）保守
+    避免自动付费，结果这条 `require_primary_model` 义务只被打印、由主代理手工执行，
+    `dispatch` 记成 `manual-obligation`。`advise` 只应约束普通义务；强制义务只有
+    显式 `off` 或用户取消才能阻止，且失败必须如实记录、不核销。
+    """
+
+    def _start(self, cognition: str | None) -> tuple[int, str, str]:
+        argv = ["start", "--state", self.state_path, "--goal", REVIEW_OPT_GOAL,
+                "--contract-file", self.contract_path,
+                "--task-kind", "mechanical", "--workspace", self.dir,
+                "--intent", REVIEW_OPT_INTENT]
+        if cognition is not None:
+            argv += ["--cognition", cognition]
+        return self.run_cli(argv)
+
+    def _completed(self) -> list[dict]:
+        return [item for item in self.calls() if item.get("status") == "completed"]
+
+    def test_default_policy_auto_dispatches(self):
+        """省略 --cognition：任务默认 auto，A 义务自动执行并核销。"""
+        with self.channel() as calls:
+            code, _out, err = self._start(None)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(calls["count"], 1)
+        record = self._completed()[0]
+        self.assertEqual(record["dispatch"], "auto-obligation")
+        self.assertTrue(record["primary_model_confirmed"])
+        self.assertEqual(record["requested_model"], record["actual_model"])
+        self.assertFalse(record["fallback_used"])
+        row = self.obligations("A")[0]
+        self.assertEqual(row["status"], "satisfied")
+        self.assertEqual(row["source"], "executed")
+
+    def test_advise_does_not_downgrade_mandatory_obligation(self):
+        """Agent 内部默认 advise：强制义务仍自动执行并核销，不落 manual。"""
+        with self.channel() as calls:
+            code, _out, err = self._start("advise")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(calls["count"], 1)
+        record = self._completed()[0]
+        self.assertEqual(record["dispatch"], "auto-obligation")
+        self.assertNotEqual(record["dispatch"], "manual-obligation")
+        self.assertTrue(record["primary_model_confirmed"])
+        row = self.obligations("A")[0]
+        self.assertEqual(row["status"], "satisfied")
+        self.assertEqual(row["source"], "executed")
+        # 自动执行不等于改写用户的策略选择：任务级策略仍是 advise。
+        self.assertEqual(self.state()["cognition_policy"]["value"], "advise")
+
+    def test_advise_keeps_plain_obligation_manual(self):
+        """普通任务 + advise：保持原行为（只给命令、不付费、无强制标记）。"""
+        with self.channel() as calls:
+            code, out, err = self.run_cli([
+                "start", "--state", self.state_path, "--goal", "交付可复核结果",
+                "--contract-file", self.contract_path,
+                "--task-kind", "architecture", "--workspace", self.dir,
+                "--cognition", "advise"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(calls["count"], 0)
+        row = self.obligations("A")[0]
+        self.assertEqual(row["status"], "due")
+        self.assertFalse(row.get("require_primary_model"))
+        self.assertIn("可直接执行", out)
+
+    def test_off_still_blocks_mandatory_obligation(self):
+        """显式关闭认知：尊重用户选择，强制义务也不自动执行。"""
+        with self.channel() as calls:
+            code, out, err = self._start("off")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(calls["count"], 0)
+        row = self.obligations("A")[0]
+        self.assertEqual(row["status"], "due")
+        self.assertEqual(row["window"], "open")
+        self.assertNotIn("可直接执行", out)
+
+    def test_auto_dispatch_failure_is_recorded_not_satisfied(self):
+        """自动派发失败：如实记录失败，不核销 SOL 义务、不伪造成功。"""
+        with self.channel(
+                error=CC.CognitionAuthError("auth", "bad key")) as calls:
+            code, _out, err = self._start("advise")
+        self.assertEqual(code, 0, err)  # CONSULT 失败只降级，不阻断工程
+        self.assertEqual(calls["count"], 1)
+        self.assertEqual(self._completed(), [])
+        failed = [item for item in self.calls() if item.get("status") == "failed"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0]["dispatch"], "auto-obligation")
+        row = self.obligations("A")[0]
+        self.assertNotEqual(row["status"], "satisfied")
+        self.assertTrue(row.get("failure"))
+
+
 # ── B. 模型真实性 ─────────────────────────────────────────────────────────
 # ── A2. 识别作用域：只读原始意图 ────────────────────────────────────────────
 POSITIVE_INTENTS = (
@@ -331,6 +426,26 @@ class IntentScopeTests(ReviewOptBase):
                 out = self.detect(text)
                 self.assertFalse(out["hit"], f"{text} → {out}")
                 self.assertEqual(out["source"], "none")
+
+    def test_quoted_reference_does_not_create_paid_call(self):
+        """引用/转述一段评审请求不是本轮要求：不建义务、不产生付费调用。
+
+        开发“评审优化机制”时，用户常整段引用一段评审请求（例如作为验收输入示例）。
+        识别只处理本轮的真实请求：引号内、且由“上一条/原文/示例…”引导的转述不参与
+        判定，因此不会因此自动发起一次真实主模型调用。
+        """
+        intent = ("用户上一条说“请评审这段代码”，那已经完成了。"
+                  "本轮只修复构建失败。")
+        self.assertFalse(self.detect(intent)["hit"])
+        with self.channel() as calls:
+            code, _out, err = self.run_cli([
+                "start", "--state", self.state_path, "--goal", "修复构建失败",
+                "--contract-file", self.contract_path,
+                "--task-kind", "mechanical", "--risk", "low",
+                "--workspace", self.dir, "--intent", intent])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(calls["count"], 0)
+        self.assertEqual(self.obligations(), [])
 
     def test_gui_prompt_hits(self):
         out = self.detect(
