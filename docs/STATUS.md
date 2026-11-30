@@ -83,7 +83,8 @@ v9.8.0 多模态设计认知、v9.7.1 及更早的治理记录见下。基线以
   `prompt_version=cognition-prompt-v7`、`site_digest=d1ab9045f5e41167`（1,539 字符、`site_status=ok`）、
   65,647 ms、10,094 tokens（in 6,899 / out 3,195 / reasoning 455）→ 义务 `SO1`
   `status=satisfied`、`source=executed`、`disposition=completed`；`SO2`(B)/`SO3`(E) 因任务级
-  `advise` 关闭为 `not-executed`（`missed`），不冒充已执行。任务收口
+  `advise` 关闭窗口并记 `disposition=not-executed`（`status` 保持 `due`，收口时按 `missed`
+  计 2），不冒充已执行。任务收口
   `2026-11-30T12:19:05+08:00`、`verdict=pass`、`final_verification_digest=68fd6e229438c46c`，
   未产生正式 Finding；受理会话的标记已在核销后清除。
 - **真实调用证据（补正前的强制路径，历史事实）**：在隔离临时工作区 `/tmp/v917-reopt-e2e` 用
