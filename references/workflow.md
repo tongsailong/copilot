@@ -54,8 +54,8 @@ python3 -B scripts/copilot_dispatch.py <子命令> --state <state.json> [参数]
 
 | 子命令 | 用途 | 关键参数 |
 |---|---|---|
-| `start` | 创建任务合同 | `--goal`、`--intent` / `--intent-file`（用户原始任务意图，认知分级的第一输入；省略时按目标与合同分类，无法可靠分类至少 T1）、`--contract-file`、`--criteria-file`、`--task-kind <kind>`（默认 `standard`，简单类型见 `trivial`/`mechanical`/`docs`/`format`）、`--trigger <name>`（可重复，声明 security/permissions/core-logic/...）、`--test-policy`/`--test-policy-file`（JSON：`required`/`commands`/`report`/`artifacts`/`require_*`）、`--risk low\|medium\|high`（历史 `normal` 等价 `medium`）、`--backend legacy\|native`、`--task-id`、`--mode`、`--note`、`--workspace`（省略取状态文件所在目录的 git 根）；输出认知等级 T0–T3 与窗口；`risk=high` 不再强制 native |
-| `intent` | 补录/更正用户原始任务意图（默认拒绝覆盖，`--replace` 才重写并留 history）；输出按新意图计算的等级与窗口 | `--text` 或 `--file`、`--replace` |
+| `start` | 创建任务合同 | `--goal`、`--intent` / `--intent-file`（用户原始任务意图，认知分级的第一输入；省略时按目标与合同分类，无法可靠分类至少 T1）、`--review-opt` / `--no-review-opt`（评审优化任务显式强制/关闭识别；省略时按原始意图与目标确定性识别）、`--contract-file`、`--criteria-file`、`--task-kind <kind>`（默认 `standard`，简单类型见 `trivial`/`mechanical`/`docs`/`format`）、`--trigger <name>`（可重复，声明 security/permissions/core-logic/...）、`--test-policy`/`--test-policy-file`（JSON：`required`/`commands`/`report`/`artifacts`/`require_*`）、`--risk low\|medium\|high`（历史 `normal` 等价 `medium`）、`--backend legacy\|native`、`--task-id`、`--mode`、`--note`、`--workspace`（省略取状态文件所在目录的 git 根）；输出认知等级 T0–T3 与窗口；`risk=high` 不再强制 native |
+| `intent` | 补录/更正用户原始任务意图（默认拒绝覆盖，`--replace` 才重写并留 history）；输出按新意图计算的等级与窗口；中途补录评审优化意图时，下一次调度评估按同一规则打开强制义务 | `--text` 或 `--file`、`--replace` |
 | `plan` | 登记 ZCode 本地计划 | `--plan <plan.json>`（或 stdin）、`--source` |
 | `status` / `next` | 查看阶段、工作项、门禁、下一步与认知建议 | `--json` |
 | `record` | 回填工作项结果 | `--id`、`--status`、`--result`、`--evidence E1`（可重复）；可内联登记新证据：`--file` / `--text` / `--capture-cmd` + `--kind`/`--note`/`--evidence-id`（省略自动取下一个 E 编号） |
@@ -70,7 +70,7 @@ python3 -B scripts/copilot_dispatch.py <子命令> --state <state.json> [参数]
 | `input` | 用户回合输入的落地入口：查看/处置 `.user-inputs.jsonl` 中的 `U<n>` 事件（钩子写入，只记录、不推断授权）。`--consume` 把真实授权写成 decision 并解除指定阻塞，`--dismiss` 记录不构成任务事实的原因；未给 `--block-id` 时只列候选阻塞与建议命令（退出码 2） | `--show U1`；`--consume U1 --block-id B1 [--block-id B2] --reason "为何满足 needs"`；`--dismiss U1 --reason "..."`；`--by user\|zcode\|agent`、`--quote`（缺省取事件原文）、`--json`；处置后打印续跑判定 |
 | `block` / `unblock` | 记录/解除真实阻塞 | `block --reason ... --needs ... (--work-item A2 [--work-item A3] [--criterion C2] | --scope task [--force])`；`unblock --reason ... [--block-id B...] [--by user --quote "<原话>"] [--from-input U1]`（多条未解除时必须指定）；`--from-input` 直接取该输入事件原文作为授权引用并同时登记 decision、消费输入；解除后被冻结工作项自动恢复 `pending`。仍有可执行项时任务级 `--scope task` 被拒绝，必须显式 `--force`，状态记录 `ready_at_creation`/`forced_scope`；`--by user` 必须带原话，记录 `resolved_by` 与 `authorization_source=caller-declared` |
 | `closure-check` | 只读检查 G1–G3 | `--json` |
-| `review-admission` | 认知生命周期建议的单一确定性入口（只读、不写状态、不是门禁）：先算原始意图、任务类型、T0–T3 等级、窗口与已有认知覆盖，再给出 `advice.action`（`none`/`reuse`/`consult`/`plan`/`review`）、建议模式、阶段与命令 | `--trigger security`（可重复）、`--reason`、`--user-request`、`--review-request`、`--json`；返回 `decision`、`advice`、`task_kind`、`complexity`（含 `tier`/`tier_reason`/`windows`/`intent`）、`recommended_action`/`recommended_mode`/`recommended_stage`、`cognition_calls_total` |
+| `review-admission` | 认知生命周期建议的单一确定性入口（只读、不写状态、不是门禁）：先算原始意图、任务类型、T0–T3 等级、窗口与已有认知覆盖，再给出 `advice.action`（`none`/`reuse`/`consult`/`plan`/`review`）、建议模式、阶段与命令 | `--trigger security`（可重复）、`--reason`、`--user-request`、`--review-request`、`--json`；返回 `decision`、`advice`、`task_kind`、`complexity`（含 `tier`/`tier_reason`/`windows`/`intent`/`review_optimization`）、`recommended_action`/`recommended_mode`/`recommended_stage`、`cognition_calls_total` |
 | `cognition-consult` | 认知判断入口：材料 + 问题 → 一次请求 → 目标理解/问题本质/路线与取舍/风险/调查方向/再咨询条件；建议写入统一 `cognition_calls`（`mode=CONSULT`），不入门禁；失败只登记并降级 | `--materials <file>`（调度执行时可省略）、`--question`（必填，`--obligation` 时回落到义务问题）、`--stage <understanding\|planning\|development\|stage\|closure>`、`--obligation SO<n>`（按调度义务执行，材料由状态确定性生成）、`--lock-timeout <秒>`、`--knowledge-file`、`--dry-run`、`--list`、`--json`、`--timeout`、`--max-output-tokens`、`--audit-log`（默认 `cognition-audit.jsonl`）、`--output-dir`、`--ignore-backoff`（默认在上游退避窗口内不发请求；仅在上游已确认恢复时显式使用，仍然只发一次、不重试）、`--site auto\|off`（默认带确定性现场事实）、`--site-recall/--no-site-recall`、`--site-keywords`、`--site-max-chars`；默认模型 `gpt-6.2-sol`（`gpt-6.2-astra` 经 `COPILOT_COGNITION_MODEL` 显式可选，不是回退），没有 `--model` 开关；再次调用：`--force --trigger <user-request\|scope-changed\|new-risk\|materials-omitted\|strategy-failed\|major-uncertainty\|stage-result> --reason` |
 | `cognition-plan` | 认知调查后规划判断：方案比较、取舍、优先级、阶段目标与验收关注点；记录写入统一 `cognition_calls`（`mode=PLAN`） | 参数同 `cognition-consult`；省略 `--stage` 时默认 `planning` |
 | ~~`sol-consult`~~ | v9.10.0 已移除（不保留跳转表，解析阶段即拒绝）；改用 `cognition-consult`，`--sol` 也改用 `--cognition` | — |
@@ -246,6 +246,38 @@ python3 -B scripts/copilot_auto.py ingest --state <state.json> [--result-file f]
 - 复核不再经 `ingest`：原生复核信封已随 G4 退役，`--review-file` 参数已移除；独立复核
   使用 `cognition-review`（SOL 零工具单轮复核，advisory）。
 - 被拒绝时退出码 12，错误码写在 stderr，状态不被部分写入。
+
+### 评审优化任务的强制真实认知（v9.17）
+
+明确的评审优化任务（**只读原始意图**：机制名先中性化，命中 `评审并优化` 类执行性短语，
+或“评审动作 + 评审对象/请求语气”，且不在“实现/修复/介绍/讨论/更新该机制”语境里）无论认知
+等级（T0–T3，含 T0）都强制打开一个 A 窗口：
+
+```bash
+python3 -B scripts/copilot_dispatch.py status --state <state.json> --json   # review_optimization.hit / source
+python3 -B scripts/copilot_dispatch.py cognition-consult --state <state.json> \
+  --obligation <SO...> --stage understanding                                # 真实主模型调用
+```
+
+- 义务带 `require_primary_model=true`：只有已完成、`requested_model == actual_model` 且
+  `fallback_used=false` 的调用才核销；Astra 兜底成功记录 `degraded=true`、
+  `primary_model_confirmed=false`、`review_optimization_degraded=true`，义务结算
+  `failed`（`source=degraded-fallback`），**不冒充真实 SOL 评审**；失败同样不核销。
+- 复用只认同任务、同一认知对象且既有结论为真实主模型答复（`reuse_primary_ok`）；
+  兜底结论不复用、不跨任务共享。
+- 仍是 advisory：不进入 Finding 台账、不改 G1–G3、不派生 `authorize-review`。
+  正式 REVIEW 的准入（`review-admission --review-request`）与 fail-closed 契约不变。
+- 普通任务（未命中）的 T0–T3 窗口与非评审优化的“优化”表述不受影响。
+- **自然语言入口**：UserPromptSubmit 钩子对当轮用户原话跑同一套识别，命中即注入
+  `<copilot-review-opt>` 入口提示（建任务命令、真实主模型认知、结论只作 advisory、
+  治理元数据不碰工程文件），并写 `.copilot-tasks/.review-opt-pending/<session>.json`。
+  Stop 在该标记仍存在且本会话没有已核销 `require_primary_model` 义务时 exit 2 机械提醒
+  **至多 3 次**（每次未核销都阻断；用尽后放行但保留标记供审计，已核销即清除），这样
+  “自然语言 → 建任务 → 真实主模型认知”不依赖模型自觉。提醒文本不提供“可直接结束回合”
+  的等价出口，并写明确定性识别口径是权威、该次调用属机制自身任务成本、只写 Git 忽略的
+  治理元数据（真实 GUI 两次实测：只提醒一次时主代理会以“机制名提及”“需单独授权”为由
+  自行豁免）。钩子不建任务、不写任务状态、不调用模型；义务仍只在任务内由调度器物化，
+  钩子不代替 `start`。
 
 ## 4. 标准回合
 

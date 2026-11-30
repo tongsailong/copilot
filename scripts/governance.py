@@ -853,7 +853,8 @@ def start_state(path: str, goal: str, *, contract: str = "", criteria: object = 
                 contract_source: str = "", workspace: str = "",
                 test_policy: dict | None = None,
                 task_kind: str = "", triggers: object = None,
-                intent: str = "", cognition_policy: str = "") -> dict:
+                intent: str = "", cognition_policy: str = "",
+                review_opt: bool | None = None) -> dict:
     if os.path.exists(path):
         raise GovernanceError(f"任务状态已存在：{path}；续跑请直接使用，勿重建。")
     goal = (goal or "").strip()
@@ -909,6 +910,9 @@ def start_state(path: str, goal: str, *, contract: str = "", criteria: object = 
         "intent": intent_text,
         "intent_sha256": _sha256_text(intent_text) if intent_text else "",
         "intent_source": "explicit" if intent_text else "",
+        # 评审优化标记（v9.17）：None=按文本自动识别，True=显式强制，False=显式
+        # 关闭。只影响“是否至少一次真实主模型 CONSULT/PLAN”，不是门禁。
+        "review_opt": review_opt,
         "mode": (mode or "").strip().upper(),
         "note": (note or "").strip(),
         "risk": risk,
@@ -4601,7 +4605,8 @@ def review_admission(state: dict, *, triggers: list[str] | None = None,
         state, calls=calls, triggers=trigger_values,
         gates_passed=bool(check and check["passed"]),
         user_request=user_request, review_requested=review_requested,
-        workspace=str(workspace or state.get("workspace") or ""))
+        workspace=str(workspace or state.get("workspace") or ""),
+        required_model=cognition_required_model())
     result = {
         **decision,
         "task_kind": str(state.get("task_kind") or RP.DEFAULT_TASK_KIND),
@@ -4968,6 +4973,13 @@ def record_cognition_call(path: str, call: dict, *, mode: str = "",
     record["call_id"] = str(record.get("call_id") or cognition_call_id(record)
                             or "SC" + secrets.token_hex(12))
     record["status"] = "completed"
+    # 模型真实性（v9.17）：记录“谁答的、是否降级”。评审优化要求真实主模型
+    # 答复，兜底（Astra 接管）必须如实标记为降级，不能冒充真实 SOL 评审。
+    _requested = str(record.get("requested_model") or "").strip()
+    _actual = str(record.get("actual_model") or "").strip()
+    record["degraded"] = bool(record.get("fallback_used")) or bool(
+        _requested and _actual and _requested != _actual)
+    record["primary_model_confirmed"] = RP.call_is_primary(record)
     # 用回复摘要作为台账去重键：同一份认知输出重复合并时只计一次 occurrence。
     if not record.get("result_sha256"):
         record["result_sha256"] = str(record.get("reply_sha256") or "")
@@ -5038,10 +5050,50 @@ def record_cognition_call(path: str, call: dict, *, mode: str = "",
             record["event"] = str(window_row.get("event") or "")
             record["cycle"] = SCH.obligation_cycle(window_row)
             record["window_opened_at"] = str(window_row.get("opened_at") or "")
+        # 评审优化义务：只接受**真实、且模型身份与义务一致**的主模型答复。判定
+        # 统一走 `review_policy.obligation_answer_is_primary`（执行 / 复用 / 重开
+        # 证明同一口径）：缺 required_model、兜底降级、显式替代模型答复、跨任务
+        # 记录都不核销。降级/不符只记录为“未核销”，义务结算 failed（可审计、
+        # 非门禁），真实失败原因与用户控制权都保留。
+        prestigious = bool(isinstance(window_row, dict)
+                           and window_row.get("require_primary_model"))
+        required_model = (str(window_row.get("required_model") or "")
+                          if isinstance(window_row, dict) else "")
+        genuine = (RP.obligation_answer_is_primary(window_row, record)
+                   if prestigious else True)
+        if prestigious:
+            # 调用记录本身要能回答“义务要求谁答复、这次是否满足”：审计不靠推断。
+            record["required_model"] = required_model
+            record["required_model_confirmed"] = bool(genuine)
         try:
-            resolve_cognition_obligation(state, obligation_id, status="satisfied",
-                                   source="executed", call_id=record["call_id"])
-            record["obligation_link"] = "linked"
+            if prestigious and not genuine:
+                if record["degraded"]:
+                    source = "degraded-fallback"
+                elif not required_model:
+                    source = "required-model-missing"
+                elif not _requested or not _actual:
+                    source = "model-identity-missing"
+                elif _actual != required_model:
+                    source = "model-mismatch"
+                else:
+                    source = "primary-model-unconfirmed"
+                record["review_optimization_degraded"] = True
+                record["obligation_link"] = "degraded"
+                resolve_cognition_obligation(
+                    state, obligation_id, status="failed",
+                    source=source,
+                    call_id=record["call_id"],
+                    reason=("评审优化要求真实主模型答复（" + (required_model or "-")
+                            + "），但本次不满足（请求 " + (_requested or "-")
+                            + " / 实际 " + (_actual or "-")
+                            + (("，兜底=" + ("是" if record.get("fallback_used")
+                                            else "否")) if record.get("fallback_used")
+                               else "")
+                            + "，原因 " + source + "）：不核销该义务。"))
+            else:
+                resolve_cognition_obligation(state, obligation_id, status="satisfied",
+                                       source="executed", call_id=record["call_id"])
+                record["obligation_link"] = "linked"
         except GovernanceError as exc:
             record["obligation_link"] = "unresolved"
             record["obligation_link_note"] = str(exc)[:300]
@@ -7207,6 +7259,21 @@ def continuation(state: dict, *, cache: dict | None = None,
 
 
 
+def cognition_required_model() -> str:
+    """强制认知义务要求的**规范主模型标识**（唯一模型常量仍在 cognition_call）。
+
+    评审优化等强制义务必须固化“由哪个模型答复才算核销”。这里取部署的默认主模型
+    经注册表解析后的结果，而不是 `COPILOT_COGNITION_MODEL` 的当前选择：用户把
+    认知显式切到替代模型时，那个答复不能冒充主模型答复。导入是惰性的，避免每次
+    生命周期命令都加载模型模块；解析失败返回空串，调度层据此失败关闭。
+    """
+    try:
+        import cognition_call as CC
+        return str(CC.primary_model_identity() or "")
+    except Exception:  # pragma: no cover - 仅防御注册表/模型模块不可用
+        return ""
+
+
 def cognition_advice_summary(state: dict, *, gates_passed: bool = False,
                        user_request: bool = False, review_requested: bool = False,
                        triggers: list[str] | None = None,
@@ -7236,7 +7303,8 @@ def cognition_advice_summary(state: dict, *, gates_passed: bool = False,
         closure_ready=readiness,
         user_request=user_request,
         review_requested=review_requested,
-        workspace=str(state.get("workspace") or ""))
+        workspace=str(state.get("workspace") or ""),
+        required_model=cognition_required_model())
 
 
 def sync_cognition_schedule(state: dict, *, closed: bool = False,
@@ -7258,6 +7326,27 @@ def sync_cognition_schedule(state: dict, *, closed: bool = False,
     """
     moment = now or now_iso()
     advice = advice if isinstance(advice, dict) else cognition_advice_summary(state)
+    # 规范模型身份只在强制路径上注入（P1-B）：外部传入的建议（测试/手动材料）
+    # 可能只带 review_optimization 命中而不带模型标识；这里补齐，避免义务因缺
+    # 身份而无法建立或核销。普通建议不写该字段。
+    if isinstance(advice, dict):
+        advice = dict(advice)
+        review_opt = advice.get("review_optimization")
+        hit = (isinstance(review_opt, dict) and bool(review_opt.get("hit"))) \
+            or bool(RP.review_optimization(state).get("hit"))
+        forced = bool(advice.get("require_primary_model")
+                      or advice.get("review_optimization_required") or hit)
+        if forced:
+            model = cognition_required_model()
+            if model and not str(advice.get("required_model") or ""):
+                advice["required_model"] = model
+            if not isinstance(review_opt, dict):
+                review_opt = {"hit": True}
+            else:
+                review_opt = dict(review_opt)
+            if model and not str(review_opt.get("required_model") or ""):
+                review_opt["required_model"] = model
+            advice["review_optimization"] = review_opt
     schedule = SCH.ensure_schedule(state)
     is_closed = closed or bool((state.get("closure") or {}).get("closed"))
     changes = SCH.sync(schedule, state, advice, now=moment, closed=is_closed,

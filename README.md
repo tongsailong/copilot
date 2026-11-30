@@ -1,9 +1,13 @@
-# Copilot — ZCode 原生 Agent 的协作治理 Skill
+# Copilot — AI 现场认知、评审优化与协作治理中枢
+
+**AI On-site Cognition, Review & Optimization, and Collaboration Governance**
 
 [![CI](https://github.com/tongsailong/copilot/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tongsailong/copilot/actions/workflows/ci.yml)
 
-Copilot 是运行在 ZCode 内的**轻量协作治理 Skill**。它把多步骤工程任务变成
-可追踪、可恢复、可审计的合同与状态机，同时**不接管工程执行与技术决策**。
+Copilot 是运行在 ZCode 内的 **AI 现场认知、评审优化与协作治理中枢**（轻量 Skill）。它把
+多步骤工程任务变成可追踪、可恢复、可审计的合同与状态机；认知材料自动附**确定性现场事实**，
+并对**明确的评审优化任务强制一次真实现场认知**（不受 T0–T3 等级限制，兜底降级不冒充），
+同时**不接管工程执行与技术决策**。
 
 ## 角色与边界
 
@@ -28,6 +32,11 @@ Copilot 是运行在 ZCode 内的**轻量协作治理 Skill**。它把多步骤�
 - **证据与绑定**：证据先登记再消费，执行/复核结果绑定 `task/contract/plan/work_item/result sha256`；
   文件型证据重读校验摘要。
 - **收口门禁 G1–G3（fail-closed）**：工作项终态、合同/条件/证据完整性、Finding 台账与停摆检查。
+- **评审优化强制认知（v9.17）**：用户明确的评审优化任务**只按原始意图**识别（机制名先
+  中性化，“实现/介绍/更新该机制”不命中；`--review-opt`/`--no-review-opt` 可覆盖），无论
+  等级（含 T0）都强制一次**真实主模型** CONSULT；义务带 `require_primary_model`，既有义务
+  单向升级、普通刷新不降级、重复刷新幂等；Astra 兜底降级如实标记且不核销，仍是 advisory
+  （不进 Finding 台账、不改 G1–G3），正式 REVIEW 契约不变。
 - **认知生命周期调度**：A 启动 / B 规划 / C 事件 / E 收口四个认知窗口物化为持久化义务
   （`state.cognition_schedule`，D 里程碑复盘已退役），由生命周期命令在自身事务内**有界执行**
   （每条命令最多 1 个义务 / 1 次请求）；策略随任务生效（命令行显式 > `COPILOT_COGNITION` >
@@ -193,7 +202,7 @@ copilot/
 ## 开发
 
 ```bash
-python3 -B -m unittest discover -s tests -p 'test_*.py'          # 当前套件（1237 项）
+python3 -B -m unittest discover -s tests -p 'test_*.py'          # 当前套件（1289 项）
 python3 -B -m unittest discover -s legacy/tests -p 'test_*.py'   # 历史回归（已知非全绿）
 python3 -B scripts-sync/sync_runtime.py --apply                  # 改动后单向下发
 python3 -B scripts-sync/sync_runtime.py --baseline --verify-baseline
@@ -206,6 +215,7 @@ python3 -B scripts-sync/sync_runtime.py --baseline --verify-baseline
 
 | 版本 | 要点 |
 |---|---|
+| **v9.17.0** | 评审优化强制真实 SOL 认知：**用户明确的评审优化任务无论 T0–T3 都强制一次由请求主模型真实答复的 CONSULT**。识别确定性且只读原始意图（机制名中性化 + 评审动作/对象/请求语气，或执行性短语；`--review-opt`/`--no-review-opt` 覆盖），普通“优化启动速度”“实现评审优化功能”不误判；既有义务单向升级、普通刷新不降级、重复刷新幂等；义务带 `require_primary_model=true`，只认 `requested_model == actual_model` 且 `fallback_used=false` 的已完成调用；Astra 兜底成功如实标记 `degraded`/`primary_model_confirmed=false`/`review_optimization_degraded`，义务结算 `failed`（`source=degraded-fallback`），**兜底不冒充真实 SOL、不核销**；失败同样不核销；复用只认同任务真实主模型结论（`reuse_primary_ok`）；仍是 advisory，不改 G1–G3，正式 REVIEW 准入与 fail-closed 不变 |
 | **v9.16.0** | 现场认知：认知材料自动附**确定性工程现场事实**（`copilot-site-digest/v1`）——Git 基线、改动清单、工作树内容摘要（未跟踪文件按**内容** sha256，跳过/不完整状态显式标注）、文件型证据 SHA 复核（只读 sha，不读正文）、有限历史召回（≤3 条）；零模型调用、零写入、无时间戳与账本计数，同一现场逐字节相同，复用键不受影响；Copilot 自身任务产物不计入现场，凭据类文件不读；口径区分采集事实 / 主代理声明 / SOL 推断，推断必须写入 `assumptions`/`unverified`/`challenges`；新增可选 `challenges`（未验证前提、更简单替代、边界、回归面、测试缺口、过度设计）与 `cognition-prompt-v7`，只作 advisory、不是门禁；SessionStart 只读简报附最近一次 CONSULT/PLAN 判断与 ≤2 条议程；手动认知 `--site auto\|off` 默认带现场 |
 | **v9.15.0** | SOL 主导认知 + Astra 单次兜底：默认模型发生**可明确归因**的模型级/传输级故障时，同一认知对象由 `gpt-6.2-astra` 接管**一次**（最多两次请求、同 Provider、零工具、`effort=high`），如实记录 `requested_model` / `actual_model` / `fallback_used` / `primary_error` / `attempt_count` 与两条 trace；认证/凭据冷却/账户额度/请求构造 4xx/回答质量**不**回退，显式 Astra 不反向回退，`COPILOT_COGNITION_FALLBACK=off` 可关闭；退避与复用按模型隔离（兜底结论不复用，缺 `actual_model` 的旧记录按未命中），失败尝试同样计入各自模型的退避窗口 |
 | **v9.14.0** | 默认认知模型回切 SOL：一次真实 `gpt-6.2-sol` 诊断调用（HTTP 200、模型回显一致、`effort=high`、零工具、`SOL_CALL_OK`）验证可用后，默认模型由 `gpt-6.2-astra` 改为 `gpt-6.2-sol`；Astra 保留为显式可选（`COPILOT_COGNITION_MODEL`），认知窗口/调度/零工具单轮不变 |

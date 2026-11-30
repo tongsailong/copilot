@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import sys
 from datetime import datetime, timezone
@@ -74,6 +75,11 @@ def _governance():
 
 TASKS_DIR = ".copilot-tasks"
 OFF_MARKER = ".stop-guard-off"
+# 评审优化接线标记：UserPromptSubmit 记录、Stop 反复提醒到上限（只写治理元数据）。
+# 上限取 3：宿主的续跑预算也是 3，用尽即放行并保留标记，避免无限阻断。
+REVIEW_OPT_PENDING_DIR = ".review-opt-pending"
+REVIEW_OPT_PENDING_SCHEMA = "copilot-review-opt-pending/v1"
+REVIEW_OPT_NUDGE_MAX = 3
 SESSION_FILE = "session.json"
 USER_CONFIG_ENV = "ZCODE_USER_CONFIG"
 TRUTHY_OFF = {"0", "off", "false", "no", "disabled"}
@@ -805,6 +811,26 @@ def _check() -> int:
         return 0
     rows, anomalies = collect(root, session=session, include_pending=True)
 
+    # 评审优化接线：提示词里的“必须”接通不了控制流，这里把它接到 Stop 上。
+    # 未核销就反复阻断（上限 REVIEW_OPT_NUDGE_MAX）；已由真实主模型义务核销则清除。
+    pending = _review_opt_pending(root, session) if session else None
+    if pending:
+        if _review_opt_settled(root, rows, session):
+            _review_opt_clear(root, session)
+        else:
+            nudges = int(pending.get("nudges") or 0)
+            if nudges < REVIEW_OPT_NUDGE_MAX:
+                pending["nudges"] = nudges + 1
+                try:
+                    with open(_review_opt_pending_path(root, session), "w",
+                              encoding="utf-8") as fh:
+                        json.dump(pending, fh, ensure_ascii=False, indent=2)
+                except OSError:
+                    pass
+                _log(2, root, note="review-opt-nudge", session=session)
+                return _block(_review_opt_nudge_text(pending))
+            # 提醒用尽：放行但保留标记，事实留给审计；下一次用户原话命中会重新计数。
+
     if session:
         enforced = [row for row in rows if row["binding"] in ("bound", "corrupt")]
         input_rows = [row for row in enforced if row.get("actionable_inputs")]
@@ -1297,6 +1323,211 @@ def _recall_block(payload: dict) -> tuple[str, str]:
     return str(outcome.get("text") or ""), str(outcome.get("reason") or "")
 
 
+def _review_opt_block(payload: dict) -> tuple[str, str]:
+    """评审优化意图 → 注入“必须经 Copilot 治理”的入口提示。
+
+    v9.17.0 的强制真实主模型义务只在 Copilot 任务内由调度器落地：用户用自然语言
+    提出「评审优化」时，如果主代理不建任务（直接做一次临时自查），就没有义务可核销，
+    强制规则等于不存在。这里只做**只读识别与提示**：不调用模型、不写任务状态，
+    识别复用 `review_policy.review_optimization` 的确定性口径，因此与 `start`/`plan`
+    内部的识别不会分叉；需要落盘的只有一个“待核销”标记（见 `_review_opt_mark`），
+    由 Stop 侧用一次机械提醒接通控制流。
+    """
+    text = str(payload.get("prompt") or "").strip()
+    if not text:
+        return "", "no-prompt"
+    try:
+        import review_policy as RP
+    except Exception:  # noqa: BLE001 - 识别不是守卫的必需依赖
+        return "", "module-missing"
+    try:
+        outcome = RP.review_optimization({"intent": text})
+    except Exception as exc:  # noqa: BLE001 - 识别失败不得影响用户回合
+        return "", f"error:{type(exc).__name__}"
+    if not outcome.get("hit"):
+        return "", "no-hit"
+    phrases = "、".join(outcome.get("phrases") or []) or str(
+        outcome.get("source") or "")
+    block = "\n".join([
+        "<copilot-review-opt>",
+        f"本机 Copilot 接线（机械要求，不是建议）：本轮用户原话是一次评审请求"
+        f"（规则证据：{phrases}），必须经 Copilot 治理，不能只做一次性临时自查。",
+        "它与“只评审、不修改文件”不冲突：Copilot 只把治理元数据写到 .copilot-tasks/"
+        "（Git 忽略），工程文件保持不动。",
+        "识别口径是确定性的且只读用户原始意图：机制名称（评审优化/review-opt）与"
+        "“实现/修复/介绍/更新该机制”的任务都不会命中；命中说明原话里有“评审 <对象>”"
+        "或“评审并优化”的动作语义。已配置 Provider 内的正常 API 调用属于任务运行"
+        "成本，不需要逐次请示。",
+        "1) 立即建任务：python3 -B ~/.zcode/skills/copilot/scripts/copilot_dispatch.py "
+        "start --state .copilot-tasks/<task-id>/state.json --goal \"<一句话目标>\" "
+        "--intent \"<用户原话>\"（不要用 --review-opt 显式标志代替自然语言识别）。",
+        "2) 在同一任务上完成至少一次真实主模型 CONSULT；Astra 兜底或降级不计入、"
+        "不核销，也不得当作真实 SOL 评审。",
+        "3) 若用户只要这一次评审，A 窗口满足后用 cognition-policy --policy advise "
+        "关闭后续自动窗口（需写原因，会进审计），避免 B/E 额外付费。",
+        "4) 认知结论只是 advisory：不写 Finding 台账、不改 G1–G3；正式 REVIEW 仍须"
+        "用户明确要求。",
+        "</copilot-review-opt>",
+    ])
+    return block, f"hit:{outcome.get('source') or ''}"
+
+
+REVIEW_OPT_CANCEL_TERMS = (
+    "取消", "停止", "终止", "放弃", "中断", "算了", "不用了", "不要再", "别继续",
+    "先停", "不要了", "stop", "cancel", "abort", "never mind", "nevermind",
+)
+REVIEW_OPT_CANCEL_MAX_CHARS = 40
+REVIEW_OPT_CANCEL_RESIDUAL_MAX = 4
+
+
+def _review_opt_cancel_prompt(text: str) -> bool:
+    """用户原话是否是一次显式的取消/停止（只读判定）。
+
+    Stop 的机械提醒不能盖过用户控制权：用户明确取消、叫停或放弃时，标记立即清除，
+    不再提醒。判定要求“几乎只有取消语义”（去掉取消词与标点后残余 ≤ 4 个字符），
+    避免把“评审批次并优化，然后停止服务”这类正常请求误判成取消。
+    清除标记只影响提醒，不影响任务状态：未核销的义务仍以既有状态留档。
+    """
+    t = str(text or "").strip()
+    if not t or len(t) > REVIEW_OPT_CANCEL_MAX_CHARS:
+        return False
+    low = t.lower()
+    if not any(term in low for term in REVIEW_OPT_CANCEL_TERMS):
+        return False
+    residual = low
+    for term in REVIEW_OPT_CANCEL_TERMS:
+        residual = residual.replace(term, "")
+    residual = re.sub(r"[\s\W_]+", "", residual, flags=re.UNICODE)
+    return len(residual) <= REVIEW_OPT_CANCEL_RESIDUAL_MAX
+
+
+def _review_opt_pending_path(root: str, session: str) -> str:
+    safe = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in session)
+    return os.path.join(root, TASKS_DIR, REVIEW_OPT_PENDING_DIR,
+                        (safe or "unknown") + ".json")
+
+
+def _review_opt_mark(root: str, session: str, text: str, source: str) -> str:
+    """记录“本轮命中评审优化、真实认知义务尚未核销”。
+
+    只写治理元数据（`.copilot-tasks/` 内、Git 忽略），不写任务状态、不调用模型。
+    没有工作区任务根或没有会话标识时无法判定归属，直接放弃，不影响用户回合。
+    """
+    if not root:
+        return "no-root"
+    if not session:
+        return "no-session"
+    try:
+        path = _review_opt_pending_path(root, session)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        payload = {
+            "schema": REVIEW_OPT_PENDING_SCHEMA,
+            "session": session,
+            "source": source,
+            "prompt": text[:400],
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "nudges": 0,
+        }
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+        return "marked"
+    except OSError:
+        return "error:OSError"
+
+
+def _review_opt_pending(root: str, session: str) -> dict | None:
+    if not root or not session:
+        return None
+    try:
+        with open(_review_opt_pending_path(root, session), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _review_opt_clear(root: str, session: str) -> None:
+    try:
+        os.unlink(_review_opt_pending_path(root, session))
+    except OSError:
+        pass
+
+
+def _review_opt_settled(root: str, rows: list[dict], session: str) -> bool:
+    """本会话是否有任务已由真实主模型答复核销评审优化义务（只读）。
+
+    不能只看 `collect()` 的行：已收口任务（`continuation.required=false`、无阻塞、
+    无待处置输入）不进 rows，但它的义务核销事实同样成立。真实 GUI 实测（2026-11-30）
+    因此在收口后仍被机械提醒，且提醒文本与事实不符。这里按会话绑定直接扫描任务目录，
+    与 Stop 的拦截口径分开。
+    """
+    G = _governance()
+    paths: list[str] = [str(row.get("state_path") or "") for row in rows
+                        if session and session in (row.get("sessions") or [])]
+    base = os.path.join(root, TASKS_DIR) if root else ""
+    if base and os.path.isdir(base):
+        try:
+            names = sorted(os.listdir(base))
+        except OSError:
+            names = []
+        for name in names:
+            task_dir = os.path.join(base, name)
+            if name.startswith(".") or not os.path.isdir(task_dir):
+                continue
+            state_path = os.path.join(task_dir, "state.json")
+            if not os.path.isfile(state_path):
+                continue
+            ids, bind_error = _recorded_sessions(task_dir)
+            if bind_error or not ids or session not in ids:
+                continue
+            paths.append(state_path)
+
+    for path in dict.fromkeys(item for item in paths if item):
+        try:
+            state = G.load_state(path)
+        except Exception:  # noqa: BLE001 - 读不到不等于已核销
+            continue
+        schedule = state.get("cognition_schedule")
+        items = (schedule or {}).get("obligations") if isinstance(schedule, dict) else None
+        for item in items or []:
+            if not isinstance(item, dict) or not item.get("require_primary_model"):
+                continue
+            if str(item.get("status") or "").lower() == "satisfied":
+                return True
+    return False
+
+
+def _review_opt_nudge_text(marker: dict) -> str:
+    """Stop 的机械提醒：提示词里的“必须”不足以接通控制流（见 AGENTS §5）。
+
+    真实 GUI 实测（2026-11-30）：只提醒一次时，主代理会以“这是评审优化机制的名字、
+    不是评审优化请求”为由自行豁免，并把“需要单独授权真实模型调用”当作拒绝理由。
+    因此这里明确三点：确定性识别口径是权威、本次调用属于机制自身任务成本、
+    只写 Git 忽略的治理元数据。不设“直接结束回合”的等价出口。
+    """
+    source = str(marker.get("source") or "").strip() or "自然语言"
+    attempt = int(marker.get("nudges") or 1)
+    return "\n".join([
+        "[COPILOT 评审优化接线] 本轮用户原话是一次评审请求"
+        f"（{source}），但本会话还没有任何 Copilot 任务由真实主模型认知核销该义务。",
+        f"第 {attempt}/{REVIEW_OPT_NUDGE_MAX} 次机械提醒（不是建议，不能由执行模型自行豁免）：",
+        "- 识别口径是确定性的，与 start/plan 共用同一规则，且只读用户原始意图；"
+        "机制名称与“实现/修复/介绍/更新该机制”的任务不会命中，所以命中不是误判。",
+        "- 只写 .copilot-tasks/ 治理元数据（Git 忽略），工程文件保持不动，"
+        "因此与「只评审、不修改文件」不冲突。",
+        "- 这次认知调用是 Copilot 机制自身的任务成本（已配置 Provider 内的正常调用），"
+        "不属于需要每次调用单独请示的情形。",
+        "- 建任务：python3 -B ~/.zcode/skills/copilot/scripts/copilot_dispatch.py "
+        "start --state .copilot-tasks/<task-id>/state.json "
+        "--goal \"<一句话目标>\" --intent \"<用户原话>\"",
+        "- 再在同一任务上执行一次真实主模型 CONSULT；Astra 兜底或降级不计入、不核销。",
+        "- 若只要这一次评审，A 窗口满足后用 cognition-policy --policy advise 关闭"
+        "后续自动窗口（需写原因，会进审计）。",
+        f"- 未核销将持续提醒回合结束，至多 {REVIEW_OPT_NUDGE_MAX} 次；"
+        "用尽后放行并保留标记供审计。用户明确取消/停止时立即放行。",
+    ])
+
+
 def _record_prompt(root: str, session: str, payload: dict,
                    rows: list[dict]) -> str:
     """把本回合用户原话落到候选任务的收件箱（只记录，不推断授权）。
@@ -1386,6 +1617,19 @@ def cmd_user_prompt() -> int:
             _log(0, root, note="user-prompt-marker-off", session=session)
             return 0
         recall_text, recall_note = _recall_block(payload)
+        if _review_opt_cancel_prompt(payload.get("prompt")):
+            # 用户明确取消/停止：先清标记再继续，任何后续提醒都不能压过用户控制权。
+            if root and session:
+                _review_opt_clear(root, session)
+            review_text, review_note = "", "cancelled"
+        else:
+            review_text, review_note = _review_opt_block(payload)
+        if review_text:
+            review_note = "/".join(filter(None, [
+                review_note,
+                _review_opt_mark(root, session,
+                                 str(payload.get("prompt") or "").strip(),
+                                 review_note)]))
         task_text = ""
         tasks_n = 0
         input_note = "none"
@@ -1413,13 +1657,16 @@ def cmd_user_prompt() -> int:
                     rows, anomalies if (mine or ambiguous) else corrupt,
                     session=session)
                 tasks_n = len(mine)
-        if not task_text and not recall_text:
+        if not task_text and not recall_text and not review_text:
             _log(0, root or start, session=session,
-                 note=f"user-prompt-skip:tasks={tasks_n}:recall={recall_note}:input={input_note}")
+                 note=f"user-prompt-skip:tasks={tasks_n}:recall={recall_note}"
+                      f":review={review_note}:input={input_note}")
             return 0
-        text = "\n".join(part for part in (task_text, recall_text) if part)
+        text = "\n".join(part for part in (review_text, task_text, recall_text)
+                         if part)
         _log(0, root or start, task_id="", session=session,
-             note=f"user-prompt-inject:tasks={tasks_n}:recall={recall_note}:input={input_note}")
+             note=f"user-prompt-inject:tasks={tasks_n}:recall={recall_note}"
+                  f":review={review_note}:input={input_note}")
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": USER_PROMPT_EVENT,
             "additionalContext": text,

@@ -717,6 +717,17 @@ def model_key(model: str = "", provider: str = "") -> str:
     return f"{str(provider or PROVIDER).strip()}:{resolve_model(model)}"
 
 
+def primary_model_identity() -> str:
+    """强制义务要求的规范主模型标识：部署的默认主模型（经注册表校验）。
+
+    评审优化等强制义务必须固化“由哪个模型答复才算核销”。这里给出**默认主模型**
+    （`DEFAULT_MODEL`）的注册表解析结果，而不是 `COPILOT_COGNITION_MODEL` 的
+    当前选择：用户显式把认知切到替代模型时，那个答复不能冒充主模型答复，因此
+    不能把环境选择当成义务要求的模型身份。模型常量仍只在本模块定义。
+    """
+    return resolve_model(DEFAULT_MODEL)
+
+
 def normalize_context_text(text: object) -> str:
     """复用键用的上下文归一：只消除空白差异，不改变实际发送内容。
 

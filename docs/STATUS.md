@@ -9,10 +9,13 @@
 > 仍没有 `--model` 开关。历史段落里的旧名只作事实与审计记录，不代表当前角色、模型、命令或
 > 默认配置。
 
-更新：2026-11-29 CST。本文件只记录现场可核实的事实；规划与未完成事项单独标注。
-当前版本：v9.15.0（SOL 主导 + Astra 单次故障兜底 + 认知缓存模型身份隔离，**已交付 `main`
-`a7245b2`**〔功能提交 `0404586`，PR #29〕，见「SOL 主导与 Astra 单次兜底」节）；工作区另有
-**v9.16.0 现场认知**改动，**未提交、未交付**（见「现场认知」节）。上一版
+更新：2026-11-30 CST。本文件只记录现场可核实的事实；规划与未完成事项单独标注。
+当前版本：**v9.17.0（评审优化任务强制真实 SOL 认知，含 P1-B/P1-C 补正）功能分支
+`feat/v9.17.0-review-opt`（基于 `origin/main` `3501f7d`）**，见「评审优化强制真实 SOL 认知」节。
+功能分支提交与快进推送由用户在本任务内明确授权；**未创建 PR、未合并 main、未建 Tag/Release**。
+已交付版本：v9.16.0 现场认知（**已交付 `main` `3501f7d`**，PR #31，CI 双版本各 1232 项 OK）；
+v9.15.0（SOL 主导 + Astra 单次故障兜底 + 认知缓存模型身份隔离，**已交付 `main`
+`a7245b2`**〔功能提交 `0404586`，PR #29〕，见「SOL 主导与 Astra 单次兜底」节）。上一版
 v9.14.0（默认认知模型回切 SOL，**已交付 `main`
 `22340b7`**，记录 PR #28 `47bdc20`）；v9.13.1（认知策略作用域分离，**已交付 `main`
 `d4f171b`**，与 v9.13.0 自主执行闭环与生命周期可靠性同批入库；后续 `d626e05` 结构重构与
@@ -23,6 +26,94 @@ SOL 退役，已交付 `main`）；v9.9.0（Astra 默认认知引擎迁移与调
 v9.8.0 多模态设计认知、v9.7.1 及更早的治理记录见下。基线以本次交付的最终提交与运行时核验为准。
 任务 `sol-cognition-governance-p1p3-2026-11-23` 经用户授权一次性 `reopen` 后，已于
 `2026-11-24T07:40:07` 在**最终代码**上重新收口 **CLOSED / PASS**（周期 2，G1–G3 全 PASS）。
+
+## 评审优化强制真实 SOL 认知（2026-11-30，v9.17.0 功能分支）
+
+- **分支与基线**：`feat/v9.17.0-review-opt`，基线 `origin/main` `3501f7d`（v9.16.0 现场认知，
+  PR #31 已交付，CI Python 3.10 / 3.12 各 1232 项 OK）。功能分支的提交与普通快进推送由用户在
+  本任务内授权；**未创建 PR、未合并 main、未建 Tag/Release、未部署**。功能分支上的 CI 是否
+  运行按事实另记，不以本地测试替代 CI 结论。
+- **源码改动**（4 个脚本）：`review_policy.py` 新增确定性识别 `review_optimization` 与
+  模型真实性口径 `call_is_primary`，`task_complexity` 对命中任务强制加入 A 窗口（T0 也从
+  `[]` 变为 `["A"]`），`cognition_advice` 不再对命中任务走 T0 早退并给出
+  `require_primary_model`；`cognition_schedule.py` 义务固化 `review_optimization` /
+  `require_primary_model`，复用只认 `reuse_primary_ok`，统计按
+  `tier != "T0" or hit` 计算；`governance.py` 记录 `degraded` /
+  `primary_model_confirmed`，强制义务只由真实主模型答复核销（兜底结算 `failed` +
+  `source=degraded-fallback`）；`copilot_dispatch.py` 新增 `start --review-opt` /
+  `--no-review-opt`、打印识别来源、复用路径按主模型口径结算，`__version__ = "9.17.0"`。
+- **P1 补正（依据 SOL 独立评审 `SC3c351a5c6b893f56e23f111a`，不重复计费）**：
+  - **P1-B 识别收窄到用户原始意图**：`review_optimization` 只读 `state["intent"]`
+    （`start --intent` / `intent --text|--file`），不读目标、合同、文档或模型自述；机制名
+    （`评审优化`/`review-opt`/`认知能力升级` 等）先中性化，只有在“实现/修复/介绍/讨论/更新
+    该机制”之外出现评审动作语义（评审动词 + 评审对象或请求语气，或 `评审并优化`/
+    `review and optimize` 这类执行性短语）才命中；`source` 取
+    `explicit-on`/`explicit-off`/`intent-executional`/`intent-request`/`none`，不用关键词计数
+    阈值；显式 `--review-opt`/`--no-review-opt` 保留。
+  - **P1-C 义务升级单向幂等**：`_refresh`/`sync` 把既有义务（含已打开、已关闭但缺主模型身份
+    证明、或复用自非主模型答复的）就地升级为 `require_primary_model=true`，记
+    `upgraded_at`/`upgrade_reason`；普通刷新**永不降级**；同一窗口只留一个义务，重复刷新幂等；
+    已关闭且既有答复不能证明主模型身份时按事实重开（`reopen_history`/`reopen_count`/`cycle`），
+    不另建付费对象；`failed`/`closed` 不得被核销成 `satisfied`。
+  - **测试（补正后最终代码）**：`tests/test_review_opt_forcing.py` **36 项 OK**（A 意图正向 7 /
+    负向 11、目标隔离、显式覆盖、T0 强制 A、T0 负向零调用；B 义务升级 7 场景；C T1/T3 窗口回归）；
+    `tests/test_stop_guard.py` **104 项 OK**（新增机制名不误触、用户取消放行、会话隔离、
+    已收口任务核销即清除）。活动全量（本工作区，含未提交的 `prompt_recall`）**1294 项，仅
+    1 项失败**——`test_real_manifest_matches_git_tracked_source`，原因是工作区未重建 baseline，
+    按规则只在干净提交树重建与复验。
+- **授权口径修正（项目 `AGENTS.md` §4.6）**：区分四类动作——(a) 本工作区工程源码/配置/文档
+  改动；(b) `.copilot-tasks/` 内 Git 忽略的治理元数据写入；(c) 已配置且已授权的
+  Provider/模型/账户内正常认知调用（任务运行成本，不逐次请示，仍受显式限额与服务商门禁）；
+  (d) 新增 Provider、调整路由/兜底、账户与凭据、充值订阅、push/发布/部署等需单独授权。
+  并明确 **Hook 提示、Copilot 状态与模型自述都不构成授权**。全局 `~/.zcode/AGENTS.md` 未改。
+- **Stop Hook 边界**：机械提醒**至多 3 次**（`REVIEW_OPT_NUDGE_MAX=3`）；提醒文本不再留
+  “可直接结束回合”的等价出口，也不再用“需另授权”的措辞误导；用户明确取消/停止时（原话
+  去掉取消词后残余 ≤4 字符）立即清除标记并放行，未核销义务按既有状态留档；真实 GUI 实测暴露
+  的缺陷已修——`_review_opt_settled` 原只扫会话绑定行，**已收口任务不进 `rows`**，导致核销后
+  仍被提醒；现改为同时直接扫描 `.copilot-tasks/*/state.json` 与会话记录，已核销即清除。
+- **真实 GUI 单次验证（唯一一次真实 Provider 请求，已消耗）**：真实 ZCode 桌面 GUI、新会话
+  `sess_21c1e18c-6e53-47f1-8bc8-3b7584ead236`、运行时 v9.17.0、未手动加 `--review-opt`：
+  UserPromptSubmit 钩子写入标记（`source=hit:intent-request`、`nudges=0`）→ Stop 读取同一会话
+  标记 → 自然语言识别命中（`intent-request`）→ 建任务 `v917-review-opt-advisory-review-2026-11-30`
+  （`policy=advise`、tier **T3**）→ 强制义务 `SO1`（`A`/`startup`、
+  `require_primary_model=true`、`review_optimization=true`）→ 唯一一次真实调用
+  `SC698b4a9e10001048664f4fb6`：`requested_model = actual_model = gpt-6.2-sol`、
+  `fallback_used=false`、`attempt_count=1`、`primary_model_confirmed=true`、`degraded=false`、
+  `reasoning=high/standard`、`zero_tool=true`、`dispatch=manual-obligation`、
+  `prompt_version=cognition-prompt-v7`、`site_digest=d1ab9045f5e41167`（1,539 字符、`site_status=ok`）、
+  65,647 ms、10,094 tokens（in 6,899 / out 3,195 / reasoning 455）→ 义务 `SO1`
+  `status=satisfied`、`source=executed`、`disposition=completed`；`SO2`(B)/`SO3`(E) 因任务级
+  `advise` 关闭窗口并记 `disposition=not-executed`（`status` 保持 `due`，收口时按 `missed`
+  计 2），不冒充已执行。任务收口
+  `2026-11-30T12:19:05+08:00`、`verdict=pass`、`final_verification_digest=68fd6e229438c46c`，
+  未产生正式 Finding；受理会话的标记已在核销后清除。
+- **真实调用证据（补正前的强制路径，历史事实）**：在隔离临时工作区 `/tmp/v917-reopt-e2e` 用
+  运行时 v9.17.0
+  以 `mechanical + low`（T0）创建评审优化任务，`--cognition auto` 在 `start` 内真实执行
+  义务：`SC8d8a93eb67dda3ea44c85514`，`tier=T0`、`dispatch=auto-obligation`、
+  `requested_model = actual_model = gpt-6.2-sol`、`fallback_used=false`、
+  `attempt_count=1`、`primary_model_confirmed=true`、`degraded=false`、`site_digest=11d7f05f5af0d398`
+  （现场 827 字符）、27,917 ms、3,803 tokens；义务 SO1
+  `require_primary_model=true`、`review_optimization=true`、`status=satisfied`、
+  `source=executed`。本任务自身另有 T3 启动 CONSULT
+  `SCf3606db071081f65b71b4393`（同模型、无兜底、site_digest `738028c949364abc`）与收口
+  CONSULT `SCea2e99db5ab65e622f5be9ba`（`primary_model_confirmed=true`、`degraded=false`、
+  54,056 ms）。
+- **降级事实（如实记录）**：本任务 `plan` 阶段的一次 PLAN 调用
+  `SC4d97236d1ca98c1a1db17cf6` 为 `status=failed`（`requested_model=gpt-6.2-sol`、
+  `actual_model=gpt-6.2-astra`、`fallback_used=true`、`attempt_count=2`），义务 SO2 结算为
+  `failed`，**未核销**；它不冒充真实 SOL 答复，也不影响 G1–G3。
+- **测试（补正前的强制路径，历史记录）**：`tests/test_review_opt_forcing.py` 初版 19 项（A–E
+  五组）；当时干净树全量 1251 项 OK、`legacy/tests` 853 项失败集合与 `3501f7d` 逐条相同。
+  补正后的最终测试口径见上文「P1 补正」与下方交付记录。
+- **运行时与基线（预同步）**：从干净暂存树同步（用 `git show HEAD:` 的已提交版本，避免把用户
+  未提交的 `prompt_recall` 带入运行时）——运行时 `--check` 缺失 0 / 不同 0，版本 **9.17.0**，
+  三条 Hook 仍指向 `~/.zcode/skills/copilot/scripts/copilot_stop_guard.py`；`--baseline` 只在
+  干净提交树重建，脏工作区不重建。
+- **保留边界**：`scripts/prompt_recall.py`（工作区 `c7da3c6f…`，已提交 `8d3636…`）与
+  `tests/test_prompt_recall.py`（工作区 `eccd59a1…`，已提交 `20cc357…`）保持工作区原样，
+  未覆盖、未暂存、未提交、未回退；运行时与功能分支只含已提交版本。Provider、模型路由、CPA
+  与 ZCode 全局 `AGENTS.md` 均未改动。
 
 **正式交付（2026-11-25）**：开发效能专项已入库——提交 `24a2e31`（12 文件，+1411/−370）
 经 PR #9 合并为 `b83cf33`；CI Python 3.10 / 3.12 各 956 项 OK、`--verify-baseline` 通过；

@@ -96,6 +96,309 @@ HIGH_IMPACT_SCOPE_PHRASES = (
 # 旧结论不再覆盖）。
 COGNITION_ESCALATION_SIGNALS = ("risk-high", "replan-history", "reopened")
 
+# ── 评审优化强制认知（v9.17）──────────────────────────────────────────────
+# 明确的“评审优化”任务与普通任务不同：用户要的就是一次独立评审并据此优化。
+# 这类任务无论在哪个认知等级（含 T0），都至少要有一次**真实主模型**答复的
+# CONSULT/PLAN；Astra 兜底可以给出有用建议，但不能抵扣这次要求（降级必须被
+# 如实标记，不得冒充真实 SOL 评审）。它仍然是 advisory：不进入 Finding 台账、
+# 不改变 G1–G3、不形成正式裁决；正式 REVIEW 的准入与 fail-closed 契约不变。
+REVIEW_OPTIMIZATION_SCHEMA = "copilot-review-optimization/v1"
+# 机制名称：讨论、设计、修复或介绍这个机制时一定会原样出现，因此它们本身**不能**
+# 作为“用户要求执行一次评审”的证据（v9.17.1 修复：此前裸短语命中会把“实现评审
+# 优化功能/更新相关文档”误判成付费评审）。识别前先中性化（替换为空白）再判断。
+REVIEW_OPT_MECHANISM_TERMS = (
+    "评审优化", "审查优化", "评审改进", "优化评审", "代码评审优化",
+    "架构评审优化", "方案评审优化", "规则评审优化", "认知能力升级",
+    "治理策略升级", "治理能力升级",
+    "review-opt", "review_opt", "review optimization", "review optimisation",
+    "review improvement", "optimize review", "optimise review",
+)
+# 执行式组合：用户明确要求“先评审、再据此优化”，这才是真正的评审优化任务。
+REVIEW_OPT_EXECUTIONAL_PHRASES = (
+    "评审并优化", "评审后优化", "评审之后再优化", "审查并优化", "审查后优化",
+    "评审且优化", "review and optimize", "review then optimize",
+    "review and optimise", "review & optimize",
+)
+# 复合动作短语：单独出现时既可能是机制名（“评审优化能力/机制/系统”），也可能是
+# “评审并优化”的动作请求（“帮我评审优化一下当前代码”）。机制名已先中性化，这里
+# 只补动作用法：不在名词组合里、前面不紧邻机制开发语、且附近有被评审对象或请求语气。
+REVIEW_OPT_COMPOUND_ACTIONS = ("评审优化", "审查优化", "评审改进")
+# 评审动作（中英）＋ 被评审对象/请求语气：只有动作词与对象或请求语气出现在彼此
+# 附近才判为“要求执行评审”；单独提及“评审”二字不算。
+REVIEW_ACTION_VERBS_ZH = ("评审", "审查", "审阅", "审核", "检视", "检查")
+REVIEW_ACTION_VERB_PATTERN = re.compile(r"\breview(?:s|ed|ing)?\b")
+REVIEW_OBJECT_TERMS = (
+    "代码", "源码", "架构", "实现", "方案", "设计", "系统", "变更", "改动",
+    "补丁", "接口", "模块", "逻辑", "正确性", "性能", "安全性", "安全风险",
+    "风险", "质量", "缺陷", "问题", "文档", "配置", "机制", "流程", "规则",
+    "边界", "设计", "code", "source", "architecture", "implementation",
+    "design", "system", "change", "changes", "patch", "diff", "logic",
+    "correctness", "performance", "security", "risk", "quality", "bug", "bugs",
+    "configuration", "config", "boundary", "boundaries", "pull request", "pr",
+)
+REVIEW_REQUEST_TERMS = (
+    "请", "帮我", "麻烦", "一次", "一下", "一遍", "进行", "做次", "全面",
+    "彻底", "轻量", "完整", "仔细", "认真", "尽", "please", "do a", "perform a",
+)
+# 机制开发/讨论语：动作词前紧邻这些词时是“实现/介绍/讨论这个机制”，不是请求。
+REVIEW_META_PREFIXES_ZH = (
+    "实现", "修复", "开发", "设计", "介绍", "讨论", "更新", "说明", "编写",
+    "记录", "配置", "接入", "部署", "移除", "删除", "重构", "升级", "增强",
+    "新增", "添加", "描述", "解释", "如何", "怎么", "为什么", "计划",
+)
+REVIEW_META_PREFIXES_EN = (
+    "implement", "fix", "update", "design", "introduce", "discuss", "document",
+    "describe", "explain", "how to", "plan to", "add ", "remove",
+)
+# 动作词紧后跟这些词时是“评审流程/评审机制”这类名词组合，不是一次评审动作。
+REVIEW_NAME_SUFFIXES = (
+    "流程", "机制", "规则", "策略", "标准", "能力", "功能", "系统", "文档",
+    "入口", "钩子", "配置", "调度", "指标", "统计", "结论", "意见", "报告",
+)
+REVIEW_PREFIX_WINDOW = 12
+# 机制开发语只在动作词紧邻（≤2 字间隔）时才算：“实现评审/实现代码评审”是实现
+# 机制，“对这份实现做一次评审”里的“实现”是被评审对象，必须放行。
+REVIEW_META_WINDOW_ZH = 2
+REVIEW_META_WINDOW_EN = 14
+REVIEW_SUFFIX_WINDOW = 32
+# 引用/转述语境：被中文引号括起、且引导词表明“这是在引用/转述/举例”的一段
+# 评审请求，不是本轮要求执行的评审。开发“评审优化机制”时用户常常整段引用一段
+# 评审请求（例如作为验收输入示例），若不剥离就会误判成付费评审任务。只在引导词
+# 明确是引用/示例/回顾时剥离；用户直接说“请评审…”（引号内没有引导语或整句就是
+# 引号内容）仍按真实请求处理。
+REVIEW_REFERENCE_FRAMES = (
+    "引用", "参考", "例如", "示例", "比如", "原文", "转述", "消息",
+    "上一条", "上轮", "上一轮", "回顾", "历史", "之前", "会议纪要",
+    "提到", "说道", "写道", "说明是", "内容是", "原文为",
+)
+REVIEW_QUOTE_PAIRS = (("“", "”"), ("「", "」"), ("『", "』"))
+REVIEW_REFERENCE_PREFIX_CHARS = 10
+
+
+def call_is_primary(record: dict) -> bool:
+    """这次认知调用是否由**请求的主模型**真实答复（不是兜底接管）。
+
+    “真实主模型答复”＝已完成、未使用兜底、且请求模型与实际产出模型一致。
+    它刻意不写死具体模型名：默认部署下主模型就是 SOL，因此这同时等价于
+    “真实 SOL 答复”；显式选择 Astra 时主模型即 Astra，也不存在反向兜底。
+    降级（fallback_used 或请求/实际模型不一致）一律不算主模型答复。
+    """
+    if not isinstance(record, dict):
+        return False
+    if _text(record.get("status")).lower() not in ("", "completed"):
+        return False
+    if record.get("fallback_used"):
+        return False
+    requested = _text(record.get("requested_model"))
+    actual = _text(record.get("actual_model"))
+    # 身份必须完整且一致：缺字段（v9.14 及更早的历史记录）无法证明是谁答的，
+    # 与 cognition_call.reuse_identity_problem 的严格口径保持一致，不放行。
+    if not requested or not actual:
+        return False
+    return requested == actual
+
+
+def _neutralize_quoted_references(text: str) -> str:
+    """把“引号引用/转述”的那段评审请求换成空白，避免误判为付费评审任务。
+
+    只处理中文引号（“”「」『』）：引导词（引用/示例/回顾/原文…）在开引号前一个
+    小窗口内出现时，整段引号内容不参与评审动作判定。用户直接引用一段评审请求
+    作为验收示例，不应因此触发一次真实主模型调用。
+    """
+    if not text or not any(text.count(open_q) for open_q, _ in REVIEW_QUOTE_PAIRS):
+        return text
+    chars = list(text)
+    for open_q, close_q in REVIEW_QUOTE_PAIRS:
+        start = 0
+        while True:
+            at = text.find(open_q, start)
+            if at < 0:
+                break
+            end = text.find(close_q, at + 1)
+            if end < 0:
+                break
+            start = end + 1
+            frame = text[max(0, at - REVIEW_REFERENCE_PREFIX_CHARS):at]
+            if not any(term in frame for term in REVIEW_REFERENCE_FRAMES):
+                continue
+            for index in range(at, end + 1):
+                chars[index] = " "
+    return "".join(chars)
+
+
+def _review_action_evidence(text: str) -> tuple[bool, str]:
+    """判断（已中性化的）用户原话是否有“要求执行一次评审”的语义证据。
+
+    只做**确定性结构判断**，不做关键词计数：评审动作词必须与“被评审对象”或
+    “请求语气”出现在彼此附近的窗口内，且不能是“实现/介绍/更新评审机制”这类
+    名词组合。返回 (是否命中, 可复核的证据串)。
+    """
+    if not text:
+        return False, ""
+    for verb in REVIEW_ACTION_VERBS_ZH:
+        start = 0
+        while True:
+            at = text.find(verb, start)
+            if at < 0:
+                break
+            start = at + len(verb)
+            end = at + len(verb)
+            if text[end:end + 2] in REVIEW_NAME_SUFFIXES:
+                continue
+            prefix = text[max(0, at - REVIEW_PREFIX_WINDOW):at]
+            meta_prefix = text[max(0, at - REVIEW_META_WINDOW_ZH):at]
+            if any(meta in meta_prefix for meta in REVIEW_META_PREFIXES_ZH):
+                continue
+            suffix = text[end:end + REVIEW_SUFFIX_WINDOW]
+            before = text[max(0, at - REVIEW_SUFFIX_WINDOW):at]
+            if any(term in suffix or term in before
+                   for term in REVIEW_OBJECT_TERMS):
+                return True, f"{verb}·对象"
+            if any(term in prefix for term in REVIEW_REQUEST_TERMS):
+                return True, f"{verb}·请求"
+    for match in REVIEW_ACTION_VERB_PATTERN.finditer(text):
+        at, end = match.start(), match.end()
+        prefix = text[max(0, at - REVIEW_PREFIX_WINDOW * 2):at]
+        meta_prefix = text[max(0, at - REVIEW_META_WINDOW_EN):at]
+        if any(meta in meta_prefix for meta in REVIEW_META_PREFIXES_EN):
+            continue
+        before = text[max(0, at - REVIEW_SUFFIX_WINDOW):at]
+        suffix = text[end:end + REVIEW_SUFFIX_WINDOW]
+        if any(term in suffix or term in before
+               for term in REVIEW_OBJECT_TERMS):
+            return True, f"{match.group(0)}·object"
+        if any(term in prefix for term in REVIEW_REQUEST_TERMS):
+            return True, f"{match.group(0)}·request"
+    return False, ""
+
+
+def _compound_action_evidence(text: str) -> tuple[bool, str]:
+    """判断“评审优化”这类复合短语是在**做动作**还是在**指机制**。
+
+    机制名中性化会把“评审优化”整段抹掉，从而漏掉“帮我评审优化一下当前代码”这种
+    真正的动作请求。这里只补动作侧的结构证据：短语后面紧跟名词组合（功能/机制/
+    能力/…）或前面紧邻机制开发语（实现/介绍/更新/…）时仍是机制名；否则，附近出现
+    被评审对象或请求语气即判为“要求评审并优化”。与 `_review_action_evidence` 使用
+    同一组窗口与词表，不引入第二套口径。
+    """
+    for phrase in REVIEW_OPT_COMPOUND_ACTIONS:
+        start = 0
+        while True:
+            at = text.find(phrase, start)
+            if at < 0:
+                break
+            start = at + len(phrase)
+            end = at + len(phrase)
+            if text[end:end + 2] in REVIEW_NAME_SUFFIXES:
+                continue
+            meta_prefix = text[max(0, at - REVIEW_META_WINDOW_ZH):at]
+            if any(meta in meta_prefix for meta in REVIEW_META_PREFIXES_ZH):
+                continue
+            # “的/之”紧前是名词性短语（“我们的评审优化方案”），不是动作请求。
+            if text[max(0, at - 1):at] in ("的", "之"):
+                continue
+            prefix = text[max(0, at - REVIEW_PREFIX_WINDOW):at]
+            suffix = text[end:end + REVIEW_SUFFIX_WINDOW]
+            # 对象证据只看短语之后：避免把“实现 Copilot 评审优化…”里的机制开发语
+            # “实现”误当成被评审对象。
+            if any(term in suffix for term in REVIEW_OBJECT_TERMS):
+                return True, f"{phrase}·对象"
+            if any(term in prefix or term in suffix
+                   for term in REVIEW_REQUEST_TERMS):
+                return True, f"{phrase}·请求"
+    return False, ""
+
+
+def review_optimization(state: dict) -> dict:
+    """确定性识别“评审优化任务”，并给出强制认知口径（只读、不调用模型）。
+
+    识别只使用**用户原始意图**（`state.intent`）：目标、合同、文档正文、机制名与
+    ZCode 自己生成的摘要都不能单独把普通工程任务判成付费评审任务（v9.17.1 修复
+    P1-B：此前“实现/修复/介绍评审优化机制”会被误触发）。
+
+    1. 显式标记 `state.review_opt`：`True` 强制、`False` 显式关闭；`None/缺失`
+       时走文本识别（`--no-review-opt` 可以压掉误判）。
+    2. 先中性化机制名称（`REVIEW_OPT_MECHANISM_TERMS`），再匹配执行式组合
+       （“评审并优化”等）。
+    3. 最后做评审动作词＋对象/请求的结构判断（见 `_review_action_evidence`）。
+
+    命中只意味着“这类任务至少要一次真实主模型 CONSULT”，不是门禁，也不改变
+    等级判定的其它语义。`required_model` 的具体标识由调度层注入，核销判定见
+    `obligation_answer_is_primary`（显式替代模型与兜底都不核销）。
+    """
+    explicit = state.get("review_opt")
+    intent = _text(state.get("intent"))
+    # 引号引用/转述的评审请求不算本轮要求（先剥离，再做机制名中性化与动作判定）。
+    text_intent = _neutralize_quoted_references(intent.lower())
+    hit = False
+    source = "none"
+    matched: list[str] = []
+    if explicit is True:
+        hit, source = True, "explicit-on"
+    elif explicit is False:
+        hit, source = False, "explicit-off"
+    elif intent:
+        for phrase in REVIEW_OPT_EXECUTIONAL_PHRASES:
+            low = phrase.lower()
+            if low in text_intent:
+                matched.append(phrase)
+        if matched:
+            hit, source = True, "intent-executional"
+        else:
+            found, evidence = _compound_action_evidence(text_intent)
+            if found:
+                hit, source = True, "intent-request"
+                matched.append(evidence)
+            else:
+                neutral = text_intent
+                for term in REVIEW_OPT_MECHANISM_TERMS:
+                    neutral = neutral.replace(term, " ")
+                found, evidence = _review_action_evidence(neutral)
+                if found:
+                    hit, source = True, "intent-request"
+                    matched.append(evidence)
+    return {
+        "schema": REVIEW_OPTIMIZATION_SCHEMA,
+        "hit": hit,
+        "source": source,
+        "phrases": matched,
+        "intent_chars": len(intent),
+        # 具体的规范模型标识由建议/调度层经 `cognition_call.primary_model_identity()`
+        # 注入（模型常量只在唯一网络通道里定义）；这里只声明“是否要求主模型”。
+        "required_model": "",
+    }
+
+
+def obligation_answer_is_primary(obligation: dict, record: dict) -> bool:
+    """强制义务的**唯一核销判定**：真实、成功、模型身份与义务一致。
+
+    所有核销入口（执行、失败、复用、重开证明）都必须走这一个函数，避免出现
+    “执行路径严格、复用路径宽松”的双重口径。
+
+    非强制义务恒为 True（普通建议不限制模型）。强制义务要求：
+
+    1. `required_model` 已固化；缺失即无法证明身份 → 不核销（失败关闭，不猜模型）；
+    2. 调用成功且未使用兜底、请求模型与实际模型一致（`call_is_primary`）；
+    3. `actual_model` 与 `required_model` 完全一致（显式 Astra 不能核销 SOL 义务）；
+    4. 调用记录带 `task_id` 时必须与义务任务一致（跨任务记录不能核销）。
+    """
+    if not isinstance(obligation, dict) or not isinstance(record, dict):
+        return False
+    if not obligation.get("require_primary_model"):
+        return True
+    required = _text(obligation.get("required_model"))
+    if not required:
+        return False
+    if not call_is_primary(record):
+        return False
+    if _text(record.get("actual_model")) != required:
+        return False
+    record_task = _text(record.get("task_id"))
+    obligation_task = _text(obligation.get("task_id"))
+    if record_task and obligation_task and record_task != obligation_task:
+        return False
+    return True
+
 # ── 生命周期事件（v9.6 主动调度）──────────────────────────────────────────
 # 事件是“认知窗口”的稳定身份，不是复杂度信号。每个事件必须有一条可归因的现场
 # 判据：要么来自状态里已存在的确定性事实（工作项/条件/台账/合同/重开/风险），
@@ -986,6 +1289,18 @@ def task_complexity(state: dict, *, triggers: list[str] | None = None,
         tier = "T2"
         tier_reason = ("存在多方案/复杂度/重要技术决策信号："
                        + "、".join(codes))
+    # ── 评审优化强制认知（v9.17）───────────────────────────────────────
+    # 评审优化任务是“用户要的正是评审+优化”的独立类别：无论等级（含 T0）都
+    # 至少要有一次真实主模型 CONSULT/PLAN。这里只把 A 窗口强制加入 windows 并
+    # 标注来源，等级本身保持原判定（等级用于归因，不是门禁）。
+    review_opt = review_optimization(state)
+    windows = list(TIER_WINDOWS[tier])
+    if review_opt["hit"] and "A" not in windows:
+        windows = ["A"] + windows
+        if tier == "T0":
+            tier_reason = (tier_reason +
+                           "；但用户明确要求评审优化：强制启动一次 CONSULT"
+                           "（不受等级限制）")
     understood = bool(actions) or bool(state.get("plans")) or \
         bool([item for item in state.get("evidence") or []
               if isinstance(item, dict) and not item.get("dropped")])
@@ -994,7 +1309,9 @@ def task_complexity(state: dict, *, triggers: list[str] | None = None,
         "level": level,
         "tier": tier,
         "tier_reason": tier_reason,
-        "windows": list(TIER_WINDOWS[tier]),
+        "windows": windows,
+        "review_optimization": review_opt,
+        "cognition_forced": bool(review_opt["hit"]),
         "intent": intent_routing(state),
         "signals": [{"code": code, "detail": details[code]} for code in codes],
         "signal_codes": codes,
@@ -1127,6 +1444,8 @@ def plan_admission(state: dict, *, triggers: list[str] | None = None,
         "planned": planned,
         "done": done,
         "non_simple": bool(profile.get("non_simple")),
+        "review_optimization": profile.get("review_optimization")
+        or review_optimization(state),
         "reason": (f"认知等级 {tier}：需要调查后的方案规划" if required
                    else f"认知等级 {tier}：不需要自动规划窗口"),
     }
@@ -1373,8 +1692,12 @@ def cognition_advice(state: dict, *, calls: list[dict] | None = None,
                triggers: list[str] | None = None, gates_passed: bool = False,
                closure_ready: dict | None = None,
                user_request: bool = False, review_requested: bool = False,
-               workspace: str = "") -> dict:
+               workspace: str = "", required_model: str = "") -> dict:
     """认知默认认知生命周期建议（只读建议，不是门禁，也不派生工作项）。
+
+    `required_model` 是评审优化强制义务应固化的规范模型标识（由调度层经
+    `cognition_call.primary_model_identity()` 注入）。它只参与“强制义务的覆盖
+    判定”，不是模型路由参数：建议层仍然不接触 Provider/凭据。
 
     生命周期与调用策略（事件驱动，认知按价值触发）：
 
@@ -1419,6 +1742,21 @@ def cognition_advice(state: dict, *, calls: list[dict] | None = None,
         "PLAN": bool(plan_calls),
         "REVIEW": bool(review_calls),
     }
+    # 评审优化任务：CONSULT 覆盖率只认“真实主模型答复”，兜底降级/替代模型不算
+    # 覆盖。判定走唯一权威函数（`obligation_answer_is_primary`）：它同时要求
+    # `required_model` 已固化、实际模型与之一致、无 fallback、任务归属一致。
+    review_opt = dict(profile.get("review_optimization")
+                      or review_optimization(state))
+    review_opt_hit = bool(review_opt.get("hit"))
+    primary_model = _text(required_model)
+    review_opt["required_model"] = primary_model if review_opt_hit else ""
+    primary_probe = {"require_primary_model": True,
+                     "required_model": primary_model,
+                     "task_id": _text(state.get("task_id"))}
+    genuine_consult_calls = [item for item in consult_calls
+                             if obligation_answer_is_primary(primary_probe, item)]
+    consult_covered_ok = covered["CONSULT"] and (
+        not review_opt_hit or bool(genuine_consult_calls))
     # 兼容旧输出：历史 THINK 记录视为 CONSULT 已覆盖。
     covered["THINK"] = covered["CONSULT"]
     # CLI 的 single_round_decision 按“同模式是否有任何已完成记录”要求 --force，
@@ -1504,6 +1842,12 @@ def cognition_advice(state: dict, *, calls: list[dict] | None = None,
         "windows": tier_windows,
         "intent": intent_routing(state),
         "complexity": profile,
+        "review_optimization": review_opt,
+        "cognition_forced": bool(profile.get("cognition_forced")),
+        # 强制义务必须固化的规范模型标识（评审优化任务非空）；调度层原样写入
+        # 义务，核销时与该身份逐字比对。
+        "required_model": primary_model if review_opt_hit else "",
+        "reuse_primary_ok": (not review_opt_hit) or bool(genuine_consult_calls),
         "covered": covered,
         "new_signals": new_codes,
         "new_events": new_events,
@@ -1534,11 +1878,13 @@ def cognition_advice(state: dict, *, calls: list[dict] | None = None,
         base["reason"] = ("任务处于 BLOCKED：先解除授权/决策/资源缺口；认知不提供本地事实，"
                           "也不能替代用户决定。")
         return base
-    if tier == "T0" and not events and not user_request and not review_requested:
+    if tier == "T0" and not events and not user_request and not review_requested \
+            and not review_opt_hit:
         # T0：显式机械类型、无信号、无高影响范围，保持 0 调用。风险等级默认
         # medium 不构成信号，也不单独触发任何阶段（见 task_complexity）。
         # 升级型事件（重大失败、方案被推翻、风险或范围变化）仍然放行：它们本身
-        # 就是“值得再判断一次”的可归因事实。
+        # 就是“值得再判断一次”的可归因事实。评审优化任务（review_opt_hit）不在
+        # 此列：它不受等级限制，必须拿到一次真实主模型答复。
         base["reason"] = (f"认知等级 {tier}（{profile.get('tier_reason') or '简单/机械任务'}）："
                           "主代理自检、diff 与必要测试闭环，认知保持 0 调用；"
                           "需要时可手动发起咨询。")
@@ -1568,6 +1914,38 @@ def cognition_advice(state: dict, *, calls: list[dict] | None = None,
             "command": _advice_command(
                 "REVIEW", second_round=attempted["REVIEW"],
                 trigger="new-risk" if new_codes else "user-request"),
+        })
+        return base
+
+    # ── 评审优化：A 义务未由真实主模型答复前，任何事件入口都先补齐 A ──────
+    # v9.17.1 修复 P1-A：此前 A 分支要求 `not events` 且排在 E 之后，导致评审
+    # 优化任务从 C（已有事件）或 E（已到收口）进入时根本不会产生 A 义务，C/E
+    # 就替代了“必须完成的 A”。这里把 A 提到 E/C 之前作为唯一不变量：只要 A 还没
+    # 被真实主模型答复覆盖，就先返回 A；C/B/E 会在 A 满足后的后续评估中照常出现。
+    # 用户明确要求的正式 REVIEW 不受影响（上面的 review_requested 分支已返回）。
+    if review_opt_hit and not consult_covered_ok:
+        stage = "understanding" if not understood else "development"
+        if attempted["CONSULT"]:
+            trigger = "user-request" if user_request else "scope-changed"
+        else:
+            trigger = ""
+        base["second_round"] = attempted["CONSULT"]
+        base["trigger"] = trigger
+        base.update({
+            "action": "consult", "recommended_action": "recommended",
+            "mode": "CONSULT", "phase": stage, "stage": stage,
+            "family": "A", "event": "startup", "level": "recommended",
+            "instance": sha256_text(canonical_json(
+                [snapshot["contract_sha256"], "startup"]))[:16],
+            "question": question_for("startup", base),
+            "reason": ("评审优化任务（来源：" + str(review_opt.get("source") or "intent")
+                       + "）：A 窗口尚未得到真实主模型答复，先建立/补齐这条强制"
+                       "义务（兜底降级、替代模型与复用降级都不算）；结论仍是 "
+                       "advisory，不进入 Finding 台账、不改 G1–G3。"),
+            "command": command_for("CONSULT", stage, trigger),
+            "review_optimization_required": True,
+            "require_primary_model": True,
+            "required_model": primary_model,
         })
         return base
 
@@ -1614,7 +1992,7 @@ def cognition_advice(state: dict, *, calls: list[dict] | None = None,
     # 启动变成范围变化，问题也应问“哪些旧结论仍成立”而不是“重新理解任务”）。
     # 没有中/高价值信号（level=low）时不会走到这里：普通局部修复不因“任务未声明
     # 为简单类型”就自动产生启动义务。
-    if not covered["CONSULT"] and not events and tier != "T0":
+    if not consult_covered_ok and not events and tier != "T0":
         stage = "understanding" if not understood else "development"
         if attempted["CONSULT"]:
             trigger = "user-request" if user_request else "scope-changed"

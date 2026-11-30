@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -987,6 +988,294 @@ class UserPromptHookTests(StopGuardBase):
                                          "prompt": "继续"}))
         self.assertEqual(before, {path: read_bytes(path) for path in tracked},
                          "用户回合提示不得写状态或绑定文件")
+
+
+class ReviewOptPromptHookTests(StopGuardBase):
+    """UserPromptSubmit：自然语言的「评审优化」必须接进 Copilot 治理入口。
+
+    v9.17.0 的强制真实主模型义务只在任务内由调度器落地。如果用户用自然语言提出
+    “评审优化”，而钩子不给出任何入口提示，主代理可能直接做一次临时自查——义务
+    根本没被创建，强制规则等于不存在（真实 GUI 会话就这样漏过）。这里锁定：
+    命中时注入入口提示，未命中/无提示词/无任务目录都不改变原有行为。
+    """
+
+    GUI_PROMPT = (
+        "请对当前 Copilot v9.17.0 的评审优化强制 SOL 调用机制做一次轻量评审，"
+        "检查自然语言触发、T0–T3 调度、SOL/Astra 模型身份和正式 REVIEW 边界，"
+        "指出最值得改进的问题及建议。只评审，不修改任何文件。"
+    )
+
+    def run_prompt(self, *, payload: dict | None = None,
+                   text: str | None = None, env: dict | None = None,
+                   session: str | None = SESSION):
+        return self.run_guard(args=["user-prompt"], payload=payload,
+                              text=text, env=env, session=session)
+
+    def injected(self, proc) -> str:
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        data = json.loads(proc.stdout)
+        out = data["hookSpecificOutput"]
+        self.assertEqual(out["hookEventName"], "UserPromptSubmit")
+        return out["additionalContext"]
+
+    def test_natural_language_review_opt_injects_governance_entry(self):
+        text = self.injected(self.run_prompt(
+            payload={"cwd": self.workspace, "session_id": SESSION,
+                     "prompt": self.GUI_PROMPT}))
+        self.assertIn("<copilot-review-opt>", text)
+        self.assertIn("评审优化", text)
+        # 入口提示必须说清三件事，否则模型还是会绕过
+        self.assertIn("start --state", text)
+        self.assertIn("--intent", text)
+        self.assertIn("主模型", text)
+        self.assertIn("Astra", text)
+        self.assertIn("正式 REVIEW", text)
+        # 同一回合既有的任务指针不能被挤掉
+        self.assertIn("<copilot-task-pointer>", text)
+
+    def test_review_opt_entry_works_without_any_task_dir(self):
+        # 关键回归：没有 .copilot-tasks 时旧实现在这里整块静默（真实 GUI 漏因）。
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        subprocess.run(["git", "init", "-q"], cwd=outside.name, check=True,
+                       capture_output=True)
+        text = self.injected(self.run_prompt(
+            payload={"cwd": outside.name, "session_id": SESSION,
+                     "prompt": self.GUI_PROMPT}))
+        self.assertIn("<copilot-review-opt>", text)
+        self.assertNotIn("<copilot-task-pointer>", text)
+        self.assertEqual(os.listdir(outside.name), [".git"],
+                         "评审优化入口提示不得创建任务目录")
+
+    def test_plain_optimization_is_not_review_opt(self):
+        text = self.injected(self.run_prompt(
+            payload={"cwd": self.workspace, "session_id": SESSION,
+                     "prompt": "优化启动速度"}))
+        self.assertNotIn("<copilot-review-opt>", text)
+        self.assertIn("<copilot-task-pointer>", text)
+
+    def test_missing_prompt_does_not_inject_review_opt(self):
+        text = self.injected(self.run_prompt(
+            payload={"cwd": self.workspace, "session_id": SESSION}))
+        self.assertNotIn("<copilot-review-opt>", text)
+        self.assertIn("<copilot-task-pointer>", text)
+
+    def test_review_opt_hint_is_read_only(self):
+        tracked = [self.state_path, os.path.join(self.task_dir, "session.json")]
+        before = {path: read_bytes(path) for path in tracked}
+        self.run_prompt(payload={"cwd": self.workspace, "session_id": SESSION,
+                                 "prompt": self.GUI_PROMPT})
+        self.assertEqual(before, {path: read_bytes(path) for path in tracked},
+                         "评审优化入口提示不得写状态或绑定文件")
+
+    def test_review_opt_block_degrades_when_policy_module_missing(self):
+        with unittest.mock.patch.dict(sys.modules, {"review_policy": None}):
+            text, note = GUARD_MODULE._review_opt_block({"prompt": self.GUI_PROMPT})
+        self.assertEqual(text, "")
+        self.assertEqual(note, "module-missing")
+
+    def test_mechanism_named_task_is_not_review_opt(self):
+        # P1-B：原话是在“实现/修复/介绍该机制”时不命中，钩子跟随同一口径。
+        for text in ("实现 Copilot 评审优化强制 SOL 功能",
+                     "修复 review-opt 调度机制",
+                     "介绍评审优化能力",
+                     "讨论如何设计评审优化系统",
+                     "更新评审优化相关文档",
+                     "优化 Copilot 启动速度"):
+            with self.subTest(text=text):
+                out = self.injected(self.run_prompt(
+                    payload={"cwd": self.workspace, "session_id": SESSION,
+                             "prompt": text}))
+                self.assertNotIn("<copilot-review-opt>", out)
+
+    def test_review_opt_block_identifies_explicit_flag_source(self):
+        # 显式 --review-opt / --no-review-opt 的语义仍由 review_policy 决定，
+        # 钩子只对自然语言文本做识别，不替用户打开/关闭标志。
+        text, note = GUARD_MODULE._review_opt_block({"prompt": "优化启动速度"})
+        self.assertEqual(text, "")
+        self.assertEqual(note, "no-hit")
+
+
+class ReviewOptStopWiringTests(StopGuardBase):
+    """评审优化接线：提示词不够，Stop 必须反复机械阻断直到义务核销。
+
+    真实 GUI 实测（2026-11-30，两次）：钩子注入 `<copilot-review-opt>` 后，主代理仍以
+    “用户只要求评审、不要改文件”或“这只是评审优化机制的名字、真实模型调用需单独授权”
+    为由直接做临时自查，从不建任务；只提醒一次时，模型把它当建议并按提示自带的
+    “直接结束回合”出口退场。控制流必须真的接通（AGENTS §5），这里锁定：
+    命中后未核销 → 每次 Stop 都 exit 2（上限 3 次）；用尽后放行并保留标记；
+    已核销则清除标记；全程不改任务状态。
+    """
+
+    GUI_PROMPT = ReviewOptPromptHookTests.GUI_PROMPT
+
+    def marker_path(self, session: str = SESSION) -> str:
+        return os.path.join(self.workspace, ".copilot-tasks",
+                            ".review-opt-pending", f"{session}.json")
+
+    def prompt(self, text: str = GUI_PROMPT) -> None:
+        proc = self.run_guard(args=["user-prompt"],
+                              payload={"cwd": self.workspace,
+                                       "session_id": SESSION, "prompt": text})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def satisfy_obligation(self) -> None:
+        state = self.state()
+        state["cognition_schedule"] = {
+            "schema": "copilot-cognition-schedule/v1", "next_id": 2,
+            "obligations": [{"id": "SO1", "event": "start", "stage": "understanding",
+                             "mode": "consult", "status": "satisfied",
+                             "require_primary_model": True,
+                             "review_optimization": True}],
+        }
+        self.save(state)
+
+    def marker(self) -> dict:
+        with open(self.marker_path(), encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_unsettled_hit_blocks_every_stop_up_to_cap(self):
+        self.prompt()
+        self.assertTrue(os.path.isfile(self.marker_path()), "命中后应留下待核销标记")
+        self.assertEqual(self.marker()["nudges"], 0)
+        before = read_bytes(self.state_path)
+        for attempt in (1, 2, 3):
+            proc = self.run_guard()
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn("评审优化接线", proc.stderr)
+            self.assertIn("start --state", proc.stderr)
+            self.assertIn(f"第 {attempt}/3 次机械提醒", proc.stderr)
+            self.assertEqual(read_bytes(self.state_path), before,
+                             "机械提醒不得改写任务状态")
+        self.assertEqual(self.marker()["nudges"], 3)
+        # 用尽后放行，但标记保留供审计（不重复提醒，也不假装已核销）
+        after = self.run_guard()
+        self.assertNotIn("评审优化接线", after.stderr)
+        self.assertTrue(os.path.exists(self.marker_path()), "用尽提醒不得清除标记")
+
+    def test_nudge_text_offers_no_self_exemption(self):
+        self.prompt()
+        proc = self.run_guard()
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertNotIn("直接结束回合", proc.stderr,
+                         "不得提供“直接结束回合即可”的等价出口")
+        self.assertIn("确定性", proc.stderr, "必须写明识别口径是权威")
+        self.assertIn("任务成本", proc.stderr, "必须解除“需要单独授权”的顾虑")
+        self.assertIn("不冲突", proc.stderr, "必须说明不违反只评审不改文件")
+
+    def test_satisfied_obligation_clears_marker_without_nudge(self):
+        self.prompt()
+        self.satisfy_obligation()
+        proc = self.run_guard()
+        self.assertNotIn("评审优化接线", proc.stderr)
+        self.assertFalse(os.path.exists(self.marker_path()))
+
+    def close_task(self) -> None:
+        state = self.state()
+        state["closure"] = {
+            "closed": True, "closed_at": G.now_iso(), "closed_by": "zcode",
+            "verdict": "pass", "final_verification_digest": "d" * 16,
+        }
+        self.save(state)
+
+    def test_settled_closed_task_clears_marker_without_nudge(self):
+        # 真实 GUI 缺陷回归（2026-11-30）：任务收口后 collect() 不再返回该任务，
+        # 旧的 settled 判定只扫 rows，于是已核销的会话仍被错误提醒 1–3 次。
+        self.prompt()
+        self.satisfy_obligation()
+        self.close_task()
+        proc = self.run_guard()
+        self.assertNotIn("评审优化接线", proc.stderr,
+                         "已核销的义务不得再触发机械提醒")
+        self.assertIn("copilot-capture-required", proc.stderr,
+                      "收口后的 Stop 停点是 Capture 评估，不是评审优化提醒")
+        self.assertFalse(os.path.exists(self.marker_path()),
+                         "已收口且已核销的任务必须清除标记")
+
+    def test_closed_task_of_other_session_does_not_clear_marker(self):
+        self.satisfy_obligation()
+        self.close_task()
+        self.bind(OTHER_SESSION)
+        self.prompt()  # 本会话命中并留下标记
+        proc = self.run_guard()
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("评审优化接线", proc.stderr)
+        self.assertTrue(os.path.exists(self.marker_path()),
+                        "其它会话的核销事实不得清除本会话标记")
+
+    def test_new_user_prompt_rearms_counter(self):
+        self.prompt()
+        for _ in range(3):
+            self.run_guard()
+        self.assertEqual(self.marker()["nudges"], 3)
+        self.prompt()  # 新一轮用户原话命中：重新计数
+        self.assertEqual(self.marker()["nudges"], 0)
+        proc = self.run_guard()
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+
+    def test_user_cancel_clears_marker_and_passes(self):
+        # 用户明确取消时立即放行：机械提醒不能盖过用户控制权。
+        self.prompt()
+        self.assertTrue(os.path.exists(self.marker_path()))
+        self.prompt("取消，不用了")
+        self.assertFalse(os.path.exists(self.marker_path()))
+        proc = self.run_guard()
+        self.assertNotIn("评审优化接线", proc.stderr)
+
+    def test_cancel_clears_marker_without_touching_task_state(self):
+        self.prompt()
+        before = read_bytes(self.state_path)
+        self.prompt("停止任务")
+        self.assertFalse(os.path.exists(self.marker_path()))
+        self.assertEqual(read_bytes(self.state_path), before,
+                         "清除提醒标记不得改写任务状态")
+
+    def test_cancel_detection_requires_bare_cancel_semantics(self):
+        self.assertTrue(GUARD_MODULE._review_opt_cancel_prompt("取消"))
+        self.assertTrue(GUARD_MODULE._review_opt_cancel_prompt("放弃吧，不用了"))
+        self.assertTrue(GUARD_MODULE._review_opt_cancel_prompt("stop"))
+        self.assertFalse(GUARD_MODULE._review_opt_cancel_prompt(
+            "评审并优化，然后停止服务"))
+        self.assertFalse(GUARD_MODULE._review_opt_cancel_prompt("请评审这份实现"))
+
+    def test_non_review_prompt_writes_no_marker(self):
+        self.prompt("优化启动速度")
+        self.assertFalse(os.path.exists(self.marker_path()))
+        proc = self.run_guard()
+        self.assertIn("COPILOT 续跑守卫", proc.stderr)
+        self.assertNotIn("评审优化接线", proc.stderr)
+
+    def test_other_session_does_not_read_this_session_marker(self):
+        # D 组：标记按会话隔离；别的会话不得替本会话继续阻断。
+        self.prompt()
+        self.assertTrue(os.path.exists(self.marker_path()))
+        other = self.run_guard(session="another-session")
+        self.assertNotIn("评审优化接线", other.stderr)
+        self.assertTrue(os.path.exists(self.marker_path()),
+                        "其它会话不得清除本会话标记")
+
+    def test_marker_paths_are_per_session(self):
+        self.prompt()
+        self.prompt_for("another-session")
+        base = os.path.join(self.workspace, ".copilot-tasks",
+                            ".review-opt-pending")
+        self.assertEqual(sorted(os.listdir(base)),
+                         sorted([f"{SESSION}.json", "another-session.json"]))
+
+    def prompt_for(self, session: str, text: str = GUI_PROMPT) -> None:
+        proc = self.run_guard(args=["user-prompt"],
+                              payload={"cwd": self.workspace,
+                                       "session_id": session, "prompt": text})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_marker_lives_in_governance_dir_only(self):
+        self.prompt()
+        base = os.path.join(self.workspace, ".copilot-tasks")
+        self.assertEqual(sorted(os.listdir(base)),
+                         [".review-opt-pending", "t1"],
+                         "标记只能写 .copilot-tasks/ 治理目录，不能创建任务")
+        self.assertFalse([name for name in os.listdir(os.path.join(base, "t1"))
+                          if "review-opt" in name], "标记不得混入任务目录")
 
 
 class HookTextBudgetTests(StopGuardBase):
