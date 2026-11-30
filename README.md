@@ -202,7 +202,7 @@ copilot/
 ## 开发
 
 ```bash
-python3 -B -m unittest discover -s tests -p 'test_*.py'          # 当前套件（1251 项）
+python3 -B -m unittest discover -s tests -p 'test_*.py'          # 当前套件（1289 项）
 python3 -B -m unittest discover -s legacy/tests -p 'test_*.py'   # 历史回归（已知非全绿）
 python3 -B scripts-sync/sync_runtime.py --apply                  # 改动后单向下发
 python3 -B scripts-sync/sync_runtime.py --baseline --verify-baseline
