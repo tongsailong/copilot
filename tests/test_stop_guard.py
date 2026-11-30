@@ -1076,5 +1076,74 @@ class HookTextBudgetTests(StopGuardBase):
         self.assertLessEqual(len(text), 300)
 
 
+class SessionStartCognitionBriefTests(StopGuardBase):
+    """跨会话连续性：最近认知判断与未处理议程随恢复注入（只读、有界）。"""
+
+    def record_cognition(self, *, judgment: str = "先验证并发写入再合并",
+                         agenda: int = 2, acceptance: str = "accepted") -> None:
+        state = self.state()
+        state.setdefault("cognition_calls", []).append({
+            "call_id": "SCbrief0001", "mode": "CONSULT", "status": "completed",
+            "stage": "development", "judgment": judgment,
+            "agenda": [{"kind": "verify", "text": f"待核对事项 {index}"}
+                       for index in range(agenda)],
+            "completed_at": "2026-11-29T10:00:00+08:00",
+            "acceptance": {"status": acceptance},
+        })
+        self.save(state)
+
+    def resume_text(self) -> str:
+        proc = self.run_guard(args=["session-start"],
+                             payload={"cwd": self.workspace,
+                                      "source": "resume"},
+                             session=SESSION)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"]
+
+    def test_latest_judgment_and_agenda_are_injected(self):
+        self.record_cognition()
+        text = self.resume_text()
+        self.assertIn("最近认知判断", text)
+        self.assertIn("先验证并发写入再合并", text)
+        self.assertIn("CONSULT/development", text)
+        self.assertIn("待核对事项 0", text)
+        self.assertIn("advisory，不是工作项", text)
+        # 必须标明可能过时：恢复的人要按现场重新核对，不能直接照抄结论。
+        self.assertIn("可能已过时", text)
+        self.assertIn("采纳 accepted", text)
+
+    def test_agenda_is_bounded_and_long_judgment_is_shortened(self):
+        self.record_cognition(judgment="长" * 500, agenda=6)
+        text = self.resume_text()
+        self.assertNotIn("长" * 300, text)
+        self.assertIn("…", text)
+        self.assertLessEqual(text.count("待核对事项"), 2)
+        self.assertLessEqual(len(text), 1600)
+
+    def test_no_cognition_history_means_no_brief(self):
+        text = self.resume_text()
+        self.assertNotIn("最近认知判断", text)
+        self.assertIn("先核对现场", text)
+
+    def test_failed_or_review_calls_are_not_used(self):
+        state = self.state()
+        state.setdefault("cognition_calls", []).extend([
+            {"call_id": "SCfailed", "mode": "CONSULT", "status": "failed",
+             "judgment": "失败判断", "completed_at": "2026-11-29T11:00:00+08:00"},
+            {"call_id": "SCreview", "mode": "REVIEW", "status": "completed",
+             "judgment": "复核判断", "completed_at": "2026-11-29T12:00:00+08:00"},
+        ])
+        self.save(state)
+        text = self.resume_text()
+        self.assertNotIn("失败判断", text)
+        self.assertNotIn("复核判断", text)
+
+    def test_injection_is_read_only(self):
+        self.record_cognition()
+        before = read_bytes(self.state_path)
+        self.resume_text()
+        self.assertEqual(read_bytes(self.state_path), before)
+
+
 if __name__ == "__main__":
     unittest.main()

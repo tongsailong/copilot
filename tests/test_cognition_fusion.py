@@ -408,7 +408,9 @@ class SingleRoundReuseTests(FusionBase):
             state=self.state_path, materials=self._materials_file(materials),
             reason="", trigger="", force=False, dry_run=False, list=False,
             json=True, timeout=5, max_output_tokens=100, audit_log="",
-            output_dir="")
+            output_dir="",
+            # 既有结论由原始材料构造；关闭 site 保证两次调用是同一认知对象。
+            site="off")
         out = io.StringIO()
         with mock.patch.object(
                 CC, "run_review",

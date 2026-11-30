@@ -1,4 +1,4 @@
-# Context Engine（项目上下文与长期记忆，v9.4.0）
+# Context Engine（项目上下文与长期记忆，v9.16.0）
 
 `scripts/context_engine.py` 是 Copilot 的**项目上下文协调入口**：把「这个项目是什么、以前
 确认过什么、任务做到哪、子 Agent 需要知道什么、这次经验该不该沉淀」变成确定性的本地检索
@@ -11,11 +11,12 @@
 | 原生项目 Memory | `<workspace basename[:48]>-<sha256(realpath)[:16]>/memory/` | ZCode 宿主自动抽取 + 用户 Memory 规则 | 只读定位、统计索引、召回卡片；不写、不复制、不重建抽取 |
 | 长期知识 Vault | `<knowledge-vault>`（白名单目录） | `knowledge-manager` Skill | 白名单有界召回；保留卡路径/核验时间/`source_commit`；不写正式区 |
 | Copilot Task Memory | `.copilot-tasks/<task>/state.json` | `governance.py` 状态机 | 读合同/条件/证据，装配恢复快照与上下文包 |
-| 工程现场 | Git、`AGENTS.md`、源码、测试 | 用户与 ZCode | 采集分支/HEAD/工作区状态；历史与现场冲突显式标注、现场优先 |
+| 工程现场 | Git、`AGENTS.md`、源码、测试 | 用户与 ZCode | 采集分支/HEAD/工作区状态与**内容摘要**、证据 sha 复核、有限历史召回（`site`）；历史与现场冲突显式标注、现场优先 |
 
-数据流只有一条：**resolve（定位）→ recall（有界检索）→ pack（装配）→ 交接/恢复**；
-任务结束时 **capture（沉淀评估）** 生成草稿，实际写入仍走
-`knowledge-manager/scripts/candidate_write.py`（候选）或经授权后的 `vault_write.py`（正式）。
+数据流只有一条：**resolve（定位）→ recall（有界检索）→ pack（装配）→ 交接/恢复**，
+认知另外从 `site`（现场事实）取一块确定性摘要；任务结束时 **capture（沉淀评估）** 生成草稿，
+实际写入仍走 `knowledge-manager/scripts/candidate_write.py`（候选）或经授权后的
+`vault_write.py`（正式）。
 
 ## 2. 命令
 
@@ -35,6 +36,11 @@ python3 -B scripts/context_engine.py pack --state <state.json> --target subagent
 # 沉淀评估 + 可直接补全的候选草稿（只写任务目录）
 python3 -B scripts/context_engine.py capture --state <state.json> \
   [--keywords '词1|词2'] [--title '<候选标题>']
+
+# 确定性工程现场事实（只读、零模型调用；认知材料自动使用）
+python3 -B scripts/context_engine.py site --workspace <workspace> \
+  [--state <state.json>] [--keywords '词1|词2'] [--recall] [--max-chars 3000] \
+  [--git-timeout 2] [--exclude <dir>] [--json]
 ```
 
 退出码：`0` 正常（含 `zero_hit`）；`1` 检索失败（`status=failed`）；`2` 参数/路径错误。
@@ -70,6 +76,47 @@ python3 -B scripts/context_engine.py capture --state <state.json> \
   `candidate_target: 待判定`，由主 Agent 核验后补全；工具本身不写 Vault、不写原生 Memory。
   完成条件的证据引用同时兼容治理写入的 `{id, sha256}` 对象与字符串 id。
 
+### 工程现场事实（`site`，`copilot-site-digest/v1`）
+
+认知需要的是**现场**，不只是任务账本。`site` 把以下内容装配成一块确定性文本（默认 ≤3,000
+字符，硬上限 `SITE_MAX_CHARS`）：
+
+| 块 | 内容 | 边界 |
+|---|---|---|
+| 工程基线 | Git 根、分支、HEAD | 非 Git 工作区降级为 `unavailable`，不阻塞 |
+| 改动清单 | `git status --porcelain -z` 前 12 项（`SITE_MAX_CHANGED`），超出标“已截断” | Copilot 任务账本与指定排除目录不计入 |
+| 现场内容摘要 | `sha256(HEAD + git diff HEAD + 状态行 + 未跟踪文件内容 sha256)` 前 16 位 | diff 上限 4 MB；未跟踪逐个取内容摘要，单文件 1 MB / 合计 8 MB / 最多 50 个；只算摘要不回显内容 |
+| 证据复核 | 任务文件型证据重新计算 sha256，输出 `consistent`/`drift`/`missing`/`too-large`/`unreadable`/`archived`/`no-file`/`sensitive-skip`；最多 20 条，超出显式写“其余 N 条证据未核对（超出 20 条上限）” | 只读哈希，不读正文、不回显敏感路径内容 |
+| 历史召回 | 以任务关键词做一次 `recall`（Memory + Vault），最多 3 条 | 失败只标 `failed` 并降级，不当成零命中 |
+
+确定性是硬要求：文本**不含时间戳**（`generated` 只在返回字典里），不含账本计数，条件性说明
+一律写成静态口径。同一现场两次采集逐字节相同，`digest = sha256(text)[:16]` 因而可以进入认知
+复用键（`review_subject_sha256`）；否则每次调用都会因“材料不同”而重新付费。
+
+排除规则：任务目录 `.copilot-tasks/` 内 Copilot 自身产物（`state.json`、`cognition-*` 原始
+输出、`context/`、`metadata.json`、`pending-*`）不计入改动清单，否则 Copilot 每写一次账本
+就会改变“现场”，复用永远不命中；调用方还可用 `--exclude`/`site_exclude` 追加目录。凭据类
+路径按 `is_sensitive_path` 跳过。采集全程零写入（召回显式 `cache_dir=""`、`--no-ledger`），
+失败以 `status=partial|unavailable` 返回给调用方，不抛异常中断任务。
+
+### 未跟踪文件的内容身份
+
+未跟踪文件按**实际内容** `sha256` 计入摘要，大小与 `mtime_ns` 不是内容身份的替代：同尺寸、
+同时间的改写也必须改变摘要；恢复原内容则摘要回到原值。清单来自
+`git ls-files --others --exclude-standard -z`（`git status --untracked-files=normal` 会把新目录
+折叠成一行，目录内文件会漏采），并按路径排序后消耗预算，保证同一现场可复现。
+
+| 状态 | 含义 | 是否算“不完整” |
+|---|---|---|
+| `ok` | 内容 sha256 已采信 | 否 |
+| `sensitive` / `large` / `dir` / `special` / `symlink` | 按策略跳过（敏感路径、超单文件上限、目录、非普通文件、符号链接不跟随），只记路径与原因，**未比较内容** | 否（文本显式标注跳过数） |
+| `unreadable` / `changed` / `budget` / 超出 50 项 / 清单失败 | 读取失败、读取期间被改写或替换、超出总量预算、超出文件数、`ls-files` 不可用 | 是 |
+
+不完整时现场块写“现场采集不完整：…（这些条目内容未采信，不得据此认定对应文件未变化）”，
+并把 `status` 降为 `partial`；这些条目没有内容身份，因此不能被读作“现场没变”。读取前后用
+`fstat`/`lstat` 复核 size、mtime 与 inode（仅用于一致性判断），任一变化即标 `changed` 而不采信
+读到的内容。文件正文、凭据与敏感内容一律不进入现场文本与认知材料。
+
 ## 4. 接线
 
 - **UserPromptSubmit（工程任务首轮自动召回）**：`copilot_stop_guard.py user-prompt` 在任务提示之外
@@ -92,6 +139,13 @@ python3 -B scripts/context_engine.py capture --state <state.json> \
   done|skipped|failed` 写 `.capture.json`，幂等键为 `closed:<closed_at>` 或
   `blocked:<updated>`；同一版本重复 Stop 不再提示。绑定前就已终止的旧任务不提示，避免把
   别人的成果算到本会话。回执只记录评估结果，不放行未评估任务，也不产生 PASS。
+- **认知材料（CONSULT / PLAN / REVIEW）**：`cognition_schedule.build_materials(..., site=True)`
+  在原始意图之后插入现场块（`MATERIALS_SCHEMA=copilot-cognition-schedule-materials/v5`）；
+  `copilot_dispatch.py` 手动调用走 `_compose_site` 追加同一块（标记去重）。`--site off`
+  可关闭；任务未绑定工作区时写“无法采集现场”，采集异常写“采集失败”，都不阻断调用。
+  `site_status` / `site_digest` / `site_chars` 随调用记录落盘，便于判断“认知当时看到的现场”。
+- **SessionStart 认知简报**：快照同时给出最近一次**已完成** CONSULT/PLAN 的判断（截断）与
+  最多 2 条认知议程，标注“可能已过时，按现场核对”；只读，不改状态。
 - **status**：`copilot_dispatch.py status` 在人工输出末尾附一行上下文提示；JSON 契约不变。
 - **子 Agent 交接**：`pack --target subagent` 输出 ≤5,000 字符的上下文包（项目身份、工程
   基线、任务条件、历史线索、可信度提示、验收要求），可与 `knowledge_handoff.py` 的
@@ -115,6 +169,7 @@ python3 -B scripts/context_engine.py capture --state <state.json> \
 - 不做语义检索、不建向量库、不新增记忆数据库；检索结果只按确定性规则排序。
 - 不越界读取：白名单根之外的符号链接目标与不可读子树都不会被静默当成“已扫描”。
 - 不自动把召回结论写成事实：历史是线索，冲突以现场为准。
+- `site` 只读：不回显证据/工作树正文、不写缓存或台账、不调用模型；凭据类文件跳过。
 - 正式知识写入仍需用户授权，候选写入只走 `candidate_write.py`。
 
 ## 6. 验收要点（对应任务 C1–C10）
@@ -131,3 +186,6 @@ python3 -B scripts/context_engine.py capture --state <state.json> \
 | C8 可信度 | 未核实/基线漂移章节；冲突处理语句 |
 | C9 性能与兼容 | 零模型调用（静态检查）；缓存命中/失效；活动套件不回归 |
 | C10 测试与运行时 | `tests/test_context_engine.py`；`sync_runtime --check` 0/0；baseline 通过 |
+| C11 现场确定性 | 同一现场两次 `site_digest` 文本与 `digest` 一致；账本写入不改变摘要 |
+| C12 现场有界与安全 | 字符/改动/证据/召回上限；凭据跳过；证据只输出 sha 状态 |
+| C13 认知接线 | 材料含现场块且 `--site off` 可关闭；失败降级不阻断；调用记录带 `site_digest` |

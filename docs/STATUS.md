@@ -9,9 +9,10 @@
 > 仍没有 `--model` 开关。历史段落里的旧名只作事实与审计记录，不代表当前角色、模型、命令或
 > 默认配置。
 
-更新：2026-11-28 CST。本文件只记录现场可核实的事实；规划与未完成事项单独标注。
+更新：2026-11-29 CST。本文件只记录现场可核实的事实；规划与未完成事项单独标注。
 当前版本：v9.15.0（SOL 主导 + Astra 单次故障兜底 + 认知缓存模型身份隔离，**已交付 `main`
-`a7245b2`**〔功能提交 `0404586`，PR #29〕，见「SOL 主导与 Astra 单次兜底」节）；上一版
+`a7245b2`**〔功能提交 `0404586`，PR #29〕，见「SOL 主导与 Astra 单次兜底」节）；工作区另有
+**v9.16.0 现场认知**改动，**未提交、未交付**（见「现场认知」节）。上一版
 v9.14.0（默认认知模型回切 SOL，**已交付 `main`
 `22340b7`**，记录 PR #28 `47bdc20`）；v9.13.1（认知策略作用域分离，**已交付 `main`
 `d4f171b`**，与 v9.13.0 自主执行闭环与生命周期可靠性同批入库；后续 `d626e05` 结构重构与
@@ -63,6 +64,91 @@ PR #29 `https://github.com/tongsailong/copilot/pull/29` squash 合并为 main
 缺 `actual_model` 记 `actual-model-unknown`），Stop / SessionStart / UserPromptSubmit 三条钩子
 仍指向运行时 `copilot_stop_guard.py`；未建 Tag / Release，未改 Provider / 模型路由 / CPA /
 凭据 / 宿主 Hook 配置，未额外发起真实模型调用。
+
+## 现场认知（2026-11-29，v9.16.0 工作区；未提交、未交付）
+
+- **目标**：让认知看到真实工程现场而不是只看到任务账本与主代理声明；把现场理解、方案挑战与
+  证据分析落成 advisory 输出，同时不新增模型调度系统、不改变 T0–T3 / A–E / 复用 / 退避 /
+  门禁语义。
+- **已实现（工作区）**：
+  - `context_engine.py site`（`copilot-site-digest/v1`）：Git 基线、改动清单（≤12）、工作树
+    内容摘要、文件型证据 sha256 复核、有限历史召回（≤3）；只读、零模型调用、零写入；凭据类
+    路径跳过；证据只出状态不出正文；失败 `partial|unavailable` 降级。
+  - 确定性：文本无时间戳/账本计数/条件性措辞；`.copilot-tasks/` 内 Copilot 自身产物从改动
+    清单排除；同一现场两次采集文本与 `digest` 一致（单测覆盖）。
+  - `cognition_schedule`：`MATERIALS_SCHEMA=copilot-cognition-schedule-materials/v5`，
+    `build_materials(site=)` 在原始意图后插入现场块；`copilot_dispatch` 手动调用 `_compose_site`
+    追加同块，`--site auto|off` / `--site-recall` / `--site-keywords` / `--site-max-chars`。
+    调用记录与 dry-run 带 `site_mode`/`site_status`/`site_digest`/`site_chars`。
+  - `cognition_call`：`PROMPT_VERSION=cognition-prompt-v7`；新增可选 `challenges`；CONSULT/PLAN
+    指令与阶段重点要求区分采集事实 / 声明 / 推断，并“只在确有价值时挑战”。
+  - `copilot_stop_guard`：SessionStart 只读简报附最近一次已完成 CONSULT/PLAN 判断（≤200 字）
+    与 ≤2 条议程，标注可能过时。
+- **测试（工作区，已跑，最终代码）**：活动全量 **1224 项 OK**（109–114 s，`test_*.py`；
+  证据 E13/E14 含合同命令的 capture）；重开补正后最终为 **1237 项 OK**（见下「验收缺口补正」）；`legacy/tests` 853 项中 **146 条失败/错误**，与干净
+  HEAD（`2bb3efc`）worktree 的失败集合**逐条相同**（`diff` 为空），仅口径对照、不宣称 legacy
+  全绿。定向：`test_context_engine` 73 OK、`test_cognition_scheduling` 94 OK、
+  `test_cognition_think` 24 OK、`test_stop_guard` 83 OK、`test_cognition_review` 68 OK、
+  `test_cognition_fusion` 17 OK；既有复用用例改为显式 `--site off`（其意图是复用键记账，
+  不是现场行为）。
+- **运行时**：`sync_runtime.py --apply` 后 `--check` 缺失 0 / 不同 0；`--baseline` 重建
+  （28 个 Git 跟踪文件）后 `--verify-baseline` 通过。注意：本次改动**未提交**，manifest 记录
+  的是工作区内容，提交前须在授权提交后重建并复核。
+- **真实调用（既有本机 CPA，零 Provider 变更）**：T3 任务共 5 次 `gpt-6.2-sol` 调用，
+  `actual_model=gpt-6.2-sol`、`fallback_used=false`、`zero_tool=true`、`prompt_version=cognition-prompt-v7`：
+  A 启动 CONSULT（`SC023c…`，6831 tok）→ 手发现场验证 CONSULT（`SC183e…`，site_digest
+  `65febe2cc1835333`，5244 tok）→ 合同修订后 C 窗口 CONSULT（`SC1bda…`，`41431313309e4c3f`，
+  8868 tok）→ B 从事后 PLAN（`SCbd42…`，`74f34a605ae3c98e`，10357 tok）→ E 收口 CONSULT
+  （`SC3c2c…`，`e5ddf9e7955a96ae`，10657 tok），合计 41,957 tokens。两次手发 CONSULT 已登记
+  `cognition-accept=accepted`；E 收口结论在周末收口后按设计不可再登记采纳（`CLOSED` 拒写，
+  非缺陷）。任务已收口 **CLOSED/PASS**（`2026-11-29T22:07:14+08:00`，G1–G3 全 PASS，
+  `final_verification_digest=79cff2a68b6f7d12`）。
+- **未完成/未验证**：Git 提交、PR、Tag、Release 与部署**未授权**；`README.md` 版本表已更新但
+  baseline 无法覆盖未提交内容；T0 任务的 0 义务未在真实宿主复测（既有 v9.12 记录仍有效）。
+
+### 验收缺口补正（2026-11-29 重开，cycle 2）
+
+初版收口的三个缺口按用户授权重开补正，未扩大功能范围，版本仍 v9.16.0。
+
+- **A. 未跟踪文件内容身份**：`_worktree_digest` 不再用 `size + mtime_ns` 近似。未跟踪清单改由
+  `git ls-files --others --exclude-standard -z` 逐个展开（`status --untracked-files=normal` 会把
+  新目录折叠成一行），冻结后按路径排序逐个取**内容 sha256**；单文件 1 MB、合计 8 MB、最多 50
+  个上限，超限即显式标记而不是静默省略。状态分两类：`sensitive`/`large`/`dir`/`special`/
+  `symlink` 为策略跳过（只记路径与原因，未比较内容，指纹不进身份）；`unreadable`/`changed`/
+  `budget`/超 50 项/清单失败为**不完整**，现场块写“现场采集不完整”，`status` 降 `partial`，
+  不得读作“文件未变”。读取不跟随符号链接，只用 `fstat`/`lstat` 复核读中变化（size/mtime/inode
+  仅用于一致性，不参与身份）。文件正文、凭据与敏感内容不进文本。新增 12 项测试
+  （`test_context_engine.SiteDigestTests`），覆盖：同尺寸同内容变化、mtime 不变改写、恢复原值、
+  重复采集稳定、正文不外泄、不可读、总预算耗尽、50 项上限、超大文件不读、敏感与符号链接不读、
+  FIFO 不打开且新目录展开、账本未跟踪内容不污染身份。
+- **证据核对上限披露（收口取证时发现并修复）**：`_evidence_check` 原先把 `total` 放在循环内
+  累加，`break` 后把“超出 `SITE_MAX_EVIDENCE`（20）条”的证据算成 0，现场块在“采集状态：完整”
+  下静默只列前 20 条。现改为进入循环前 `total = len(evidence)`，超出时显式输出
+  “其余 N 条证据未核对（超出 20 条上限）”，`evidence_omitted` 同步为真实值；新增 1 项测试
+  （`test_evidence_beyond_cap_is_disclosed_not_silently_dropped`）。这正是 E22/E26 快照在
+  26 条证据下仍止于 E20 的原因，已由 E27 之后的快照复验。
+- **B. 真实宿主 SessionStart（四级证据分开记录）**：
+  1. **单测**：`test_stop_guard` 83 OK（含 `SessionStartCognitionBriefTests`）、
+     `test_context_engine` 72 OK。
+  2. **Hook 独立执行**（真实运行时脚本 + 合成宿主 payload）：`resume`/`compact` 注入 2088B、
+     exit 0；绑定会话的 `startup` 0B（设计上不重复注入，日志 `startup-bound:1`）；未绑定会话
+     `startup` 指针 326B；非法 JSON exit 0 不注入。
+  3. **宿主真实触发**：`~/.zcode/cli/db/db.sqlite` 的 `part` 记录显示本会话 3 次宿主
+     compaction（21:12:28 / 21:34:21 / 22:19:21）后各有一条 `SessionStart` 注入 part；
+     新建会话 `sess_6fd9baf8…` 在 22:29:14 收到 startup 注入 part，`/compact` 后在 22:30:21
+     出现 `compaction` part + 注入 part。
+  4. **宿主实际接收上下文**：上述 part 是会话消息流中的 `synthetic` 文本；22:19:21 的本会话注入
+     正文与本机同参数重放**逐字节相同**（2088B），新建会话 326B、compact 887B 亦逐字节相同。
+     简报内容核对：最近一次已完成 CONSULT 判断（≤200 字）+ 2 条议程 + “可能已过时，按现场核对”
+     + 续接命令；快照 ≤1600 + 召回附加 ≤700、指针 ≤1200，同一事件只注入一次。简单请求（T0）
+     的新会话工具调用为 0，只回 “OK”，未被启动注入干扰。
+  - **限制（如实）**：`resume`（宿主重启既有会话）未真实触发——可用宿主 API 只有
+    CreateSession/ForkSession/SendToSession，fork 不产生 SessionStart，`OpenSession` 会切换用户
+    UI 当前会话故未执行；resume 与 compact 共用同一注入路径且本地重放输出逐字节相同。宿主 part
+    不记录 `source` 字符串，真实配置未开 hook 日志，无法从产物反推 source 值。验证用临时会话
+    `sess_6fd9baf8…`（startup/compact）与 `sess_bb2c9032…`（fork）保留未删（删除/归档未授权）。
+- **C. 收口证据**：本轮所有代码与文档改动完成后再重建 baseline 并采集最终证据（合同命令
+  `--capture-cmd` + `git diff --stat` + 定向套件），收口快照覆盖最终工作区；旧 digest 不复用。
 
 ## 认知缓存模型身份隔离（2026-11-28，v9.15.0；已交付 `main` `a7245b2`）
 

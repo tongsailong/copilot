@@ -32,6 +32,7 @@ G = F.G
 import review_policy as RP  # noqa: E402  v6_support 已把 scripts/ 加入 sys.path
 import cognition_call as CC  # noqa: E402
 import cognition_schedule as SCH  # noqa: E402
+import context_engine as CE  # noqa: E402
 import copilot_dispatch as CD  # noqa: E402
 import copilot_auto as CA  # noqa: E402
 
@@ -1805,6 +1806,104 @@ class ProactiveCognitionTests(SchedulingBase):
             {"at": "2026-11-23T12:30:00+08:00", "authorized_by": "user"}]
         self.save(state)
         self.assertEqual(SCH.task_stats(self.state())["post_closure_calls"], 1)
+
+
+class SiteFactsMaterialsTests(SchedulingBase):
+    """现场事实进入认知材料：确定性、可降级、账本噪声不改变认知对象。"""
+
+    def setUp(self):
+        super().setUp()
+        self.start()
+        self.obligation = {"mode": "CONSULT", "stage": "development",
+                           "event": "record", "question": "现场是否仍支持既有结论？",
+                           "reason": "执行期动态判断"}
+
+    def materials(self, **kwargs) -> str:
+        return SCH.build_materials(self.state(), self.obligation, **kwargs)
+
+    def test_site_block_is_off_by_default_and_on_when_requested(self):
+        plain = self.materials()
+        self.assertNotIn("## 工程现场事实", plain)
+        out: dict = {}
+        with_site = self.materials(site=True, site_out=out)
+        self.assertIn("## 工程现场事实", with_site)
+        self.assertIn("copilot-site-digest/v1", with_site)
+        self.assertEqual(out.get("site_status"), "ok")
+        self.assertTrue(out.get("site_digest"))
+
+    def test_same_state_and_site_produce_identical_materials(self):
+        """同状态、同现场两次生成必须逐字相同：否则复用键永远不会命中。"""
+        first = self.materials(site=True)
+        second = self.materials(site=True)
+        self.assertEqual(first, second)
+
+    def test_task_ledger_changes_do_not_change_the_cognition_object(self):
+        """Copilot 自己的账本（state/原始输出/审计）不算现场变化。"""
+        before = self.materials(site=True)
+        ledger = os.path.join(self.dir, ".copilot-tasks", "task-a")
+        os.makedirs(os.path.join(ledger, "cognition-consult"), exist_ok=True)
+        with open(os.path.join(ledger, "state.json"), "w", encoding="utf-8") as fh:
+            fh.write("{}\n")
+        with open(os.path.join(ledger, "cognition-consult", "SC1.raw.txt"),
+                  "w", encoding="utf-8") as fh:
+            fh.write("judgment: 旧结论\n")
+        after = self.materials(site=True,
+                              site_exclude=[ledger])
+        self.assertEqual(before, after)
+
+    def test_editing_tracked_content_changes_the_cognition_object(self):
+        """同一文件名、同一状态，只改内容也必须换认知对象（复用不得命中旧结论）。"""
+        path = os.path.join(self.dir, "README.md")
+        before_out: dict = {}
+        before = self.materials(site=True, site_out=before_out)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write("another line\n")
+        after_out: dict = {}
+        after = self.materials(site=True, site_out=after_out)
+        self.assertNotEqual(before, after)
+        self.assertNotEqual(before_out.get("site_digest"),
+                            after_out.get("site_digest"))
+        # 内容恢复后摘要回到原值：变化判断只认现场，不认生成时间。
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("test workspace\n")
+        restored_out: dict = {}
+        restored = self.materials(site=True, site_out=restored_out)
+        self.assertEqual(before, restored)
+        self.assertEqual(before_out.get("site_digest"),
+                         restored_out.get("site_digest"))
+
+    def test_non_git_workspace_degrades_without_blocking_materials(self):
+        # 必须是独立目录：嵌套在测试仓库里会被 git 识别为同一仓库，测不到退化。
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        plain = outside.name
+        state = self.state()
+        state["workspace"] = plain
+        out: dict = {}
+        text = SCH.build_materials(state, self.obligation, site=True, site_out=out)
+        self.assertIn("## 工程现场事实", text)
+        self.assertIn("不可用", text)
+        self.assertIn(out.get("site_status"), ("partial", "unavailable"))
+        self.assertIn("## 任务目标与合同约束", text)
+
+    def test_unbound_workspace_says_not_collected(self):
+        state = self.state()
+        state["workspace"] = ""
+        out: dict = {}
+        text = SCH.build_materials(state, self.obligation, site=True, site_out=out)
+        self.assertIn("未采集", text)
+        self.assertEqual(out.get("site_status"), "no-workspace")
+
+    def test_collection_failure_is_reported_not_raised(self):
+        with mock.patch.object(CE, "site_digest",
+                               side_effect=RuntimeError("采集炸了")):
+            out: dict = {}
+            text = SCH.build_materials(self.state(), self.obligation,
+                                       site=True, site_out=out)
+        self.assertIn("采集失败", text)
+        self.assertIn("RuntimeError", text)
+        self.assertEqual(out.get("site_status"), "failed")
+        self.assertIn("## 任务目标与合同约束", text)
 
 
 class LegacyScheduleReadCompatTests(unittest.TestCase):

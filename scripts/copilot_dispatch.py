@@ -53,7 +53,7 @@ import review_policy as RP  # noqa: E402
 import cognition_call as CC  # noqa: E402
 import cognition_schedule as SCH  # noqa: E402
 
-__version__ = "9.15.0"
+__version__ = "9.16.0"
 
 
 class CLIError(Exception):
@@ -103,6 +103,44 @@ def _compose_materials(materials: str, knowledge_file: str) -> tuple[str, dict]:
         "knowledge_entries": sum(1 for line in block.splitlines()
                                  if line.startswith("### ")),
     }
+
+
+SITE_MARKER = "<!-- copilot-site-digest -->"
+
+
+def _compose_site(materials: str, state: dict, *, recall: bool = True,
+                  keywords: str = "", max_chars: int | None = None,
+                  exclude: list[str] | None = None) -> tuple[str, dict]:
+    """把手写的材料补齐确定性现场事实：现场是判断依据，不是可选项。
+
+    主代理整理材料时很容易只写“我做了什么”，而遗漏“现场现在是什么样”。这里用
+    与自动材料同一个 `context_engine.site_digest` 采集（只读、有界、脱敏、零模型
+    调用），追加到材料末尾并留下标记，重复使用 `--site` 不会重复追加。采集失败
+    只追加一行“未采集”，不阻断调用。
+    """
+    meta = {"site_applied": False, "site_status": "", "site_digest": "",
+            "site_chars": 0}
+    if SITE_MARKER in materials:
+        meta["site_status"] = "already-present"
+        return materials, meta
+    workspace = str(state.get("workspace") or "")
+    try:
+        import context_engine as CE
+        result = CE.site_digest(
+            workspace, state=state, keywords=keywords, include_recall=recall,
+            exclude=exclude,
+            **({"max_chars": max_chars} if max_chars else {}))
+        text = str(result.get("text") or "").rstrip()
+        status = str(result.get("status") or "")
+        digest = str(result.get("digest") or "")
+    except Exception as exc:  # noqa: BLE001 - 现场采集是增益，不是调用准入
+        text = ("## 工程现场事实（采集失败）\n\n"
+                f"- 采集异常：{type(exc).__name__}；不得据此假定现场状态。")
+        status, digest = "unavailable", ""
+    block = f"\n\n{SITE_MARKER}\n{text}\n"
+    meta.update({"site_applied": True, "site_status": status,
+                 "site_digest": digest, "site_chars": len(block)})
+    return materials.rstrip() + block, meta
 
 
 def _compose_image_block(materials: str, images: list[dict]) -> str:
@@ -1991,6 +2029,15 @@ def _run_cognition_channel(args, mode: str) -> int:
             raise CLIError(
                 f"当前任务的调度义务中不存在 {obligation_id}；"
                 "用 `cognition-schedule` 查看可执行义务。")
+    site_mode = str(getattr(args, "site", "auto") or "auto").strip().lower()
+    site_recall = bool(getattr(args, "site_recall", True))
+    site_keywords = str(getattr(args, "site_keywords", "") or "")
+    site_max_chars = getattr(args, "site_max_chars", None)
+    # 任务账本（state/原始输出/审计）不属于工程现场：把它排除在现场摘要之外，
+    # 否则每次调用都改写自己的账本，同一认知对象永远不会复用。
+    site_exclude = [os.path.dirname(os.path.abspath(path))]
+    site_meta: dict = {"site_applied": False, "site_status": "off",
+                       "site_digest": "", "site_chars": 0}
     if not args.materials:
         if obligation is None:
             raise CLIError(
@@ -2006,11 +2053,21 @@ def _run_cognition_channel(args, mode: str) -> int:
         if str(obligation.get("family") or "") == "E" \
                 or str(obligation.get("stage") or "") == "closure":
             facts = G.closure_readiness(state)
-        materials = SCH.build_materials(state, obligation, readiness=facts)
+        materials = SCH.build_materials(state, obligation, readiness=facts,
+                                        site=site_mode != "off",
+                                        site_out=site_meta,
+                                        site_exclude=site_exclude)
+        if site_mode != "off":
+            site_meta["site_applied"] = True
         print(f"材料：按调度义务 {obligation_id} 自动生成 "
               f"（{len(materials)} 字符）", file=sys.stderr)
     else:
         materials = _read_text(args.materials)
+        if site_mode != "off":
+            materials, site_meta = _compose_site(
+                materials, state, recall=site_recall,
+                keywords=site_keywords, max_chars=site_max_chars,
+                exclude=site_exclude)
     materials, knowledge_meta = _compose_materials(
         materials, str(getattr(args, "knowledge_file", "") or ""))
     image_paths = list(getattr(args, "image", None) or [])
@@ -2104,6 +2161,10 @@ def _run_cognition_channel(args, mode: str) -> int:
             "knowledge_block_sha256": knowledge_meta.get(
                 "knowledge_block_sha256") or "",
             "knowledge_entries": knowledge_meta.get("knowledge_entries") or 0,
+            "site_mode": site_mode,
+            "site_status": site_meta.get("site_status") or "",
+            "site_digest": site_meta.get("site_digest") or "",
+            "site_chars": site_meta.get("site_chars") or 0,
             "zero_tool": True,
             "payload_keys": sorted(payload),
             "tool_keys_present": [key for key in payload
@@ -2282,6 +2343,11 @@ def _run_cognition_channel(args, mode: str) -> int:
             "knowledge_block_sha256": knowledge_meta.get(
                 "knowledge_block_sha256") or "",
             "knowledge_entries": knowledge_meta.get("knowledge_entries") or 0,
+            # 现场事实随材料一起进入复用键；这里只登记采集口径与摘要（不含路径）。
+            "site_mode": site_mode,
+            "site_status": site_meta.get("site_status") or "",
+            "site_digest": site_meta.get("site_digest") or "",
+            "site_chars": site_meta.get("site_chars") or 0,
             "images": result.get("images") or [],
             "image_count": result.get("image_count") or 0,
             "images_sha256": result.get("images_sha256") or "",
@@ -2334,6 +2400,7 @@ def _run_cognition_channel(args, mode: str) -> int:
                 "acceptance_focus": result.get("acceptance_focus") or [],
                 "assumptions": result.get("assumptions") or [],
                 "omissions": result.get("omissions") or [],
+                "challenges": result.get("challenges") or [],
                 "decisions": result.get("decisions") or [],
                 "verify": result.get("verify") or [],
                 "reconsult": result.get("reconsult") or [],
@@ -2390,7 +2457,12 @@ def _run_cognition_channel(args, mode: str) -> int:
                 f"risks={len(record.get('risks') or [])}",
                 f"priority={len(record.get('priority') or [])}",
                 f"omissions={len(record.get('omissions') or [])}",
+                f"challenges={len(record.get('challenges') or [])}",
                 f"verify={len(record.get('verify') or [])}"]))
+            if record.get("challenges"):
+                print("方案挑战（advisory，不替代主代理判断）：")
+                for item in record["challenges"]:
+                    print(f"- {item}")
             if record.get("agenda"):
                 print("议程（advisory，不是工作项）：")
                 for item in record["agenda"]:
@@ -3419,6 +3491,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_review_admission)
 
+    def _add_site_args(parser) -> None:
+        """现场事实参数：三种认知模式的同一口径（现场随材料进入复用键）。"""
+        parser.add_argument("--site", default="auto", choices=("auto", "off"),
+                            help="现场事实：auto（默认）自动采集 Git 基线/改动内容摘要/"
+                                 "证据一致性并入材料；off 关闭（离线或现场不可读时）")
+        parser.add_argument("--site-recall", default=True,
+                            action=argparse.BooleanOptionalAction,
+                            help="现场采集中是否包含 Memory/Vault 有界召回（默认开；"
+                                 "--no-site-recall 关闭）")
+        parser.add_argument("--site-keywords", default="",
+                            help="现场召回的显式关键词（| 分隔）；省略时从目标/材料抽取")
+        parser.add_argument("--site-max-chars", type=int, default=None,
+                            help="现场事实块字符上限（200–20000，默认 3000）")
+
     p = sub.add_parser(
         "cognition-review",
         help="认知零工具单轮独立复核（用户明确要求时）：一次调用、不自动重试")
@@ -3427,6 +3513,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="主代理整理的审查材料文件（- 表示 stdin）；--list 时可省略")
     p.add_argument("--knowledge-file", default="",
                    help="知识交接 JSON（由 knowledge_handoff.py 校验）；摘录追加到 materials")
+    _add_site_args(p)
     p.add_argument("--image", action="append", default=[],
                    help="真实图片材料（PNG/JPEG/WebP，可重复，最多 6 张）：作为 "
                         "Responses API input_image 提交；不做 OCR 或文字替代")
@@ -3478,6 +3565,7 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument("--knowledge-file", default="",
                             help="知识交接 JSON（由 knowledge_handoff.py 校验）；"
                                  "摘录追加到 materials")
+        _add_site_args(parser)
         parser.add_argument("--image", action="append", default=[],
                             help="真实图片材料（PNG/JPEG/WebP，可重复，最多 6 张）："
                                  "作为 Responses API input_image 提交；"

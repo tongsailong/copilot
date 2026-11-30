@@ -430,5 +430,30 @@ class GovernanceBoundaryTests(ThinkBase):
             os.path.join(ROOT, ".zcode", "agents", "reviewer.md")))
 
 
+class PlanChallengeTests(ThinkBase):
+    """方案挑战（challenges）：可选输出字段 + 阶段重点措辞，始终 advisory。"""
+
+    def test_challenges_default_to_empty_and_are_normalized(self):
+        parsed = CC.parse_think_output(cognitive_reply())
+        self.assertEqual(parsed["challenges"], [])
+        parsed = CC.parse_think_output(cognitive_reply(
+            challenges=["过度设计：三层抽象只有一个实现",
+                        "边界条件：空工作区未覆盖"]))
+        self.assertEqual(parsed["challenges"], [
+            "过度设计：三层抽象只有一个实现",
+            "边界条件：空工作区未覆盖"])
+        with self.assertRaises(CC.CognitionResponseError):
+            CC.parse_think_output(cognitive_reply(challenges={"a": 1}))
+
+    def test_prompts_require_challenges_and_fact_separation(self):
+        for text in (CC.CONSULT_INSTRUCTIONS, CC.PLAN_INSTRUCTIONS):
+            self.assertIn("challenges", text)
+        self.assertIn("challenges", CC.STAGE_FOCUS["planning"])
+        self.assertIn("挑战", CC.STAGE_FOCUS["planning"])
+        # 事实 / 声明 / 推断必须显式分开：模型推断不得当作现场证据。
+        self.assertIn("声明", CC.CONSULT_INSTRUCTIONS)
+        self.assertIn("推断", CC.CONSULT_INSTRUCTIONS)
+
+
 if __name__ == "__main__":
     unittest.main()
