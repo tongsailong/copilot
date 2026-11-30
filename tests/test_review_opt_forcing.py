@@ -285,6 +285,8 @@ POSITIVE_INTENTS = (
     "帮我 review 一下这个模块的正确性",
     "Review the current implementation and identify improvements.",
     "请评审并优化这份方案",
+    # “评审优化”作为动作（不是机制名）时也必须命中。
+    "帮我评审优化一下当前代码",
 )
 
 NEGATIVE_INTENTS = (
@@ -505,6 +507,22 @@ class ObligationUpgradeTests(ReviewOptBase):
         self.assertEqual(item["window"], "closed")
         self.assertEqual(item.get("reopen_count", 0), 0)
         self.assertTrue(item["require_primary_model"])
+
+    def test_plain_then_upgraded_then_primary_call_settles(self):
+        """契约要求的完整路径：先普通 A → 后补评审意图 → 升级 → 真实主模型答复核销。"""
+        plain = self.open_plain_obligation()
+        self.upgrade_intent()
+        upgraded = self.obligations()[0]
+        self.assertEqual(upgraded["obligation_id"], plain["obligation_id"])
+        self.assertTrue(upgraded["require_primary_model"])
+        self.assertEqual(upgraded["required_model"], CC.primary_model_identity())
+        call = self.record_call(obligation_id=upgraded["obligation_id"])
+        self.assertTrue(call)
+        item = self.obligations()[0]
+        self.assertEqual(item["status"], "satisfied")
+        self.assertEqual(item["source"], "executed")
+        self.assertEqual(item["call_id"], call["call_id"])
+        self.assertEqual(item["required_model"], CC.primary_model_identity())
 
     def test_different_tasks_do_not_share_obligations(self):
         self.open_plain_obligation()

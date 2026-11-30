@@ -119,6 +119,10 @@ REVIEW_OPT_EXECUTIONAL_PHRASES = (
     "评审且优化", "review and optimize", "review then optimize",
     "review and optimise", "review & optimize",
 )
+# 复合动作短语：单独出现时既可能是机制名（“评审优化能力/机制/系统”），也可能是
+# “评审并优化”的动作请求（“帮我评审优化一下当前代码”）。机制名已先中性化，这里
+# 只补动作用法：不在名词组合里、前面不紧邻机制开发语、且附近有被评审对象或请求语气。
+REVIEW_OPT_COMPOUND_ACTIONS = ("评审优化", "审查优化", "评审改进")
 # 评审动作（中英）＋ 被评审对象/请求语气：只有动作词与对象或请求语气出现在彼此
 # 附近才判为“要求执行评审”；单独提及“评审”二字不算。
 REVIEW_ACTION_VERBS_ZH = ("评审", "审查", "审阅", "审核", "检视", "检查")
@@ -228,6 +232,43 @@ def _review_action_evidence(text: str) -> tuple[bool, str]:
     return False, ""
 
 
+def _compound_action_evidence(text: str) -> tuple[bool, str]:
+    """判断“评审优化”这类复合短语是在**做动作**还是在**指机制**。
+
+    机制名中性化会把“评审优化”整段抹掉，从而漏掉“帮我评审优化一下当前代码”这种
+    真正的动作请求。这里只补动作侧的结构证据：短语后面紧跟名词组合（功能/机制/
+    能力/…）或前面紧邻机制开发语（实现/介绍/更新/…）时仍是机制名；否则，附近出现
+    被评审对象或请求语气即判为“要求评审并优化”。与 `_review_action_evidence` 使用
+    同一组窗口与词表，不引入第二套口径。
+    """
+    for phrase in REVIEW_OPT_COMPOUND_ACTIONS:
+        start = 0
+        while True:
+            at = text.find(phrase, start)
+            if at < 0:
+                break
+            start = at + len(phrase)
+            end = at + len(phrase)
+            if text[end:end + 2] in REVIEW_NAME_SUFFIXES:
+                continue
+            meta_prefix = text[max(0, at - REVIEW_META_WINDOW_ZH):at]
+            if any(meta in meta_prefix for meta in REVIEW_META_PREFIXES_ZH):
+                continue
+            # “的/之”紧前是名词性短语（“我们的评审优化方案”），不是动作请求。
+            if text[max(0, at - 1):at] in ("的", "之"):
+                continue
+            prefix = text[max(0, at - REVIEW_PREFIX_WINDOW):at]
+            suffix = text[end:end + REVIEW_SUFFIX_WINDOW]
+            # 对象证据只看短语之后：避免把“实现 Copilot 评审优化…”里的机制开发语
+            # “实现”误当成被评审对象。
+            if any(term in suffix for term in REVIEW_OBJECT_TERMS):
+                return True, f"{phrase}·对象"
+            if any(term in prefix or term in suffix
+                   for term in REVIEW_REQUEST_TERMS):
+                return True, f"{phrase}·请求"
+    return False, ""
+
+
 def review_optimization(state: dict) -> dict:
     """确定性识别“评审优化任务”，并给出强制认知口径（只读、不调用模型）。
 
@@ -256,9 +297,6 @@ def review_optimization(state: dict) -> dict:
     elif explicit is False:
         hit, source = False, "explicit-off"
     elif intent:
-        neutral = text_intent
-        for term in REVIEW_OPT_MECHANISM_TERMS:
-            neutral = neutral.replace(term, " ")
         for phrase in REVIEW_OPT_EXECUTIONAL_PHRASES:
             low = phrase.lower()
             if low in text_intent:
@@ -266,10 +304,18 @@ def review_optimization(state: dict) -> dict:
         if matched:
             hit, source = True, "intent-executional"
         else:
-            found, evidence = _review_action_evidence(neutral)
+            found, evidence = _compound_action_evidence(text_intent)
             if found:
                 hit, source = True, "intent-request"
                 matched.append(evidence)
+            else:
+                neutral = text_intent
+                for term in REVIEW_OPT_MECHANISM_TERMS:
+                    neutral = neutral.replace(term, " ")
+                found, evidence = _review_action_evidence(neutral)
+                if found:
+                    hit, source = True, "intent-request"
+                    matched.append(evidence)
     return {
         "schema": REVIEW_OPTIMIZATION_SCHEMA,
         "hit": hit,
