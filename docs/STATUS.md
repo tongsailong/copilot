@@ -9,23 +9,76 @@
 > 仍没有 `--model` 开关。历史段落里的旧名只作事实与审计记录，不代表当前角色、模型、命令或
 > 默认配置。
 
-更新：2026-11-30 CST。本文件只记录现场可核实的事实；规划与未完成事项单独标注。
-当前版本：**v9.17.0（评审优化任务强制真实 SOL 认知，含 P1-B/P1-C 补正）功能分支
-`feat/v9.17.0-review-opt`（基于 `origin/main` `3501f7d`）**，见「评审优化强制真实 SOL 认知」节。
-功能分支提交与快进推送由用户在本任务内明确授权；**未创建 PR、未合并 main、未建 Tag/Release**。
-已交付版本：v9.16.0 现场认知（**已交付 `main` `3501f7d`**，PR #31，CI 双版本各 1232 项 OK）；
-v9.15.0（SOL 主导 + Astra 单次故障兜底 + 认知缓存模型身份隔离，**已交付 `main`
-`a7245b2`**〔功能提交 `0404586`，PR #29〕，见「SOL 主导与 Astra 单次兜底」节）。上一版
-v9.14.0（默认认知模型回切 SOL，**已交付 `main`
-`22340b7`**，记录 PR #28 `47bdc20`）；v9.13.1（认知策略作用域分离，**已交付 `main`
-`d4f171b`**，与 v9.13.0 自主执行闭环与生命周期可靠性同批入库；后续 `d626e05` 结构重构与
-`7faf803` 生产力两项优化均在 v9.13.1 内，未升版本）；v9.12.0
-（认知分级与自动执行，已交付 `main` `109119f`）；v9.11.0（认知自动调度与
-调用率优化，已交付 `main`）；v9.10.0（认知命名收敛与
-SOL 退役，已交付 `main`）；v9.9.0（Astra 默认认知引擎迁移与调用效率优化，已交付 `main`）；
-v9.8.0 多模态设计认知、v9.7.1 及更早的治理记录见下。基线以本次交付的最终提交与运行时核验为准。
+更新：2026-12-02 CST。本文件只记录现场可核实的事实；规划与未完成事项单独标注。
+当前工作区：**v9.18.1（收口后采纳提示可执行 + v9.18.0 强制义务收口 fail-closed、
+off 可见性与证据采集加固）**，基于 `main` `6c8159c`（v9.17.0 PR #33 的 recall 词表扩充与
+按源扫描状态）；v9.17.0 机制交付 `cea5e66`（PR #32）、`6c8159c`（PR #33）均已在 main。
+v9.18.0 / v9.18.1 的改动**尚未提交/推送**，本任务授权不含 commit/push/PR/Release。
+已交付版本：v9.17.0（强制真实 SOL 认知，已交付
+`main` `cea5e66`/`6c8159c`）；v9.16.0 现场认知（**已交付 `main` `3501f7d`**，PR #31，CI
+双版本各 1232 项 OK）；v9.15.0（SOL 主导 + Astra 单次故障兜底 + 认知缓存模型身份隔离，
+**已交付 `main` `a7245b2`**〔功能提交 `0404586`，PR #29〕，见「SOL 主导与 Astra 单次兜底」节）。
+上一版 v9.14.0（默认认知模型回切 SOL，**已交付 `main` `22340b7`**，记录 PR #28 `47bdc20`）；
+v9.13.1（认知策略作用域分离，**已交付 `main` `d4f171b`**，与 v9.13.0 自主执行闭环与生命周期
+可靠性同批入库；后续 `d626e05` 结构重构与 `7faf803` 生产力两项优化均在 v9.13.1 内，未升
+版本）；v9.12.0（认知分级与自动执行，已交付 `main` `109119f`）；v9.11.0（认知自动调度与
+调用率优化，已交付 `main`）；v9.10.0（认知命名收敛与 SOL 退役，已交付 `main`）；v9.9.0
+（Astra 默认认知引擎迁移与调用效率优化，已交付 `main`）；v9.8.0 多模态设计认知、v9.7.1 及
+更早的治理记录见下。基线以本次交付的最终提交与运行时核验为准。
 任务 `sol-cognition-governance-p1p3-2026-11-23` 经用户授权一次性 `reopen` 后，已于
 `2026-11-24T07:40:07` 在**最终代码**上重新收口 **CLOSED / PASS**（周期 2，G1–G3 全 PASS）。
+
+## 收口后采纳提示可执行（2026-12-02，v9.18.1 工作区）
+
+- **根因（真实任务实测）**：`closure --close` 在写入 CLOSED 之后才打印「可选：
+  `cognition-accept …`」，CLOSED 上 `_assert_open` 拒绝普通登记（EXIT=2）；`drive` PASS 与
+  `status` 属同一提示面。
+- **修复**：`cognition_accept_command(state, call_id)` 按状态决定 `--historical`；`closure` 与
+  `drive` PASS 的采纳提示只在收口成功之后打印，拒绝路径不打印；`status` 语义不变。
+- **验证**：`tests/test_v9181_post_closure_accept.py` 7 项；全量回归与运行时同步结果见本任务
+  证据（E1–E…）。采纳仍 advisory，不改变收口结论、G1–G3 与摘要绑定。
+
+## 强制义务收口与证据采集加固（2026-12-01，v9.18.0 工作区）
+
+- **基线**：`main` `6c8159c`（工作区 4 改 + 1 新增测试，未提交、未推送）。本任务授权
+  不含 commit/push/PR/Release/部署。
+- **已核实缺陷（真实任务记录）**：
+  - D1 强制义务能穿过收口：`lele-honor-gdt-interstitial-review-2026-11-30` 的 SO1 在
+    `closure --close` 时由 due 写成 `not-executed`，任务 PASS；`designwise-review-opt-
+    2026-11-30` 的 SO3/E 同样 `not-executed`+`missed` 后 PASS。
+  - D2 E 窗口静默关闭：`lele-tencent-monetization-audit-2026-11-30` 的 SO3 由 `criterion`
+    打开、由 `closure --cognition off` 关闭，命令无任何提示。
+  - D3 处置归因失真：关闭命令的 `off` 被写成任务策略，无法区分来源。
+  - D4 `capture_cmd` 静默截断到 500 字符，长命令与合同命令无法匹配，收口报
+    `required_tests_missing` 却没有原因线索。
+  - D5 评审后产物变化，旧收口结论仍被当作覆盖当前交付物。
+- **源码改动**：`governance.py`（`forced_cognition_gaps`/`forced_gap_remedy`/`_forced_gap_message`、
+  收口同步后缺口检查、`CAPTURE_CMD_MAX=4000` 显式报错、`stale_closure_cognition`、
+  `evidence_tampered` 补救文案）；`cognition_schedule.py`（`obligation_satisfied_by_primary`、
+  `PRIMARY_SKIP_SOURCES`、收口策略/来源写入处置依据、重开路径排除合法终态）；
+  `copilot_dispatch.py`（off 分支打印未执行与强制提示、收口后提醒、关闭命令策略透传）；
+  `copilot_auto.py`（PASS 路径缺口 → 退出 10、陈旧提醒、策略透传）。
+- **测试**：`tests/test_v918_closure_forced_cognition.py` 29 项覆盖缺口识别（open/primary/
+  fallback/failed/waiver/非强制/旧合同）、收口拒绝与放行、drive 退出码、off 可见性、
+  `capture_cmd` 边界与匹配、陈旧判断与强制任务上的失败关闭、补救命令可执行性、手动阶段材料；
+  定向 PWW 套件 45 项通过。
+- **D7（SOL PLAN 反例，本轮新增）**：强制义务「已核销」不等于答复覆盖当前交付物。
+  `close_task` 在摘要不一致且当前合同存在 `require_primary_model` 义务时失败关闭，
+  普通任务仍只提示；真实调用 `SC31c1d6b0443f7a51ce42fc5e` 为发现来源。补救命令里的
+  `--trigger` 已改用 CLI 接受的 `new-evidence`（原写法用调度事件名，照抄会被 argparse 拒绝），
+  并有专项回归测试。
+- **全量（最终代码）**：`1358` 项 OK。**legacy**：`853` 项 → `failures=99, errors=47`
+  与 HEAD `6c8159c` 失败集合逐条相同（此前出现过的 SKILL.md 加载器超限失败已消除）。
+- **D8（本轮实测）**：`bridge_evidence` 默认 120 s 超时对全量回归偏紧，1352 项在负载下
+  超时并产出空证据（E9 886 字节、无测试结果）。`_capture_evidence` 现在显式传
+  `--timeout`（默认 600 s，`COPILOT_EVIDENCE_TIMEOUT` 可覆盖）；超时仍失败关闭。
+- **D9（本轮实测）**：D7 打印的补救命令是手动 `--stage closure` 调用，但没有 `--materials`
+  会被 CLI 拒绝——提示可执行而实际不可执行。现在手动调用给了 `--stage` 时材料由状态确定性
+  生成（收口窗口带完整最终验证准入），无 `--stage` 的手动调用仍要求 `--materials`。
+- **运行时**：`--apply` 后 `--check` 缺失 0 / 不同 0；`--baseline` 28 文件、`--verify-baseline`
+  通过（新增测试文件不再新增分发文件，分发集合不变）。
+- **真实主模型调用**：见本任务 `copilot-retro-review-opt-2026-12-01` 的 `cognition_calls`
+  与交付报告；不以模型自报文本作为身份证据。
 
 ## 评审优化强制真实 SOL 认知（2026-11-30，v9.17.0 功能分支）
 

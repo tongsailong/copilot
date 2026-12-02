@@ -83,7 +83,7 @@ python3 -B scripts/copilot_dispatch.py <子命令> --state <state.json> [参数]
 | `agent-policy` | Agent 调度建议：主代理默认，Explore/general-purpose 按需（只读、不派发）。判定顺序：子代理不可用 → 主代理；写入冲突 → 主代理；`--research-only` → Explore（绝不交给全工具代理）；独立交付物需并发且有收益才建议 general-purpose；其余 → 主代理 | `--needs-independent-context`、`--parallel`、`--independent-deliverable`、`--write-conflict`、`--saves-time`、`--research-only`、`--subagent-unavailable`、`--json` |
 | `finding` | 查看 / 更新 Finding 台账（不触发复核） | `--list`；`--id F1 --status open\|fixed\|verified\|closed\|regressed\|dropped --evidence E1[,E2] --note`；`fixed`/`verified` 必须有证据，多个证据可用逗号分隔；回填成功后按续跑判定返回 10 |
 | `review-metrics` | 统计统一认知调用流（`cognition.consult_total` / `cognition.plan_total` / `cognition.failed` / `cognition.modes`）、准入门槛、停止标记与 Finding 计数 | `--state`；历史 G4 数据标记 `g4.retired` |
-| `closure` | 收口：G1–G3 通过与**最终工程验证完成**（`closure_readiness`：工作项终态、条件核销、证据、合同必要测试的执行痕迹、finding 台账）都必须满足；验证有缺口时失败关闭（退出码 1）；补完后同一条命令先做收口 CONSULT（如建议）、再走 G1–G3 收口；`cognition-accept` 只是可选的采纳审计记录，不登记不影响收口 | `--close`、`--by`、`--cognition auto\|advise\|off` |
+| `closure` | 收口：G1–G3 通过与**最终工程验证完成**（`closure_readiness`：工作项终态、条件核销、证据、合同必要测试的执行痕迹、finding 台账）都必须满足；验证有缺口时失败关闭（退出码 1）；补完后同一条命令先做收口 CONSULT（如建议）、再走 G1–G3 收口；`cognition-accept` 只是可选的采纳审计记录，不登记不影响收口；收口成功后才打印采纳提示，且命令按当前状态生成（已 CLOSED 带 `--historical`，普通登记会被拒绝），收口被拒绝时不打印 | `--close`、`--by`、`--cognition auto\|advise\|off` |
 | `reopen` | 用户授权后重开 | `--reason`（必填，写用户原话/要求）、`--authorized-by user`（必填；调用方自报声明，不是凭证）；`reopen_history` 标注 `authorization_source=caller-declared` |
 | `handoff` | 只读列出生效交付清单：分支/HEAD/上游、已暂存、未暂存、未跟踪分类 | `--state`（可选）、`--cwd`、`--limit`、`--json`；不提交、不删除、不改 `.gitignore` |
 | `contract` | 查看/修订合同与条件 | `--show`、`--amend --contract-file/--criteria-file`、`--test-policy`/`--test-policy-file`（省略则保留原策略）、`--authorized-by user` + `--authorization-note "用户要求"`（破坏性修订必需）；BLOCKED 时也可修订；登记源文件摘要，文件被改动时 `status` 给出非阻断提醒。**破坏性修订**指待核销条件净减少（删掉未满足条件）或放松 `test_policy`，没有用户授权或未写明用户要求时 fail-closed；改写措辞/拆分/合并但只要不减少待核销条数不需要授权。合同历史记录 `authorized_by`、`authorization_source=caller-declared`、授权说明、新增/删除的未核销条数与被删除条件及旧指纹。`--authorized-by` 是调用方自报声明，不是可验证凭证：审计时须以用户原话/授权说明为准 |
@@ -121,6 +121,7 @@ python3 -B scripts/copilot_dispatch.py <子命令> --state <state.json> [参数]
 - `--text`：登记内联文本（小片段说明），同样计算摘要。
 - `--capture-cmd "<shell 命令>"`：经 `bridge_evidence.py` 采集，输出写入
   `<state 目录>/evidence/<Eid>.md`，复用脱敏、截断标记与清单；`kind=capture`。
+  命令全文保存（上限 4000 字符），**不做静默截断**：超限直接报错并提示缩短为可核对命令。
   与 `--file`/`--text` 互斥。该 id 已登记或已归档时拒绝：采集会先覆盖 `<Eid>.md`
   再校验摘要，重采会改写已登记/归档证据；归档不删除文件，所以只能用新的 id 采集。
 - 证据不可替换：同 id 且摘要相同是幂等（返回已有记录，CLI 明确提示“已存在且摘要一致、
@@ -351,6 +352,30 @@ python3 -B scripts/copilot_dispatch.py input --state T/state.json \
 一次收口 CONSULT（任务为 T2/T3 且有实质进展时），随后直接收口。`cognition-accept` 只是可选的
 采纳审计记录：不登记、甚至明确 rejected，都不阻止收口。手动
 `cognition-consult --stage closure` 同样被缺口与“摘要不符”拒绝。
+
+### 强制义务与收口（v9.18）
+
+`require_primary_model` 义务（评审优化任务）未由真实主模型答复时，`closure --close` 与
+`drive` 的 PASS 路径**失败关闭**并打印补救命令：
+
+```text
+强制主模型认知义务尚未完成，不能收口（…）：
+- SO1 · consult/understanding · 现状 due（要求 gpt-6.2-sol）
+  补做：… cognition-consult --obligation SO1 …；放弃：cognition-skip --kind waiver --by user …
+```
+
+- 检查在收口同步**之后**执行：收口时补建/重开的义务同样阻断，“同步补建 + 立即关闭”不能绕开。
+- `user-waived` / `external-block` / `superseded-by-newer` / `contract-amended` 的 `skipped`
+  是合法终态：不算缺口，收口同步与普通刷新都不会重新打开或改写成“未执行/漏调”。
+- 非强制义务不是门禁：未执行只在收口后打印 `cognition_schedule_warnings` 提醒。
+- 命令级 `--cognition off` 只影响本次命令：调度打印未执行的义务数量，强制义务单独提示
+  “不因 off 免除”；收口处置依据记录本次关闭命令的有效策略与来源。
+- 收口阶段认知记录绑定的最终验证摘要变化后，`closure`/`drive` 打印“旧收口判断不覆盖当前
+  交付物”的提醒；**评审优化任务（当前合同存在强制主模型义务）上这是失败关闭**：强制答复
+  “已核销”不等于答复对应当前版本，命令给出 `--stage closure --force` 的重做命令或经用户
+  授权的放弃命令；普通任务仍只提示。重判必须再发真实调用，不能用旧结论冒充复审。重做命令
+  可直接执行：手动调用给了 `--stage` 时材料由状态确定性生成（收口窗口含完整最终验证准入），
+  未给 `--stage` 的手动调用仍需要 `--materials`。
 
 ### 认知失败分类与上游退避窗口
 

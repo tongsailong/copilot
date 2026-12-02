@@ -521,8 +521,20 @@ triggered（条件成立）/ invoked（真正发起请求，只认带 `call_id` 
 - `closure --close` 需要 G1–G3 通过，写入 `closure`（时间、`by`、`iteration_id`、门禁快照、
   `cognition_entry`）并把阶段固定为 CLOSED；未结束的迭代同时标记为 `CLOSED` 并补 `ended`，
   之后的修改一律拒绝。收口前先消费 family E 的收口认知窗口（§5）：成功则是收口前的
-  最后一条认知记录，未执行则把仍 open 的窗口记入 `closure.cognition_schedule.at_close`，
-  两者都不影响 CLOSED 的成立。
+  最后一条认知记录，未执行则把仍 open 的窗口记入 `closure.cognition_schedule.at_close`。
+- **强制主模型义务是收口准入（v9.18）**：收口同步之后、写入 closure 之前检查
+  `require_primary_model` 缺口——当前合同下未由真实主模型答复、且不是合法终态的强制义务
+  直接失败关闭（`closure --close` 非零退出，`drive` 返回 10），打印补做/放弃命令；同步时
+  补建或重开的义务同样阻断。`user-waived` / `external-block` / `superseded-by-newer` /
+  `contract-amended` 的 `skipped` 不算缺口，也不会被收口同步重新打开成“未执行/漏调”。
+  普通（非强制）义务未执行仍只记录、不影响 CLOSED，收口后打印提醒。
+- **收口结论时效**：收口阶段认知记录绑定的 `final_verification_digest` 与当前摘要不一致时，
+  `closure`/`drive` 打印“旧收口判断不覆盖当前交付物”的提醒。强制主模型任务（当前合同存在
+  `require_primary_model` 义务）上这一条失败关闭：已核销的答复不覆盖变化后的最终验证，收口
+  拒绝并给出重做/放弃命令；普通任务只提示。重判必须再发真实调用。重做命令是手动
+  `--stage closure` 调用，材料由状态确定性生成（含完整最终验证准入），不需要先手写材料。
+- 命令级 `--cognition off` 只影响本次命令；收口同步把该命令的有效策略与来源写进处置依据，
+  不用任务策略倒推。收口后若仍有未执行义务，命令打印 `cognition_schedule_warnings`。
 - `reopen --reason ... --authorized-by user` 需要显式用户授权声明；它保存旧 closure 快照到
   `reopen_history`（含授权声明），清理收口状态，任务回到 RUNNING/PARTIAL，并开一条新迭代
   承接后续工作（已收口的旧迭代保持 `CLOSED`，不改写历史）。旧快照在写入前做深拷贝，避免

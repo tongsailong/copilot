@@ -41,6 +41,11 @@ OBLIGATION_STATUSES = ("due", "claimed", "in_flight", "satisfied", "failed",
                        "skipped")
 # 窗口关闭时这些状态构成漏调：领取过但从未发出请求与“一直没动”等价。
 MISSED_STATUSES = ("due", "claimed")
+# 强制主模型义务的合法“非答复”终态：用户明确放弃、真实外部阻塞、被新计划/新
+# 合同取代。这些跳过不由调度层重新打开（否则收口同步会把用户的放弃改写成漏调，
+# 或用一次普通刷新让强制要求静默消失）。
+PRIMARY_SKIP_SOURCES = ("user-waived", "external-block", "superseded-by-newer",
+                        "contract-amended")
 # 终态处置：窗口关闭后每个义务都必须落到一个可复核的结果。处置是**派生的观察
 # 事实**，不是完成证明、不是门禁：completed 只说“窗口有结论”，covered/skipped
 # 只说“不需要独立调用”并带可查理由，not-executed 只说“关闭时仍未执行”。
@@ -322,6 +327,15 @@ def _satisfied_by_primary(state: dict, obligation: dict) -> bool:
         if _text(record.get("call_id")) in wanted:
             return RP.obligation_answer_is_primary(probe, record)
     return False
+
+
+def obligation_satisfied_by_primary(state: dict, obligation: dict) -> bool:
+    """公开的只读判定：该义务是否真的由要求的模型答复过（收口准入共用）。
+
+    收口准入与“是否重开”必须使用同一口径：只要有一处按宽松口径核销，强制主模型
+    要求就能被绕开。这里直接委托 `_satisfied_by_primary`，不复制判定逻辑。
+    """
+    return _satisfied_by_primary(state, obligation)
 
 
 def _reopen_for_primary(obligation: dict, *, now: str,
@@ -787,7 +801,9 @@ def obligation_disposition(obligation: dict, schedule: dict | None = None) -> di
 
 
 def _stamp_disposition(obligation: dict, *, now: str,
-                       schedule: dict | None = None) -> bool:
+                       schedule: dict | None = None,
+                       closing_policy: str = "",
+                       closing_source: str = "") -> bool:
     """窗口关闭时落一次终态处置；已写过的不覆盖（只增不改）。
 
     `not-executed` 也需要可审计的终态事实：责任方、解除条件、处置依据与
@@ -816,10 +832,19 @@ def _stamp_disposition(obligation: dict, *, now: str,
             "resolution_condition",
             "补做该窗口对应的认知判断，或在用户明确批准后放弃；"
             "补做/放弃都要写成新的认知事实，不能只改状态")
-        obligation["disposition_basis"] = (
+        basis = (
             f"窗口关闭（{_text(obligation.get('closed_reason')) or 'closed'}）时"
             f"仍未执行；策略={opened_value or 'unknown'}"
             + ("；策略为 off，义务未被要求执行，不计漏调" if opened_value == "off" else ""))
+        # 关闭窗口的这次命令如果用了命令级覆盖（如 `closure --cognition off`），
+        # 必须写进依据：否则事后只能看到任务级策略（auto），无法解释“为什么这次
+        # 收口没有执行”，也就无法区分“agent 漏做”与“调用方主动在这次命令里关掉”。
+        closing_value = normalize_policy(closing_policy)
+        if closing_value == "off" and opened_value != "off":
+            basis += (f"；本次关闭命令的有效策略为 off"
+                      + (f"（来源 {_text(closing_source)}）" if _text(closing_source) else "")
+                      + "，义务在收口时未被调度")
+        obligation["disposition_basis"] = basis
     elif kind == "skipped":
         obligation["missed"] = False
         obligation["terminal"] = "window-closed"
@@ -856,14 +881,17 @@ def settle(obligation: dict, *, status: str, now: str, reason: str = "",
 
 
 # ── 同步：把生命周期建议物化为义务、按事实关闭窗口 ────────────────────────
-def _close(schedule: dict, obligation: dict, *, now: str, reason: str) -> None:
+def _close(schedule: dict, obligation: dict, *, now: str, reason: str,
+           closing_policy: str = "", closing_source: str = "") -> None:
     if obligation.get("window") == "closed":
         return
     obligation["window"] = "closed"
     obligation["closed_at"] = now
     obligation["closed_reason"] = reason
     _mark_terminal(obligation, now=now)
-    _stamp_disposition(obligation, now=now, schedule=schedule)
+    _stamp_disposition(obligation, now=now, schedule=schedule,
+                       closing_policy=closing_policy,
+                       closing_source=closing_source)
 
 
 def _advance_windows(schedule: dict, *, now: str) -> list[str]:
@@ -1122,7 +1150,14 @@ def sync(schedule: dict, state: dict, advice: dict, *, now: str,
             # “已证明”只认证据：义务必须有 required_model，且既有调用记录真实成功、
             # 无兜底、实际模型与要求一致（旧记录缺模型身份不能自动推断为已满足）。
             proved = _satisfied_by_primary(state, existing)
+            # 合法的非答复终态（用户明确放弃 / 外部阻塞 / 被新计划取代）不容许被
+            # 重新打开：否则收口同步会把用户的放弃改写成“未执行”，或一次普通
+            # 刷新让强制要求静默消失。
+            terminal_skip = (existing.get("status") == "skipped"
+                             and _text(existing.get("skip_by"))
+                             in PRIMARY_SKIP_SOURCES)
             if required and existing.get("window") == "closed" \
+                    and not terminal_skip \
                     and not (existing.get("status") == "satisfied" and proved):
                 # 已关闭但不足以证明主模型答复：重新打开同一义务（幂等，
                 # 旧尝试/失败/原终态写入 reopen_history 供审计）。
@@ -1177,6 +1212,10 @@ def sync(schedule: dict, state: dict, advice: dict, *, now: str,
                             changes.append(
                                 f"义务 {item['obligation_id']} 升级为强制主模型答复"
                                 "（既有答复已满足）")
+                    elif item.get("status") == "skipped" \
+                            and _text(item.get("skip_by")) in PRIMARY_SKIP_SOURCES:
+                        # 用户放弃/外部阻塞/被取代是合法终态：不因补录意图重开。
+                        pass
                     elif _reopen_for_primary(item, now=now,
                                              required_model=required_model):
                         changes.append(
@@ -1211,6 +1250,10 @@ def sync(schedule: dict, state: dict, advice: dict, *, now: str,
         # 收口前先把“更晚窗口已满足”的事实结算掉：否则更早的里程碑窗口会被
         # 直接 close 成漏调，而它其实已被收口判断覆盖。
         changes.extend(_advance_windows(schedule, now=now))
+        # 本次收口命令的有效策略（命令级覆盖优先）：只用于写清“为什么收口时
+        # 没有执行”，不写任务级策略与快照。
+        closing_value = normalize_policy(command_policy) or normalize_policy(task_value)
+        closing_source = _text(command_source)
         for item in schedule["obligations"]:
             if not isinstance(item, dict) or item.get("window") != "open":
                 continue
@@ -1222,10 +1265,14 @@ def sync(schedule: dict, state: dict, advice: dict, *, now: str,
                 item["skip_by"] = "not-required"
                 item["skip_reason"] = "非必需认知窗口：任务收口时按合理跳过结算"
                 item["finished_at"] = now
-                _close(schedule, item, now=now, reason="not-required")
+                _close(schedule, item, now=now, reason="not-required",
+                       closing_policy=closing_value,
+                       closing_source=closing_source)
                 changes.append(f"义务 {item['obligation_id']} 非必需，收口时跳过")
                 continue
-            _close(schedule, item, now=now, reason="task-closed")
+            _close(schedule, item, now=now, reason="task-closed",
+                   closing_policy=closing_value,
+                   closing_source=closing_source)
     elif action != "none":
         changes.extend(_advance_windows(schedule, now=now))
     return changes

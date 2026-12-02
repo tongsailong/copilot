@@ -2628,3 +2628,61 @@
       `status=satisfied`/`source=executed`）支撑；真实调用记录以 `cognition_calls` 的
       `requested_model`/`actual_model`/`fallback_used` 为准，不以自报模型名为证据。功能分支的
       提交与快进推送由用户在本任务内授权；PR、合并 main、Tag/Release 仍须单独授权。
+
+89. **强制义务收口 fail-closed、off 可见性与证据采集加固（2026-12-01，v9.18.0 任务）。**
+    - **问题 D1（已核实）**：v9.17.0 只把 `require_primary_model` 义务落到调度器，收口路径
+      不检查它。真实任务 `lele-honor-gdt-interstitial-review-2026-11-30` 的 SO1 在
+      `closure --close` 时由 due 直接写成 `not-executed`，任务 PASS；`designwise-review-opt-
+      2026-11-30` 的 SO3/E 同样以 `not-executed`+`missed` 收口。强制要求只体现在提示词与
+      统计里，控制流没有接通。
+    - **方案（已确认）**：`close_task` 在收口同步之后、写入 closure 之前调用
+      `forced_cognition_gaps`；缺口存在即 `GovernanceError` 并打印补做/放弃命令，
+      `closure --close` 非零退出、`drive` PASS 路径返回 10。检查在同步之后，因此收口同步
+      补建/重开的义务同样阻断。不改变 G1–G3、不改变 `closure_readiness`、不新增门禁维度。
+    - **合法终态（已确认）**：新增 `PRIMARY_SKIP_SOURCES = (user-waived, external-block,
+      superseded-by-newer, contract-amended)`；这些 `skipped` 不算缺口，且 `_reopen_for_primary`
+      与 sync 重开路径都排除它们——否则收口同步会把用户放弃改写成“未执行/漏调”。
+    - **问题 D2（已核实）**：E 窗口在收口时被静默关闭；`--cognition off` 下尤其明显（多个
+      auto 策略任务收口时 E 仍 due，例 `lele-tencent-monetization-audit-2026-11-30` 的 SO3
+      由 `criterion` 打开、由 `closure --cognition off` 关闭）。**方案**：off 分支打印未执行
+      义务数量并单独提示强制义务不因 off 免除；收口后打印 `cognition_schedule_warnings`。
+    - **问题 D3（已核实）**：处置依据用当前任务策略倒推关闭时的有效策略，`off` 关闭被写成
+      “策略 off”与事实来源不符。**方案**：`close_task` 接收 `command_policy`/`command_source`，
+      `_stamp_disposition` 记录“本次关闭命令的有效策略为 off（来源）”。
+    - **问题 D4（已核实）**：`register_evidence` 把 `capture_cmd` 静默截断到 500 字符；
+      长命令（如 60 个测试模块）与合同命令无法词元匹配，收口报 `required_tests_missing`
+      却看不出原因。**方案**：完整保存（`CAPTURE_CMD_MAX=4000`），超限显式报错
+      “不会被静默截断”；匹配与 SHA-256/`evidence_tampered` 语义不变。
+    - **问题 D5 / D7（已核实）**：评审后产物继续变化时，旧收口结论仍被当作覆盖当前交付物；
+      更深一层是「义务已核销 = 答复覆盖当前版本」这个前提不成立。D5 最初只做提醒，本轮
+      B 窗口真实 PLAN 调用（`SC31c1d6b0443f7a51ce42fc5e`）给出反例：强制义务保持 satisfied、
+      只让最终验证摘要失效，两个收口入口仍会写入 CLOSED。**方案**：新增只读
+      `stale_closure_cognition`（保留为普通任务的提示）与 `forced_primary_task`；`close_task`
+      在缺口检查之后，若摘要不一致且当前合同存在强制主模型义务则失败关闭，打印
+      `--stage closure --force` 重做命令或经用户授权的放弃命令。账本/无关文件不改变摘要，
+      因此不会误触发；不新增复审轮次，不改变 G1–G3。
+    - **问题 D9（本轮实测）**：该补救命令是手动 `--stage closure` 调用，但没有 `--materials`
+      会被 CLI 拒绝，提示可执行而实际不可执行。**方案**：手动调用给了 `--stage` 时材料由状态
+      确定性生成（与调度义务同一模板，收口窗口带完整最终验证准入），无 `--stage` 的手动调用
+      仍要求 `--materials`；不产生义务、不写调度。
+    - **证据**：`tests/test_v918_closure_forced_cognition.py`（29 项，覆盖缺口识别、合法终态、
+      收口拒绝/放行、drive 退出码、off 可见性、capture_cmd 边界与匹配、摘要时效与强制任务
+      失败关闭、补救命令可执行性、手动阶段材料）；全量 `1358` 项 OK；legacy `853` 项失败集合
+      与 HEAD `6c8159c` 逐条相同（均为 `references/role.md` 已移除等历史契约）。真实主模型
+      调用与收口证据见任务 `copilot-retro-review-opt-2026-12-01`。
+
+90. **收口后采纳提示可执行（2026-12-02，v9.18.1 最小修复）。**
+    - **问题（真实验收发现）**：`closure --close` 在 `close_task` 写入 CLOSED **之后**才打印
+      「可选：`cognition-accept --call-id …`」，而该命令随后照抄必然失败——`_assert_open`
+      拒绝一切 CLOSED 写入（实测 EXIT=2）。同类缺陷（v9.18.0 D9）的教训是「打印出命令」与
+      「命令跑得通」必须分别验证；`drive` 的 PASS 路径、`status` 的待回填提示同属一个提示面。
+    - **方案（已确认）**：新增只读 `cognition_accept_command(state, call_id)`，按当前状态决定
+      是否带 `--historical`（已 CLOSED 走 v9.1 既有历史回填通道，未收口用普通登记）。`closure`
+      与 `drive` PASS 的一切采纳提示都移到收口**成功之后**，命令由该函数生成；收口被拒绝
+      （强制义务缺口、摘要失效等）时不打印任何收口后提示。`status` 原本只在 RUNNING/
+      PARTIAL/PASS 提示，保持不变——不在 CLOSED 上给出死命令。
+    - **不变量**：采纳仍是 advisory，不新增门禁、不改变收口准入；历史回填不改变 verdict、
+      G1–G3、条件与 `closure_verification_digest`；强制主模型义务、摘要绑定、模型身份核验、
+      fallback 隔离语义全部不变。
+    - **证据**：`tests/test_v9181_post_closure_accept.py`（7 项：命令按状态选择、收口后提示可
+      执行且普通登记确实失败、回填不改结论/摘要、拒绝路径不打印、`drive` PASS 一致）。

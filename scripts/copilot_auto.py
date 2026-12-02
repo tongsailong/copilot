@@ -340,16 +340,20 @@ def drive(args) -> int:
             fresh = step.get("state") if isinstance(step, dict) else None
             if not isinstance(fresh, dict) or step.get("executed"):
                 fresh = G.load_state(path)
-            pending_acceptance = G.closure_acceptance_pending(fresh)
-            if pending_acceptance:
-                print("提醒（非阻断）：收口阶段有已生成、未登记的认知判断：")
-                print(f"- 调用：{pending_acceptance['call_id']}"
-                      f"（stage=closure，最终验证摘要 "
-                      f"{pending_acceptance['digest']}）")
-                print("可选：copilot_dispatch.py cognition-accept --state <state> "
-                      f"--call-id {pending_acceptance['call_id']} "
-                      "--status accepted|modified|rejected --rationale <依据>")
-                print("不登记采纳不影响收口：G1–G3 只由工程事实判定。")
+            # 采纳提示不在这里打印命令：drive 随后立即收口，操作者拿回控制权时
+            # 普通 `cognition-accept` 已被 CLOSED 拒绝（v9.18.0 实测 EXIT=2）。
+            # 提示在收口成功后按实际状态给出可执行命令（见下）。
+            stale = G.stale_closure_cognition(fresh)
+            if stale:
+                print("提醒（非阻断）：最新收口认知结论已不覆盖当前交付物"
+                      f"（{stale['call_id']} 基于摘要 "
+                      f"{stale['recorded_digest'][:12]}，当前为 "
+                      f"{stale['current_digest'][:12]}）。")
+                print("旧结论不能声称“当前版本经过独立复审”；若改动属于 P0/P1、"
+                      "关键架构、数据或安全，建议按风险再执行一次收口认知判断：")
+                print("  copilot_dispatch.py cognition-consult --state <state> "
+                      "--stage closure --force --trigger new-evidence "
+                      "--reason '最终验证摘要已变化'")
             # 收口快照要记录真实生效的**任务级**调度策略与自动执行事实，否则
             # drive 路径收口的任务在审计里只能看到 unknown/默认值。命令级
             # `--cognition off` 只是本次覆盖，不能写进任务级快照。
@@ -357,11 +361,25 @@ def drive(args) -> int:
                 D = _dispatch_module()
                 policy = D._task_policy(fresh)
                 auto_exec = D._auto_execution_allowed()
+                # 本次 drive 的有效策略（命令级 --cognition 优先）：只用于处置
+                # 依据，不写任务级快照。
+                resolution = D._policy_resolution(args, fresh)
+                command_policy = str(resolution.get("override") or "")
+                command_source = str(resolution.get("source") or "")
             except Exception:  # noqa: BLE001 - 策略记录失败不阻断收口
                 policy, auto_exec = "", None
-            closure = G.close_task(path, cache=cache, cognition_entry="drive",
-                                   cognition_policy=policy,
-                                   cognition_auto=auto_exec)
+                command_policy, command_source = "", ""
+            try:
+                closure = G.close_task(path, cache=cache, cognition_entry="drive",
+                                       cognition_policy=policy,
+                                       cognition_auto=auto_exec,
+                                       command_policy=command_policy,
+                                       command_source=command_source)
+            except G.GovernanceError as exc:
+                # 强制主模型义务未完成是“还有可做的下一步”，不是内部错误：
+                # 打印补救命令并以 EXIT_EXECUTE 继续，而不是以 12 结束回合。
+                print(f"暂不能收口：{exc}")
+                return EXIT_EXECUTE
             print(f"G1–G3 通过，任务已收口：verdict={closure.get('verdict')} "
                   f"iteration={closure['iteration_id']} by={closure['closed_by']}")
             quality = closure.get("quality") or {}
@@ -369,6 +387,21 @@ def drive(args) -> int:
                 print("质量结论："
                       f"{str(quality.get('raw_verdict') or 'PASS_WITH_WARNINGS').upper()}"
                       "（原始结论保留，不改写为 PASS）")
+            closed_state = G.load_state(path)
+            for warning in G.cognition_schedule_warnings(closed_state):
+                print(f"提醒（非阻断）：{warning}")
+            # 采纳是可选审计事实：提示只在当前状态可执行时给出命令。此刻任务已
+            # CLOSED，普通登记会被拒绝，因此走既有的 `--historical` 回填通道。
+            pending_acceptance = G.closure_acceptance_pending(closed_state)
+            if pending_acceptance:
+                print("提醒（非阻断）：收口阶段的认知判断尚未登记采纳：")
+                print(f"- 调用：{pending_acceptance['call_id']}"
+                      f"（stage=closure，最终验证摘要 "
+                      f"{pending_acceptance['digest']}）")
+                print("可选：" + G.cognition_accept_command(
+                    closed_state, pending_acceptance["call_id"]))
+                print("不登记采纳不影响收口，也不改变 G1–G3；任务已 CLOSED，"
+                      "该命令走历史回填通道（--historical）。")
             return EXIT_DONE
         if phase == "RUNNING":
             cont = evaluation.get("continuation") or {}
