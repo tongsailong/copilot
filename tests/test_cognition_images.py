@@ -188,6 +188,35 @@ class ImageAuditTests(unittest.TestCase):
         self.assertEqual(record["image_count"], 1)
         self.assertEqual(record["input_type"], "content_blocks")
         self.assertEqual(record["images"][0]["sha256"], images[0]["sha256"])
+        # 2026-12-02 评审 F3：成功审计曾沿用发送前快照，与 state 的
+        # “received_by_model.confirmed=true” 永久矛盾。审计与 state 必须是
+        # 同一次尝试的同一份最终交付事实。
+        self.assertTrue(record["image_delivery"]["received_by_model"]["confirmed"])
+        self.assertEqual(record["image_delivery"], result["image_delivery"])
+
+    def test_failed_call_audit_and_state_agree_on_not_delivered(self):
+        path = os.path.join(self.tmp.name, "shot.png")
+        with open(path, "wb") as fh:
+            fh.write(png_bytes(4, 5))
+        images = CC.load_images([path])
+
+        def failing(url, key, body, timeout):
+            return {"model": CC.MODEL, "status": "failed", "output": [],
+                    "usage": {}, "_http_status": 500}
+
+        with self.assertRaises(CC.CognitionError) as ctx:
+            CC.run_cognition(
+                "materials", mode="CONSULT", audit_log=self.audit,
+                transport=failing, api_key="test-key",
+                base_url="http://127.0.0.1:8317/v1", images=images)
+        with open(self.audit, encoding="utf-8") as fh:
+            record = json.loads(fh.readline())
+        self.assertFalse(record["ok"])
+        self.assertFalse(
+            record["image_delivery"]["received_by_model"]["confirmed"],
+            "失败响应不得被当成送达")
+        self.assertEqual(record["image_delivery"],
+                         ctx.exception.image_delivery)
 
     def test_text_call_audit_still_marks_text_input(self):
         result = CC.run_cognition(

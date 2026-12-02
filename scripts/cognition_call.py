@@ -1807,6 +1807,15 @@ def _post_once(url: str, key: str, body: dict, timeout: float) -> dict:
     return payload
 
 
+def post_responses(url: str, key: str, body: dict, timeout: float) -> dict:
+    """底层 Responses API 传输（认知与通用推理共用）。
+
+    只做 HTTP 发送与响应解析，不包含认知模式、提示词、身份或 fallback 语义；
+    通用推理层（model_inference.py）通过这个公开入口复用同一条已授权通道。
+    """
+    return _post_once(url, key, body, timeout)
+
+
 def _usage_summary(usage: object) -> dict | None:
     """保留顶层数值用量与 reasoning tokens，去掉冗长的 per-item attribution。"""
     if not isinstance(usage, dict):
@@ -2036,6 +2045,15 @@ def run_cognition(materials: str, *, mode: str = "CONSULT", audit_log: str = "",
                            "reply_chars": len(text)})
         raise _with_delivery(
             CognitionResponseError(exc.code, exc.detail), delivery) from None
+    # 同一次尝试的最终交付事实：上游已返回成功响应时才确认“送达”。state 记录与
+    # 成功审计必须用同一份事实，否则同一调用会出现“state 已确认、审计未确认”。
+    final_delivery = image_delivery(
+        images, payload,
+        received=(request_attempted
+                  and send_observed == "response_received"
+                  and 200 <= int(status or 0) < 300),
+        basis=(f"上游接受带图请求并返回成功响应（HTTP {status or 0}"
+               f"，response_id={'present' if result_id else 'absent'}）"))
     result = {
         "schema": (REVIEW_SCHEMA if resolved_mode == "REVIEW"
                    else THINK_SCHEMA),
@@ -2061,13 +2079,7 @@ def run_cognition(materials: str, *, mode: str = "CONSULT", audit_log: str = "",
         "image_count": len(public_images),
         "images_sha256": audit_base["images_sha256"],
         "input_type": "content_blocks" if public_images else "text",
-        "image_delivery": image_delivery(
-            images, payload,
-            received=(request_attempted
-                      and send_observed == "response_received"
-                      and 200 <= int(status or 0) < 300),
-            basis=(f"上游接受带图请求并返回成功响应（HTTP {status or 0}"
-                   f"，response_id={'present' if result_id else 'absent'}）")),
+        "image_delivery": final_delivery,
         "request_sha256": body_sha,
         "reply_text": text,
         "reply_sha256": text_sha,
@@ -2121,6 +2133,7 @@ def run_cognition(materials: str, *, mode: str = "CONSULT", audit_log: str = "",
         }
     audit_error = _audit_safe(audit_log, {**audit_base, **common_audit,
                                           **audit_extra, "ok": True,
+                                          "image_delivery": final_delivery,
                                           "reply_sha256": text_sha,
                                           "reply_chars": len(text)})
     # 远程请求已经成功并解析：审计/落盘失败只能作为告警，不能让调用方把这次

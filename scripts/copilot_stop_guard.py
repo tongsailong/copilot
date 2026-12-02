@@ -815,7 +815,8 @@ def _check() -> int:
     # 未核销就反复阻断（上限 REVIEW_OPT_NUDGE_MAX）；已由真实主模型义务核销则清除。
     pending = _review_opt_pending(root, session) if session else None
     if pending:
-        if _review_opt_settled(root, rows, session):
+        if _review_opt_settled(root, rows, session,
+                               not_before=_review_opt_ts(pending.get("at"))):
             _review_opt_clear(root, session)
         else:
             nudges = int(pending.get("nudges") or 0)
@@ -1453,13 +1454,46 @@ def _review_opt_clear(root: str, session: str) -> None:
         pass
 
 
-def _review_opt_settled(root: str, rows: list[dict], session: str) -> bool:
-    """本会话是否有任务已由真实主模型答复核销评审优化义务（只读）。
+def _review_opt_ts(value: object):
+    """解析义务时间戳；无法解析返回 None（不猜测）。"""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _review_opt_obligation_opened_at(item: dict):
+    """义务窗口的打开时点；缺时间戳返回 None。
+
+    “本请求建立的新义务”只能由窗口打开时间证明：一次在请求**之前**就已打开、
+    却因调用迟到而在请求之后才完成的旧义务，不能替新请求结清（2026-12-02 评审
+    指出的交错反例）。缺时间戳按关联不明处理，不清标记。
+    """
+    for key in ("opened_at", "window_opened_at", "created_at"):
+        parsed = _review_opt_ts(item.get(key))
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _review_opt_settled(root: str, rows: list[dict], session: str,
+                        not_before=None) -> bool:
+    """本会话是否有**本次请求之后**由真实主模型答复核销的评审优化义务（只读）。
 
     不能只看 `collect()` 的行：已收口任务（`continuation.required=false`、无阻塞、
     无待处置输入）不进 rows，但它的义务核销事实同样成立。真实 GUI 实测（2026-11-30）
     因此在收口后仍被机械提醒，且提醒文本与事实不符。这里按会话绑定直接扫描任务目录，
     与 Stop 的拦截口径分开。
+
+    `not_before` 是待核销标记的写入时间：只认**窗口在该时点之后打开**并已满足的
+    义务。同一会话里上一次评审请求留下的义务，不能替这一次请求清标记——否则第二次
+    请求会被静默放行、义务从未建立；一次早于请求打开、却因调用迟到而在其后完成的
+    旧义务同样不算（2026-12-02 评审发现的两个交错反例）。打开时间缺失时按“关联
+    不明”处理，不凭旧证据清标记；代价只是多提醒几次（上限仍是 3 次），不会伪造核销。
     """
     G = _governance()
     paths: list[str] = [str(row.get("state_path") or "") for row in rows
@@ -1492,8 +1526,14 @@ def _review_opt_settled(root: str, rows: list[dict], session: str) -> bool:
         for item in items or []:
             if not isinstance(item, dict) or not item.get("require_primary_model"):
                 continue
-            if str(item.get("status") or "").lower() == "satisfied":
+            if str(item.get("status") or "").lower() != "satisfied":
+                continue
+            if not_before is None:
                 return True
+            opened_at = _review_opt_obligation_opened_at(item)
+            if opened_at is None or opened_at < not_before:
+                continue
+            return True
     return False
 
 

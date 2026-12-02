@@ -24,6 +24,47 @@
 
 <!-- v9.5.0–v9.7.1 条目于 2026-11-24 从 SKILL.md 版本段迁入，正文未改写；SKILL.md 只保留当前版本与跨版本不变量。 -->
 
+## v9.20.0（2026-12-02）通用模型推理 model-inference/v1
+
+- **新增独立能力面**：`copilot model infer` 接收 stdin/文件的版本化 JSON 请求，返回
+  单行机器可解析 JSON。协议 `model-inference/v1` 与工程认知（CONSULT / PLAN / REVIEW）
+  并行，不创建任务、不写任务状态、不派生认知义务、不复用认知提示词或认知输出契约。
+- **协议**：请求含 `protocol_version` / `request_id` / `caller` / `task_type` /
+  `requested_model` / `instructions` / `input` / `output_schema` /
+  `data_classification` / `require_exact_model` / `timeout`；响应含 `invocation_id` /
+  `status` / `provider` / `requested_model` / `actual_model` / `identity_verified` /
+  `fallback_used` / `output` / `request_digest` / `response_digest` / `duration_ms` /
+  `token_usage` / `error` 与 `phases`。状态覆盖 success / failed / timeout / cancelled /
+  identity_mismatch / identity_unverified / fallback_used / invalid_request /
+  output_invalid / model_unavailable / caller_not_authorized。
+- **模型与身份**：只使用既有本机 CPA 与注册模型（默认 `gpt-6.2-sol`），不新增 Provider、
+  账户或密钥；实际模型取上游 `model` 元数据。严格模式身份不匹配返回
+  `identity_mismatch`，无法验证返回 `identity_unverified`；默认禁止 fallback，只有
+  `require_exact_model=false` 才允许已注册备用模型接管一次，接管成功返回
+  `fallback_used`，不冒充主模型成功。
+- **结构化输出与安全**：调用方提供版本化 JSON Schema（v1 拒绝任何 `$ref`），本地解析、
+  校验必需字段与大小；输出不符返回 `output_invalid`。零工具、`store=false`、单轮；
+  请求/指令/输入/Schema/输出均有上限，本机并发槽位限流，调用方需在本机允许列表；
+  只记录元数据与摘要，不记录原始 instructions/input/output。
+- **修正**：v9.19.1 的收口认知重锚定增加交付物基线校验——排除该调用自身建议行后的
+  摘要必须与记录时一致才允许重锚定；先用新证据改动交付物再逐条处置建议，仍失败关闭。
+- 协议文档与最小示例：`references/model-inference.md`；实现：`scripts/model_inference.py`。
+
+## v9.19.1（2026-12-02）收口认知重锚定
+
+- **缺陷**：`closure_verification_digest` 包含全部已完成 CONSULT/PLAN 调用的
+  `strategy/priority[]/decisions[]` 派生行（含 `call_id` 与当前处置），而收口调用的
+  `final_verification_digest` 在 `cmd_cognition_consult` 里是**调用前**算的。回答一落盘就多出
+  建议行 → 记录摘要立刻过期；逐条处置又改一次 → `stale_closure_cognition` 恒不相等，
+  `close_task` 对 `advice_tracking` 任务失败关闭。实测同一任务三次摘要：记录值 `be57336c1423`
+  → 处置后 `eaaa7a117c71`；按提示「补做」只换一组数字，收口不可能成功。
+- **修复**：`record_advice_disposition` 在该调用自身建议**全部**处置完之后调用
+  `_reanchor_closure_call_after_advice`，把 `final_verification_digest` 更新为当前值并写
+  `closure_cognition_reanchored` 历史（旧值/新值/原因）。交付物（条件、证据、工作项、测试）
+  之后若再变，摘要仍会移动，过期检查仍失败关闭；只让「判断自身的账本行」不再使判断失效。
+- **不改**：`MATERIALS_SCHEMA`（改了会让所有历史任务的记录摘要失效）、判定口径与 fail-closed 语义。
+- 首次复现与修复现场：`pedometer-dark-redesign-2026-12-02`（2026-12-02）。
+
 ## v9.19.0（2026-12-02）视觉认知交付证据与逐条建议处置
 
 - **图片交付三态**：`path_registered`（文件读取、可解码、SHA-256）、`payload_attached`

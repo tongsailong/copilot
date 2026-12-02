@@ -53,8 +53,9 @@ import agent_policy as AP  # noqa: E402
 import review_policy as RP  # noqa: E402
 import cognition_call as CC  # noqa: E402
 import cognition_schedule as SCH  # noqa: E402
+import model_inference as MI  # noqa: E402
 
-__version__ = "9.19.0"
+__version__ = "9.20.0"
 
 
 class CLIError(Exception):
@@ -3691,6 +3692,30 @@ def cmd_legacy_status(args) -> int:
     return 0
 
 
+# ── 通用模型推理 CLI（不属于任务治理生命周期） ─────────────────────────────
+def cmd_model_infer(args) -> int:
+    """`copilot model infer`：stdin/文件输入，stdout 只输出一个 JSON 响应。"""
+    if args.input_file:
+        if args.input not in ("", "-"):
+            raise CLIError("--input 与 --input-file 只能二选一。")
+        try:
+            with open(args.input_file, "r", encoding="utf-8") as handle:
+                raw = handle.read()
+        except OSError as exc:
+            raise CLIError(f"无法读取请求文件：{exc}") from None
+    else:
+        if args.input not in ("", "-"):
+            raise CLIError("--input 只接受 -（stdin）；文件请用 --input-file。")
+        raw = sys.stdin.read()
+    response = MI.infer(raw, audit_log=args.audit_log)
+    print(json.dumps(response, ensure_ascii=False, sort_keys=True))
+    if response.get("status") != "success":
+        code = ((response.get("error") or {}).get("code") or "")
+        print(f"model infer: status={response.get('status')}"
+              + (f" error={code}" if code else ""), file=sys.stderr)
+    return MI.exit_code(response)
+
+
 # ── CLI ────────────────────────────────────────────────────────────────────
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
@@ -4299,6 +4324,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ledger", default="")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_legacy_status)
+
+    p = sub.add_parser(
+        "model",
+        help="通用模型推理（model-inference/v1）：不创建任务、不进入认知生命周期")
+    model_sub = p.add_subparsers(dest="model_command", required=True)
+    q = model_sub.add_parser(
+        "infer", help="执行一次无状态、零工具、结构化输出的模型调用")
+    q.add_argument("--input", default="-",
+                   help="请求 JSON 来源：- 表示 stdin（默认）")
+    q.add_argument("--input-file", default="",
+                   help="从文件读取请求 JSON；与 --input 二选一")
+    q.add_argument("--audit-log", default="",
+                   help="调用记录路径；默认 "
+                        f"{MI.DEFAULT_AUDIT}（只写元数据与摘要）")
+    q.set_defaults(func=cmd_model_infer)
     return ap
 
 
