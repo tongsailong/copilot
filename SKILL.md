@@ -1,6 +1,6 @@
 ---
 name: copilot
-description: "Copilot v9.18.1 轻量协作治理：任务承接、合同与完成条件、状态与证据登记、用户输入落地（inbox/`input`）、PARTIAL 强制续跑与调度领取、认知咨询（默认 gpt-6.2-sol，Astra 可显式选择；SOL 发生可明确归因的模型级/传输级故障时由 Astra 单次接管同一次调用，认证/额度/请求构造/质量问题不回退；high，零工具单轮）。Copilot 只做治理，不实施工程、不替代技术决策；ZCode 原生 Agent 是唯一执行与技术决策主体，子代理按需。用户批准、授权与阻断解除必须经 `input --consume` 落到原任务（`U<n>` 输入事件 → decision + 对应 block 解除），钩子只记录不推断授权；Stop 在有待处置输入时强制先处置。PARTIAL 是连续执行状态而不是终点：只要仍有原始授权内的可执行工作，就必须派生、领取并继续；阻塞按工作项成立，单项缺授权不冻结整个任务。drive 把工作项领取落盘（短租约、按父会话归属）避免并发重复，回填/阻塞自动释放，并发下不重复派发同一工作项；drive 把下一步写入状态（`next_step`），SessionStart 与 UserPromptSubmit 只读提示未闭合任务。认知材料自动附只读现场事实（git 基线/改动/证据 SHA/有限召回），区分事实、声明与推断。认知仅 advisory：按 T0–T3 认知等级与用户原始意图决定窗口——T0（显式简单类型且无信号/无高影响范围）0 调用（评审优化任务含 T0 强制真实 SOL，兜底不算）；T1 只在启动 CONSULT；T2/T3 在启动 A、调查后 B、收口前 E 自动真实执行，重大事件追加 C；默认 risk=medium 不构成信号，docs/mechanical 不掩盖真实治理意图，意图缺失或无法分类时至少 T1；认知策略分两个作用域：命令行 --cognition / 环境变量只影响当次调用（不写任务级策略、不影响后续窗口），任务级策略只由 start 与 cognition-policy 持久化（默认 auto，每条命令最多执行 1 条义务），纯记录命令不隐式付费；认知采纳只是可选审计记录、不阻止收口；强制主模型义务未兑现时收口失败关闭，off 不静默；REVIEW 仅在用户明确要求时执行。G4 已退役。"
+description: "Copilot v9.18.1 轻量协作治理：任务承接、合同与完成条件、状态与证据登记、用户输入落地（`input --consume`）、PARTIAL 强制续跑、认知咨询与 G1–G3 收口。用于多步骤工程任务、跨会话续跑、需要证据与审计绑定、用户明确要求独立复核（REVIEW）或评审优化的场景；单步小改与纯问答不进入。只做治理，不实施工程、不替代技术决策；ZCode 原生 Agent 才是执行与技术决策主体。用户批准/授权/解除阻塞必须落到原任务，钩子只记录不推断授权。PARTIAL 不是终点：仍有授权内可执行工作就继续；阻塞按工作项成立，单项缺授权不冻结整个任务。认知默认 gpt-6.2-sol（Astra 可显式选择且是唯一单次兜底；high、零工具单轮），为 advisory：按 T0–T3 与用户原始意图决定窗口，评审优化任务强制一次真实主模型 CONSULT（兜底不算、未兑现则收口失败关闭）；命令行 --cognition 只影响当次调用，任务级策略由 start/cognition-policy 持久化。REVIEW 仅在用户明确要求时执行。不新增第二套规则系统，不修改 Provider、模型路由与凭据。G4 已退役。"
 when_to_use: >
   需要把多步骤工程任务纳入可追踪治理时：合同/完成条件需要固定、证据与审计需要绑定、
   长任务需要 PARTIAL 持续推进与上下文恢复、存在真实认知价值信号（架构取舍、多方案
@@ -97,24 +97,14 @@ Stop 守卫优先要求处置输入而不是继续 drive。
 
 `cognition-consult` / `cognition-plan` / `cognition-review` 是显式模型调用入口；**生命周期命令**
 （`start` / `plan` / `record` / `rerun` / `criterion` / `unblock` / `reopen` / `closure` / `drive`）
-按任务的有效策略（默认 `auto`）顺带执行**至多 1 条** recommended 调度义务（1 次请求，失败只
-记录、不阻断）。**纯记录命令**（`judgment` / `evidence` / `report` / `accept` / `decide` /
-`block` / `finding` / `contract`）只物化义务并给命令，**绝不隐式付费**：写日志不产生费用，
-只有命令行显式 `--cognition auto` 才执行。**策略分两个作用域**：命令行 `--cognition` /
-`COPILOT_COGNITION` 只决定**本次调用**（覆盖记入 `policy_overrides`，不写任务级策略与快照，
-后续 A/B/C/E 仍按任务策略调度）；任务级策略由 `start --cognition`（默认 `auto`）或
-`cognition-policy --policy … --reason …` 持久化，对整条任务（含 `drive`）有效。求值顺序：
-命令行显式 > 环境变量 > 任务级策略 > 历史周期快照 > 命令默认。读命令与 `unittest`
-进程永不自动调用。所有命令其余工作只读写任务
-状态与本地证据/派发文件；其中 `evidence --capture-cmd` 会执行调用方给出的本地命令，
-`handoff` 会做只读 Git 查询。每次认知调用最多两次请求（默认模型一次 + 可归因故障时
-Astra 接管一次），不自动重试、不自动二审；CONSULT / PLAN 失败只记录并降级，不阻断工程推进。
-失败保留原始 HTTP 状态、上游错误码与
-`Retry-After`（秒数 + 原始文本）并归入十类 `error_class`；上游过载/流中断/凭据冷却期 503 会写
-`model_backoff` 退避窗口（服务端 Retry-After 是最短等待、原样遵守不被本地上限缩短；到期自动失效、
-成功即清、不是门禁），窗口内调度只登记 deferral、手动调用直接拒绝，确认上游恢复后可加
-`--ignore-backoff`（仍只发一次）。完整命令矩阵见 `references/workflow.md`；
-阶段机与驱动语义见 `references/runtime.md`。
+按任务有效策略（默认 `auto`）顺带执行**至多 1 条**义务（1 次请求，失败只记录、不阻断）；
+**纯记录命令**（`judgment` / `evidence` / `report` / `accept` / `decide` / `block` / `finding` /
+`contract`）只物化义务并给命令，**绝不隐式付费**，只有显式 `--cognition auto` 才执行；读命令
+与 `unittest` 进程永不自动调用。`evidence --capture-cmd` 会执行调用方给出的本地命令，`handoff`
+会做只读 Git 查询。失败保留原始 HTTP 状态、`error_class` 与 `Retry-After`，可归因故障由 Astra
+接管一次。策略的两个作用域见下文「生命周期主动调度」；完整命令矩阵见
+`references/workflow.md`，阶段机与驱动语义见 `references/runtime.md`，策略作用域、义务结算与
+统计口径见 `references/runtime.md` §5。
 
 ## 模式
 
@@ -130,21 +120,18 @@ CONSULT / PLAN / REVIEW 都是 **认知调用**；工作项计划由 ZCode 本�
 | 认知 PLAN | 调查后的方案比较、优先级、阶段目标与验收关注点 | 否 | `cognition-plan` |
 | 认知 REVIEW | 用户明确要求的一次独立审查；意见进入 Finding 台账供主代理核实 | 否 | `cognition-review` |
 
-- **计划由 ZCode 决定**：计划内容、拆分粒度、依赖与执行顺序都是 ZCode 的技术决策；Copilot
-  只负责记录与校验（例如拒绝依赖环），不批准也不否决，也不交给认知生成工程步骤。
+- **计划由 ZCode 决定**：计划内容、拆分粒度、依赖与顺序都是 ZCode 的技术决策；Copilot 只记录
+  与校验（例如拒绝依赖环），不批准也不否决，也不交给认知生成工程步骤。
 - **认知结论只提供参考输入**：CONSULT / PLAN / REVIEW 都不接管工程执行、技术选型、收口判断或
   写操作；材料由主代理一次性整理，结论由主代理核实后决定采纳、调整或否决，并用
-  `cognition-accept --call-id ... --status accepted|modified|rejected` 登记事实（v9.1 起可附
-  `--decision` / `--rationale` / `--delta` / `--evidence-ref E1,E3` / `--source-ref`）。
-  不恢复 DECIDE，不设硬性调用次数上限，也不因等待认知停止已有工作。
+  `cognition-accept --call-id ... --status accepted|modified|rejected` 登记事实（可附
+  `--decision` / `--rationale` / `--delta` / `--evidence-ref` / `--source-ref`）。不恢复 DECIDE，
+  不设硬性调用次数上限，也不因等待认知停止已有工作。
 - **正式 REVIEW 不是门禁**：普通开发不需要正式 REVIEW，也不需要等待任何模型裁决。用户明确
-  要求后，授权在同一任务合同内持续有效；范围或风险实质变化时重新确认。没有用户授权时不得
-  伪造正式 REVIEW，也不得用自检冒充。
-- **正式 REVIEW 一次登记、后续修订**：结论只登记一次；证据编号/引用/文字口径的非实质
-  修订用 `formal-review --amend <review_id> --reason ...` 追加 amendment，不生成新的 PASS。
-  amendment 要求目标摘要未变；证据实质变化时拒绝 amendment，必须用
-  `--supersedes <review_id>` 登记新结论并说明旧结论为何失效。原始记录、授权快照与结论不被
-  覆盖。
+  要求后授权在同一任务合同内持续有效，范围或风险实质变化时重新确认；没有授权时不得伪造，
+  也不得用自检冒充。结论只登记一次：非实质修订用 `formal-review --amend <review_id>
+  --reason ...`（目标摘要必须未变），证据实质变化必须用 `--supersedes <review_id>` 登记新结论
+  并说明旧结论为何失效；原始记录、授权快照与结论不被覆盖。
 - **认知与正式 REVIEW 不同**：认知是建议性独立审查（advisory），不构成门禁；formal review
   是用户明确要求时的治理记录。二者都不证明宿主权限，也不互相替代。G4 已退役，不再有
   原生只读复核门禁。
@@ -165,26 +152,19 @@ CONSULT / PLAN / REVIEW 都是 **认知调用**；工作项计划由 ZCode 本�
 5. 是否值得多一次模型调用与结果核对？
 
 通常 **0–2 个**子代理是合理起点；只有存在真实独立工作才增加并行数量。可用
-`copilot_dispatch.py agent-policy --json` 记录判断依据（只读建议，不是门禁）。判定顺序是
-先否决、后选择：子代理不可用或写入范围冲突 → 主代理；只读调查 → `Explore`（**不交给全工具
-代理**）；独立交付物需并发且有收益 → `general-purpose`；其余 → 主代理。以下任务
-**默认不派发**：简单修改、单模块开发、连续调试、局部测试与修复、构建与最终集成、方案已
-明确实施、以及不值得建立独立上下文的任务。
+`copilot_dispatch.py agent-policy --json` 记录判断依据（只读建议，不是门禁）。判定先否决、
+后选择：子代理不可用或写入范围冲突 → 主代理；只读调查 → `Explore`（**不交给全工具代理**）；
+独立交付物需并发且有收益 → `general-purpose`；其余 → 主代理。简单修改、单模块开发、连续调试、
+局部测试与修复、构建与最终集成、方案已明确实施、不值得建立独立上下文的任务**默认不派发**。
 
 ### Explore（只读调查）
 
 适用：跨模块代码调查、复杂调用链追踪、多个独立方向的只读研究、改动前风险调查、需要独立
-上下文的代码检查。
-
-派发时必须提供：
-
-- 调查目标与需要回答的问题；
-- 文件范围或起始路径；
-- **必要的项目背景与规则**——内置 `Explore` 的 `injectAgentsMd=false`，**不会自动注入
-  AGENTS.md**，主代理必须把相关约束写进 prompt；
-- **历史决策/约束**——用 `knowledge_handoff.py build --target subagent` 生成交接块并放入
-  prompt；路径不能替代正文，子 Agent 不会自动读 Memory/Vault；
-- 预期证据：真实文件路径、行号、命令输出或代码片段。
+上下文的代码检查。派发时必须提供：调查目标与需要回答的问题；文件范围或起始路径；
+**必要的项目背景与规则**——`Explore` 的 `injectAgentsMd=false`，**不会自动注入 AGENTS.md**，
+主代理必须把相关约束写进 prompt；**历史决策/约束**——用 `knowledge_handoff.py build
+--target subagent` 生成交接块并放入 prompt（路径不能替代正文，子 Agent 不会自动读
+Memory/Vault）；预期证据：真实文件路径、行号、命令输出或代码片段。
 
 `Explore` 只调查、不修改工程文件；它的宿主工具集包含 `Bash`（可写/可执行），所以**不是
 只读沙箱**；需要证明只读权限的结论不能依靠它。
@@ -419,42 +399,26 @@ verify 的结构化质量报告（`copilot-verify-result/v1`）走报告接入�
 
 - `report --verify-report <报告文件> [--workspace <repo>]` 解析并校验机器可读结论；PWW 自动创建
   用户接受完成条件，绑定报告内容摘要、`W1..Wn` / `R1..Rn`、目标快照、代码快照（如声明）与
-  当前合同/条件。重复接入同一报告是幂等，不重复登记条件；FAIL/PARTIAL/BLOCKED 不创建接受
-  条件，其未解决项仍沿替代链保留。
-- **报告替代**：存在生效报告时，新报告必须用 `supersedes_report_id` 指向它，并显式处理旧报告
-  全部未解决 W/R：继承到新报告（新 PWW 的 W/R）或用 `resolved_warning_ids` /
-  `resolved_residual_risk_ids` 声明解决。解决声明仅在 `subject` 与警告来源报告完全一致时
-  生效；PASS 不能继承未解决警告；PASS/PWW 未覆盖旧 W/R 时整次替代被拒绝，
-  FAIL/PARTIAL/BLOCKED 则自动继承旧未解决项。旧接受记录保留但不会
-  继承，新 PWW 重新进入 pending；旧报告已由用户接受的 W/R 视为已解决，不要求新报告继承。
-- **代码范围**：声明了 `commit` / `files` / `diff_sha256` / `code_scope_sha256` 的报告必须在
-  verify 时先运行 `code_scope_capture.py --workspace <repo> --state <state> --exclude <报告文件>`，把 `commit`、`code_scope_sha256` 与 `files_paths`
-  （字符串路径数组，重命名含新旧路径）写入 `subject.files`；`dirty` 可选，给出时必须一致。
-  `diff_sha256` 若给出必须与 `code_scope_sha256` 相同；报告文件放任务目录或工作区外。
-  `subject.code_scope_sha256` 是报告生成时声明的摘要并进入 `report_sha256`；接入时用
-  `--workspace` 重算，代码在生成后/接入前变化即拒绝。Copilot 保存的是接入时重算快照，
-  只证明接入/收口时一致，不证明报告生成时刻。
-- **工作区身份**：任务工作区优先由 `start --workspace` 绑定，否则由 native execution
-  binding、合同来源、任务证据所属仓库、任务目录唯一派生；`report --workspace` 必须与
-  任务绑定一致，无法确认或指向其他仓库时 `quality_code_scope_workspace_unbound` /
-  `_mismatch` 失败关闭。G2 收口前重算快照，HEAD、tracked/untracked/新增/删除/重命名或
-  声明范围不一致即拒绝；质量报告快照不排除已登记证据。纯文档
-  报告不要求代码快照或工作区；提供 `--workspace` 时必须声明代码字段。
-- **G2 强制**：未接受、只接受部分警告、接受绑定失效（目标/合同/条件/警告/代码变化）、
-  报告替代关系不合法或最新质量结论不是 PASS/PWW 时，`closure --close` 一律拒绝。接受检查
-  与条件列表相互独立，合同修订删除条件也不能绕过。
-- **只有用户能接受**：`accept --by user --accept <W/R id> --quote <用户原话>`；执行方、子代理、
-  verify 与 Copilot 不得代替用户接受，`criterion` 命令也不能直接核销接受条件。只接受部分
-  警告时保持 pending。Copilot 记录的是 user-declared 接受；CLI 无法从进程层证明来源，
-  伪造属于授权越界（见 `docs/DECISIONS.md` 第 49 条）。
-- **重开与失效**：任务重开后旧 PWW 接受立即失效，必须重新验收并再次取得用户接受；
-  目标/合同/条件/警告/代码变化、报告被替代或接受记录与证据/条件不一致时同样拒绝收口。
-- **原始结论保留**：接受 PWW 后收口记录为 `closure.verdict=pass_with_warnings` 与
-  `closure.quality`；原始 `PASS_WITH_WARNINGS` 不改写为 PASS。`quality --state ...` 查询
-  当前报告、替代关系、未解决项与接受状态；下游不得只看 `closure.verdict`。
-- **边界**：必需测试/证据缺失、完成条件未核销、blocking/major、存在未验证项或交付无法验证时
-  拒绝 PWW；FAIL/PARTIAL/BLOCKED 报告不会被接受机制提升。高风险任务建议在最终验收前完成
-  接受登记（接受会改变条件状态与最终证据摘要）。
+  当前合同/条件。重复接入同一报告是幂等；FAIL/PARTIAL/BLOCKED 不创建接受条件，其未解决项
+  沿替代链保留。
+- **报告替代**：存在生效报告时，新报告必须用 `supersedes_report_id` 指向它，并显式继承或
+  用 `resolved_warning_ids` / `resolved_residual_risk_ids` 声明解决旧报告全部未解决 W/R
+  （解决声明仅在 `subject` 与警告来源报告完全一致时生效）；PASS 不能继承未解决警告，
+  PASS/PWW 未覆盖旧 W/R 时整次替代被拒绝，FAIL/PARTIAL/BLOCKED 则自动继承。旧接受记录保留
+  但不继承，新 PWW 重新进入 pending；旧报告已被用户接受的 W/R 视为已解决。
+- **代码范围与工作区身份**：声明 `commit` / `files` / `diff_sha256` / `code_scope_sha256` 的
+  报告必须先跑 `code_scope_capture.py` 写入 `subject.files`（含重命名新旧路径）；接入时用
+  `--workspace` 重算，代码在生成后/接入前变化即拒绝（保存的是接入时快照，不证明生成时刻）。
+  任务工作区由 `start --workspace`、执行绑定、合同来源或证据仓库唯一派生；无法确认或指向其他
+  仓库时 `quality_code_scope_workspace_unbound` / `_mismatch` 失败关闭。
+- **G2 强制与用户独占接受**：未接受、只接受部分警告、接受绑定失效（目标/合同/条件/警告/
+  代码变化）、替代关系不合法或最新结论不是 PASS/PWW 时，`closure --close` 一律拒绝。只有用户
+  能接受：`accept --by user --accept <W/R id> --quote <用户原话>`；执行方、子代理、verify 与
+  Copilot 不得代替，`criterion` 也不能直接核销接受条件。重开后旧接受立即失效。
+- **原始结论保留**：接受后收口记 `closure.verdict=pass_with_warnings` 与 `closure.quality`，
+  原始 `PASS_WITH_WARNINGS` 不改写为 PASS；`quality --state ...` 查询现状。必需测试/证据缺失、
+  条件未核销、blocking/major、存在未验证项或交付无法验证时拒绝 PWW。字段与命令细节见
+  `references/workflow.md` §2。
 
 
 **`--risk high` 不再绑定 `--backend native`**：G4 退役后高风险任务可用任一后端启动，
@@ -462,21 +426,20 @@ verify 的结构化质量报告（`copilot-verify-result/v1`）走报告接入�
 
 ## 原生执行与认知复核
 
-原生信封链路只承担**执行**：`execution_backend=native` 时才生成原生派发：
+原生信封链路只承担**执行**：`execution_backend=native` 时才生成原生派发——`drive` 生成
+`copilot-native-dispatch/v2`（绑定 task / contract / plan / iteration，工作项带稳定
+`dispatch_id` 与 `idempotency_key`）；执行方用 `native_agent.py execution` 从宿主
+metadata/rollout/DB 生成 `copilot-native-result/v2`（绑定计划、执行方身份与证据 SHA-256），
+`copilot_auto.py ingest` 校验后回填。`execution_backend` 默认 `legacy`，native 为显式 opt-in。
 
-- `drive` 生成 `copilot-native-dispatch/v2`（绑定 task / contract / plan / iteration），工作项
-  带稳定 `dispatch_id` 与 `idempotency_key`。
-- 执行方用 `native_agent.py execution` 生成 `copilot-native-result/v2`，绑定计划与执行方身份。
-- 执行信封由 `native_agent.py execution` 从宿主 metadata/rollout/DB 生成，绑定计划、
-  执行方身份与证据 SHA-256；`copilot_auto.py ingest` 校验后回填。
-- **认知与独立复核都走认知**：`copilot_dispatch.py cognition-consult` / `cognition-plan`（默认认知）与
+- **认知与独立复核都走认知**：`cognition-consult` / `cognition-plan`（默认认知）与
   `cognition-review`（REVIEW，用户明确要求）都是零工具、单轮、advisory；不再有 review attempt、
   宿主只读能力探测或 `copilot-native-review/*` 信封。CONSULT 提交目标、现场事实、已尝试方案
   与本次问题；PLAN 提交调查形成的候选方案与约束；REVIEW 提交完整 diff、关键源码、数据与
   权限逻辑、测试结果、已知问题与高风险区域，一次提交。
-- **历史兼容**：v7 及更早的状态里可能保留 `native_reviews` / `review_attempts` /
-  `g4_attestations`。它们只读保留用于审计，不再被任何门禁、派生或 ingest 逻辑消费；
-  不得手工改写历史记录，也不得把历史 G4 BLOCKED 当成当前任务状态。
+- **历史兼容**：v7 及更早状态里的 `native_reviews` / `review_attempts` / `g4_attestations`
+  只读保留用于审计，不再被任何门禁、派生或 ingest 逻辑消费；不得手工改写，也不得把历史
+  G4 BLOCKED 当成当前任务状态。
 - **高风险任务必须显式声明 `test_policy`**：`start`/`contract --amend` 与
   `bind-execution` 都会拒绝没有 captured 策略的高风险任务；合同策略进入合同指纹，
   `required=false` 才允许测试层 N/A，调用方只能加严，不能删除或放宽合同要求。
@@ -526,40 +489,34 @@ G1–G3、不形成正式裁决，也不替代正式 REVIEW。
   `实现/修复/开发/设计/介绍/讨论/更新/如何/怎么` 这类元动词、动作词后不是
   `流程/机制/规则/策略/能力/文档` 这类名词复合词。不使用关键词计数阈值。
   `source` 取 `explicit-on`/`explicit-off`/`intent-executional`/`intent-request`/`none`；
-  显式 `--review-opt` 强制、`--no-review-opt` 关闭识别；检测结果显示在 `start`、
+  显式 `--review-opt` 强制、`--no-review-opt` 关闭识别；结果显示在 `start`、
   `review-admission`、`cognition-schedule`、`cognition-stats` 的 `review_optimization`。
-- **自然语言入口（v9.17）**：强制义务只在 Copilot 任务内由调度器落地，主代理若只做一次
-  临时自查就不会有义务可核销。因此 UserPromptSubmit 钩子对当轮用户原话做同一套确定性
-  识别（复用 `review_policy.review_optimization`，因此与 `start`/`plan` 同一口径），命中
-  即注入 `<copilot-review-opt>` 入口提示（建任务命令、真实主模型认知、只作 advisory、
-  治理元数据不碰工程文件），并写一份待核销标记
-  `.copilot-tasks/.review-opt-pending/<session>.json`。**控制流真的接通**：Stop 在该标记
-  仍在、且本会话没有已核销 `require_primary_model` 义务时退出 2 机械提醒**至多 3 次**
-  （每次未核销都阻断；用尽后放行但保留标记，已核销即清除），不靠提示词自觉。提醒文本不含
-  “可直接结束回合”的等价出口，并写明确定性识别口径是权威、该次调用属机制自身任务成本、
-  只写 Git 忽略的治理元数据。**用户控制权优先**：原话是明确的取消/停止（去掉取消词后
-  残余 ≤4 字符）时立即清除标记并放行，未核销义务按既有状态留档，不用重复阻断迫使授权。
-  钩子不建任务、不写任务状态、不调用模型，异常一律放行当轮；识别口径不因钩子而改变。
+- **自然语言入口**：强制义务只在 Copilot 任务内由调度器落地，主代理若只做一次临时自查就
+  不会有义务可核销。UserPromptSubmit 钩子对当轮原话跑同一套识别（复用
+  `review_policy.review_optimization`，与 `start`/`plan` 同一口径），命中即注入
+  `<copilot-review-opt>` 入口提示并写 `.copilot-tasks/.review-opt-pending/<session>.json`。
+  **控制流真的接通**：Stop 在该标记仍在、且本会话没有已核销 `require_primary_model` 义务时
+  exit 2 机械提醒**至多 3 次**（用尽后放行但保留标记，已核销即清除），提醒文本不含“可直接
+  结束回合”的等价出口，并写明识别口径是权威、该调用属机制自身任务成本、只写 Git 忽略的
+  治理元数据。**用户控制权优先**：原话是明确的取消/停止（去掉取消词后残余 ≤4 字符）时立即
+  清除标记并放行，未核销义务按既有状态留档，不用重复阻断迫使授权。钩子不建任务、不写状态、
+  不调用模型，异常一律放行；识别口径不因钩子而改变。
 - **强制口径**：符合条件的任务强制打开 A 窗口（T0 原本 0 调用也打开），义务带
   `require_primary_model=true`；只有 `requested_model == actual_model`、`fallback_used`
   为假且已完成的调用才算满足。**Astra 兜底成功也如实记为降级**（`degraded`、
   `primary_model_confirmed=false`、`review_optimization_degraded`），义务结算为
   `failed`（`source=degraded-fallback`），不冒充真实 SOL 评审；失败同样不核销。
 - **中途识别与升级**：任务开始后才登记原始意图时，下一次调度评估按同一规则打开义务；
-  既有的普通义务（已打开、已关闭、已满足但仍缺主模型身份证明）由 `_refresh`/`sync` 就地
-  升级为 `require_primary_model=true`（记 `upgraded_at`/`upgrade_reason`），普通刷新永不
-  降级、重复刷新幂等、同一窗口不建第二个义务；已关闭窗口若既有答复不能证明主模型身份，
-  按事实重新打开（`reopen_history`/`reopen_count` 留档、`cycle` 递增）；`failed`/`closed`
-  义务不得被核销成 `satisfied`。主代理应在下一次重大决定前补这次真实认知，而不是等到收口。
-- **同任务复用**：同一认知对象、同一真实主模型答复可以复用（`reuse_primary_ok`）；
-  兜底降级结论不可复用、不跨任务共享。默认模型之外显式选择 Astra 时，主模型即 Astra，
-  不存在反向兜底，其自身答复同样满足。
-- **自动派发不被 `advise` 静默降级（v9.17.1）**：`--cognition advise`（任务级或命令级）
-  只约束普通义务——普通义务仍只打印命令、不自动付费。`require_primary_model` 义务是
-  评审优化任务成立的条件本身，生命周期命令（`start`/`plan`/`record`/`criterion`/…）在
-  `advise` 下仍优先选中它并自动执行、按真实主模型身份核销；显式 `--cognition off` 与
-  用户明确取消才阻止。回放：主代理常以 `advise` 保守避免自动付费，结果强制义务只能被
-  手工执行、`dispatch` 记成 `manual-obligation`，与“自动派发”目标相悖。
+  既有普通义务（已打开、已关闭、已满足但仍缺主模型身份证明）由 `_refresh`/`sync` 就地升级为
+  `require_primary_model=true`（记 `upgraded_at`/`upgrade_reason`），普通刷新永不降级、重复
+  刷新幂等、同一窗口不建第二个义务；已关闭窗口若既有答复不能证明主模型身份，按事实重新打开
+  （`reopen_history`/`reopen_count` 留档、`cycle` 递增）；`failed`/`closed` 义务不得被核销成
+  `satisfied`。主代理应在下一次重大决定前补这次真实认知，而不是等到收口。
+- **复用与策略**：同一认知对象、同一真实主模型答复可复用（`reuse_primary_ok`）；兜底结论不
+  可复用、不跨任务共享。显式选择 Astra 时主模型即 Astra，不存在反向兜底，其答复同样满足。
+  `--cognition advise` 只约束普通义务：`require_primary_model` 义务是评审优化任务成立的条件
+  本身，生命周期命令在 `advise` 下仍优先选中并自动执行、按真实主模型身份核销；显式
+  `--cognition off` 与用户明确取消才阻止。
 - **边界**：正式 REVIEW 的准入（`review-admission --review-request`）、fail-closed
   契约、证据与授权要求**完全不变**；评审优化触发不自动派生 REVIEW、不自动登记
   `authorize-review`，也不影响 T0–T3 对普通任务的既有判定。
@@ -634,14 +591,10 @@ G1–G3、不形成正式裁决，也不替代正式 REVIEW。
 
 ### 复杂度与建议（确定性，只读）
 
-`review-admission` / `evaluate` / `drive` / `status` 输出四个层次，全部只读、不写状态、
-不是门禁：
-
-- `intent`：原始意图是否已登记（`available` / `goal_fallback` / `chars` / `sha256`）；
-- `complexity`：`tier`（T0–T3）＋ `tier_reason` ＋ `windows` ＋ 命中的 `signals` 与
-  `level`（`low` / `medium` / `high`，仅作信号计数的兼容视图）；
-- `advice.action`：`none` / `reuse` / `consult` / `plan` / `review`，附建议模式、阶段与命令；
-- `recommended_action`：`not_needed` / `optional` / `recommended` 兼容视图。
+`review-admission` / `evaluate` / `drive` / `status` 输出 `intent`（是否已登记原始意图：
+`available` / `goal_fallback`）、`complexity`（`tier` / `tier_reason` / `windows` / `signals`）、
+`advice.action`（`none` / `reuse` / `consult` / `plan` / `review` 与命令）与兼容视图
+`recommended_action`；全部只读、不写状态、不是门禁。
 
 | 信号 | 含义 |
 |---|---|
@@ -662,94 +615,72 @@ G1–G3、不形成正式裁决，也不替代正式 REVIEW。
 - `low` 但非简单类型，或其他未触发升级的任务 → **T1**（A）；
 - 高影响范围、高影响任务类型（治理/架构/数据基础设施/产品设计/发布）、高影响触发因素
   → **T3**（A/B/E）；
-- 其余 → **T2**（A/B/E）。信号取 `intent` → 目标 → 合同/边界/条件，文件类型、工作项
-  数量与默认 `risk=medium` 都不能单独把任务判为 T0。
+- 其余 → **T2**（A/B/E）。信号取 `intent` → 目标 → 合同/边界/条件；文件类型、工作项数量
+  与默认 `risk=medium` 都不能单独把任务判为 T0。
 
-- 已覆盖且没有升级型新信号 → `reuse`：直接复用已有认知结论；
-- 只有升级型信号（`risk-high` / `replan-history` / `reopened`）新出现，或合同被修订
-  （合同指纹变化＝新范围），才允许追加；证据目录增加、工作项增减等结构变化不算新的认知对象。
-- 收口前建议通过 `status` / `review-admission` / `evaluate` 获得；`drive` 命中 PASS 时按
-  固定顺序推进：最终验证 → 收口 CONSULT（如建议）→ G1–G3 收口。`cognition-accept` 只是
-  可选的采纳审计记录，**不登记采纳不影响收口**。验证有缺口时 `drive` 直接返回
-  `EXIT_EXECUTE`，不执行认知、不收口。
-- T2/T3 的 A/B/E 窗口在有效策略为 `auto` 时由生命周期命令自动执行真实请求；`advise`
-  只打印建议（评审优化的 `require_primary_model` 强制义务例外：仍自动执行），`off` 完全静默。
-  等级与窗口都不是门禁，不影响阶段、G1–G3 或工程决策。
+- 已覆盖且没有升级型新信号 → `reuse`；只有升级型信号（`risk-high` / `replan-history` /
+  `reopened`）新出现或合同被修订（合同指纹变化＝新范围）才允许追加，证据目录与工作项增减
+  不算新的认知对象。
+- `drive` 命中 PASS 时按固定顺序推进：最终验证 → 收口 CONSULT（如建议）→ G1–G3 收口。
+  `cognition-accept` 只是可选采纳记录，**不登记采纳不影响收口**；验证有缺口时 `drive`
+  直接返回 `EXIT_EXECUTE`，不执行认知、不收口。等级与窗口都不是门禁，不影响阶段与 G1–G3。
 
 ### 生命周期主动调度（义务化，不是门禁）
 
 建议只有落成“义务”并真的被执行，才算认知参与了任务：调度层把每次判断物化为义务
-（`copilot-cognition-obligation/v1`，`family` A 启动 / B 规划 / C 事件 / E 收口 ＋ `event` ＋
-`instance` ＋ 合同指纹 ＋ `recommended|optional`），写入 `state.cognition_schedule`。D 阶段
-（普通里程碑复盘）已退役，普通进度推进不生成任何窗口。
+（`copilot-cognition-obligation/v1`，`family` A/B/C/E ＋ `event` ＋ `instance` ＋ 合同指纹），
+写入 `state.cognition_schedule`。D 阶段已退役，普通进度推进不生成窗口。
 
 - **有界执行**：每条命令最多 1 条义务、1 次请求；`drive` 在 RUNNING 阶段消费一次，PASS
   分支的 E 窗口单独一次。不循环、不重试，失败只记录。
-- **策略**（模型无关）：`--cognition auto|advise|off`（或 `COPILOT_COGNITION`）。
-  优先级为**命令行显式 > 环境变量 > 任务级策略 > 历史周期快照 > 命令默认**。生命周期命令是
-  调度点；纯记录命令只在命令行显式 `auto` 时付费；读命令与 `unittest` 进程永不自动调用。
+- **策略**（模型无关）：`--cognition auto|advise|off`（或 `COPILOT_COGNITION`）。优先级为
+  **命令行显式 > 环境变量 > 任务级策略 > 历史周期快照 > 命令默认**。生命周期命令是调度点；
+  纯记录命令只在命令行显式 `auto` 时付费；读命令与 `unittest` 进程永不自动调用。
 
 #### 策略的两个作用域（v9.13.1）
 
 | 作用域 | 载体 | 谁能写 | 影响范围 |
 |---|---|---|---|
-| 命令级 | `--cognition` / `COPILOT_COGNITION` | 任何命令的一次调用 | 仅当次命令是否执行义务；覆盖写入 `policy_overrides`（环 20 条） |
+| 命令级 | `--cognition` / `COPILOT_COGNITION` | 任何命令的一次调用 | 仅当次命令是否执行义务；覆盖写入 `policy_overrides` |
 | 任务级 | `state["cognition_policy"]` | 只有 `start --cognition` 与 `cognition-policy` | 该任务后续所有生命周期命令（含 `drive`、收口 E） |
 
 - **单次 `--cognition off` 不改变任务级策略**：不写快照、不写 `policy_at_open`、不影响后续
-  A/B/C/E。v9.13.0 的真实缺陷是一次 `evidence --cognition off` 把 `off` 写进周期快照，整条
-  任务后续认知全部静默。
+  A/B/C/E（v9.13.0 曾把一次 `evidence --cognition off` 写进周期快照，整条任务静默）。
 - **要关掉整条任务**：`cognition-policy --state <state> --policy off --reason "<原因>"`
-  （必填原因；记录操作者/时间/原值/原因并写历史；收口后拒绝）。省略 `--policy` 为**只读**
-  查看，不迁移、不补字段。
-- **漏调口径按任务级策略**：任务级 `off` 下窗口关闭记 `not-executed` + `missed=false` +
-  责任方/解除条件/处置依据；任务级 `auto` 下的一次性命令级 `off` 不豁免漏调。
+  （必填原因，记录操作者/时间/原值/原因并写历史；省略 `--policy` 为只读查看）。
+- **漏调口径按任务级策略**：任务级 `off` 下窗口关闭记 `not-executed` + `missed=false`；
+  任务级 `auto` 下的一次性命令级 `off` 不豁免漏调。
 - **结算**：成功 `source=executed`＋`call_id`；同一认知对象已有有效结论时 `source=reuse`
   （不重复付费）；失败 `status=failed`＋真实原因，工程继续；合同修订后旧义务记
   `skipped/contract-amended`，不进入新分母。
-- **窗口**：只有已持久化事实能关闭（收口、更晚窗口已满足、合同修订、复用）。关闭时仍
-  `due`/`claimed` 即漏调（派生，不写死；关闭动作本身计入 `changes`，不会因未落盘而消失）。
-  终态处置写 `disposition` 与**打开窗口时**的策略快照
-  （`policy_at_open`，历史按周期快照回推，不可证明记 `unknown`），条件成立但未调度只累加
-  `deferrals` 并保持 `due`。`cycle` = 1 + 重开次数，窗口比较不跨周期。
-- **观测**：`cognition-stats` 输出显式分母（按等级窗口：T0 无、T1 仅启动、T2/T3 启动/
-  PLAN/收口，收口还要求有实质进展；事件每次一个窗口），指标为 `expected` / `triggered` /
-  `invoked` / `succeeded` / `failed` / `reused` / `deferred` / `skipped` / `missed` 并区分
-  `auto_invoked` / `manual_invoked`，并给显式分母的成功率（`success_rate` =
-  succeeded/invoked）与漏调率（`missed_rate` = missed/expected，分母 0 记 null）；
-  另给等级/窗口分布（`by_window`）、模式分布
-  （`by_mode`：CONSULT/PLAN/REVIEW 的请求、成功/失败、tokens 与延迟分位）、任务类型覆盖
-  （`totals.task_kind_tasks`）、采纳与 tokens/延迟。
-  `lifecycle` 把义务翻译成 `triggered / invoked / succeeded / failed / skipped / missed /
-  deferred`，跳过按 `skip_by`、漏调按**打开窗口的命令**（`opened_by`，如 `start` /
-  `record` / `drive`）归因；采纳与覆盖率**不改变阶段、G1–G3 或收口结论**。
-- **采纳记录**：`cognition-accept --status accepted|modified|rejected` 是可选的审计事实，
-  不是收口门禁；不因代码已改、测试通过或任务 PASS 推断采纳。
 
 #### 义务终态与审计（v9.13.0）
 
 每条义务都必须可被单独审计，而不是“任务 PASS 了所以义务消失了”：
 
 - **可识别**：`obligation_id` ＋ `family`/`event`/`stage`/`cycle` ＋ `status`（`due` /
-  `claimed` / `satisfied` / `failed` / `skipped` / `deferred`）＋ 打开者（`opened_by`）＋
-  窗口开合时间 ＋ `disposition`（`completed` / `covered` / `failed` / `skipped` /
-  `not-executed` / `unsettled`）＋ 原因 ＋ 责任方（`responsible`，默认 `zcode`）＋
-  解除/闭合条件（`resolution_condition`）＋ 关联 `call_id` 或 `work_item`。
-- **合法终态只有四类**：已完成（`completed`/`covered`）、被新计划或新合同取代
-  （`skipped/superseded-by-newer`、`contract-amended`）、用户明确批准放弃
-  （`cognition-skip --kind waiver --by user --quote ...` → `skipped/user-waived`）、
-  真实外部阻塞（`skipped/external-block`）。窗口关闭仍 `due` 即 `not-executed`：这是
-  **可审计的未执行事实**，不等于“已解决”，也不阻断收口。只有窗口打开时策略允许自动
-  执行（`auto`）才同时写 `missed=true`；窗口打开时已是 `off`（显式关闭自动认知）时仍
-  如实记录终态与依据，但 `missed=false`——调用方主动关认知不是 agent 漏做，这些窗口
-  仍会出现在收口提醒与 `cognition-audit` 里。
-- **审计入口**：`cognition-audit --state S [--obligation-id O…] [--json]` 只读列出每条义务的
-  上述字段与 `disposition_basis`，并汇总 `total/open/dangling/missed/missing_audit`；
-  `closure-check` 同时打印未执行/漏调摘要（非阻断提醒）。
-- **不自动消解**：任务 PASS、G1–G3 通过、工作项关闭都不改写义务终态；`cognition-skip`
-  只登记处置事实与授权原文，不把它记成 `satisfied`，也不影响阶段、门禁或收口。
-- **失败不是终态**：`status=failed` 保留真实错误与 `call_id`，义务仍可被后续有界调度
-  重试（同一认知对象不重复付费）；上游恢复后重试仍最多两次请求（默认模型 + 至多一次兜底）。
+  `claimed` / `satisfied` / `failed` / `skipped` / `deferred`）＋ `opened_by` ＋ 窗口开合
+  时间 ＋ `disposition`（`completed` / `covered` / `failed` / `skipped` / `not-executed` /
+  `unsettled`）＋ 原因 ＋ `responsible` ＋ `resolution_condition` ＋ 关联 `call_id`。
+- **合法终态只有四类**：已完成（`completed`/`covered`）、被新计划或新合同取代、用户明确
+  批准放弃（`cognition-skip --kind waiver --by user --quote ...`）、真实外部阻塞。窗口关闭
+  仍 `due` 即 `not-executed`：这是**可审计的未执行事实**，不等于已解决，不阻断收口；只有
+  窗口打开时策略为 `auto` 才同时写 `missed=true`（调用方主动关认知不是 agent 漏做）。
+- **窗口只在事实发生后关闭**（收口、更晚窗口已满足、合同修订、复用），关闭动作计入
+  `changes` 并落盘；终态处置写 `disposition` 与**打开窗口时**的策略快照（`policy_at_open`，
+  不可证明记 `unknown`）；条件成立但未调度只累加 `deferrals` 并保持 `due`；`cycle` = 1 +
+  重开次数，窗口比较不跨周期。
+- **审计入口**：`cognition-audit --state S [--json]` 只读列出各字段与 `disposition_basis`，
+  汇总 `total/open/dangling/missed/missing_audit`；`closure-check` 打印非阻断摘要。
+- **不自动消解**：任务 PASS、G1–G3 通过、工作项关闭都不改写义务终态；`cognition-skip` 只登记
+  处置事实与授权原文，不记成 `satisfied`，不影响阶段、门禁或收口。`failed` 不是终态，仍可被
+  后续有界调度重试（同一认知对象不重复付费），上游恢复后重试仍最多两次请求。
+- **观测**：`cognition-stats` 输出显式分母（T0 无、T1 仅启动、T2/T3 启动/PLAN/收口）与
+  `expected` / `triggered` / `invoked` / `succeeded` / `failed` / `reused` / `deferred` /
+  `skipped` / `missed`、auto/manual 区分、成功率与漏调率、等级/窗口/模式分布、任务类型覆盖、
+  采纳与 tokens/延迟；`lifecycle` 按 `opened_by` 归因漏调。**采纳与覆盖率不改变阶段、G1–G3
+  或收口结论**；`cognition-accept` 是可选审计事实，不因代码已改、测试通过或任务 PASS 推断
+  采纳。
 
 完整义务/窗口/周期/统计口径见 `references/runtime.md` §5。
 
@@ -773,16 +704,12 @@ G1–G3、不形成正式裁决，也不替代正式 REVIEW。
   `cognition-accept` 登记（可选记录）。
 - **模型与推理强度**：默认 `gpt-6.2-sol` + `reasoning.effort="high"`（`standard`），不按
   角色降级、不静默降级；上游回显的 `model` / `reasoning.effort` / `reasoning.mode` 不一致
-  时拒绝消费（退出码 9）。`gpt-6.2-astra` 可显式选择（`COPILOT_COGNITION_MODEL=gpt-6.2-astra`
-  或显式参数），也是默认模型遇到**可归因**模型级/传输级故障时的单次兜底目标：
-  允许的故障（上游过载、流中断/408、5xx、客户端超时、网络错误、响应不完整、模型身份
-  不符、模型级 429）→ Astra 接管同一次调用；禁止的故障（401/403 认证、凭据冷却、账户
-  额度/支付、请求构造 4xx、安全终止/用户取消、回答质量问题）→ 不回退：账户、认证与
-  终止类结构化错误码即使被包进 5xx 外壳也先按禁止类归类，不靠状态码猜测。兜底结果如实
-  标记 `requested_model`
-  / `actual_model` / `fallback_used` / `fallback_reason` / `primary_error` /
-  `attempt_count` 并保留两次 trace；显式选择 Astra 时不存在反向回退，
-  `COPILOT_COGNITION_FALLBACK=off` 可关闭兜底。
+  时拒绝消费（退出码 9）。`gpt-6.2-astra` 可经 `COPILOT_COGNITION_MODEL` 或显式参数选择，
+  也是默认可归因模型级/传输级故障时的**唯一**单次兜底目标：兜底结果如实留档
+  `requested_model` / `actual_model` / `fallback_used` / `fallback_reason` / `primary_error` /
+  `attempt_count` 与两次 trace；认证、额度、请求构造、安全终止与质量问题不回退，显式 Astra
+  不反向回退，`COPILOT_COGNITION_FALLBACK=off` 可关闭兜底。故障分类与回显校验细则见
+  `references/review.md`。
 
 字段级契约、议程结构与材料模板见 `references/review.md`。
 
@@ -813,17 +740,12 @@ python3 -B scripts/copilot_dispatch.py cognition-consult --state S --materials M
 ```
 
 - 视觉咨询必须提交**当前版本真实像素**；`--image` 可重复，最多 6 张，单张 ≤ 8 MB、合计 ≤ 24 MB，
-  PNG/JPEG/WebP；`--image-note` 与图片顺序一一对应。图片作为 `input_image` 内容块进入同一请求，
-  仍然是零工具、单轮。认知咨询只交文字材料并写明"无图"。
-- 审计与状态只存 `sha256/尺寸/说明`，不存 base64 与绝对路径；`images_sha256` 参与请求指纹，
-  换图即新材料，不复用旧的文本结论。
-- **禁止**用 OCR、文字描述、源码分析代替图片；看不清就写无法判断。无真实产物时不发起视觉结论，
-  如实标注"未做视觉评审"。
-- 结论仅为证据输入：不进 G1–G3、不改完成条件、不阻塞工程动作；采用/修改/拒绝由主代理决定，
-  用 `cognition-accept` 登记。可同时问缺陷、值得保留与创造性选项（替代母题/构图），建议是候选，
-  不替代真实生图。
-- 细则见 `references/design-review.md`；设计判据与素材规范由调用方设计技能提供，Copilot 不复述；
-  单个项目的色板/风格/材质/布局不自动成为其他项目的默认审美。
+  PNG/JPEG/WebP；`--image-note` 与图片顺序一一对应，图片作为 `input_image` 内容块进入同一请求，
+  仍是零工具、单轮。认知咨询只交文字材料并写明"无图"。
+- 审计与状态只存 `sha256/尺寸/说明`；`images_sha256` 参与请求指纹，换图即新材料。看不清就写
+  无法判断，**禁止**用 OCR、文字描述或源码分析代替图片；无真实产物时如实标注"未做视觉评审"。
+- 结论仅为证据输入：不进 G1–G3、不改完成条件、不阻塞工程动作；采用/修改/拒绝由主代理决定并
+  用 `cognition-accept` 登记。细则见 `references/design-review.md`。
 
 ### 审查材料（REVIEW 专用）
 
@@ -902,46 +824,29 @@ python3 -B scripts/efficiency_report.py --workspace <ws> [--workspace <ws2>] \
 
 ### 输出消费与 Finding 台账
 
-- 认知结论是**建议**，不是任务 PASS。认知记录统一在 `cognition_calls`（历史
-  `sol_reviews` / `sol_advisories` 只读兼容），与历史 `native_reviews` 分开；任何认知记录
-  都不会产生 `g4_eligible`，也不改变门禁集合。
-- 认知 findings 以 `advisory` 身份进入 Finding 台账：主代理逐条核实后，修复并登记
-  `fixed`/`verified`；确认是误报的，可用 `finding --status dropped --note <反证>` 驳回
-  （仅 advisory 的 blocking/major 允许）。v7 及更早的 authoritative 记录仍只能修复并
-  定向验证。
-- 未闭合的 `blocking` 阻断 G2（任何风险等级）；`major` 只在 `risk=high` 时阻断，普通任务
-  按提醒呈现；minor/info 不阻断、不派发新复核。
-- 原始输出保存在任务目录 `cognition-consult/`、`cognition-plans/` 或 `cognition-reviews/`，审计
-  `cognition-audit.jsonl` 只记脱敏元数据（材料/请求/回复摘要、模型、usage、耗时、失败原因），
-  不记正文与凭据。
+认知结论是**建议**，不是任务 PASS：记录统一在 `cognition_calls`（历史 `sol_reviews` /
+`sol_advisories` 只读兼容，与 `native_reviews` 分开），不产生 `g4_eligible`，不改变门禁集合。
+原始输出存任务目录 `cognition-{consult,plans,reviews}/`，`cognition-audit.jsonl` 只记脱敏
+元数据（材料/请求/回复摘要、模型、usage、耗时、失败原因），不记正文与凭据。
 
-### Finding 台账与定向复验
-
-- 每条实质 finding 进入 `finding_ledger`，使用稳定 `F1..Fn`；同一根因换一种表述仍映射到
-  同一 ID（显式 `id` / `root_cause` / 文件+摘要相似度），已关闭问题没有新证据只记为
-  重复报告，不重复登记为新问题。
-- 生命周期 `open → fixed → verified → closed`；`fixed` 只表示已改，`verified` 才表示修复
-  被定向验证。`copilot_dispatch.py finding --state … --list` 查看；
-  `finding --state … --id F1 --status fixed --evidence E1` 登记修复；
-  `--status verified --evidence E2` 登记定向测试/检查结果。`fixed`/`verified` 必须有证据，
-  `closed` 只能从 `verified` 进入。
-- 未闭合 `blocking` 阻断 G2；`major` 仅 `risk=high` 阻断（普通任务按提醒）；minor/info 不
-  阻断、不派生复核。已修复未验证的 finding
-  派生 `AUTO-VERIFY-<F>`：只跑对应定向测试并登记证据，**不**重新派发完整复核；仍复现时
-  标记 `regressed` 继续修复。
+- **台账**：认知 findings 以 `advisory` 身份进入 `finding_ledger`，用稳定 `F1..Fn`；同一根因
+  换表述仍映射同一 ID（显式 `id` / `root_cause` / 文件+摘要相似度），已关闭问题无新证据只记
+  重复报告。生命周期 `open → fixed → verified → closed`：`fixed` 只表示已改，`verified` 才
+  表示修复被定向验证，`closed` 只能从 `verified` 进入，二者都必须附证据
+  （`finding --id F1 --status fixed --evidence E1`）。误报可用
+  `finding --status dropped --note <反证>` 驳回（仅 advisory 的 blocking/major 允许）；
+  v7 及更早的 authoritative 记录仍只能修复并定向验证。
+- **阻断口径**：未闭合 `blocking` 阻断 G2（任何风险等级）；`major` 只在 `risk=high` 时阻断，
+  普通任务按提醒呈现；minor/info 不阻断、不派生复核。已修复未验证派生 `AUTO-VERIFY-<F>`：
+  只跑对应定向测试并登记证据，**不**重新派发完整复核；仍复现时标记 `regressed` 继续修复。
 - **不重报、不重复复核**：已关闭问题无新证据不得重报。只有变更范围实质扩大、原结论依赖的
   代码变化、跨关键路径的新问题或风险判断失效时，才按重入触发再调用一次认知；同一材料摘要
-  直接复用已有结论。
+  直接复用已有结论。`review-metrics --state …` 输出复核计数、verdict/finding 分布、准入与
+  台账计数（历史 G4 只作计数并标记 `g4.retired`）。
 
 收敛顺序：**充分自检 → 稳定最终执行结果与证据 → 按生命周期做一次收口 CONSULT（如建议）→
 集中修复 → 定向验证 → 收口**。认知不是收口前提：主代理判断材料是否具备、意见是否有增量价值。
 目标 1–2 轮收敛是性能目标，不是硬上限；不得为减少轮次而漏报或降低标准。
-
-### 效率指标
-
-`copilot_dispatch.py review-metrics --state …` 输出认知复核计数与 verdict/finding 分布、
-复核准入、停止标记、Finding 台账与无效信封计数；历史 G4 数据只作为计数并标记
-`g4.retired`，不参与活动判断。
 
 ## 授权与安全（不可放宽）
 
@@ -1002,146 +907,25 @@ python3 -B scripts/efficiency_report.py --workspace <ws> [--workspace <ws2>] \
 ## 版本
 
 当前 **v9.18.1（收口后采纳提示可执行、强制义务收口 fail-closed、证据采集加固）**：
-`require_primary_model` 义务未由真实主模型答复时，`closure --close` 与 `drive` 的 PASS 路径
-都失败关闭——检查发生在收口同步之后，因此收口时补建的义务同样阻断；`user-waived` /
-`external-block` / `superseded-by-newer` / `contract-amended` 四种合法终态不算缺口，也不会被
-收口同步或普通刷新重新打开。命令级 `--cognition off` 不再静默：调度打印未执行义务数量并
-单独提示强制义务不因 `off` 免除，收口后打印未执行提醒；处置依据记录**本次关闭命令**的有效
-策略与来源，不用任务策略倒推。收口阶段认知绑定的最终验证摘要变化后打印“旧判断不覆盖当前
-交付物”的提醒（不阻断，重判必须再发真实调用）。`capture_cmd` 完整保存（上限 4000 字符），
-超限显式报错而不是静默截断到 500 字符导致 `required_tests_missing`；`evidence_tampered`
-补救文案明确“恢复原内容或登记新证据并重新核销”。识别、T0–T3、A–C–E 窗口、默认模型与
-单次兜底、G1–G3 语义均不变。
+`require_primary_model` 义务未由真实主模型答复时，`closure --close` 与 `drive` 的 PASS 路径都
+失败关闭（检查在收口同步之后，收口时补建的义务同样阻断）；`user-waived` / `external-block` /
+`superseded-by-newer` / `contract-amended` 四种合法终态不算缺口，也不会被重新打开。命令级
+`--cognition off` 不再静默；收口认知摘要失效在评审优化任务上失败关闭；`capture_cmd` 完整保存
+（上限 4000 字符），超限显式报错而不是静默截断；采纳提示只在当前状态可执行时给出（已 CLOSED
+用 `--historical` 历史回填，未收口用普通登记，提示只在收口成功或 `drive` PASS 后打印）。
+识别、T0–T3、A–C–E 窗口、默认模型与单次兜底、G1–G3 语义均不变。
 
-v9.18.1 修收口后采纳提示：采纳命令只在**当前状态可执行**时给出——任务已 CLOSED 时必须走
-`--historical` 历史回填（普通登记会被拒绝），未收口时用普通登记；提示只在收口成功
-（或 `drive` PASS）之后打印，收口被拒绝时不打印，采纳仍是 advisory。
+近期版本：v9.17.0（评审优化强制真实 SOL 认知）、v9.16.0（现场认知：确定性工程现场事实 +
+方案挑战）、v9.15.0（SOL 主导认知 + Astra 单次兜底）、v9.14.0（默认认知模型回切 SOL）、
+v9.13.1（认知策略作用域分离）、v9.13.0（自主执行闭环与生命周期可靠性）、v9.12.0（T0–T3 分级
+与自动执行）、v9.11.0（认知自动调度与调用率优化）、v9.10.0（`cognition-*` 命名收敛与 SOL
+退役）。各版本完整变更记录见 `references/history.md`。
 
-上一版 **v9.17.0（评审优化强制真实 SOL 认知）**：新增一条核心行为规则——**用户明确的
-评审优化任务，无论认知等级（T0–T3）都强制一次由请求主模型真实答复的 CONSULT**。
-识别是确定性的，且**只读用户原始意图**（`start --intent` / `intent --text|--file`），
-不读目标、合同、文档正文或模型自述：机制名（`评审优化`/`review-opt`/`认知能力升级` 等）
-先中性化，只有在“实现/修复/介绍/讨论/更新该机制”之外出现评审动作语义（`评审|审查|审阅|
-审核|检视|检查|review` + 评审对象或请求语气，或 `评审并优化`/`review and optimize` 这类
-执行性短语）才命中，`source` 取 `explicit-on`/`explicit-off`/`intent-executional`/
-`intent-request`/`none`，不使用关键词计数阈值；`--review-opt` / `--no-review-opt` 可显式
-覆盖，普通“优化启动速度”“实现评审优化功能”“介绍评审优化能力”不会被误判。命中后强制
-打开 A 窗口（T0 也打开），义务带 `require_primary_model=true`：只有
-`requested_model == actual_model`、`fallback_used=false` 的已完成调用才算满足；
-`gpt-6.2-astra` 兜底成功也如实标记降级（`degraded`、`primary_model_confirmed=false`、
-`review_optimization_degraded`），义务结算为 `failed`（`source=degraded-fallback`），
-**兜底结论不能冒充真实 SOL 评审、也不核销义务**；失败与普通调用一样不核销。复用只在
-同任务、同一认知对象且既有结论是真实主模型答复时成立（`reuse_primary_ok`），兜底结论
-不跨请求复用、不跨任务共享。**强制是单向升级**：既有义务（已打开、已关闭、已满足但仍缺
-主模型身份证明的）由调度器 `_refresh`/`sync` 就地升级为 `require_primary_model=true` 并记
-`upgraded_at`/`upgrade_reason`，普通刷新永不降级、重复刷新幂等、同一窗口不新建第二个义务；
-已关闭窗口若既有答复不能证明主模型身份，按事实重新打开（`reopen_history`/`reopen_count`
-留档、`cycle` 递增），`failed`/`closed` 义务不得被核销成 `satisfied`。识别不做语义推断，
-也不改变普通任务的
-T0–T3 判定；评审优化确认仍是 advisory，不进入 Finding 台账、不改 G1–G3、不派生
-`authorize-review`，正式 REVIEW 的准入与 fail-closed 契约完全不变。中途才登记评审优化
-意图时，下一次调度评估即按同一规则打开义务，主代理应在下一次重大决定前补这次真实认知。
+**跨版本不变量**：评审优化任务强制一次真实主模型 CONSULT（兜底降级不算、不冒充 SOL）与 G1–G3
+收口 fail-closed、`closure_readiness` 收口准入、PARTIAL 强制续跑、认知 advisory（CONSULT /
+PLAN / REVIEW 都不是门禁）、REVIEW 仅用户明确要求、G4 原生只读复核已正式退役、零工具单轮与
+默认模型 `gpt-6.2-sol`（`gpt-6.2-astra` 可显式选择，也是唯一单次兜底目标，最多两次尝试）+
+`reasoning.effort="high"`、Provider/模型/凭据与授权边界全部不变。
 
-上一版 **v9.16.0（现场认知：确定性工程现场事实 + 方案挑战）**：认知不再只收到任务状态与主代理
-声明，还自动获得一块**只读、确定性、有界**的工程现场事实（`copilot-site-digest/v1`，由
-`context_engine.py site` 采集）：Git 基线（HEAD/branch）、改动清单（有界、截断标记）、工作树
-**内容摘要**（`git diff HEAD` + 未跟踪文件**内容** sha256，用于判断工作是否变化；同尺寸或
-mtime 不变的改写同样会改变摘要）、
-文件型证据摘要复核（`consistent`/`drift`/`missing`/`too-large`/`unreadable`/`archived`/
-`sensitive-skip`，只读 sha 不读正文）与有限历史召回（Native Memory / Vault 正式区，最多 3 条，
-失败不阻塞）。未跟踪文件按策略跳过敏感/过大/目录/符号链接/非普通文件，读取失败、读取中变化、
-超预算或超 50 项时明确标“现场采集不完整”并降级为 `partial`，不得读作“文件未变”。采集零模型调用、零写入，凭据类文件不读、任务账本（`state.json`、`SC*.raw.txt`、
-审计日志等 Copilot 自身产物）不计入现场摘要；文本不含时间戳与计数，同一现场逐字节相同，
-因此复用键（`review_subject_sha256`）仍然有效，不会因为现场块引入重复付费。现场块口径明确区分
-**采集事实**、主代理**声明**与 SOL **推断**：推断必须写入 `assumptions` / `unverified` /
-`challenges`，不得当作已核实证据。认知输出新增可选 `challenges`（未验证前提、更简单替代、
-边界条件、回归面、测试缺口、过度设计），只作 advisory、不是门禁、不派生工作项；阶段重点与
-`cognition-prompt-v7` 同步要求“只在确有价值时挑战”。SessionStart 只读简报补充**最近一次
-已完成 CONSULT/PLAN 判断**（截断）与最多 2 条认知议程，并标注可能已过时、须按现场核对。
-T0–T3 / A–C–E 窗口、默认 `gpt-6.2-sol` + Astra 单次兜底、零工具单轮、复用/退避与 G1–G3
-语义全部不变；手动 `cognition-consult`/`cognition-plan`/`cognition-review` 默认也带现场块
-（`--site off` 关闭；本任务没有绑定工作区时自动降级为“无法采集现场”）。
-
-上一版 **v9.15.0（SOL 主导认知 + Astra 单次兜底）**：默认模型仍是 `gpt-6.2-sol`；这一次请求
-发生可明确归因的模型级/传输级故障（上游过载、流中断/408、5xx、客户端超时、网络错误、
-响应不完整或模型身份不符、模型级 429）时，`gpt-6.2-astra` 接管**同一次**认知调用（同一
-材料、问题、模式、`reasoning.effort="high"`、零工具），结果标记 `requested_model` /
-`actual_model` / `fallback_used` / `fallback_reason` / `primary_error` / `fallback_error` /
-`attempt_count` 并保留两次 trace 与用量。认证（401/403）、凭据冷却、账户额度、请求构造
-4xx、回答质量问题一律不回退；最多两次尝试，不重试主模型、不找第三个模型、不切 Provider、
-不写默认模型；显式选择 Astra 时不反向回退，退避窗口仍按 `provider + model + error_class`
-隔离（主模型失败窗口在兜底成功时也登记），复用只认实际产出模型且**兜底结论不复用**
-（保留审计/追踪/采纳/统计，下一次请求仍先试主模型，缺 `actual_model` 的旧记录按未命中）；
-T0–T3 / A–E 调度、
-零工具单轮与 G1–G3 语义不变。收口问题模板补强为“目标/条件逐条满足/改动与目标一致/证据
-支持/假 PASS 风险/下一次验证”。
-
-上一版 **v9.14.0（默认认知模型回切 SOL）**：一次真实诊断调用验证 `gpt-6.2-sol` 可用
-（HTTP 200、上游模型回显一致、`effort=high`、零工具、`SOL_CALL_OK`）后，默认认知模型由
-`gpt-6.2-astra` 回切为 `gpt-6.2-sol`；Astra 保留为显式可选（`COPILOT_COGNITION_MODEL`）。
-认知窗口、调度策略、零工具单轮与 G1–G3 语义不变。
-
-上一版 **v9.13.1（认知策略作用域分离）**：命令级 `--cognition` 只影响当次调用，任务级策略
-只能经 `start` / `cognition-policy` 持久化，单次 `off` 不再静默后续 C/E 窗口。
-
-上一版 **v9.13.0（自主执行闭环与生命周期可靠性）**：用户回合成为可跟踪事实——Stop 与
-UserPromptSubmit 把原文写入任务目录 `.user-inputs.jsonl`（`U<n>`，只记录不推断授权），
-`input --consume <U> --block-id <B>` 把真实授权落成 decision 并解除**对应**阻塞，
-`--dismiss` 记录不构成任务事实的原因；`unblock --from-input` 直接以该事件原文作为授权引用；
-`start` 对同 `task_id` 拒绝建立重复任务。`drive` 在存在可处置输入时返回续跑码 10，Stop 守卫
-优先要求处置输入（`[COPILOT 用户输入待处置]`）而不是直接续跑。工作项领取按**父会话归属**
-（`effective_owner`，子代理会话不参与绑定）统一，避免会话错位导致同一工作项被隐藏或重复
-派发；`drive` 把下一步写入 `state.next_step`（`copilot-next-step/v1`），跨回合与 xmc=3 上限后
-可由状态恢复，而不是依赖对话上下文。认知义务补齐终态审计：`finished_at`、`responsible`、
-`resolution_condition`、`disposition_basis` 与 `not-executed → missed` 事实，新增只读
-`cognition-audit` 与 `cognition-skip`（用户放弃／外部阻塞／被新计划取代），`_policy_suffix`
-不再把 `off` 渲染成“允许自动执行”；`drive` 收口路径补传认知策略。G1–G3、认知 advisory、
-G4 退役与授权边界不变。
-
-v9.12.0（认知分级与自动执行）：认知调度改为 **T0–T3 分级**，等级由**用户原始
-意图**、目标、合同文字与状态事实确定性判定，文件类型、工作项数量与默认 `risk=medium`
-不能单独把任务降为 T0；`docs`/`mechanical` 若内容涉及治理/架构/协作规则仍升级。窗口固定为
-T0 无、T1 `A`、T2/T3 `A/B/E`，C 仍由事件触发。`start --intent` / `intent --text|--file`
-登记原始意图（`intent_sha256`，默认不可覆盖），材料按阶段组织（A 原始意图与边界、B 调查
-事实与候选方案、C 新增事实与决策问题、E 最终结果与剩余风险）。`auto` 策略下生命周期命令
-**自动发出真实请求**，每条命令至多 1 条义务，调用记录带 `tier` / `dispatch` /
-`cognition_family`，`cognition-stats` 重建为 expected / triggered / invoked / succeeded /
-failed / reused / deferred / skipped / missed ＋ auto/manual ＋ 等级/窗口/覆盖/采纳维度。
-义务、复用、失败、退避与门禁语义不变。
-
-v9.11.0（认知自动调度与调用率优化）：复杂度按**合同内容**判定——新增
-`high-impact-scope` 信号（治理/规则/架构/协作/门禁类文字），与任务类型解耦，`docs` /
-`mechanical` 任务不会因为文件类型被静默跳过；策略**随任务生效**（命令行显式 > 环境变量 >
-任务策略 > 命令默认，`start` 记录的默认 `auto` 对后续命令持续有效，任务级 `off` 对 `drive`
-也生效）；调度点收敛为生命周期命令，纯记录命令不隐式付费；义务记录 `opened_by`，
-`cognition-stats` 输出 `lifecycle` 生命周期口径（含跳过原因与漏调归因）。窗口关闭动作计入
-`changes` 并落盘，漏调事实不会随内存副本丢失。
-
-v9.10.0（认知命名收敛与 SOL 退役）：命令与文件统一为 `cognition-*`（`cognition-consult` /
-`cognition-plan` / `cognition-review` / `cognition-accept` / `cognition-schedule` /
-`cognition-stats`），旧 `sol-*` 命令与 `--sol` 别名已移除（解析阶段即拒绝，不保留跳转表）；
-状态里的 `sol_calls` / `sol_reviews` / `sol_advisories` / `sol_backoff` / `sol_schedule`
-只读兼容：不迁移、不回写。v9.10.0–v9.13.1 期间认知通道只有 `gpt-6.2-astra`
-（`reasoning.effort="high"`、`standard`、零工具单轮），没有 `--model` 开关，也没有失败回退；
-v9.14.0 起默认回切 `gpt-6.2-sol`，Astra 作为显式可选保留（v9.15.0 起同时是唯一单次兜底
-目标），退避窗口仍按 `provider + model + error_class` 隔离，成功只清本模型。`evaluate` 的
-认知建议键为 `cognition`，知识交接用 `--target cognition`（旧 `sol` 归一）。
-
-v9.9.0（Astra 默认引擎：模型身份入账）与 v9.8.0（多模态设计认知：`--image`/`--image-note`、
-有图/无图两种咨询模式）的细节见 `references/history.md`；命令级口径见
-`references/workflow.md`。
-
-**近期版本**：v9.18.1（收口后采纳提示可执行）、v9.18.0（强制义务收口 fail-closed、off 可见性与 capture_cmd 加固）、v9.17.0（评审优化强制真实 SOL 认知）、v9.16.0（现场认知：确定性工程现场事实 + 方案挑战）、v9.15.0（SOL 主导认知 + Astra 单次兜底）、v9.14.0（默认认知模型回切 SOL，Astra 显式可选）、v9.13.1（认知策略作用域分离）、v9.13.0（自主执行闭环与生命周期可靠性）、v9.12.0（认知分级与自动执行）、
-v9.11.0（认知自动调度与调用率优化）、
-v9.10.0（认知命名收敛与 SOL 退役）、
-v9.9.0（Astra 默认认知引擎）、v9.7.1（认知记录与义务处置的终态闭环）、v9.7.0（认知主动调度与可选议程）、
-v9.6.2（统计口径修正与认知锁等待有界）、v9.6.1（最终验证完成才执行收口 CONSULT）、
-v9.5.0（调度领取与阻塞边界）等条目的完整变更记录已迁入 `references/history.md`；
-本文件只保留当前规则与跨版本不变量，不重复历史正文。
-
-**跨版本不变量**：评审优化任务强制一次真实主模型 CONSULT（兜底降级不算、不冒充 SOL）与 G1–G3 收口 fail-closed、`closure_readiness` 收口准入、PARTIAL 强制续跑、认知 advisory（CONSULT / PLAN / REVIEW 都不是门禁）、REVIEW 仅用户明确要求、G4 原生只读复核
-已正式退役、零工具单轮与默认模型 `gpt-6.2-sol`（`gpt-6.2-astra` 可显式选择，也是唯一单次兜底目标，最多两次尝试）+ `reasoning.effort="high"`、
-Provider/模型/凭据与授权边界全部不变。
-
-历史版本（v9.7.1 及更早，含 v9.4.0 上下文引擎、v9.3.0 治理加固、v9.0.0 认知生命周期、
+历史版本（v9.9.0 及更早，含 v9.4.0 上下文引擎、v9.3.0 治理加固、v9.0.0 认知生命周期、
 v8.x G4 退役与认知单轮复核、v6.x 治理收敛与 v5.x 退役说明）见 `references/history.md`。

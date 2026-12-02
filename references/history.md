@@ -19,9 +19,161 @@
 > SessionStart 恢复注入并给 SKILL 上下文瘦身；v9.3.0（2026-11-21）加固合同修订、
 > 续跑绑定与条件包装项同步；v9.4.0（2026-11-21）新增只读 Context Engine，衔接原生
 > Memory / Vault / Task Memory / 工程现场；v9.5.0–v9.7.1（调度领取、收口时序、有界执行、
-> 可选议程与义务终态处置）的完整记录于 2026-11-24 从 `SKILL.md` 版本段迁入本文件**。
+> 可选议程与义务终态处置）的完整记录于 2026-11-24 从 `SKILL.md` 版本段迁入本文件；
+> v9.10.0–v9.18.1 的完整变更记录于 2026-12-02 从 `SKILL.md` 版本段迁入本文件**。
 
 <!-- v9.5.0–v9.7.1 条目于 2026-11-24 从 SKILL.md 版本段迁入，正文未改写；SKILL.md 只保留当前版本与跨版本不变量。 -->
+
+## v9.18.1（2026-12-02）收口后采纳提示可执行
+
+v9.18.1 修收口后采纳提示：采纳命令只在**当前状态可执行**时给出——任务已 CLOSED 时必须走
+`--historical` 历史回填（普通登记会被拒绝），未收口时用普通登记；提示只在收口成功
+（或 `drive` PASS）之后打印，收口被拒绝时不打印，采纳仍是 advisory。
+
+## v9.18.0（2026-12-02）强制义务收口 fail-closed 与证据采集加固
+
+- **强制义务收口 fail-closed**：`require_primary_model` 义务未由真实主模型答复时，
+  `closure --close` 与 `drive` 的 PASS 路径都失败关闭——检查发生在收口同步之后，因此收口时
+  补建的义务同样阻断；`user-waived` / `external-block` / `superseded-by-newer` /
+  `contract-amended` 四种合法终态不算缺口，也不会被收口同步或普通刷新重新打开。
+- **命令级 `--cognition off` 不再静默**：调度打印未执行义务数量并单独提示强制义务不因 `off`
+  免除，收口后打印未执行提醒；处置依据记录**本次关闭命令**的有效策略与来源，不用任务策略
+  倒推。收口阶段认知绑定的最终验证摘要变化后打印“旧判断不覆盖当前交付物”的提醒（不阻断，
+  重判必须再发真实调用）。
+- **证据采集加固**：`capture_cmd` 完整保存（上限 4000 字符），超限显式报错而不是静默截断到
+  500 字符导致 `required_tests_missing`；`evidence_tampered` 补救文案明确“恢复原内容或登记
+  新证据并重新核销”。识别、T0–T3、A–C–E 窗口、默认模型与单次兜底、G1–G3 语义均不变。
+
+## v9.17.0（2026-11-30）评审优化强制真实 SOL 认知
+
+新增一条核心行为规则——**用户明确的评审优化任务，无论认知等级（T0–T3）都强制一次由请求
+主模型真实答复的 CONSULT**。识别是确定性的，且**只读用户原始意图**（`start --intent` /
+`intent --text|--file`），不读目标、合同、文档正文或模型自述：机制名（`评审优化`/`review-opt`/
+`认知能力升级` 等）先中性化，只有在“实现/修复/介绍/讨论/更新该机制”之外出现评审动作语义
+（`评审|审查|审阅|审核|检视|检查|review` + 评审对象或请求语气，或 `评审并优化`/
+`review and optimize` 这类执行性短语）才命中，`source` 取 `explicit-on`/`explicit-off`/
+`intent-executional`/`intent-request`/`none`，不使用关键词计数阈值；`--review-opt` /
+`--no-review-opt` 可显式覆盖，普通“优化启动速度”“实现评审优化功能”“介绍评审优化能力”
+不会被误判。
+
+命中后强制打开 A 窗口（T0 也打开），义务带 `require_primary_model=true`：只有
+`requested_model == actual_model`、`fallback_used=false` 的已完成调用才算满足；`gpt-6.2-astra`
+兜底成功也如实标记降级（`degraded`、`primary_model_confirmed=false`、
+`review_optimization_degraded`），义务结算为 `failed`（`source=degraded-fallback`），
+**兜底结论不能冒充真实 SOL 评审、也不核销义务**；失败与普通调用一样不核销。复用只在同任务、
+同一认知对象且既有结论是真实主模型答复时成立（`reuse_primary_ok`），兜底结论不跨请求复用、
+不跨任务共享。
+
+**强制是单向升级**：既有义务（已打开、已关闭、已满足但仍缺主模型身份证明的）由调度器
+`_refresh`/`sync` 就地升级为 `require_primary_model=true` 并记 `upgraded_at`/`upgrade_reason`，
+普通刷新永不降级、重复刷新幂等、同一窗口不新建第二个义务；已关闭窗口若既有答复不能证明
+主模型身份，按事实重新打开（`reopen_history`/`reopen_count` 留档、`cycle` 递增），
+`failed`/`closed` 义务不得被核销成 `satisfied`。识别不做语义推断，也不改变普通任务的 T0–T3
+判定；评审优化确认仍是 advisory，不进入 Finding 台账、不改 G1–G3、不派生 `authorize-review`，
+正式 REVIEW 的准入与 fail-closed 契约完全不变。中途才登记评审优化意图时，下一次调度评估即按
+同一规则打开义务，主代理应在下一次重大决定前补这次真实认知。
+
+## v9.16.0（2026-11-29）现场认知：确定性工程现场事实 + 方案挑战
+
+认知不再只收到任务状态与主代理声明，还自动获得一块**只读、确定性、有界**的工程现场事实
+（`copilot-site-digest/v1`，由 `context_engine.py site` 采集）：
+
+- **采集范围**：Git 基线（HEAD/branch）、改动清单（有界、截断标记）、工作树**内容摘要**
+  （`git diff HEAD` + 未跟踪文件**内容** sha256，用于判断工作是否变化；同尺寸或 mtime 不变的
+  改写同样会改变摘要）、文件型证据复核（`consistent`/`drift`/`missing`/`too-large`/
+  `unreadable`/`archived`/`sensitive-skip`，只读 sha 不读正文）与有限历史召回（Native Memory /
+  Vault 正式区，最多 3 条，失败不阻塞）。
+- **不完整即声明**：未跟踪文件按策略跳过敏感/过大/目录/符号链接/非普通文件，读取失败、读取
+  中变化、超预算或超 50 项时明确标“现场采集不完整”并降级为 `partial`，不得读作“文件未变”。
+- **零模型、零写入、可复现**：凭据类文件不读，任务账本（`state.json`、`SC*.raw.txt`、审计日志
+  等 Copilot 自身产物）不计入现场摘要；文本不含时间戳与计数，同一现场逐字节相同，因此复用键
+  （`review_subject_sha256`）仍然有效，不会因现场块引入重复付费。
+- **口径分层**：明确区分**采集事实**、主代理**声明**与 SOL **推断**；推断必须写入
+  `assumptions` / `unverified` / `challenges`，不得当作已核实证据。认知输出新增可选
+  `challenges`（未验证前提、更简单替代、边界条件、回归面、测试缺口、过度设计），只作
+  advisory、不是门禁、不派生工作项；阶段重点与 `cognition-prompt-v7` 同步要求“只在确有价值
+  时挑战”。
+- **衔接**：SessionStart 只读简报补充**最近一次已完成 CONSULT/PLAN 判断**（截断）与最多 2 条
+  认知议程，并标注可能已过时、须按现场核对。T0–T3 / A–C–E 窗口、默认 `gpt-6.2-sol` + Astra
+  单次兜底、零工具单轮、复用/退避与 G1–G3 语义全部不变；手动 `cognition-consult` /
+  `cognition-plan` / `cognition-review` 默认也带现场块（`--site off` 关闭；本任务没有绑定
+  工作区时自动降级为“无法采集现场”）。
+
+## v9.15.0（2026-11-28）SOL 主导认知 + Astra 单次兜底
+
+默认模型仍是 `gpt-6.2-sol`；这一次请求发生可明确归因的模型级/传输级故障（上游过载、
+流中断/408、5xx、客户端超时、网络错误、响应不完整或模型身份不符、模型级 429）时，
+`gpt-6.2-astra` 接管**同一次**认知调用（同一材料、问题、模式、`reasoning.effort="high"`、
+零工具），结果标记 `requested_model` / `actual_model` / `fallback_used` / `fallback_reason` /
+`primary_error` / `fallback_error` / `attempt_count` 并保留两次 trace 与用量。
+
+认证（401/403）、凭据冷却、账户额度、请求构造 4xx、回答质量问题一律不回退；最多两次尝试，
+不重试主模型、不找第三个模型、不切 Provider、不写默认模型；显式选择 Astra 时不反向回退，
+退避窗口仍按 `provider + model + error_class` 隔离（主模型失败窗口在兜底成功时也登记），复用
+只认实际产出模型且**兜底结论不复用**（保留审计/追踪/采纳/统计，下一次请求仍先试主模型，缺
+`actual_model` 的旧记录按未命中）；T0–T3 / A–E 调度、零工具单轮与 G1–G3 语义不变。收口问题
+模板补强为“目标/条件逐条满足/改动与目标一致/证据支持/假 PASS 风险/下一次验证”。
+
+## v9.14.0（2026-11-28）默认认知模型回切 SOL
+
+一次真实诊断调用验证 `gpt-6.2-sol` 可用（HTTP 200、上游模型回显一致、`effort=high`、零工具、
+`SOL_CALL_OK`）后，默认认知模型由 `gpt-6.2-astra` 回切为 `gpt-6.2-sol`；Astra 保留为显式
+可选（`COPILOT_COGNITION_MODEL`）。认知窗口、调度策略、零工具单轮与 G1–G3 语义不变。
+
+## v9.13.1（2026-11-26）认知策略作用域分离
+
+命令级 `--cognition` 只影响当次调用，任务级策略只能经 `start` / `cognition-policy` 持久化，
+单次 `off` 不再静默后续 C/E 窗口。
+
+## v9.13.0（2026-11-26）自主执行闭环与生命周期可靠性
+
+- **用户回合成为可跟踪事实**：Stop 与 UserPromptSubmit 把原文写入任务目录
+  `.user-inputs.jsonl`（`U<n>`，只记录不推断授权），`input --consume <U> --block-id <B>` 把
+  真实授权落成 decision 并解除**对应**阻塞，`--dismiss` 记录不构成任务事实的原因；
+  `unblock --from-input` 直接以该事件原文作为授权引用；`start` 对同 `task_id` 拒绝建立重复
+  任务。`drive` 在存在可处置输入时返回续跑码 10，Stop 守卫优先要求处置输入
+  （`[COPILOT 用户输入待处置]`）而不是直接续跑。
+- **工作项领取按父会话归属**（`effective_owner`，子代理会话不参与绑定）统一，避免会话错位
+  导致同一工作项被隐藏或重复派发；`drive` 把下一步写入 `state.next_step`
+  （`copilot-next-step/v1`），跨回合与 xmc=3 上限后可由状态恢复，而不是依赖对话上下文。
+- **认知义务补齐终态审计**：`finished_at`、`responsible`、`resolution_condition`、
+  `disposition_basis` 与 `not-executed → missed` 事实，新增只读 `cognition-audit` 与
+  `cognition-skip`（用户放弃／外部阻塞／被新计划取代），`_policy_suffix` 不再把 `off` 渲染成
+  “允许自动执行”；`drive` 收口路径补传认知策略。G1–G3、认知 advisory、G4 退役与授权边界
+  不变。
+
+## v9.12.0（2026-11-26）认知分级与自动执行
+
+认知调度改为 **T0–T3 分级**，等级由**用户原始意图**、目标、合同文字与状态事实确定性判定，
+文件类型、工作项数量与默认 `risk=medium` 不能单独把任务降为 T0；`docs`/`mechanical` 若内容
+涉及治理/架构/协作规则仍升级。窗口固定为 T0 无、T1 `A`、T2/T3 `A/B/E`，C 仍由事件触发。
+`start --intent` / `intent --text|--file` 登记原始意图（`intent_sha256`，默认不可覆盖），材料
+按阶段组织（A 原始意图与边界、B 调查事实与候选方案、C 新增事实与决策问题、E 最终结果与剩余
+风险）。`auto` 策略下生命周期命令**自动发出真实请求**，每条命令至多 1 条义务，调用记录带
+`tier` / `dispatch` / `cognition_family`，`cognition-stats` 重建为 expected / triggered /
+invoked / succeeded / failed / reused / deferred / skipped / missed ＋ auto/manual ＋
+等级/窗口/覆盖/采纳维度。义务、复用、失败、退避与门禁语义不变。
+
+## v9.11.0（2026-11-25）认知自动调度与调用率优化
+
+复杂度按**合同内容**判定——新增 `high-impact-scope` 信号（治理/规则/架构/协作/门禁类文字），
+与任务类型解耦，`docs` / `mechanical` 任务不会因为文件类型被静默跳过；策略**随任务生效**
+（命令行显式 > 环境变量 > 任务策略 > 命令默认，`start` 记录的默认 `auto` 对后续命令持续
+有效，任务级 `off` 对 `drive` 也生效）；调度点收敛为生命周期命令，纯记录命令不隐式付费；
+义务记录 `opened_by`，`cognition-stats` 输出 `lifecycle` 生命周期口径（含跳过原因与漏调
+归因）。窗口关闭动作计入 `changes` 并落盘，漏调事实不会随内存副本丢失。
+
+## v9.10.0（2026-11-25）认知命名收敛与 SOL 退役
+
+命令与文件统一为 `cognition-*`（`cognition-consult` / `cognition-plan` / `cognition-review` /
+`cognition-accept` / `cognition-schedule` / `cognition-stats`），旧 `sol-*` 命令与 `--sol`
+别名已移除（解析阶段即拒绝，不保留跳转表）；状态里的 `sol_calls` / `sol_reviews` /
+`sol_advisories` / `sol_backoff` / `sol_schedule` 只读兼容：不迁移、不回写。
+v9.10.0–v9.13.1 期间认知通道只有 `gpt-6.2-astra`（`reasoning.effort="high"`、`standard`、零
+工具单轮），没有 `--model` 开关，也没有失败回退；v9.14.0 起默认回切 `gpt-6.2-sol`，Astra
+作为显式可选保留（v9.15.0 起同时是唯一单次兜底目标），退避窗口仍按 `provider + model +
+error_class` 隔离，成功只清本模型。`evaluate` 的认知建议键为 `cognition`，知识交接用
+`--target cognition`（旧 `sol` 归一）。
 
 ## v9.9.0（Astra 默认认知引擎迁移与调用效率优化，2026-11-25）
 
