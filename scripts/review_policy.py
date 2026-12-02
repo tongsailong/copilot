@@ -140,6 +140,25 @@ REVIEW_REQUEST_TERMS = (
     "请", "帮我", "麻烦", "一次", "一下", "一遍", "进行", "做次", "全面",
     "彻底", "轻量", "完整", "仔细", "认真", "尽", "please", "do a", "perform a",
 )
+# ASCII 对象词按词边界匹配：`pr` 不能命中 `provider`，`code` 不能命中 `ZCode`。
+_ASCII_OBJECT_RE = {
+    term: re.compile(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])")
+    for term in REVIEW_OBJECT_TERMS if term.isascii()
+}
+# 请求语气词会被名词/副词吞掉：“完整性”“尽快/尽量/尽管”不是请求语气
+# （2026-12-02 评审：此前“Skill 完整性检查”被当成“检查·请求”）。
+REVIEW_REQUEST_FALSE_SUFFIXES = {"完整": ("性",), "尽": ("快", "量", "管")}
+# 流程步骤语境：动作词紧前是这些词时，描述的是提交/发布流程里的一步，不是要求
+# Copilot 做一次评审（“提交前审查完整 staged diff”“提交审核”）。
+REVIEW_STEP_PREFIXES = (
+    "提交前", "提交时", "推送前", "推送时", "发布前", "发布时", "合并前",
+    "暂存前", "上线前", "打包前", "安装前", "执行前", "提交", "上传",
+)
+# 名词化左邻：“完整性检查/一致性审查/安全性检查”是名词短语，不是动作请求。
+REVIEW_NOMINAL_LEFT = ("性",)
+# 通用动词（检查/审核/检视）与普通工程步骤几乎无法区分，只有明确请求语气才判为
+# 评审请求；强动作词（评审/审查/审阅）仍可用“对象”证据。
+REVIEW_GENERIC_VERBS = ("审核", "检视", "检查")
 # 机制开发/讨论语：动作词前紧邻这些词时是“实现/介绍/讨论这个机制”，不是请求。
 REVIEW_META_PREFIXES_ZH = (
     "实现", "修复", "开发", "设计", "介绍", "讨论", "更新", "说明", "编写",
@@ -226,6 +245,59 @@ def _neutralize_quoted_references(text: str) -> str:
     return "".join(chars)
 
 
+def _object_hit(text: str) -> str:
+    """返回命中的被评审对象词；ASCII 词按词边界匹配。
+
+    裸子串匹配会把 `pr` 命中 `provider`、把 `code` 命中 `ZCode`（2026-12-02 评审
+    发现的真实误报），因此 ASCII 对象词要求前后不是字母/数字；中文词仍按子串。
+    """
+    if not text:
+        return ""
+    for term in REVIEW_OBJECT_TERMS:
+        if term.isascii():
+            if _ASCII_OBJECT_RE[term].search(text):
+                return term
+        elif term in text:
+            return term
+    return ""
+
+
+def _name_suffix_phrase(text: str, end: int) -> bool:
+    """动作词紧跟的是“评审系统/评审机制”这类名词组合，而不是一次评审动作。
+
+    只看紧后两个字会误杀“请评审系统架构”：“系统”本身既在名词组合表里，又是常见
+    被评审对象（2026-12-02 评审发现的漏判）。因此名词组合后面若紧接另一个对象词
+    （“系统架构”“配置变更”“文档质量”），按对象短语处理，不当作机制名。
+    """
+    if text[end:end + 2] not in REVIEW_NAME_SUFFIXES:
+        return False
+    rest = text[end + 2:end + 2 + REVIEW_SUFFIX_WINDOW]
+    # “评审流程的设计/评审机制的说明”是名词短语（“的/之”后接中心语），不是动作。
+    if rest[:1] in ("的", "之"):
+        return True
+    # “评审流程和优化方案”是并列名词短语：连词后面接的仍是同一个名词列表。
+    if rest[:1] in ("和", "与", "及", "、", "，", ","):
+        return True
+    return not _object_hit(rest)
+
+
+def _request_tone(prefix: str) -> bool:
+    """动作词前窗口里是否有真正的请求语气（排除“完整性/尽快”这类假阳性）。"""
+    for term in REVIEW_REQUEST_TERMS:
+        start = 0
+        while True:
+            at = prefix.find(term, start)
+            if at < 0:
+                break
+            start = at + len(term)
+            blocked = REVIEW_REQUEST_FALSE_SUFFIXES.get(term)
+            after = prefix[at + len(term):at + len(term) + 1]
+            if blocked and after in blocked:
+                continue
+            return True
+    return False
+
+
 def _review_action_evidence(text: str) -> tuple[bool, str]:
     """判断（已中性化的）用户原话是否有“要求执行一次评审”的语义证据。
 
@@ -243,18 +315,33 @@ def _review_action_evidence(text: str) -> tuple[bool, str]:
                 break
             start = at + len(verb)
             end = at + len(verb)
-            if text[end:end + 2] in REVIEW_NAME_SUFFIXES:
-                continue
             prefix = text[max(0, at - REVIEW_PREFIX_WINDOW):at]
             meta_prefix = text[max(0, at - REVIEW_META_WINDOW_ZH):at]
             if any(meta in meta_prefix for meta in REVIEW_META_PREFIXES_ZH):
                 continue
             suffix = text[end:end + REVIEW_SUFFIX_WINDOW]
             before = text[max(0, at - REVIEW_SUFFIX_WINDOW):at]
-            if any(term in suffix or term in before
-                   for term in REVIEW_OBJECT_TERMS):
+            request = _request_tone(prefix)
+            # 名词组合（评审机制/评审报告）不是动作；“请评审系统架构”这类明确请求
+            # 语气优先，避免把对象短语当成机制名。
+            if _name_suffix_phrase(text, end) and not request:
+                continue
+            # 流程步骤（提交前审查 diff）、名词化左邻（完整性检查）、引用已完成
+            # 动作（评审后完成的改动）都不是“要求 Copilot 做一次评审”。
+            if any(prefix.endswith(step) for step in REVIEW_STEP_PREFIXES):
+                continue
+            if text[max(0, at - 1):at] in REVIEW_NOMINAL_LEFT:
+                continue
+            if suffix[:1] in ("后", "的") and not request:
+                continue
+            if verb in REVIEW_GENERIC_VERBS:
+                # 通用动词只认明确请求语气；普通“检查/审核”属工程步骤。
+                if request:
+                    return True, f"{verb}·请求"
+                continue
+            if _object_hit(suffix) or _object_hit(before):
                 return True, f"{verb}·对象"
-            if any(term in prefix for term in REVIEW_REQUEST_TERMS):
+            if request:
                 return True, f"{verb}·请求"
     for match in REVIEW_ACTION_VERB_PATTERN.finditer(text):
         at, end = match.start(), match.end()
@@ -264,10 +351,9 @@ def _review_action_evidence(text: str) -> tuple[bool, str]:
             continue
         before = text[max(0, at - REVIEW_SUFFIX_WINDOW):at]
         suffix = text[end:end + REVIEW_SUFFIX_WINDOW]
-        if any(term in suffix or term in before
-               for term in REVIEW_OBJECT_TERMS):
+        if _object_hit(suffix) or _object_hit(before):
             return True, f"{match.group(0)}·object"
-        if any(term in prefix for term in REVIEW_REQUEST_TERMS):
+        if _request_tone(prefix):
             return True, f"{match.group(0)}·request"
     return False, ""
 
@@ -289,7 +375,7 @@ def _compound_action_evidence(text: str) -> tuple[bool, str]:
                 break
             start = at + len(phrase)
             end = at + len(phrase)
-            if text[end:end + 2] in REVIEW_NAME_SUFFIXES:
+            if _name_suffix_phrase(text, end):
                 continue
             meta_prefix = text[max(0, at - REVIEW_META_WINDOW_ZH):at]
             if any(meta in meta_prefix for meta in REVIEW_META_PREFIXES_ZH):
@@ -301,10 +387,9 @@ def _compound_action_evidence(text: str) -> tuple[bool, str]:
             suffix = text[end:end + REVIEW_SUFFIX_WINDOW]
             # 对象证据只看短语之后：避免把“实现 Copilot 评审优化…”里的机制开发语
             # “实现”误当成被评审对象。
-            if any(term in suffix for term in REVIEW_OBJECT_TERMS):
+            if _object_hit(suffix):
                 return True, f"{phrase}·对象"
-            if any(term in prefix or term in suffix
-                   for term in REVIEW_REQUEST_TERMS):
+            if _request_tone(prefix) or _request_tone(suffix):
                 return True, f"{phrase}·请求"
     return False, ""
 

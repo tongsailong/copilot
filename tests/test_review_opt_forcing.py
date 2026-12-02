@@ -496,6 +496,59 @@ class IntentScopeTests(ReviewOptBase):
         self.assertEqual(self.obligations(), [])
 
 
+class RecognitionTighteningTests(unittest.TestCase):
+    """F1（2026-12-02 评审）：对象词误匹配与通用动词误报的定向反例。
+
+    真实语料里 62 个命中中有 26 个是“提交前审查 diff”“检查 provider/ZCode”
+    这类工程步骤；而“请评审系统架构”这种真实请求必须保留。这里只锁定行为，
+    不引用内部实现标识符。
+    """
+
+    def detect(self, text: str) -> dict:
+        return RP.review_optimization({"intent": text})
+
+    def test_ascii_object_terms_need_word_boundary(self):
+        for text in ("检查 provider 配置是否正确",
+                     "核对 ZCode 的配置文件",
+                     "确认 prompt 模板是否一致"):
+            with self.subTest(text=text):
+                self.assertFalse(self.detect(text)["hit"], text)
+
+    def test_process_steps_and_nominal_forms_are_not_requests(self):
+        for text in ("提交前审查完整 staged diff",
+                     "推送前检查所有测试",
+                     "不提交应用审核或发布",
+                     "增长任务进入人工审核",
+                     "核对 Skill 完整性检查结果",
+                     "用 DesignWise 评审后实施修复",
+                     "说明评审机制与评审流程的设计"):
+            with self.subTest(text=text):
+                self.assertFalse(self.detect(text)["hit"], text)
+
+    def test_genuine_requests_survive_tightening(self):
+        for text in ("请评审系统架构、技术选型与范围控制方案",
+                     "帮我审查一下这个模块的正确性",
+                     "请评审这份交付报告",
+                     "帮我评审优化当前代码",
+                     "Please review the PR diff."):
+            with self.subTest(text=text):
+                out = self.detect(text)
+                self.assertTrue(out["hit"], text)
+                self.assertIn(out["source"],
+                              ("intent-request", "intent-executional"))
+
+    def test_explicit_flags_still_win(self):
+        self.assertTrue(self.detect("优化启动速度")["hit"] is False)
+        self.assertEqual(
+            RP.review_optimization({"intent": "优化启动速度",
+                                    "review_opt": True})["source"],
+            "explicit-on")
+        self.assertEqual(
+            RP.review_optimization({"intent": "请评审系统架构",
+                                    "review_opt": False})["source"],
+            "explicit-off")
+
+
 # ── A3. 等级回归：T1/T2/T3 判定不变，只有 A 窗口被强制 ────────────────────
 class TierRegressionTests(ReviewOptBase):
     """评审优化只追加 A 窗口，不改写 T1/T2/T3 的原有窗口集合。"""

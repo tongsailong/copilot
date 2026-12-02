@@ -1119,14 +1119,19 @@ class ReviewOptStopWiringTests(StopGuardBase):
                                        "session_id": SESSION, "prompt": text})
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
-    def satisfy_obligation(self) -> None:
+    def satisfy_obligation(self, opened_at=None, closed_at=None) -> None:
         state = self.state()
         state["cognition_schedule"] = {
             "schema": "copilot-cognition-schedule/v1", "next_id": 2,
-            "obligations": [{"id": "SO1", "event": "start", "stage": "understanding",
+            "obligations": [{"id": "SO1", "obligation_id": "SO1",
+                             "event": "start", "stage": "understanding",
                              "mode": "consult", "status": "satisfied",
                              "require_primary_model": True,
-                             "review_optimization": True}],
+                             "review_optimization": True,
+                             "opened_at": (G.now_iso() if opened_at is None
+                                           else opened_at),
+                             "closed_at": (G.now_iso() if closed_at is None
+                                           else closed_at)}],
         }
         self.save(state)
 
@@ -1169,6 +1174,37 @@ class ReviewOptStopWiringTests(StopGuardBase):
         proc = self.run_guard()
         self.assertNotIn("评审优化接线", proc.stderr)
         self.assertFalse(os.path.exists(self.marker_path()))
+
+    def test_earlier_satisfied_obligation_does_not_clear_new_request(self):
+        # 2026-12-02 评审：同一会话再次提出评审请求时，上一次请求已核销的义务
+        # 不能替这一次结清——否则标记被静默清掉，新请求可能从未建立义务。
+        self.prompt()
+        self.satisfy_obligation(opened_at="2026-01-01T00:00:00Z",
+                                closed_at="2026-01-01T00:01:00Z")
+        proc = self.run_guard()
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("评审优化接线", proc.stderr)
+        self.assertTrue(os.path.exists(self.marker_path()),
+                        "早于本次请求的核销事实不得清除标记")
+
+    def test_late_completion_of_old_obligation_does_not_clear_marker(self):
+        # 交错反例（v9.20.0 收口认知 P0）：旧义务在请求之前打开、调用迟到在请求
+        # 之后才完成——完成时间晚于标记，但它不是本请求的义务。
+        self.prompt()
+        self.satisfy_obligation(opened_at="2026-01-01T00:00:00Z")
+        proc = self.run_guard()
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("评审优化接线", proc.stderr)
+        self.assertTrue(os.path.exists(self.marker_path()))
+
+    def test_satisfied_obligation_without_opened_at_does_not_clear(self):
+        # 历史记录可能缺 opened_at：无法证明窗口在本次请求之后打开，按未核销处理。
+        self.prompt()
+        self.satisfy_obligation(opened_at="")
+        proc = self.run_guard()
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("评审优化接线", proc.stderr)
+        self.assertTrue(os.path.exists(self.marker_path()))
 
     def close_task(self) -> None:
         state = self.state()

@@ -328,6 +328,62 @@ class AdviceClosureTests(AdviceBase):
                          G.closure_verification_digest(self.state()))
 
 
+class ClosureReanchorTests(AdviceBase):
+    """v9.20.0 收口重锚定：只允许“建议行自身变化”重锚，交付物变化仍失败关闭。
+
+    2026-12-02 评审发现这两个行为没有测试覆盖：收口调用的摘要既记录调用前的
+    最终验证摘要，又包含该调用自己的建议行，于是“处置自己的建议”会让摘要永远
+    过期。修复后的边界必须锁住——交付物（条件证据/测试/报告）先变了再处置，
+    不能把旧判断洗成新判断。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.start()
+        self.evidence("E1", "可复核的结果文件")
+        self.meet()
+        self.call_id = self.record_closure_call()
+        self.advice_id = self.advice_ids(self.call_id)[0]
+
+    def record_closure_call(self) -> str:
+        record = think_record(priority=[])
+        record["stage"] = "closure"
+        G.record_cognition_call(
+            self.state_path, record, mode="CONSULT",
+            materials_sha256="e" * 64)
+        return G.cognition_call_id(self.state()["cognition_calls"][-1])
+
+    def call_record(self) -> dict:
+        return next(item for item in self.state()["cognition_calls"]
+                    if G.cognition_call_id(item) == self.call_id)
+
+    def events(self) -> list[str]:
+        return [str(item.get("event") or "")
+                for item in self.state().get("history") or []]
+
+    def test_disposing_own_advice_reanchors_to_current_digest(self):
+        self.dispose(self.call_id, self.advice_id,
+                     disposition="rejected", reason="不在本轮交付范围")
+        self.assertEqual(self.call_record()["final_verification_digest"],
+                         G.closure_verification_digest(self.state()))
+        self.assertIn("closure_cognition_reanchored", self.events())
+
+    def test_delivery_change_before_disposition_blocks_reanchor(self):
+        before = self.call_record()["final_verification_digest"]
+        # 交付物先变：新增条件证据使“排除本调用建议行”的摘要也移动。
+        self.evidence("E2", "新增的验证输出")
+        G.record_criterion(self.state_path, "C1", "met",
+                           evidence_ids=["E1", "E2"])
+        self.assertNotEqual(G.closure_verification_digest(self.state()), before)
+        self.dispose(self.call_id, self.advice_id,
+                     disposition="rejected", reason="不在本轮交付范围")
+        self.assertEqual(self.call_record()["final_verification_digest"], before,
+                         "交付物变化后不得重锚定旧判断")
+        self.assertNotIn("closure_cognition_reanchored", self.events())
+        with self.assertRaises(G.GovernanceError):
+            G.close_task(self.state_path)
+
+
 class EvidencePathTests(AdviceBase):
     def test_relative_path_uses_workspace_base_and_records_identity(self):
         os.makedirs(os.path.join(self.dir, "docs"))

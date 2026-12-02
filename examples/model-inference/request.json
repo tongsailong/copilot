@@ -1,0 +1,40 @@
+{
+  "protocol_version": "model-inference/v1",
+  "request_id": "example-2026-12-02-0001",
+  "caller": "app-growth-engine",
+  "task_type": "growth_insight",
+  "requested_model": "gpt-6.2-sol",
+  "instructions": "只根据 input 中的合成聚合数据解释，不得改写数值；输出中文。",
+  "input": {
+    "question": "示例：新增用户与 DAU 的周环比波动是否值得继续观察？",
+    "facts": [
+      {"metric_key": "new_users", "period": "2026-W47", "value": 1200},
+      {"metric_key": "new_users", "period": "2026-W48", "value": 950},
+      {"metric_key": "dau", "period": "2026-W47", "value": 4300},
+      {"metric_key": "dau", "period": "2026-W48", "value": 4100}
+    ],
+    "rules": [
+      "只能使用 input 中的数值",
+      "相关不等于因果",
+      "缺失数据不得当作 0"
+    ]
+  },
+  "output_schema": {
+    "type": "object",
+    "required": ["title", "problem", "recommended_actions", "confidence"],
+    "properties": {
+      "title": {"type": "string", "minLength": 1},
+      "problem": {"type": "string", "minLength": 1},
+      "recommended_actions": {
+        "type": "array",
+        "minItems": 1,
+        "items": {"type": "string", "minLength": 1}
+      },
+      "confidence": {"type": "string", "enum": ["high", "medium", "low"]}
+    },
+    "additionalProperties": false
+  },
+  "data_classification": "internal",
+  "require_exact_model": true,
+  "timeout": 120
+}

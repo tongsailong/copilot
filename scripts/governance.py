@@ -4390,12 +4390,16 @@ def test_verification_evidence(state: dict) -> tuple[bool, str]:
     return False, "missing"
 
 
-def closure_verification_digest(state: dict) -> str:
+def closure_verification_digest(state: dict, *, exclude_advice_call: str = "") -> str:
     """最终验证摘要：一次“最终工程验证”的稳定身份。
 
     只包含验证事实（合同、条件及其证据摘要、终态工作项结果、执行报告），不含
     未与条件/工作项关联的旁证，避免补一条备注就让收口判断失效；而新增条件证据、
     重跑测试报告或工作项结果变化都会产生新摘要 —— 旧收口判断不再覆盖新成果。
+
+    `exclude_advice_call` 只用于判断“某次收口调用自身的建议行是否已全部处置”：
+    排除该调用的建议行后如果交付物摘要未变，才允许重锚定记录摘要；交付物变化时
+    仍然失败关闭，避免把旧判断洗成新判断（v9.20.0 修正）。
     """
     contract = state.get("contract") or {}
     criteria = contract.get("criteria") or []
@@ -4412,7 +4416,8 @@ def closure_verification_digest(state: dict) -> str:
         for item in state.get("evidence") or []
         if isinstance(item, dict) and not item.get("dropped")
         and str(item.get("capture_cmd") or "").strip()])
-    advice_rows = advice_digest_rows(state)
+    advice_rows = advice_digest_rows(
+        state, exclude_call=str(exclude_advice_call or ""))
     digest: dict = {
         "task_id": state.get("task_id"),
         "iteration": _current_iteration_id(state),
@@ -5184,9 +5189,15 @@ def record_cognition_call(path: str, call: dict, *, mode: str = "",
             record["closure_key"] = RP.closure_key(state)
         # 收口判断的身份：记录当时的最终验证摘要，后续去重/失效按它比较。调用方
         # （生命周期调度）已在调用前确认摘要与义务一致；这里只兜底补齐。
-        if record["stage"] == "closure" \
-                and not record.get("final_verification_digest"):
-            record["final_verification_digest"] = closure_verification_digest(state)
+        if record["stage"] == "closure":
+            if not record.get("final_verification_digest"):
+                record["final_verification_digest"] = closure_verification_digest(state)
+            # 交付物基线（不含本调用自身建议行）：建议逐条处置后只有它保持不变，
+            # 才允许重锚定记录摘要；交付物变化仍让收口判断过期（v9.20.0）。
+            if not record.get("final_verification_digest_no_advice"):
+                record["final_verification_digest_no_advice"] = \
+                    closure_verification_digest(
+                        state, exclude_advice_call=record["call_id"])
     # 采纳状态：未登记时为空，由 record_cognition_acceptance 显式回填。
     if not isinstance(record.get("acceptance"), dict):
         record["acceptance"] = {"status": "pending"}
@@ -5928,7 +5939,7 @@ def advice_pending(state: dict) -> list[dict]:
     return pending
 
 
-def advice_digest_rows(state: dict) -> list[list]:
+def advice_digest_rows(state: dict, *, exclude_call: str = "") -> list[list]:
     """收口摘要输入：适用建议集合（含待处置）+ 当前有效处置与证据绑定。
 
     只有启用逐条处置的任务才产生这些行；历史状态没有该标记，摘要保持原值，
@@ -5958,6 +5969,8 @@ def advice_digest_rows(state: dict) -> list[list]:
         if cognition_call_mode(record) not in ("CONSULT", "PLAN"):
             continue
         call_id = cognition_call_id(record)
+        if exclude_call and call_id == exclude_call:
+            continue
         for item in advice_items(record):
             entry = _advice_entry(record, item["advice_id"]) or {}
             rows.append([
@@ -6110,6 +6123,7 @@ def record_advice_disposition(path: str, call_id: str, advice_id: str, *,
         "verification_refs": list(verifications),
         "work_item_refs": list(work_items["linked"]),
     })
+    _reanchor_closure_call_after_advice(state, record)
     save_state(path, state)
     return {
         "call_id": cognition_call_id(record),
@@ -6118,6 +6132,56 @@ def record_advice_disposition(path: str, call_id: str, advice_id: str, *,
         "text": target["text"],
         "pending": [item["advice_id"] for item in advice_pending(state)],
     }
+
+
+def _reanchor_closure_call_after_advice(state: dict, record: dict) -> str:
+    """收口调用的建议全部处置后，把它的记录摘要重锚定到当前最终验证摘要（v9.19.1）。
+
+    收口 CONSULT 的回答会被派生成 `strategy/priority/decisions` 建议行并进入
+    `closure_verification_digest`，而该调用的 `final_verification_digest` 是在
+    **调用前**算好写进记录的：于是“完成一次收口判断”本身就让记录摘要过期，
+    逐条处置又让它再过期一次，`close_task` 的过期检查（对启用逐条处置的任务
+    失败关闭）就永远不可能满足，只能不停“补做”。
+
+    这里只做一件事：当该调用自己的建议**全部**处置完之后，把记录摘要更新为
+    当前值，并在历史里留痕（旧值、新值、原因）。语义不变——一次收口判断仍然
+    必须覆盖当前交付物；变的只是“判断本身的账本行”不再让判断失效。交付物
+    （条件、证据、工作项、测试）之后再变，摘要照样移动，过期检查照样失败关闭。
+
+    v9.20.0 修正：只有“排除本调用建议行后的交付物摘要”与记录时一致，才允许
+    重锚定。否则先用新证据把交付物改掉、再逐条处置建议，就会把旧判断洗成新
+    判断；这种情况必须继续失败关闭。
+
+    返回重锚定后的摘要；没有重锚定时返回空串。
+    """
+    if str(record.get("stage") or "") != "closure":
+        return ""
+    if str(record.get("status") or "") != "completed":
+        return ""
+    pending = [item["advice_id"] for item in advice_items(record)
+               if _advice_entry(record, item["advice_id"]) is None]
+    if pending:
+        return ""
+    call_id = cognition_call_id(record)
+    base_recorded = str(record.get("final_verification_digest_no_advice") or "")
+    if not base_recorded:
+        return ""
+    base_current = closure_verification_digest(
+        state, exclude_advice_call=call_id)
+    if base_current != base_recorded:
+        return ""
+    current = closure_verification_digest(state)
+    previous = str(record.get("final_verification_digest") or "")
+    if current == previous:
+        return ""
+    record["final_verification_digest"] = current
+    _history(state, "closure_cognition_reanchored", {
+        "call_id": cognition_call_id(record),
+        "previous_digest": previous,
+        "current_digest": current,
+        "reason": "本调用自身建议全部处置后重锚定；建议行不计为交付物变化",
+    })
+    return current
 
 
 def advice_view(state: dict, call_id: str) -> dict:
