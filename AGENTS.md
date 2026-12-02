@@ -14,7 +14,12 @@ Copilot 是运行于 ZCode 内的**轻量协作治理 Skill**：负责任务承�
 归因**的模型级/传输级故障时唯一的单次兜底目标）。没有第二认知通道、没有 `--model` 切换；
 兜底只有一次、同一认知对象、不写默认模型、不切 Provider、不产生第三次尝试。
 
-当前基线 **v9.17.0**（评审优化强制真实 SOL 认知：用户明确的评审优化任务，无论认知等级
+当前基线 **v9.18.1**（收口后采纳提示可执行、强制义务收口 fail-closed：评审优化任务的 `require_primary_model`
+义务未由真实主模型答复、且无合法放弃/外部阻塞终态时，`closure --close` 与 `drive` PASS
+路径在收口同步之后检查缺口并失败关闭，补建义务同样阻断；评审优化任务上收口认知摘要失效
+（答复不覆盖当前最终验证）同样失败关闭，普通任务只提示；`--cognition off` 只影响本次命令且
+必须打印未执行义务与强制提示；`capture_cmd` 完整保存、超 4000 字符显式报错，证据采集超时
+可配置（`COPILOT_EVIDENCE_TIMEOUT`）；手动 `--stage` 认知自动生成材料。v9.17.0 引入评审优化强制真实 SOL 认知：用户明确的评审优化任务，无论认知等级
 （T0–T3）都强制一次由**请求的主模型**真实答复的 CONSULT。识别确定性且**只读用户原始意图**
 （`start --intent` / `intent --text|--file`），不读目标、合同、文档或模型自述：机制名
 （`评审优化`/`review-opt`/`认知能力升级` 等）先中性化，只有在“实现/修复/介绍/讨论/更新该
@@ -108,8 +113,12 @@ v9.14.0 的默认模型回切 SOL 与 v9.13.1 的认知策略作用域分离不�
   （退出码 0）；REVIEW 只在用户明确要求时执行。认知不进入 Finding 台账，不影响阶段与 G1–G3。
 - **收口顺序**：最终工程验证（`closure_readiness` 是 E 窗口与收口的唯一准入）→ 收口 CONSULT
   → ZCode `cognition-accept` 独立验收 → G1–G3 fail-closed 收口；工作项全部关闭或 G1–G3 通过都
-  不等于验证完成。G4 原生只读复核正式退役，历史记录只读保留；原生复核信封出现时返回
-  `native_review_retired`。
+  不等于验证完成。v9.18.0 起收口同步之后另查强制主模型义务缺口：未由真实主模型答复且无
+  `user-waived`/`external-block`/`superseded-by-newer`/`contract-amended` 终态时失败关闭，
+  补建义务同样阻断；非强制义务未执行只提醒。v9.18.1 起采纳提示只在当前状态可执行时给出：
+  任务已 CLOSED 用 `cognition-accept --historical` 历史回填，未收口用普通登记；提示只在收口成功
+  （或 `drive` PASS）之后打印，收口被拒绝时不打印，采纳仍是 advisory。G4 原生只读复核正式退役，历史记录只读保留；
+  原生复核信封出现时返回 `native_review_retired`。
 - **上下文与恢复**：只读 Context Engine（`resolve`/`recall`/`pack`/`capture`）衔接原生
   Memory、Vault 与工程现场，零模型调用、不写知识库；SessionStart 只读快照与 UserPromptSubmit
   只读提醒都不改写 `state.json`（用户输入只追加到 `.user-inputs.jsonl`），异常一律 exit 0；

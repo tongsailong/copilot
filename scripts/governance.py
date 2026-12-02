@@ -3968,6 +3968,12 @@ def _evidence_entry(state: dict, eid: str) -> dict | None:
     return None
 
 
+# capture_cmd 是“哪条测试真的跑过”的唯一核对依据：它必须与合同声明的命令逐
+# 词元对应（`_command_covers`）。静默截断会让长命令永远匹配不上合同命令，表现为
+# 莫名其妙的 `required_tests_missing`，因此超限时显式失败而不是截断存储。
+CAPTURE_CMD_MAX = 4000
+
+
 def register_evidence(state: dict, eid: str, *, kind: str = "",
                       text: str | None = None, file_path: str | None = None,
                       note: str = "", capture_cmd: str = "") -> dict:
@@ -3978,6 +3984,12 @@ def register_evidence(state: dict, eid: str, *, kind: str = "",
         raise GovernanceError(f"证据 id {eid!r} 非法（应形如 E1）。")
     if bool(file_path) == (text is not None):
         raise GovernanceError("证据登记必须且只能提供 --file 或 --text 之一。")
+    capture_text = (capture_cmd or "").strip()
+    if len(capture_text) > CAPTURE_CMD_MAX:
+        raise GovernanceError(
+            f"capture_cmd 过长（{len(capture_text)} 字符 > {CAPTURE_CMD_MAX}）："
+            "不会被静默截断。请缩短为可核对的命令（长脚本放进脚本文件，命令里"
+            "只调用脚本），否则无法与合同 test_policy.commands 对应。")
     if file_path:
         path = os.path.abspath(file_path)
         if not os.path.isfile(path):
@@ -4010,7 +4022,7 @@ def register_evidence(state: dict, eid: str, *, kind: str = "",
         "note": (note or "").strip()[:500],
         # 采集命令决定“这份证据能证明哪条测试真的跑过”：合同 test_policy 的
         # 执行验证按命令核对，而不是只看是否登记了某个文件。
-        "capture_cmd": (capture_cmd or "").strip()[:500],
+        "capture_cmd": capture_text,
         "dropped": False,
         "dropped_reason": "",
     }
@@ -4173,7 +4185,10 @@ def _gate_criteria(state: dict, *, cache: dict | None = None) -> dict:
                             cache[key] = actual
                     if actual != str(entry.get("sha256") or ""):
                         reasons.append({"code": "evidence_tampered",
-                                        "detail": f"{eid} 文件内容已被改动"})
+                                        "detail": f"{eid} 文件内容已被改动"
+                                                  "（证据不可替换：恢复原文件内容，"
+                                                  "或登记新证据并重新核销条件；"
+                                                  "不要用旧引用指向新内容）"})
                 except OSError as exc:
                     reasons.append({"code": "evidence_unreadable",
                                     "detail": f"{eid} 无法重读：{exc}"})
@@ -4349,6 +4364,49 @@ def closure_acceptance_pending(state: dict) -> dict | None:
             return None
         return {"call_id": str(call.get("call_id") or ""),
                 "stage": "closure", "digest": digest}
+    return None
+
+
+def cognition_accept_command(state: dict, call_id: str) -> str:
+    """采纳提示命令：CLOSED 任务必须带 `--historical`，否则命令必然失败。
+
+    v9.18.1 修复：`closure --close` 在写入 CLOSED 之后才提示采纳，此时普通
+    `cognition-accept` 被 `_assert_open` 拒绝（v9.18.0 实测 EXIT=2）。提示只在
+    **实际适用状态**下给出可执行命令：任务已收口就走既有的历史回填通道，
+    未收口仍按普通登记。采纳仍是 advisory，本函数只决定提示文本。
+    """
+    historical = " --historical" if bool(
+        (state.get("closure") or {}).get("closed")) else ""
+    return ("copilot_dispatch.py cognition-accept --state <state> "
+            f"--call-id {call_id} --status accepted|modified|rejected"
+            f"{historical} --rationale <依据>")
+
+
+def stale_closure_cognition(state: dict) -> dict | None:
+    """最新一次收口认知结论是否已不覆盖当前交付物（只读；advisory）。
+
+    收口 CONSULT 绑定的是当时的 `final_verification_digest`。若之后又改动了交付物
+    （证据、条件或代码范围），旧结论仍是历史事实，但不能用来声称“当前版本经过
+    独立复审”。这里只返回提示，不阻断收口（认知不是门禁），也不自动重新调用：
+    是否再审由主代理按风险（P0/P1、关键架构、数据、安全）决定。
+    """
+    digest = closure_verification_digest(state)
+    for call in reversed(state.get("cognition_calls") or []):
+        if not isinstance(call, dict):
+            continue
+        if str(call.get("stage") or "") != "closure":
+            continue
+        if str(call.get("status") or "") != "completed":
+            continue
+        recorded = str(call.get("final_verification_digest") or "")
+        if not recorded:
+            return None
+        if recorded == digest:
+            return None
+        return {"call_id": str(call.get("call_id") or ""),
+                "recorded_digest": recorded,
+                "current_digest": digest,
+                "called_at": str(call.get("created_at") or "")}
     return None
 
 
@@ -6400,6 +6458,135 @@ def cognition_schedule_warnings(state: dict) -> list[str]:
     return warnings
 
 
+# 强制主模型义务的“真实答复之外”的合法终态来源：用户明确放弃、真实外部阻塞、
+# 被新计划/新合同取代。定义在调度层（唯一口径），现场必须与重开口径一致。
+FORCED_TERMINAL_SKIPS = SCH.PRIMARY_SKIP_SOURCES
+
+
+def forced_cognition_gaps(state: dict) -> list[dict]:
+    """强制主模型认知义务的收口缺口（只读；空列表表示可以收口）。
+
+    评审优化任务（v9.17）成立的条件是一次真实主模型答复，因此
+    `require_primary_model` 的义务不能像普通 advisory 义务那样随收口一关了之：
+    未执行、执行失败、兜底降级、模型身份无法证明都必须在写 CLOSED 之前暴露。
+    合法终态只有：真实主模型答复已核销、用户明确放弃、真实外部阻塞、被新计划或
+    新合同取代（后两者由新义务/新合同继续承担）。
+
+    只检查当前合同的义务：合同修订后旧合同窗口不再适用（`_expire_superseded`
+    已把它们记为 `contract-amended`）。
+    """
+    current_contract = str(state.get("contract_sha256") or "")
+    view = SCH.schedule_view(state)
+    rows: list[dict] = []
+    for item in SCH.obligations(state):
+        if not isinstance(item, dict):
+            continue
+        if not SCH.obligation_requires_primary(item):
+            continue
+        recorded = str(item.get("contract_sha256") or "")
+        if current_contract and recorded and recorded != current_contract:
+            continue
+        status = str(item.get("status") or "").strip()
+        if status == "satisfied" and SCH.obligation_satisfied_by_primary(state, item):
+            continue
+        if status == "skipped" \
+                and str(item.get("skip_by") or "") in FORCED_TERMINAL_SKIPS:
+            continue
+        disposition = SCH.obligation_disposition(item, view) or {}
+        rows.append({
+            "obligation_id": str(item.get("obligation_id") or ""),
+            "family": str(item.get("family") or ""),
+            "stage": str(item.get("stage") or ""),
+            "event": str(item.get("event") or ""),
+            "mode": str(item.get("mode") or "CONSULT"),
+            "status": status,
+            "window": str(item.get("window") or ""),
+            "required_model": str(item.get("required_model") or ""),
+            "failure": str(item.get("failure") or ""),
+            "disposition": str(disposition.get("kind") or ""),
+            "reason": str(disposition.get("reason") or ""),
+        })
+    return rows
+
+
+def forced_gap_remedy(gap: dict) -> str:
+    """一条缺口的可执行补救命令：补做真实主模型答复，或经用户明确授权放弃。"""
+    mode = str(gap.get("mode") or "CONSULT").upper()
+    sub = {"PLAN": "cognition-plan",
+           "REVIEW": "cognition-review"}.get(mode, "cognition-consult")
+    obligation_id = str(gap.get("obligation_id") or "")
+    retry = ""
+    if str(gap.get("status") or "") == "failed" \
+            or str(gap.get("disposition") or "") == "failed":
+        detail = str(gap.get("failure") or gap.get("reason") or "").strip()
+        retry = ("（上次执行失败"
+                 + (f"：{detail[:160]}" if detail else "")
+                 + "；修正原因后重新执行，兜底结论不能核销）")
+    return (
+        f"补做：copilot_dispatch.py {sub} --state <state> "
+        f"--obligation {obligation_id}{retry}；放弃：copilot_dispatch.py "
+        f"cognition-skip --state <state> --obligation {obligation_id} "
+        '--kind waiver --by user --quote "<用户授权放弃的原话>" --reason <依据>')
+
+
+def forced_primary_task(state: dict) -> bool:
+    """当前合同下是否存在强制主模型义务（评审优化任务的事实判据，只读）。"""
+    current_contract = str(state.get("contract_sha256") or "")
+    for item in SCH.obligations(state):
+        if not isinstance(item, dict):
+            continue
+        if not SCH.obligation_requires_primary(item):
+            continue
+        recorded = str(item.get("contract_sha256") or "")
+        if current_contract and recorded and recorded != current_contract:
+            continue
+        return True
+    return False
+
+
+def _stale_forced_message(stale: dict) -> str:
+    """收口认知结论已过期时的报错文本（只在强制主模型任务上使用）。
+
+    义务“已核销”只说明当时有一次合格答复；如果之后最终验证摘要变化（新证据、
+    条件重核销、交付物改变），那次答复就不再覆盖当前版本。此时收口会把过期结论
+    当成交付证据，所以必须失败关闭，而不是只打印提示。
+    """
+    return (
+        "收口认知结论已不覆盖当前交付版本，不能收口"
+        "（评审优化任务的强制主模型答复必须对应当前最终验证）：\n"
+        f"- 收口调用 {stale.get('call_id') or 'unknown'}"
+        f"（{stale.get('called_at') or '时间未知'}）记录摘要 "
+        f"{str(stale.get('recorded_digest') or '')[:12]}，当前摘要 "
+        f"{str(stale.get('current_digest') or '')[:12]}\n"
+        "  补做：copilot_dispatch.py cognition-consult --state <state> "
+        "--stage closure --force --trigger new-evidence "
+        "--reason '最终验证摘要已变化'\n"
+        "  放弃：copilot_dispatch.py cognition-skip --state <state> "
+        "--obligation <id> --kind waiver --by user "
+        "--quote \"<用户授权放弃的原话>\" --reason <依据>\n"
+        "  说明：只在新证据、条件重核销或交付物改变最终验证摘要时触发；任务账本或"
+        "无关文件的变化不改变摘要。")
+
+
+def _forced_gap_message(gaps: list[dict]) -> str:
+    """把强制义务缺口组织成可直接执行的报错文本。"""
+    lines = ["强制主模型认知义务尚未完成，不能收口"
+             "（评审优化任务要求真实主模型答复，兜底不算满足）："]
+    for gap in gaps[:6]:
+        label = (f"{gap['obligation_id']}（{gap['family']}/{gap['event']}，"
+                 f"status={gap['status'] or 'unknown'}"
+                 + (f"，要求模型={gap['required_model']}"
+                    if gap.get("required_model") else "") + "）")
+        lines.append(f"- {label}")
+        if gap.get("reason"):
+            lines.append(f"  现状：{gap['reason']}")
+        lines.append("  " + forced_gap_remedy(gap))
+    if len(gaps) > 6:
+        lines.append(f"- 另有 {len(gaps) - 6} 条同类义务，用 "
+                     "`cognition-schedule --state <state>` 查看")
+    return "\n".join(lines)
+
+
 def closure_check(state: dict, *, task_dir: str = "",
                   cache: dict | None = None) -> dict:
     """三道门收口检查（G1–G3）。委托 `final_acceptance(deep=True)`，同一命令内
@@ -6415,7 +6602,8 @@ def closure_check(state: dict, *, task_dir: str = "",
 
 def close_task(path: str, *, by: str = "zcode-native", cognition_entry: str = "",
                cache: dict | None = None, cognition_policy: str = "",
-               cognition_auto: bool | None = None) -> dict:
+               cognition_auto: bool | None = None,
+               command_policy: str = "", command_source: str = "") -> dict:
     if cache is None:
         cache = {}
     state = load_state(path)
@@ -6470,8 +6658,29 @@ def close_task(path: str, *, by: str = "zcode-native", cognition_entry: str = ""
     # 收口前把调度窗口按事实关闭，并快照进 closure：收口之后仍能核对“当时还有
     # 哪些义务未执行”。这不是门禁——工程验收已在上方由最终验收统一判定。
     schedule_before = SCH.summary(state)
+    # 收口命令的有效策略也要传给调度层：否则 `closure --cognition off` 关闭窗口
+    # 时，处置依据会只写任务级策略（auto），无法解释“为什么这次收口没有执行”。
+    # 命令级覆盖仍只进审计环，不写任务级策略与快照。
     sync_cognition_schedule(state, closed=True, policy=cognition_policy,
-                      auto_execution=cognition_auto)
+                            auto_execution=cognition_auto,
+                            task_policy=cognition_policy,
+                            command_policy=command_policy,
+                            command_source=command_source)
+    # 强制主模型义务的收口准入（v9.18）：评审优化任务的存在条件是一次真实主模型
+    # 答复。普通 advisory 认知义务可以随收口一并关闭，但 `require_primary_model`
+    # 义务不能：未执行、失败、兜底降级、身份无法证明都必须在这里失败关闭，否则
+    # 任务会在“评审优化要求未兑现”的情况下被写成 CLOSED/PASS（历史上真实发生过）。
+    # 检查放在 sync 之后：收口同步本身可能补建/重开 A 义务并把它按“未执行”关闭，
+    # 这种补建也必须被拦下（此时内存改动尚未落盘，抛错不会污染状态文件）。
+    gaps = forced_cognition_gaps(state)
+    if gaps:
+        raise GovernanceError(_forced_gap_message(gaps))
+    # 义务“已核销”不等于“答复对应当前交付版本”（v9.18）：评审优化任务的强制
+    # 答复若绑定的是旧最终验证摘要，收口会把过期结论当成交付证据。普通任务仍只
+    # 提示、不阻断（认知不是门禁），只有强制主模型契约才失败关闭。
+    stale = stale_closure_cognition(state)
+    if stale and forced_primary_task(state):
+        raise GovernanceError(_stale_forced_message(stale))
     schedule_snapshot = SCH.summary(state)
     schedule_snapshot["at_close"] = {
         "pending_before_close": schedule_before.get("pending", 0),

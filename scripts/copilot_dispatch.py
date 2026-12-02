@@ -53,7 +53,7 @@ import review_policy as RP  # noqa: E402
 import cognition_call as CC  # noqa: E402
 import cognition_schedule as SCH  # noqa: E402
 
-__version__ = "9.17.0"
+__version__ = "9.18.1"
 
 
 class CLIError(Exception):
@@ -243,6 +243,27 @@ def _inline_sources(args) -> list[str]:
     return sources
 
 
+# 证据采集的单条命令超时。bridge_evidence 自己的默认值是 120s，这对全量回归偏紧：
+# 1352 项用例在正常机器上约 105-115s，负载一高就被判超时，采集变成空证据，而
+# 合同要求的测试"跑过但没有结果"，收口时表现为莫名其妙的失败。这里把上限放宽
+# 到 600s，并允许用 `COPILOT_EVIDENCE_TIMEOUT` 覆盖；超时仍然显式报错、不静默
+# 通过（bridge 会把超时命令列进"未纳入证据"）。
+CAPTURE_TIMEOUT_DEFAULT = 600.0
+CAPTURE_TIMEOUT_ENV = "COPILOT_EVIDENCE_TIMEOUT"
+
+
+def capture_timeout() -> float:
+    """证据采集超时（秒）：默认 600，环境变量可覆盖；非法值回落默认。"""
+    raw = os.environ.get(CAPTURE_TIMEOUT_ENV, "").strip()
+    if not raw:
+        return CAPTURE_TIMEOUT_DEFAULT
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return CAPTURE_TIMEOUT_DEFAULT
+    return value if value > 0 else CAPTURE_TIMEOUT_DEFAULT
+
+
 def _capture_evidence(state: dict, path: str, eid: str, command: str,
                       note: str = "") -> dict:
     """经 bridge_evidence 采集命令输出并登记为证据；返回 evidence entry。"""
@@ -251,7 +272,8 @@ def _capture_evidence(state: dict, path: str, eid: str, command: str,
     out_path = os.path.join(capture_dir, f"{eid}.md")
     cmd = [sys.executable, "-B", os.path.join(HERE, "bridge_evidence.py"),
            "--cmd", command, "--out", out_path,
-           "--cwd", os.getcwd(), "--goal", f"任务 {state.get('task_id')} 证据 {eid}"]
+           "--cwd", os.getcwd(), "--goal", f"任务 {state.get('task_id')} 证据 {eid}",
+           "--timeout", str(capture_timeout())]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         raise CLIError(f"证据采集失败（exit {proc.returncode}）："
@@ -689,6 +711,20 @@ def _cognition_schedule_step(path: str, args, *, gates_passed: bool = False,
         result["exit"] = _execute_obligation(path, target)
         return result
     if policy == "off":
+        # `off` 的作用域是“本次命令不发起付费调用”，不是“把窗口当作不存在”。
+        # 静默返回会让主代理误以为调度已处理完毕；历史上因此出现“收口时 E 窗口
+        # 从未执行、报告里也看不到”的漏调。这里只做零成本的可见性提示，并明确
+        # 强制主模型义务不因 off 免除（收口时仍会失败关闭）。
+        ids = "、".join(str(item.get("obligation_id")) for item in due[:6])
+        print(f"认知调度：本次命令策略为 off，未执行 {len(due)} 个待执行义务"
+              f"（{ids}）。")
+        forced = [item for item in due if SCH.obligation_requires_primary(item)]
+        if forced:
+            fids = "、".join(str(item.get("obligation_id")) for item in forced[:6])
+            print(f"注意：其中强制主模型义务 {len(forced)} 个（{fids}）不因 off "
+                  "免除；评审优化任务收口前必须由真实主模型答复满足，"
+                  "或由用户明确授权后用 cognition-skip --kind waiver 放弃。")
+        result["pending"] = [str(item.get("obligation_id")) for item in due]
         return result
     command = "python3 -B " + shlex.join(
         [os.path.abspath(__file__)]
@@ -1971,6 +2007,40 @@ def _cognition_channel_config(mode: str) -> dict:
     }
 
 
+# 手动（无义务）认知的 `--stage` → 生命周期窗口：材料模板与默认问题按窗口取，
+# 与调度义务使用同一套模板，避免两套口径。
+MANUAL_STAGE_EVENT = {
+    "understanding": ("startup", "A"),
+    "planning": ("plan-needed", "B"),
+    "development": ("milestone", "C"),
+    "stage": ("milestone", "C"),
+    "closure": ("closure", "E"),
+}
+
+
+def _manual_stage_obligation(args, mode: str) -> dict | None:
+    """手动认知给了 `--stage` 时，合成一个只用于生成材料的义务形状。
+
+    它不写入调度、不产生义务、不影响 G1–G3；只是让“补做一次收口判断”这类手
+    动调用不必先手写材料文件（材料的验证事实与收口准入仍由调用方同源计算）。
+    """
+    stage = str(getattr(args, "stage", "") or "").strip()
+    if stage not in MANUAL_STAGE_EVENT:
+        return None
+    event, family = MANUAL_STAGE_EVENT[stage]
+    return {
+        "obligation_id": "",
+        "event": event,
+        "family": family,
+        "mode": mode,
+        "stage": stage,
+        "level": "manual",
+        "question": (str(getattr(args, "question", "") or "").strip()
+                     or RP.question_for(event)),
+        "reason": str(getattr(args, "reason", "") or "").strip(),
+    }
+
+
 def _cognition_list(args, state: dict, mode: str, cfg: dict) -> int:
     records = G.list_cognition_calls(state, mode=mode)
     if args.json:
@@ -2056,12 +2126,19 @@ def _run_cognition_channel(args, mode: str) -> int:
     site_meta: dict = {"site_applied": False, "site_status": "off",
                        "site_digest": "", "site_chars": 0}
     if not args.materials:
+        manual = False
+        if obligation is None:
+            # 手动调用给了 --stage 时，材料同样可由状态确定性生成（收口窗口含完整
+            # 最终验证准入）：否则补做一次收口判断得先手写材料，打印出来的补救
+            # 命令就不可执行。没给 --stage 的手动调用仍要求 --materials。
+            obligation = _manual_stage_obligation(args, mode)
+            manual = obligation is not None
         if obligation is None:
             raise CLIError(
                 {"REVIEW": "cognition-review", "PLAN": "cognition-plan"}.get(mode, "cognition-consult")
                 + " 需要 --materials（或 --list）。")
         # 调度执行时材料由状态确定性生成：主代理不必先写材料文件，也不会因为
-        # 懒于写材料而放弃一次真实调用。手动调用仍以 --materials 为准。
+        # 懒于写材料而放弃一次真实调用。
         # 材料里的验证事实与收口准入同源：非收口窗口只给必要测试的验证状态
         # （便宜、不重算证据摘要），收口窗口给完整的最终验证准入。
         tests_ok, tests_source = G.test_verification_evidence(state)
@@ -2076,7 +2153,7 @@ def _run_cognition_channel(args, mode: str) -> int:
                                         site_exclude=site_exclude)
         if site_mode != "off":
             site_meta["site_applied"] = True
-        print(f"材料：按调度义务 {obligation_id} 自动生成 "
+        print(f"材料：按{'阶段 ' + str(obligation.get('stage')) if manual else '调度义务 ' + obligation_id} 自动生成 "
               f"（{len(materials)} 字符）", file=sys.stderr)
     else:
         materials = _read_text(args.materials)
@@ -2917,25 +2994,49 @@ def cmd_closure(args) -> int:
         fresh = step.get("state") if isinstance(step, dict) else None
         if not isinstance(fresh, dict) or step.get("executed"):
             fresh = G.load_state(path)
-        pending_acceptance = G.closure_acceptance_pending(fresh)
-        if pending_acceptance:
-            print("提醒（非阻断）：收口阶段有已生成、未登记的认知判断：")
-            print(f"- 调用：{pending_acceptance['call_id']}"
-                  f"（stage=closure，最终验证摘要 "
-                  f"{pending_acceptance['digest']}）")
-            print("可选：copilot_dispatch.py cognition-accept --state <state> "
-                  f"--call-id {pending_acceptance['call_id']} "
-                  "--status accepted|modified|rejected --rationale <依据>")
-            print("不登记采纳不影响收口：G1–G3 只由工程事实判定。")
+        # 采纳提示不能在这里打印命令：本命令紧接着写入 CLOSED，操作者拿回控制权
+        # 时普通 `cognition-accept` 会被 `_assert_open` 拒绝（v9.18.0 实测
+        # EXIT=2）。提示在收口成功后按**实际状态**给出可执行命令（见下）。
+        stale = G.stale_closure_cognition(fresh)
+        if stale:
+            print("提醒（非阻断）：最新收口认知结论已不覆盖当前交付物"
+                  f"（{stale['call_id']} 基于摘要 "
+                  f"{stale['recorded_digest'][:12]}，当前为 "
+                  f"{stale['current_digest'][:12]}）。")
+            print("旧结论不能声称“当前版本经过独立复审”；若改动属于 P0/P1、"
+                  "关键架构、数据或安全，建议按风险再执行一次收口认知判断：")
+            print("  copilot_dispatch.py cognition-consult --state <state> "
+                  "--stage closure --force --trigger new-evidence "
+                  "--reason '最终验证摘要已变化'")
+    resolution = _policy_resolution(args, state)
     closure = G.close_task(path, by=args.by, cache=cache,
                            cognition_entry="closure-command",
                            # 任务级策略（不是本次命令的覆盖）：收口快照要解释
                            # “为什么这个窗口没被自动执行”，不能把单次 off 写进去。
                            cognition_policy=_task_policy(state),
-                           cognition_auto=_auto_execution_allowed())
+                           cognition_auto=_auto_execution_allowed(),
+                           # 本次命令的有效策略单独传递：只用于处置依据（如实
+                           # 说明“这次收口为什么没执行”），不写任务级快照。
+                           command_policy=str(resolution["override"]),
+                           command_source=str(resolution["source"]))
     quality = closure.get("quality") or {}
     print(f"任务已收口：verdict={closure['verdict']} "
           f"iteration={closure['iteration_id']} by={closure['closed_by']}")
+    # 认知不是门禁，但未执行窗口必须留下可见事实（不只藏在 state.json 里）。
+    closed_state = G.load_state(path)
+    for warning in G.cognition_schedule_warnings(closed_state):
+        print(f"提醒（非阻断）：{warning}")
+    # 采纳是可选审计事实：提示必须给**当前状态可执行**的命令。此刻任务已
+    # CLOSED，普通登记会被拒绝，因此走既有的 `--historical` 历史回填通道。
+    pending_acceptance = G.closure_acceptance_pending(closed_state)
+    if pending_acceptance:
+        print("提醒（非阻断）：收口阶段的认知判断尚未登记采纳：")
+        print(f"- 调用：{pending_acceptance['call_id']}"
+              f"（stage=closure，最终验证摘要 {pending_acceptance['digest']}）")
+        print("可选：" + G.cognition_accept_command(
+            closed_state, pending_acceptance["call_id"]))
+        print("不登记采纳不影响收口，也不改变 G1–G3；任务已 CLOSED，"
+              "该命令走历史回填通道（--historical）。")
     if quality.get("verdict") == "pass_with_warnings":
         print(f"质量结论：{str(quality.get('raw_verdict') or 'PASS_WITH_WARNINGS').upper()}"
               "（原始结论保留，不改写为 PASS；已接受 "

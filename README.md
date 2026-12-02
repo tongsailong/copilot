@@ -32,6 +32,10 @@ Copilot 是运行在 ZCode 内的 **AI 现场认知、评审优化与协作治�
 - **证据与绑定**：证据先登记再消费，执行/复核结果绑定 `task/contract/plan/work_item/result sha256`；
   文件型证据重读校验摘要。
 - **收口门禁 G1–G3（fail-closed）**：工作项终态、合同/条件/证据完整性、Finding 台账与停摆检查。
+- **强制义务收口准入（v9.18）**：评审优化任务的 `require_primary_model` 义务未由真实主模型
+  答复时，`closure --close` 与 `drive` PASS 路径失败关闭（收口同步补建的义务同样阻断）；
+  用户放弃/外部阻塞等合法终态不算缺口且不会被改写；`--cognition off` 只影响本次命令并显示
+  未执行义务；`capture_cmd` 完整保存（>4000 字符显式报错，不再静默截断到 500）。
 - **评审优化强制认知（v9.17）**：用户明确的评审优化任务**只按原始意图**识别（机制名先
   中性化，“实现/介绍/更新该机制”不命中；`--review-opt`/`--no-review-opt` 可覆盖），无论
   等级（含 T0）都强制一次**真实主模型** CONSULT；义务带 `require_primary_model`，既有义务
@@ -215,6 +219,8 @@ python3 -B scripts-sync/sync_runtime.py --baseline --verify-baseline
 
 | 版本 | 要点 |
 |---|---|
+| **v9.18.1** | 收口后采纳提示可执行：`closure --close` 与 `drive` PASS 路径只在**收口成功之后**提示采纳，且命令按当前状态生成——任务已 CLOSED 时给 `cognition-accept --historical`（历史回填通道，普通登记会被 `_assert_open` 拒绝），未收口时给普通登记；收口被拒绝（强制义务缺口/摘要失效）时不打印收口后提示；`status` 在 CLOSED 上不再给出必然失败的命令。采纳仍为 advisory，不改变收口结论、G1–G3 与最终验证摘要 |
+| **v9.18.0** | 强制义务收口 fail-closed 与证据采集加固：`require_primary_model` 义务未由真实主模型答复时 `closure --close` / `drive` PASS 失败关闭并给出补做/放弃命令，检查在收口同步**之后**（补建义务同样阻断）；`user-waived`/`external-block`/`superseded-by-newer`/`contract-amended` 为合法终态，不被收口同步重新打开或改写成“未执行”；非强制义务未执行只提醒不阻断；`--cognition off` 打印未执行义务并单独提示强制义务不因 off 免除，处置依据记录本次关闭命令的有效策略与来源；收口认知摘要变化后打印“旧判断不覆盖当前交付物”提醒（普通任务只提示；**评审优化任务上失败关闭**，并给可执行的重做命令——手动 `--stage` 认知自动生成材料）；`capture_cmd` 完整保存（上限 4000 字符，超限显式报错，不再静默截断导致 `required_tests_missing`） |
 | **v9.17.0** | 评审优化强制真实 SOL 认知：**用户明确的评审优化任务无论 T0–T3 都强制一次由请求主模型真实答复的 CONSULT**。识别确定性且只读原始意图（机制名中性化 + 评审动作/对象/请求语气，或执行性短语；`--review-opt`/`--no-review-opt` 覆盖），普通“优化启动速度”“实现评审优化功能”不误判；既有义务单向升级、普通刷新不降级、重复刷新幂等；义务带 `require_primary_model=true`，只认 `requested_model == actual_model` 且 `fallback_used=false` 的已完成调用；Astra 兜底成功如实标记 `degraded`/`primary_model_confirmed=false`/`review_optimization_degraded`，义务结算 `failed`（`source=degraded-fallback`），**兜底不冒充真实 SOL、不核销**；失败同样不核销；复用只认同任务真实主模型结论（`reuse_primary_ok`）；仍是 advisory，不改 G1–G3，正式 REVIEW 准入与 fail-closed 不变 |
 | **v9.16.0** | 现场认知：认知材料自动附**确定性工程现场事实**（`copilot-site-digest/v1`）——Git 基线、改动清单、工作树内容摘要（未跟踪文件按**内容** sha256，跳过/不完整状态显式标注）、文件型证据 SHA 复核（只读 sha，不读正文）、有限历史召回（≤3 条）；零模型调用、零写入、无时间戳与账本计数，同一现场逐字节相同，复用键不受影响；Copilot 自身任务产物不计入现场，凭据类文件不读；口径区分采集事实 / 主代理声明 / SOL 推断，推断必须写入 `assumptions`/`unverified`/`challenges`；新增可选 `challenges`（未验证前提、更简单替代、边界、回归面、测试缺口、过度设计）与 `cognition-prompt-v7`，只作 advisory、不是门禁；SessionStart 只读简报附最近一次 CONSULT/PLAN 判断与 ≤2 条议程；手动认知 `--site auto\|off` 默认带现场 |
 | **v9.15.0** | SOL 主导认知 + Astra 单次兜底：默认模型发生**可明确归因**的模型级/传输级故障时，同一认知对象由 `gpt-6.2-astra` 接管**一次**（最多两次请求、同 Provider、零工具、`effort=high`），如实记录 `requested_model` / `actual_model` / `fallback_used` / `primary_error` / `attempt_count` 与两条 trace；认证/凭据冷却/账户额度/请求构造 4xx/回答质量**不**回退，显式 Astra 不反向回退，`COPILOT_COGNITION_FALLBACK=off` 可关闭；退避与复用按模型隔离（兜底结论不复用，缺 `actual_model` 的旧记录按未命中），失败尝试同样计入各自模型的退避窗口 |
