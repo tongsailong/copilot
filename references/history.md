@@ -20,9 +20,30 @@
 > 续跑绑定与条件包装项同步；v9.4.0（2026-11-21）新增只读 Context Engine，衔接原生
 > Memory / Vault / Task Memory / 工程现场；v9.5.0–v9.7.1（调度领取、收口时序、有界执行、
 > 可选议程与义务终态处置）的完整记录于 2026-11-24 从 `SKILL.md` 版本段迁入本文件；
-> v9.10.0–v9.18.1 的完整变更记录于 2026-12-02 从 `SKILL.md` 版本段迁入本文件**。
+> v9.10.0–v9.19.0 的完整变更记录于 2026-12-02 从 `SKILL.md` 版本段迁入本文件**。
 
 <!-- v9.5.0–v9.7.1 条目于 2026-11-24 从 SKILL.md 版本段迁入，正文未改写；SKILL.md 只保留当前版本与跨版本不变量。 -->
+
+## v9.19.0（2026-12-02）视觉认知交付证据与逐条建议处置
+
+- **图片交付三态**：`path_registered`（文件读取、可解码、SHA-256）、`payload_attached`
+  （出站请求体逐块解码，数量/顺序/字节摘要与登记一致；不一致抛
+  `cognition_image_payload_mismatch`，请求不发送）、`received_by_model`（同一次尝试带图请求 +
+  上游 2xx 成功响应；只证明送达，不宣称模型解析像素）。状态/审计继续只写指纹。
+- **视觉准入**：问题/目标中的视觉对象 + 判断动作，或 `task_kind=product-design` → 无图拒绝
+  （`cognition_visual_images_required`）；`--image-auto` 解析材料中真实存在的 PNG/JPEG/WebP
+  （≤6 张），`--allow-text-visual --reason` 显式降级并记录 `satisfied=false`；取图失败在
+  HTTP 前登记 `send_observed=not_attempted` 的失败记录。
+- **逐条建议处置**：`strategy` / `priority[]` / `decisions[]` 派生稳定 `ADV-*`；四态
+  accepted / partially_accepted / rejected / deferred，ACCEPTED 必须同时有已登记修改证据与验证
+  证据；处置追加历史、不删除建议。处置与证据绑定进入 `closure_verification_digest`；评审优化
+  任务（默认启用）有未处置建议或摘要过期时收口失败关闭，必须按新摘要重做收口认知，无 `--force`
+  绕过。升级前任务用 `advice-tracking --enable --reason` 启用；未标记状态保持原语义。
+- **证据路径统一**：相对路径以工作区为基准（`task:` / `ws:` 前缀；无工作区回落任务目录/CWD），
+  realpath 校验拒绝 `..` 逃逸，记录 `path_input` / `path_base` / `path_key`，同名不同字节记录
+  `name_collision_with`，不强制把外部文件迁入仓库。
+- **测试**：新增 `tests/test_v919_image_delivery.py`（11 项）与
+  `tests/test_v919_advice_ledger.py`（15 项）；v9.18 强制义务回归补齐逐条处置夹具。
 
 ## v9.18.1（2026-12-02）收口后采纳提示可执行
 

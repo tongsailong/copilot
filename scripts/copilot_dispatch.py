@@ -36,6 +36,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import secrets
 import shlex
 import subprocess
@@ -53,7 +54,7 @@ import review_policy as RP  # noqa: E402
 import cognition_call as CC  # noqa: E402
 import cognition_schedule as SCH  # noqa: E402
 
-__version__ = "9.18.1"
+__version__ = "9.19.0"
 
 
 class CLIError(Exception):
@@ -165,6 +166,82 @@ def _compose_image_block(materials: str, images: list[dict]) -> str:
             f"图{index}：{item.get('name') or ''}；{dims}；"
             f"sha256={item.get('sha256') or ''}；说明={label}")
     return materials.rstrip() + "\n" + "\n".join(lines) + "\n"
+
+
+# 视觉认知准入：只有“视觉对象 + 判断动作”同时出现才要求真实图片。
+# 只看问题与任务目标，不扫材料全文——材料里的历史截图路径与文档标题常含
+# 视觉词，扫描会把普通文字咨询误判成视觉评审。
+_VISUAL_NOUNS = ("ui", "ux", "icon", "screenshot", "layout", "render",
+                 "css", "color", "contrast", "figma", "mockup", "prototype",
+                 "visual", "界面", "图标", "截图", "布局", "渲染", "视觉",
+                 "配色", "字体", "间距", "对比度", "原型", "样式", "像素",
+                 "组件", "页面", "动效", "设计稿", "视觉资产")
+_VISUAL_ACTIONS = ("评审", "评估", "检查", "判断", "质量", "效果", "优化",
+                   "对比", "差异", "是否", "问题", "验收", "打分", "review",
+                   "evaluate", "assess", "compare", "critique", "audit")
+_VISUAL_TASK_KINDS = ("product-design",)
+_IMAGE_PATH_RE = re.compile(
+    r"[^\s\"'<>()\[\]{}，。；：、,;]+?\.(?:png|jpe?g|webp)", re.IGNORECASE)
+
+
+def _visual_token_hit(blob: str, token: str) -> bool:
+    if token.isascii():
+        return re.search(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])",
+                         blob) is not None
+    return token in blob
+
+
+def _visual_intent(state: dict, question: str) -> dict:
+    """判定本次认知是否属于视觉判断（true → 必须有真实图片）。"""
+    blob = " ".join([str(state.get("goal") or ""), question or ""]).lower()
+    nouns = [token for token in _VISUAL_NOUNS
+             if _visual_token_hit(blob, token)]
+    actions = [token for token in _VISUAL_ACTIONS
+               if _visual_token_hit(blob, token)]
+    kind = str(state.get("task_kind") or "")
+    required = kind in _VISUAL_TASK_KINDS or bool(nouns and actions)
+    signals = ([f"task_kind:{kind}"] if kind in _VISUAL_TASK_KINDS else [])
+    signals += [f"noun:{token}" for token in nouns]
+    signals += [f"action:{token}" for token in actions]
+    return {"schema": "copilot-visual-review/v1", "required": required,
+            "images_required": required, "signals": signals,
+            "satisfied": False}
+
+
+def _auto_image_paths(materials: str, state: dict, task_dir: str,
+                      *, limit: int = 6) -> tuple[list[str], list[str]]:
+    """从材料解析已存在的图片路径（出现顺序，最多 limit 张）。
+
+    只接受真实存在的 PNG/JPEG/WebP；相对路径依次按工作区、任务目录、当前
+    目录解析，去重后返回。未命中的写法记入 skipped 供调用记录说明。
+    """
+    bases = [str(state.get("workspace") or ""), task_dir, os.getcwd()]
+    seen: set[str] = set()
+    found: list[str] = []
+    skipped: list[str] = []
+    for match in _IMAGE_PATH_RE.finditer(materials or ""):
+        # Markdown 包裹符（反引号、引号、括号）不属于路径本身。
+        raw = match.group(0).strip().strip("`\"'<>()[]{}*")
+        if not raw:
+            continue
+        candidates = ([raw] if os.path.isabs(raw) else
+                      [os.path.join(base, raw) for base in bases if base])
+        resolved = ""
+        for candidate in candidates:
+            if os.path.isfile(candidate):
+                resolved = os.path.realpath(candidate)
+                break
+        if not resolved:
+            skipped.append(raw)
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if len(found) >= limit:
+            skipped.append(raw)
+            continue
+        found.append(resolved)
+    return found, skipped
 
 
 def _load_json_doc(text: str, name: str):
@@ -279,7 +356,8 @@ def _capture_evidence(state: dict, path: str, eid: str, command: str,
         raise CLIError(f"证据采集失败（exit {proc.returncode}）："
                        f"{(proc.stderr or proc.stdout).strip()[:1000]}")
     return G.register_evidence(state, eid, kind="capture", file_path=out_path,
-                               note=note, capture_cmd=command)
+                               note=note, capture_cmd=command,
+                               task_dir=os.path.dirname(os.path.abspath(path)))
 
 
 def _apply_inline_evidence(state: dict, path: str, args, *, target) -> list[dict]:
@@ -308,7 +386,8 @@ def _apply_inline_evidence(state: dict, path: str, args, *, target) -> list[dict
         entry = _capture_evidence(state, path, eid, args.capture_cmd, note)
     elif sources[0] == "file":
         entry = G.register_evidence(state, eid, kind=kind or "file",
-                                    file_path=args.file, note=note)
+                                    file_path=args.file, note=note,
+                                    task_dir=os.path.dirname(os.path.abspath(path)))
     else:
         entry = G.register_evidence(state, eid, kind=kind or "text",
                                     text=args.text, note=note)
@@ -342,7 +421,7 @@ EXIT_CONTINUE = 10
 READ_ONLY_COMMANDS = frozenset({
     "closure-check", "review-metrics", "review-admission", "agent-policy",
     "handoff", "legacy-status", "next", "status", "quality",
-    "cognition-stats", "cognition-audit",
+    "cognition-stats", "cognition-audit", "cognition-advice",
 })
 
 
@@ -365,6 +444,9 @@ def _is_read_only(args) -> bool:
     if command == "cognition-policy":
         # 只查看任务级策略是纯读取；`--policy` 才是持久化写入。
         return not str(getattr(args, "policy", "") or "").strip()
+    if command == "advice-tracking":
+        # 只查看是纯读取；`--enable` 才是可审计的状态变更。
+        return not getattr(args, "enable", False)
     return False
 
 
@@ -1415,8 +1497,10 @@ def cmd_evidence(args) -> int:
             raise CLIError("--capture-cmd 不能与 --file/--text 同时使用。")
         entry = _capture_evidence(state, path, eid, args.capture_cmd, args.note or "")
     elif args.file:
-        entry = G.register_evidence(state, eid, kind=args.kind or "file",
-                                    file_path=args.file, note=args.note or "")
+        entry = G.register_evidence(
+            state, eid, kind=args.kind or "file",
+            file_path=args.file, note=args.note or "",
+            task_dir=os.path.dirname(os.path.abspath(path)))
     elif args.text is not None:
         entry = G.register_evidence(state, eid, kind=args.kind or "text",
                                     text=args.text, note=args.note or "")
@@ -1661,6 +1745,8 @@ def _attempt_facts(model: str, status: str, latency_ms: int, *, exc=None,
             "send_observed": str(result.get("send_observed") or ""),
             "usage": result.get("usage"),
             "reply_sha256": str(result.get("reply_sha256") or ""),
+            "input_type": str(result.get("input_type") or ""),
+            "image_delivery": result.get("image_delivery") or {},
         })
     if exc is not None:
         facts.update({
@@ -1675,6 +1761,7 @@ def _attempt_facts(model: str, status: str, latency_ms: int, *, exc=None,
             "request_attempted": bool(getattr(exc, "request_attempted", True)),
             "send_observed": str(getattr(exc, "send_observed", "unknown")),
             "detail": str(getattr(exc, "detail", "") or "")[:500],
+            "image_delivery": getattr(exc, "image_delivery", {}) or {},
         })
     return facts
 
@@ -1694,7 +1781,8 @@ def _sum_usage(trail: list[dict]) -> dict | None:
 
 def _run_model_chain(*, state_path: str, prompt: str, digest: str, mode: str,
                      args, audit_log: str, stage: str,
-                     images: list[dict] | None, chain: list[str]) -> tuple[dict | None, int]:
+                     images: list[dict] | None, chain: list[str],
+                     visual_review: dict | None = None) -> tuple[dict | None, int]:
     """按 `chain` 顺序尝试模型：主模型一次，备用模型至多一次。
 
     - 只有 `CC.fallback_decision` 允许的故障才切换模型；认证、账户额度、请求
@@ -1766,6 +1854,7 @@ def _run_model_chain(*, state_path: str, prompt: str, digest: str, mode: str,
                 decision=decision, primary_exc=primary_exc,
                 primary_decision=primary_decision,
                 fallback_unavailable=fallback_unavailable,
+                visual_review=visual_review,
                 total_ms=int((time.monotonic() - started) * 1000))
         latency = int((time.monotonic() - attempt_started) * 1000)
         trail.append(_attempt_facts(attempt_model, "completed", latency,
@@ -1812,6 +1901,7 @@ def _record_chain_failure(*, state_path: str, mode: str, args, digest: str,
                           exc, decision: dict, primary_exc,
                           primary_decision: dict,
                           fallback_unavailable: str = "",
+                          visual_review: dict | None = None,
                           total_ms: int) -> tuple[None, int]:
     """登记一次认知失败（主模型失败；备用未执行、被跳过或也失败）。
 
@@ -1871,7 +1961,9 @@ def _record_chain_failure(*, state_path: str, mode: str, args, digest: str,
         fallback_denied=denied,
         fallback_skipped="backoff-window" if skipped else "",
         fallback_exhausted=exhausted,
-        attempt_trail=trail, attempt_count=len(trail) or 1)
+        attempt_trail=trail, attempt_count=len(trail) or 1,
+        image_delivery=(final.get("image_delivery") or {}),
+        visual_review=visual_review)
     label = CC.ERROR_CLASS_LABEL.get(str(record.get("error_class") or ""), "")
     facts = [f"模型 {last_model}"]
     if final.get("http_status"):
@@ -1931,7 +2023,8 @@ def _invoke_cognition_once(*, state_path: str, task_dir: str, prompt: str,
                      audit_subdir: str,
                      stage: str = "",
                      images: list[dict] | None = None,
-                     model: str = "") -> tuple[dict | None, int]:
+                     model: str = "",
+                     visual_review: dict | None = None) -> tuple[dict | None, int]:
     """共享的一次调用路径：pending 恢复 → 一次认知调用（至多一次兜底）→ 落可恢复结果。
 
     返回 `(result, exit_code)`；result 为 None 表示失败且已打印真实原因。
@@ -1960,7 +2053,8 @@ def _invoke_cognition_once(*, state_path: str, task_dir: str, prompt: str,
         result, code = _run_model_chain(
             state_path=state_path, prompt=prompt, digest=digest, mode=mode,
             args=args, audit_log=audit_log, stage=stage,
-            images=images or None, chain=chain)
+            images=images or None, chain=chain,
+            visual_review=visual_review)
         if result is None:
             return None, code
         # 远程已成功：先落一份可恢复结果，再写状态。状态/审计落盘失败时，
@@ -2164,13 +2258,6 @@ def _run_cognition_channel(args, mode: str) -> int:
                 exclude=site_exclude)
     materials, knowledge_meta = _compose_materials(
         materials, str(getattr(args, "knowledge_file", "") or ""))
-    image_paths = list(getattr(args, "image", None) or [])
-    image_labels = list(getattr(args, "image_note", None) or [])
-    try:
-        images = CC.load_images(image_paths, labels=image_labels or None)
-    except CC.CognitionUsageError as exc:
-        raise CLIError(f"[{exc.code}] {exc.detail}") from None
-    materials = _compose_image_block(materials, images)
     if not materials.strip():
         raise CLIError("材料为空。")
     question = str(getattr(args, "question", "") or "").strip()
@@ -2178,6 +2265,53 @@ def _run_cognition_channel(args, mode: str) -> int:
     if obligation is not None:
         question = question or str(obligation.get("question") or "")
         stage = stage or str(obligation.get("stage") or "")
+    task_dir = os.path.dirname(os.path.abspath(path))
+    # 视觉准入先于取图：视觉判断没有像素证据时拒绝调用，而不是让纯文字
+    # 结果冒充视觉评审。显式降级必须给理由，并记录 satisfied=false。
+    visual = _visual_intent(state, question)
+    image_paths = list(getattr(args, "image", None) or [])
+    image_labels = list(getattr(args, "image_note", None) or [])
+    if not image_paths and (bool(getattr(args, "image_auto", False))
+                            or visual["required"]):
+        auto_paths, auto_skipped = _auto_image_paths(
+            materials, state, task_dir)
+        image_paths = auto_paths
+        visual["auto_image"] = {"enabled": True,
+                                "attached": len(auto_paths),
+                                "skipped": auto_skipped[:10]}
+    if not image_paths and visual["required"]:
+        downgrade_reason = str(getattr(args, "reason", "") or "").strip()
+        if not (bool(getattr(args, "allow_text_visual", False))
+                and downgrade_reason):
+            raise CLIError(
+                "[cognition_visual_images_required] 本次认知属于视觉判断"
+                f"（信号：{'、'.join(visual['signals'])}），但没有任何图片："
+                "文字材料不能代替像素证据。用 --image 指定关键截图，或让"
+                "材料中的图片路径由 --image-auto 自动附加；确需文字咨询时"
+                "显式加 --allow-text-visual --reason \"...\"，"
+                "该调用不会被记为视觉评审。")
+        visual["images_required"] = False
+        visual["downgrade"] = {"allowed": True, "reason": downgrade_reason}
+    try:
+        images = CC.load_images(image_paths, labels=image_labels or None)
+    except CC.CognitionUsageError as exc:
+        # 取图发生在任何 HTTP 之前：仍然登记一条失败记录，留证“本次没有
+        # 图片进入请求”，而不是静默退出让下游误以为只是没调用。
+        G.record_cognition_call_failure(
+            path, mode=mode, error_code=exc.code, detail=str(exc.detail),
+            materials_sha256=CC.review_digest(materials),
+            model=model, provider=CC.PROVIDER,
+            obligation_id=obligation_id, dispatch=_dispatch_label(args),
+            stage=stage, request_attempted=False, send_observed="not_attempted",
+            image_delivery=CC.image_delivery(
+                None, None, failure={"stage": "preflight",
+                                     "code": exc.code,
+                                     "detail": str(exc.detail)[:300],
+                                     "path_registered": len(image_paths)}),
+            visual_review=visual)
+        raise CLIError(f"[{exc.code}] {exc.detail}") from None
+    visual["image_count"] = len(images)
+    materials = _compose_image_block(materials, images)
     if mode in ("CONSULT", "PLAN"):
         stage = CC.normalize_stage(stage, mode=mode)
         # 收口阶段的准入先于其它参数校验：材料与问题都齐也不能拿未完成的最终
@@ -2240,6 +2374,8 @@ def _run_cognition_channel(args, mode: str) -> int:
             "image_count": len(images),
             "images_sha256": CC.images_digest(images),
             "input_type": "content_blocks" if images else "text",
+            "image_delivery_preflight": CC.verify_payload_images(payload, images),
+            "visual_review": visual,
             "question": question,
             "stage": stage,
             # 缓存/复用口径：这些成分变化即不再复用旧结论。
@@ -2283,7 +2419,6 @@ def _run_cognition_channel(args, mode: str) -> int:
             print("零工具：请求体不含 tools/functions；tool_choice=none")
         return 0
 
-    task_dir = os.path.dirname(os.path.abspath(path))
     # 跨进程互斥：同一任务只允许一个认知调用走“检查—调用—登记”临界区，
     # 避免并发进程在完成记录写入前各自发起一次付费请求（三模式共用一把锁）。
     # 生命周期命令使用 `--lock-timeout` 有界等待：拿不到锁说明另一个调用正在
@@ -2381,7 +2516,7 @@ def _run_cognition_channel(args, mode: str) -> int:
             state_path=path, task_dir=task_dir, prompt=prompt,
             digest=digest, mode=mode, args=args, audit_log=audit_log,
             audit_subdir=cfg["subdir"], stage=stage, images=images,
-            model=model)
+            model=model, visual_review=visual)
         if result is None:
             return code
         reply_text = result.pop("reply_text", "")
@@ -2408,6 +2543,19 @@ def _run_cognition_channel(args, mode: str) -> int:
                       for t in state.get("admission_triggers") or []
                       if isinstance(t, dict) and t.get("name")],
             workspace=str(state.get("workspace") or ""))
+        # 视觉评审是否成立只看交付证据：有图 + payload 校验通过 + 上游返回
+        # 成功响应。任一不成立都如实记 satisfied=false，不把文字结果当成
+        # 视觉判断。
+        delivery = result.get("image_delivery") or {}
+        received = bool(((delivery.get("received_by_model") or {})
+                         .get("confirmed")))
+        visual["image_count"] = len(images)
+        visual["satisfied"] = bool(images) and received
+        if images and not visual["satisfied"]:
+            visual["failure"] = str(visual.get("failure")
+                                    or "image_delivery_unconfirmed")
+            print("警告：图片未确认为随请求送达（payload 或响应证据不足）；"
+                  "本次调用不构成视觉评审。", file=sys.stderr)
         record = {
             # 原始输出文件名与统一记录 ID 必须一致，审计才能按 call_id 直接定位。
             "call_id": record_id,
@@ -2471,6 +2619,11 @@ def _run_cognition_channel(args, mode: str) -> int:
             "images": result.get("images") or [],
             "image_count": result.get("image_count") or 0,
             "images_sha256": result.get("images_sha256") or "",
+            # 三态交付证据：登记路径 / 请求实际附着 / 上游成功响应。
+            "input_type": (result.get("input_type")
+                           or ("content_blocks" if images else "text")),
+            "image_delivery": delivery,
+            "visual_review": visual,
             "request_sha256": result.get("request_sha256"),
             "request_id": result.get("request_id") or "",
             "trace_id": result.get("trace_id") or "",
@@ -2614,8 +2767,59 @@ def cmd_cognition_plan(args) -> int:
 
 
 def cmd_cognition_accept(args) -> int:
-    """回填主代理对认知建议的采纳结论（事实记录，不改变任务状态与门禁）。"""
+    """回填主代理对认知建议的采纳结论（事实记录，不改变任务状态与门禁）。
+
+    两种粒度共用同一入口：整次调用级 `--status`（历史口径）与逐条
+    `--advice + --disposition`（可行动建议的完整处置链）。逐条处置要求
+    实际修改证据与匹配验证证据，不接受“只声明已做”。
+    """
     path = _state_path(args)
+    advice_id = str(getattr(args, "advice", "") or "").strip()
+    if advice_id:
+        result = G.record_advice_disposition(
+            path, args.call_id, advice_id,
+            disposition=str(getattr(args, "disposition", "") or ""),
+            decision=args.decision or "",
+            not_done=str(getattr(args, "not_done", "") or ""),
+            reason=args.reason or "",
+            trigger=str(getattr(args, "trigger", "") or ""),
+            evidence_refs=args.evidence_ref or [],
+            verification_refs=getattr(args, "verification", None) or [],
+            work_item_refs=getattr(args, "work_item_ref", None) or [],
+            note=args.note or "")
+        if args.json:
+            _print(result)
+            return 0
+        entry = result["advice"]
+        print(f"建议处置已登记：{result['call_id']} {entry['advice_id']}"
+              f" → {result['status_label']}")
+        print(f"建议原文：{result['text']}")
+        if entry.get("decision"):
+            print(f"实际做法：{entry['decision']}")
+        if entry.get("not_done"):
+            print(f"未做部分：{entry['not_done']}")
+        if entry.get("reason"):
+            print(f"理由：{entry['reason']}")
+        if entry.get("trigger"):
+            print(f"后续触发：{entry['trigger']}")
+        print("证据关联：" + "，".join([
+            "修改 " + ("、".join(entry.get("evidence_refs") or []) or "无"),
+            "验证 " + ("、".join(entry.get("verification_refs") or []) or "无"),
+            "工作项 " + ("、".join(entry.get("work_item_refs") or []) or "无")]))
+        if result.get("pending"):
+            print("仍待处置的建议（收口前必须逐条给出处置）："
+                  + "、".join(result["pending"]))
+            print(f"下一条：python3 -B {os.path.abspath(__file__)} "
+                  f"cognition-accept --state {shlex.quote(os.path.abspath(path))} "
+                  f"--call-id {result['call_id']} "
+                  f"--advice {result['pending'][0]} --disposition <...>")
+        else:
+            print("本轮可行动建议已全部处置。")
+        return 0
+    if not str(getattr(args, "status", "") or ""):
+        raise CLIError(
+            "cognition-accept 需要 --status（整次采纳）或 "
+            "--advice + --disposition（逐条处置）。")
     result = G.record_cognition_acceptance(
         path, args.call_id, status=args.status,
         note=args.note or "", reason=args.reason or "",
@@ -2668,6 +2872,101 @@ def cmd_cognition_accept(args) -> int:
             "已登记 " + ("、".join(work_items.get("linked") or []) or "无"),
             "待核 " + ("、".join(work_items.get("unresolved") or []) or "无")]))
         print("说明：这是主代理对建议的事实判断记录；不是用户授权，也不改变 G1–G3。")
+    return 0
+
+
+def cmd_cognition_advice(args) -> int:
+    """只读查看可行动建议与处置状态（不写状态，不改变任何门禁）。"""
+    path = _state_path(args)
+    state = G.load_state(path)
+    call_id = str(getattr(args, "call_id", "") or "").strip()
+    if call_id:
+        view = G.advice_view(state, call_id)
+        if args.json:
+            _print(view)
+            return 0
+        print(f"调用 {view['call_id']} 的可行动建议：{len(view['advice'])} 条")
+        for item in view["advice"]:
+            print(f"- {item['advice_id']} [{item['kind']}] "
+                  f"{item['status_label']}")
+            print(f"  {item['text']}")
+            if item.get("decision"):
+                print(f"  实际做法：{item['decision']}")
+            if item.get("not_done"):
+                print(f"  未做部分：{item['not_done']}")
+            if item.get("reason"):
+                print(f"  理由：{item['reason']}")
+            if item.get("trigger"):
+                print(f"  后续触发：{item['trigger']}")
+            refs = [ref for key in ("evidence_refs", "verification_refs")
+                    for ref in item.get(key) or []]
+            if refs:
+                print(f"  证据：{'、'.join(refs)}")
+        return 0
+    rows = []
+    for record in state.get("cognition_calls") or []:
+        if not isinstance(record, dict):
+            continue
+        if str(record.get("status") or "") != "completed":
+            continue
+        if G.cognition_call_mode(record) not in ("CONSULT", "PLAN"):
+            continue
+        view = G.advice_view(state, G.cognition_call_id(record))
+        for item in view["advice"]:
+            rows.append({
+                "call_id": view["call_id"],
+                "created_at": str(record.get("created_at") or ""),
+                "advice_id": item["advice_id"],
+                "kind": item["kind"],
+                "text": item["text"],
+                "status": item["disposition"] or "pending",
+                "status_label": item["status_label"],
+            })
+    pending = [item["advice_id"] for item in G.advice_pending(state)]
+    if args.json:
+        _print({"schema": "copilot-advice-list/v1",
+                "tracking": G.advice_tracking_enabled(state),
+                "advice": rows, "pending": pending,
+                "total": len(rows), "disposed": len(rows) - len(pending)})
+        return 0
+    print(f"逐条建议处置：{'已启用' if G.advice_tracking_enabled(state) else '未启用'}"
+          f"；建议 {len(rows)} 条，待处置 {len(pending)} 条")
+    for row in rows:
+        print(f"- {row['advice_id']} [{row['kind']}] {row['status_label']} "
+              f"({row['call_id']}) {row['text'][:80]}")
+    if not rows:
+        print("当前没有可行动建议（strategy / priority / decisions）。")
+    if not G.advice_tracking_enabled(state):
+        print("说明：未启用逐条处置的任务不收口阻断；启用用 "
+              "advice-tracking --enable --reason '...'。")
+    return 0
+
+
+def cmd_advice_tracking(args) -> int:
+    """查看或为在建任务启用逐条建议处置（可审计的状态变更）。"""
+    path = _state_path(args)
+    state = G.load_state(path)
+    if not getattr(args, "enable", False):
+        pending = G.advice_pending(state)
+        print(f"逐条建议处置：{'已启用' if G.advice_tracking_enabled(state) else '未启用'}"
+              f"（{state.get('advice_tracking') or '-'}）；"
+              f"待处置 {len(pending)} 条")
+        for item in pending[:10]:
+            print(f"- {item['advice_id']} [{item['kind']}] {item['text'][:80]}")
+        return 0
+    result = G.enable_advice_tracking(
+        path, reason=args.reason, by=str(args.by or "zcode"))
+    if args.json:
+        _print(result)
+        return 0
+    if result.get("changed"):
+        print(f"逐条建议处置已启用（{result.get('previous') or '无'} → "
+              f"{result.get('version')}）；后续收口要求每条可行动建议都有处置。")
+    else:
+        print("逐条建议处置已处于启用状态；未重复写入。")
+    pending = G.advice_pending(G.load_state(path))
+    if pending:
+        print(f"当前待处置建议 {len(pending)} 条；用 cognition-advice 查看。")
     return 0
 
 
@@ -3670,6 +3969,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "Responses API input_image 提交；不做 OCR 或文字替代")
     p.add_argument("--image-note", action="append", default=[],
                    help="与 --image 一一对应的说明（页面/状态/档位/本次变化）")
+    p.add_argument("--image-auto", action="store_true",
+                   help="从材料中解析已存在的图片路径并自动附加（最多 6 张）；"
+                        "视觉判断任务默认开启")
+    p.add_argument("--allow-text-visual", action="store_true",
+                   help="视觉判断任务确需文字咨询时显式降级（须配 --reason）；"
+                        "该调用记录 visual_review.satisfied=false，不算视觉评审")
     p.add_argument("--reason", default="", help="再次复核的具体原因")
     p.add_argument("--trigger", default="",
                    choices=("", *sorted(CC.RETRY_TRIGGERS)),
@@ -3723,6 +4028,13 @@ def build_parser() -> argparse.ArgumentParser:
                                  "不做 OCR 或文字替代")
         parser.add_argument("--image-note", action="append", default=[],
                             help="与 --image 一一对应的说明（页面/状态/档位/本次变化）")
+        parser.add_argument("--image-auto", action="store_true",
+                            help="从材料中解析已存在的图片路径并自动附加（最多 6 张）；"
+                                 "视觉判断任务默认开启")
+        parser.add_argument("--allow-text-visual", action="store_true",
+                            help="视觉判断任务确需文字咨询时显式降级（须配 --reason）；"
+                                 "该调用记录 visual_review.satisfied=false，"
+                                 "不算视觉评审")
         parser.add_argument("--question", default="",
                             help="本次真正需要认知判断的事项（必填；越具体越好）")
         parser.add_argument("--stage", default="",
@@ -3770,9 +4082,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="回填认知建议的采纳结论（accepted/modified/rejected；事实记录）")
     p.add_argument("--state", required=True)
     p.add_argument("--call-id", required=True, help="认知记录的 call_id")
-    p.add_argument("--status", required=True,
-                   choices=("accepted", "modified", "rejected", "pending"),
-                   help="采纳结论；pending 仅用于 --historical 记录未解决原因")
+    p.add_argument("--status", default="",
+                   choices=("", "accepted", "modified", "rejected", "pending"),
+                   help="整次采纳结论；pending 仅用于 --historical 记录未解决原因。"
+                        "逐条处置时改用 --advice + --disposition")
+    p.add_argument("--advice", default="",
+                   help="逐条处置的建议 ID（ADV-xxxxxxxxxx，见 cognition-advice）")
+    p.add_argument("--disposition", default="",
+                   choices=("", *G.ADVICE_DISPOSITIONS),
+                   help="建议处置：accepted/partially_accepted/rejected/deferred")
+    p.add_argument("--not-done", default="",
+                   help="PARTIALLY_ACCEPTED 未做的部分")
+    p.add_argument("--trigger", default="",
+                   help="DEFERRED 的后续触发条件（可检查的事实）")
+    p.add_argument("--verification", action="append", default=[],
+                   help="匹配的验证证据编号（与 --evidence 分开登记）；可重复")
     p.add_argument("--note", default="", help="实际采用范围或补充说明")
     p.add_argument("--reason", default="",
                    help="拒绝或修改的理由（--rationale 省略时作为理由）")
@@ -3782,11 +4106,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="采纳/修改/拒绝的依据（省略时回落 --reason）")
     p.add_argument("--delta", default="",
                    help="modified 时相对原建议的差异")
-    p.add_argument("--evidence-ref", action="append", default=[],
+    p.add_argument("--evidence-ref", "--evidence", action="append", default=[],
                    help="关联本任务已登记证据编号；可重复或逗号分隔（E1,E3）")
     p.add_argument("--source-ref", action="append", default=[],
                    help="报告章节/文件路径等来源定位（只记录，不做证据核验）")
-    p.add_argument("--work-item-ref", action="append", default=[],
+    p.add_argument("--work-item-ref", "--work-item", action="append",
+                   default=[],
                    help="可选工作项交叉引用（不代表因果或完成证明）")
     p.add_argument("--evidence-note", default="", help="证据补充说明")
     p.add_argument("--decided-by", default="zcode")
@@ -3797,6 +4122,27 @@ def build_parser() -> argparse.ArgumentParser:
                    help="历史复核的原因分类（如 no-attribution / superseded）")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_cognition_accept)
+
+    p = sub.add_parser(
+        "cognition-advice",
+        help="只读查看可行动建议与逐条处置状态（不写状态）")
+    p.add_argument("--state", required=True)
+    p.add_argument("--call-id", default="",
+                   help="只查看指定调用；省略时列出全部 CONSULT/PLAN 建议")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_cognition_advice)
+
+    p = sub.add_parser(
+        "advice-tracking",
+        help="查看或为在建任务启用逐条建议处置（可审计）")
+    p.add_argument("--state", required=True)
+    p.add_argument("--enable", action="store_true",
+                   help="为升级前创建的在建任务启用逐条处置；须给 --reason")
+    p.add_argument("--reason", default="",
+                   help="启用原因（写入历史事件）")
+    p.add_argument("--by", default="zcode", choices=("user", "zcode", "agent"))
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_advice_tracking)
 
     p = sub.add_parser("agent-policy",
                        help="只读调度建议：主代理默认，Explore/general-purpose 按需")

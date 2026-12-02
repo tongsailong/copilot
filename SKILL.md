@@ -1,6 +1,6 @@
 ---
 name: copilot
-description: "Copilot v9.18.1 轻量协作治理：任务承接、合同与完成条件、状态与证据登记、用户输入落地（`input --consume`）、PARTIAL 强制续跑、认知咨询与 G1–G3 收口。用于多步骤工程任务、跨会话续跑、需要证据与审计绑定、用户明确要求独立复核（REVIEW）或评审优化的场景；单步小改与纯问答不进入。只做治理，不实施工程、不替代技术决策；ZCode 原生 Agent 才是执行与技术决策主体。用户批准/授权/解除阻塞必须落到原任务，钩子只记录不推断授权。PARTIAL 不是终点：仍有授权内可执行工作就继续；阻塞按工作项成立，单项缺授权不冻结整个任务。认知默认 gpt-6.2-sol（Astra 可显式选择且是唯一单次兜底；high、零工具单轮），为 advisory：按 T0–T3 与用户原始意图决定窗口，评审优化任务强制一次真实主模型 CONSULT（兜底不算、未兑现则收口失败关闭）；命令行 --cognition 只影响当次调用，任务级策略由 start/cognition-policy 持久化。REVIEW 仅在用户明确要求时执行。不新增第二套规则系统，不修改 Provider、模型路由与凭据。G4 已退役。"
+description: "Copilot v9.19.0 轻量协作治理：任务承接、合同与完成条件、状态与证据登记、用户输入落地（`input --consume`）、PARTIAL 强制续跑、认知咨询与 G1–G3 收口。用于多步骤工程任务、跨会话续跑、需要证据与审计绑定、用户明确要求独立复核（REVIEW）或评审优化的场景；单步小改与纯问答不进入。只做治理，不实施工程、不替代技术决策；ZCode 原生 Agent 才是执行与技术决策主体。用户批准/授权/解除阻塞必须落到原任务，钩子只记录不推断授权。PARTIAL 不是终点：仍有授权内可执行工作就继续；阻塞按工作项成立，单项缺授权不冻结整个任务。认知默认 gpt-6.2-sol（Astra 可显式选择且是唯一单次兜底；high、零工具单轮），为 advisory：按 T0–T3 与用户原始意图决定窗口，评审优化任务强制一次真实主模型 CONSULT（兜底不算、未兑现则收口失败关闭）；命令行 --cognition 只影响当次调用，任务级策略由 start/cognition-policy 持久化。REVIEW 仅在用户明确要求时执行。不新增第二套规则系统，不修改 Provider、模型路由与凭据。G4 已退役。"
 when_to_use: >
   需要把多步骤工程任务纳入可追踪治理时：合同/完成条件需要固定、证据与审计需要绑定、
   长任务需要 PARTIAL 持续推进与上下文恢复、存在真实认知价值信号（架构取舍、多方案
@@ -8,7 +8,7 @@ when_to_use: >
   或只读查看历史调用与台账。简单、单步、低风险任务直接由 ZCode 原生完成，不进入本 Skill。
 ---
 
-# copilot：轻量协作治理（v9.18.1）
+# copilot：轻量协作治理（v9.19.0）
 
 Copilot 是运行在 ZCode 内的**协作治理层**，不是决策模型，也不是执行体。它负责把任务变成可
 追踪的合同、状态、证据与收口条件，并在任务没有真正完成时继续推进。
@@ -127,6 +127,22 @@ CONSULT / PLAN / REVIEW 都是 **认知调用**；工作项计划由 ZCode 本�
   `cognition-accept --call-id ... --status accepted|modified|rejected` 登记事实（可附
   `--decision` / `--rationale` / `--delta` / `--evidence-ref` / `--source-ref`）。不恢复 DECIDE，
   不设硬性调用次数上限，也不因等待认知停止已有工作。
+- **视觉判断必须有真实像素（v9.19）**：问题是视觉判断（UI/图标/截图/布局/渲染/视觉资产 +
+  评审/评估/对比等动作，或 `task_kind=product-design`）且没有图片时，`cognition-consult|plan|review`
+  拒绝调用并返回 `cognition_visual_images_required`；`--image` 指定，或用材料里的真实图片路径让
+  `--image-auto` 附加。确需文字咨询时显式 `--allow-text-visual --reason "..."`，该调用记录
+  `visual_review.satisfied=false`，不得当作视觉评审。每次带图调用记录交付三态：
+  `path_registered`（读取并算指纹）、`payload_attached`（出站请求体逐块解码、数量/顺序/SHA-256
+  与登记一致，不一致则不发送）、`received_by_model`（上游接受带图请求并返回成功响应，不宣称模型
+  “看见了”）。取图失败在调用前登记失败事实（`send_observed=not_attempted`）。
+- **逐条建议处置（v9.19）**：评审优化任务（含按用户意图自动识别）启用逐条处置：SOL 回答里的
+  `strategy` / `priority[]` / `decisions[]` 派生稳定 ID `ADV-xxxxxxxxxx`，用
+  `cognition-accept --call-id <id> --advice <ADV> --disposition accepted|partially_accepted|rejected|deferred`
+  逐条登记。ACCEPTED 必须有实际修改证据与匹配验证证据；PARTIALLY_ACCEPTED 必须说明做/未做；
+  REJECTED 必须有理由；DEFERRED 必须有理由与后续触发。处置与证据绑定进入
+  `closure_verification_digest`：有未处置建议、或摘要与收口认知不一致时收口失败关闭，必须按新摘要
+  重做收口认知；不存在 `--force` 绕过。建议本身来自冻结回答，任何处置都不会删除建议。
+  升级前创建的在建任务用 `advice-tracking --enable --reason ...` 显式启用；普通任务保持原有语义。
 - **正式 REVIEW 不是门禁**：普通开发不需要正式 REVIEW，也不需要等待任何模型裁决。用户明确
   要求后授权在同一任务合同内持续有效，范围或风险实质变化时重新确认；没有授权时不得伪造，
   也不得用自检冒充。结论只登记一次：非实质修订用 `formal-review --amend <review_id>
@@ -906,7 +922,16 @@ python3 -B scripts/efficiency_report.py --workspace <ws> [--workspace <ws2>] \
 
 ## 版本
 
-当前 **v9.18.1（收口后采纳提示可执行、强制义务收口 fail-closed、证据采集加固）**：
+当前 **v9.19.0（视觉认知交付证据、逐条建议处置与证据收口）**：
+视觉判断任务必须有真实图片，带图调用记录“路径登记 / 请求附着 / 上游响应”三态；payload 与登记
+图片不一致时拒绝发送，取图失败也登记失败事实，显式文字降级不得冒充视觉评审（`--image-auto` /
+`--allow-text-visual`）。评审优化任务的可行动建议获得稳定 ID 与四态处置，ACCEPTED 必须同时有
+修改证据与验证证据，处置与证据绑定纳入最终验证摘要；未处置建议或摘要过期时收口失败关闭，收口
+必须针对新摘要重做，不提供 `--force` 绕过。证据路径统一以工作区为基准（`task:` / `ws:` 前缀，
+拒绝 `..` 逃逸，同名不同字节记录冲突，不强制迁入外部文件）。历史状态没有标记时摘要与收口语义
+保持原值。v9.18.1 的收口后采纳提示、强制义务 fail-closed 与证据采集加固继续生效。
+
+上一版 **v9.18.1（收口后采纳提示可执行、强制义务收口 fail-closed、证据采集加固）**：
 `require_primary_model` 义务未由真实主模型答复时，`closure --close` 与 `drive` 的 PASS 路径都
 失败关闭（检查在收口同步之后，收口时补建的义务同样阻断）；`user-waived` / `external-block` /
 `superseded-by-newer` / `contract-amended` 四种合法终态不算缺口，也不会被重新打开。命令级
@@ -915,7 +940,7 @@ python3 -B scripts/efficiency_report.py --workspace <ws> [--workspace <ws2>] \
 用 `--historical` 历史回填，未收口用普通登记，提示只在收口成功或 `drive` PASS 后打印）。
 识别、T0–T3、A–C–E 窗口、默认模型与单次兜底、G1–G3 语义均不变。
 
-近期版本：v9.17.0（评审优化强制真实 SOL 认知）、v9.16.0（现场认知：确定性工程现场事实 +
+近期版本：v9.18.1（收口后采纳提示可执行）、v9.17.0（评审优化强制真实 SOL 认知）、v9.16.0（现场认知：确定性工程现场事实 +
 方案挑战）、v9.15.0（SOL 主导认知 + Astra 单次兜底）、v9.14.0（默认认知模型回切 SOL）、
 v9.13.1（认知策略作用域分离）、v9.13.0（自主执行闭环与生命周期可靠性）、v9.12.0（T0–T3 分级
 与自动执行）、v9.11.0（认知自动调度与调用率优化）、v9.10.0（`cognition-*` 命名收敛与 SOL

@@ -134,6 +134,41 @@ python3 -B scripts/copilot_dispatch.py cognition-plan --state <state.json> \
   `cognition-accept --state <state> --call-id <SC...> --status accepted|modified|rejected` 登记
   （事实记录，不是用户授权，不改变门禁）。
 
+### 图片交付证据（v9.19）
+
+带图调用的记录必须能回答三个不同问题，不能用“有路径”代替“进了请求”：
+
+| 字段 | 含义 | 不成立时的行为 |
+|---|---|---|
+| `path_registered` | 文件被读取、可解码、算出 SHA-256 | 取图失败在任何 HTTP 之前登记失败记录（`send_observed=not_attempted`），命令退出码 2 |
+| `payload_attached` | 最终出站请求体里的 `input_image` 块数量、顺序、解码后字节摘要与登记图片一致 | 校验失败抛 `cognition_image_payload_mismatch`，请求不发送 |
+| `received_by_model` | 同一次尝试“带图请求 + 上游 2xx 成功响应” | 记录 `confirmed=false`，本次调用不构成视觉评审（`visual_review.satisfied=false`） |
+
+审计与状态只写指纹（名称、mime、字节数、SHA-256、尺寸、说明），不写 base64 或本地绝对路径。
+视觉判断任务没有图片时拒绝调用；`--allow-text-visual --reason` 是显式降级，不是默认行为。
+详见 `references/design-review.md`。
+
+### 逐条建议处置（v9.19，`copilot-advice-disposition/v1`）
+
+整次调用级的 `accepted|modified|rejected` 只能说明“这次意见有没有被采纳”，不能证明 SOL 的每条
+可行动建议最终落到哪里。评审优化任务（`review_opt` 显式或按用户意图自动识别）在 `start` 时启用
+逐条处置，升级前创建的在建任务用 `advice-tracking --enable --reason ...` 启用。
+
+- **身份**：`strategy`、`priority[]`、`decisions[]` 的每条建议由“调用 + 栏目 + 位置”派生
+  `ADV-<10hex>`；改写文本不产生新建议，`text_sha256` 用于发现同位置被换成别的话。
+- **四态**：`accepted`（实际做法 + 至少一条已登记修改证据 + 至少一条已登记验证证据）、
+  `partially_accepted`（做了什么 + 没做什么）、`rejected`（理由）、`deferred`（理由 + 可检查的
+  后续触发）。未登记或已归档证据不能充当依据；不存在删除建议的命令。
+- **摘要**：适用的建议集合（含待处置）与当前处置、证据/验证绑定一起进入
+  `closure_verification_digest`。处置变化或证据换绑都会让旧收口认知失效。
+- **收口**：有未处置建议时拒绝收口并列出可执行的登记命令；摘要与收口认知不一致时同样失败关闭
+  （评审优化任务与启用逐条处置的任务），必须按新摘要重做收口认知。没有 `--force` 绕过。
+- **范围**：启用标记覆盖任务内**所有**已完成 CONSULT/PLAN 调用的可行动建议，不按迭代收窄。
+  重开或自动推进迭代不会让未处置建议消失——迭代更替不是处置；确需推后要用带理由与触发条件的
+  `deferred`。
+- **历史兼容**：没有 `advice_tracking` 标记的历史状态不写摘要键、不参与待处置检查，原有收口语义
+  与已归档结论保持原值。
+
 ### 采纳记录（v9.1，`copilot-cognition-acceptance/v2`）
 
 ```bash

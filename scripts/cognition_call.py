@@ -34,6 +34,8 @@ Copilot 的认知通道只承担**认知**，不承担决策或执行：
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -940,6 +942,123 @@ def _payload_input(materials: str, images: list[dict] | None) -> object:
     return [{"role": "user", "content": content}]
 
 
+IMAGE_DELIVERY_SCHEMA = "copilot-image-delivery/v1"
+
+
+def _data_url_bytes(value: object) -> bytes | None:
+    """从 data URL 还原图片字节；格式不合法时返回 None（不猜测）。"""
+    if not isinstance(value, str) or not value.startswith("data:"):
+        return None
+    head, sep, data = value.partition(",")
+    if not sep or ";base64" not in head:
+        return None
+    try:
+        return base64.b64decode(data, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+
+
+def payload_image_facts(payload: object) -> dict:
+    """直接从**最终出站请求体**统计 input_image 块及其真实字节指纹。
+
+    只校验调用前构造的 payload 不能证明“发给上游的请求带了图”：本函数对即将
+    交给传输层的同一个对象逐块解码 base64、重算 SHA-256，并与登记图片按顺序
+    对照。任何数量、顺序、字节不一致都判 `verified=false`，不降级为“有图即可”。
+    """
+    blocks: list[dict] = []
+    raw_input = payload.get("input") if isinstance(payload, dict) else None
+    if isinstance(raw_input, list):
+        for message in raw_input:
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") != "input_image":
+                    continue
+                data = _data_url_bytes(block.get("image_url"))
+                blocks.append({
+                    "type": "input_image",
+                    "decoded": data is not None,
+                    "bytes": len(data or b""),
+                    "sha256": (hashlib.sha256(data).hexdigest()
+                               if data is not None else ""),
+                })
+    return {
+        "count": len(blocks),
+        "sha256": [block["sha256"] for block in blocks],
+        "blocks_decodable": all(block["decoded"] for block in blocks),
+    }
+
+
+def verify_payload_images(payload: object, images: list[dict] | None) -> dict:
+    """对照登记图片与最终 payload：数量、顺序、字节摘要必须完全一致。"""
+    facts = payload_image_facts(payload)
+    expected = [str(item.get("sha256") or "") for item in images or []]
+    reasons: list[str] = []
+    if not expected:
+        reasons.append("no-images-registered")
+    if not facts["blocks_decodable"]:
+        reasons.append("image-block-undecodable")
+    if facts["count"] != len(expected):
+        reasons.append("image-count-mismatch")
+    if facts["sha256"] != expected:
+        reasons.append("image-sha-mismatch")
+    verified = bool(expected) and not reasons
+    return {
+        "schema": IMAGE_DELIVERY_SCHEMA,
+        "payload_image_count": facts["count"],
+        "payload_images_sha256": facts["sha256"],
+        "expected_images_sha256": expected,
+        "verified": verified,
+        "reason": ",".join(reasons),
+    }
+
+
+def image_delivery(images: list[dict] | None, payload: object | None, *,
+                   received: bool = False, basis: str = "",
+                   failure: dict | None = None) -> dict:
+    """图片交付三态：登记路径 → 请求附着 → 上游成功响应（不是“模型看见”）。
+
+    - `path_registered`：调用方给出的文件被读取并算出指纹；只有路径或文件名
+      不算交付。
+    - `payload_attached`：最终出站请求体里确有同数量、同顺序、同字节的
+      `input_image` 块；未校验通过时调用不得发送。
+    - `received_by_model`：仅在同一次尝试“带图请求 + 上游返回成功响应”时为真，
+      basis 明确写成上游接受并响应，不宣称模型解析了像素或给出了视觉判断。
+    """
+    public = image_public_metadata(images)
+    attached = (verify_payload_images(payload, images)
+                if payload is not None else {
+                    "schema": IMAGE_DELIVERY_SCHEMA,
+                    "payload_image_count": 0,
+                    "payload_images_sha256": [],
+                    "expected_images_sha256": [item["sha256"] for item in public],
+                    "verified": False,
+                    "reason": "payload-not-built",
+                })
+    confirmed = bool(received and attached.get("verified") and public)
+    return {
+        "schema": IMAGE_DELIVERY_SCHEMA,
+        "path_registered": {
+            "count": len(public),
+            "names": [item["name"] for item in public],
+            "sha256": [item["sha256"] for item in public],
+        },
+        "payload_attached": attached,
+        "received_by_model": {
+            "confirmed": confirmed,
+            "basis": (str(basis) if confirmed and basis else
+                      ("no-image-payload" if not public else
+                       "not-confirmed")),
+            "note": ("仅表示上游接受了带图请求并返回成功响应；不证明模型解析了"
+                     "像素，也不代替审查结论。"),
+        },
+        "failure": failure or None,
+    }
+
+
 def build_payload(materials: str, *, mode: str = "CONSULT",
                   model: str = "", effort: str = REASONING_EFFORT,
                   max_output_tokens: int | None = DEFAULT_MAX_OUTPUT_TOKENS,
@@ -1715,6 +1834,23 @@ def run_cognition(materials: str, *, mode: str = "CONSULT", audit_log: str = "",
         materials, mode=resolved_mode, model=model, effort=effort,
         max_output_tokens=max_output_tokens, instructions=instructions,
         images=images)
+    # 有图时先核对最终出站请求体：数量、顺序、字节摘要任一不符就拒绝发送。
+    # 只在调用前“构造过 payload”不算交付；这一步校验的是即将交给传输层的对象。
+    if images:
+        attached = verify_payload_images(payload, images)
+        if not attached["verified"]:
+            raise CognitionUsageError(
+                "cognition_image_payload_mismatch",
+                f"最终请求体中的图片与登记图片不一致（{attached['reason']}）："
+                "不得以文字请求冒充视觉评审。")
+    delivery = image_delivery(images, payload)
+    def _with_delivery(error, record):
+        try:
+            error.image_delivery = record
+        except Exception:  # noqa: BLE001 - 附带事实失败不应掩盖原始错误
+            pass
+        return error
+
     resolved_effort = str(payload["reasoning"]["effort"])
     # 无论 URL 来自环境还是显式参数，都在解析凭据与发送前做同一本机出口校验。
     base = (base_url or resolve_base_url()).rstrip("/")
@@ -1746,6 +1882,7 @@ def run_cognition(materials: str, *, mode: str = "CONSULT", audit_log: str = "",
         "image_count": len(public_images),
         "images_sha256": images_digest(images),
         "input_type": "content_blocks" if public_images else "text",
+        "image_delivery": delivery,
         "request_sha256": body_sha,
         "zero_tool": True,
         "tools_sent": False,
@@ -1762,6 +1899,10 @@ def run_cognition(materials: str, *, mode: str = "CONSULT", audit_log: str = "",
             response.setdefault("_request_attempted", True)
             response.setdefault("_send_observed", "response_received")
     except CognitionError as exc:
+        # 失败也要留下“图片是否真的进了这次出站请求”：传输失败时上游是否收到
+        # 无法证明，received_by_model 必须保持 false。
+        exc.image_delivery = image_delivery(
+            images, payload, failure={"code": str(getattr(exc, "code", "") or "")})
         attempted = transport_entered
         # 收到过 HTTP 响应（含错误响应）时发送事实是确定的；客户端超时/网络
         # 异常才保持 unknown。
@@ -1803,7 +1944,7 @@ def run_cognition(materials: str, *, mode: str = "CONSULT", audit_log: str = "",
                            "error_class": UPSTREAM_RATE_LIMIT,
                            "http_status": status, "request_id": request_id,
                            "trace_id": trace_id, "elapsed_ms": elapsed_ms})
-        raise exc
+        raise _with_delivery(exc, delivery)
     try:
         unexpected = find_unexpected_output(response)
         problem = response_problem(response)
@@ -1847,7 +1988,7 @@ def run_cognition(materials: str, *, mode: str = "CONSULT", audit_log: str = "",
         _audit_safe(audit_log, {**audit_base, **common_audit, "ok": False,
                            "error": exc.code,
                            "detail": json.dumps(unexpected, ensure_ascii=False)})
-        raise exc
+        raise _with_delivery(exc, delivery)
     if not identity_ok:
         exc = CognitionIdentityError(
             "cognition_model_identity_mismatch",
@@ -1855,7 +1996,7 @@ def run_cognition(materials: str, *, mode: str = "CONSULT", audit_log: str = "",
             f"{_safe_detail(model_resolved, 200)!r}；该回复不得被消费。")
         _audit_safe(audit_log, {**audit_base, **common_audit, "ok": False,
                            "error": exc.code})
-        raise exc
+        raise _with_delivery(exc, delivery)
     if echoed_effort and echoed_effort != resolved_effort:
         exc = CognitionReasoningError(
             "cognition_reasoning_effort_mismatch",
@@ -1863,7 +2004,7 @@ def run_cognition(materials: str, *, mode: str = "CONSULT", audit_log: str = "",
             f"{echoed_effort!r}；推理强度被覆盖，该回复不得被消费。")
         _audit_safe(audit_log, {**audit_base, **common_audit, "ok": False,
                            "error": exc.code})
-        raise exc
+        raise _with_delivery(exc, delivery)
     if echoed_mode and echoed_mode != REASONING_MODE:
         exc = CognitionReasoningError(
             "cognition_reasoning_mode_mismatch",
@@ -1871,7 +2012,7 @@ def run_cognition(materials: str, *, mode: str = "CONSULT", audit_log: str = "",
             f"{echoed_mode!r}；该回复不得被消费。")
         _audit_safe(audit_log, {**audit_base, **common_audit, "ok": False,
                            "error": exc.code})
-        raise exc
+        raise _with_delivery(exc, delivery)
     if problem:
         exc = CognitionResponseError("cognition_response_incomplete", problem,
                                http_status=int(status or 0),
@@ -1881,7 +2022,7 @@ def run_cognition(materials: str, *, mode: str = "CONSULT", audit_log: str = "",
         _audit_safe(audit_log, {**audit_base, **common_audit, "ok": False,
                            "error": exc.code, "error_class": RESPONSE_INCOMPLETE,
                            "detail": problem})
-        raise exc
+        raise _with_delivery(exc, delivery)
     text_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
     try:
         if resolved_mode == "REVIEW":
@@ -1893,7 +2034,8 @@ def run_cognition(materials: str, *, mode: str = "CONSULT", audit_log: str = "",
                            "error": exc.code, "detail": exc.detail,
                            "reply_sha256": text_sha,
                            "reply_chars": len(text)})
-        raise CognitionResponseError(exc.code, exc.detail) from None
+        raise _with_delivery(
+            CognitionResponseError(exc.code, exc.detail), delivery) from None
     result = {
         "schema": (REVIEW_SCHEMA if resolved_mode == "REVIEW"
                    else THINK_SCHEMA),
@@ -1918,6 +2060,14 @@ def run_cognition(materials: str, *, mode: str = "CONSULT", audit_log: str = "",
         "images": public_images,
         "image_count": len(public_images),
         "images_sha256": audit_base["images_sha256"],
+        "input_type": "content_blocks" if public_images else "text",
+        "image_delivery": image_delivery(
+            images, payload,
+            received=(request_attempted
+                      and send_observed == "response_received"
+                      and 200 <= int(status or 0) < 300),
+            basis=(f"上游接受带图请求并返回成功响应（HTTP {status or 0}"
+                   f"，response_id={'present' if result_id else 'absent'}）")),
         "request_sha256": body_sha,
         "reply_text": text,
         "reply_sha256": text_sha,

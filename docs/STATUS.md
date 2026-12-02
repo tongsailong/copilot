@@ -10,12 +10,22 @@
 > 默认配置。
 
 更新：2026-12-02 CST。本文件只记录现场可核实的事实；规划与未完成事项单独标注。
-当前工作区：**v9.18.1（收口后采纳提示可执行 + v9.18.0 强制义务收口 fail-closed、
+当前工作区：**v9.19.0（视觉认知图片交付三态 + 逐条建议处置账本）本地已实现，未提交**：
+代码基线 `main` `8279754` + 工作树改动（12 个跟踪文件修改、2 个新测试文件），本轮未
+commit / push / PR / Tag / Release（未授权）。运行时 `sync_runtime.py --apply` 写入
+8 个文件，同步后 `--check` 缺失 0 / 不同 0（运行时仍有 3 个升级前遗留的未受管理文件
+`docs/CONTEXT-ENGINE.md`、`docs/DECISIONS.md`、`hm.txt`，按规则保留不清理）；
+`--baseline` 重录 28 个 Git 跟踪文件，`--verify-baseline` 通过。真实带图调用
+`SC4f6365e2b1fbd5faf22fbd83`（`gpt-6.2-sol`，requested==actual，`fallback_used=false`）
+三张 DesignWise 真实截图：`path_registered=3`、`payload_attached.verified=true`
+（逐块 SHA-256 与登记一致）、`received_by_model.confirmed=true`（HTTP 200 +
+response_id，basis 明确不宣称模型解析像素）。全量测试与其余验证数字见本文件
+「视觉认知图片交付与建议处置（v9.19.0）」节。
+上一版 **v9.18.1（收口后采纳提示可执行 + v9.18.0 强制义务收口 fail-closed、
 off 可见性与证据采集加固）已交付**：功能提交 `69e6f69` → PR #34 → Squash 合并 main
 **`edee61c`**（2026-12-02）；PR CI 与 main CI 的 Python 3.10 / 3.12 均 success。基线
 `6c8159c` 为 PR #33（recall 词表扩充与按源扫描状态）；v9.17.0 机制交付 `cea5e66`（PR #32）。
-本地 main、本地 origin/main 与 GitHub main 均为 `edee61c`（0/0）；运行时 `--check`
-缺失 0 / 不同 0，`--verify-baseline` 通过（28 文件）。
+交付时本地 main、本地 origin/main 与 GitHub main 均为 `edee61c`（0/0）。
 已交付版本：v9.17.0（强制真实 SOL 认知，已交付
 `main` `cea5e66`/`6c8159c`）；v9.16.0 现场认知（**已交付 `main` `3501f7d`**，PR #31，CI
 双版本各 1232 项 OK）；v9.15.0（SOL 主导 + Astra 单次故障兜底 + 认知缓存模型身份隔离，
@@ -29,6 +39,48 @@ v9.13.1（认知策略作用域分离，**已交付 `main` `d4f171b`**，与 v9.
 更早的治理记录见下。基线以本次交付的最终提交与运行时核验为准。
 任务 `sol-cognition-governance-p1p3-2026-11-23` 经用户授权一次性 `reopen` 后，已于
 `2026-11-24T07:40:07` 在**最终代码**上重新收口 **CLOSED / PASS**（周期 2，G1–G3 全 PASS）。
+
+## 视觉认知图片交付与建议处置（v9.19.0，2026-12-02，本地未提交）
+
+- **任务与问题**：`copilot-visual-cognition-evidence-closure-2026-12-02`（评审优化）。
+  历史缺陷是「视觉 CONSULT 只给路径/描述，无法证明图片进入模型请求」「建议只有整次
+  调用级采纳，无法逐条关联修改与验证」「新证据不必然使收口摘要失效」。
+- **P7 图片交付三态**（`copilot-image-delivery/v1`）：`path_registered`（登记了几张）、
+  `payload_attached`（发送前对**最终 payload** 逐块解码统计 `input_image` 数量、顺序
+  与 SHA-256，不一致抛 `cognition_image_payload_mismatch` 且不发请求）、
+  `received_by_model`（仅当请求已尝试、收到可解析成功响应、2xx、模型身份与 reasoning
+  回显校验通过才 `confirmed=true`；basis 写明只代表上游接受带图请求，不宣称模型解析
+  了像素）。成功记录与审计写入 `input_type`/`image_delivery`/`visual_review`。
+- **视觉准入**：任务 kind 或「视觉名词 + 判断动作」判为视觉任务；无图时拒绝并给出
+  `--image` / `--image-auto` / 显式降级三种补救；`--image-auto` 从材料解析真实存在的
+  PNG/JPEG/WebP（支持 Markdown 包裹）；`--allow-text-visual --reason` 只完成文字咨询，
+  记录 `visual_review.satisfied=false`。取图预检失败在 HTTP 前落失败记录
+  （`request_attempted=false`、`send_observed=not_attempted`、`failure.stage=preflight`）。
+- **P10 逐条建议处置**：`ADV-<10hex>` = 调用 ID + 栏目 + 位置（`strategy`/`priority`/
+  `decision` 三类可行动条目），`text_sha256` 检测同位置换文；处置四态
+  `accepted`/`partially_accepted`/`rejected`/`deferred`，ACCEPTED 必须有实际修改证据
+  与验证证据、PARTIAL 必须写明做/未做、REJECTED 需理由、DEFERRED 需理由+触发；
+  追加式历史，不允许删除；写在既有 `cognition_calls[].advice[]`，不新建第二套账本。
+  收口时未处置建议失败关闭；启用任务的 `closure_verification_digest` 纳入 advice 行，
+  `_gate_evidence` 重读建议引用证据，摘要过期 fail-closed（`--force` 不能绕过）。
+- **启用范围**：评审优化任务 `start` 时写入 `advice_tracking=v1`；升级前在建任务用
+  `advice-tracking --enable --reason` 显式开启；未启用任务摘要与收口语义保持旧值。
+- **证据路径**：`task:` / `ws:` 前缀与 workspace→任务目录→CWD 统一解析，realpath 越界
+  拒绝，记录 `path_input`/`path_base`，同名不同 SHA 记录 `name_collision_with`；
+  绝对外部路径仍可用，不强制迁入仓库。
+- **真实带图验证**：`SC4f6365e2b1fbd5faf22fbd83`（`gpt-6.2-sol`，provider `codex`，
+  requested==actual，`fallback_used=false`，`require_primary_model` 义务已建立）三张
+  DesignWise 真实截图（`rendered-home.png`/`screenshot-all.png`/`add.png`），
+  `input_type=content_blocks`、`payload_attached.verified=true`、`received_by_model`
+  HTTP 200 + response_id；回答描述了像素级内容（金额断行、周柱明度、输入框过高）。
+  原始回答明确声明「能描述截图细节 ≠ 已证明字节与本次请求绑定」。
+- **验证**：全量 `1393 tests OK`（0 fail / 0 skip，150 s）；P7 12 项、P10 16 项全部通过；
+  同步后 `--check` 缺失 0 / 不同 0；`--verify-baseline` 通过（28 文件）。原始日志见任务
+  证据 `evidence/full-regression-final-*.log`、`sync-check-after-apply.log`、
+  `baseline-verify.log`。
+- **未验证/边界**：供应商是否把图片交给具体模型无法由客户端证明（口径已写明）；
+  commit / push / PR / CI / 发布未执行（本轮未授权）；运行时 3 个升级前遗留未受管理
+  文件未清理。
 
 ## SKILL 精简与渐进式加载（2026-12-02，任务 `skill-slim-2026-12-02`）
 

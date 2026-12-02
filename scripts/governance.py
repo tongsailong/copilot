@@ -248,6 +248,8 @@ def _default_state() -> dict:
         "cognition_schedule": SCH.empty_schedule(),
         "review_admissions": [],
         "review_stops": [],
+        # 空串 = 未启用逐条建议处置（历史任务）；新任务由 start 写成 v1。
+        "advice_tracking": "",
         "finding_ledger": {
             "schema": RP.LEDGER_SCHEMA,
             "next_id": 1,
@@ -902,6 +904,14 @@ def start_state(path: str, goal: str, *, contract: str = "", criteria: object = 
             f"认知策略 {cognition_policy!r} 非法；只能是 "
             f"{' / '.join(SCH.POLICIES)}。")
     policy_value = policy_value or SCH.DEFAULT_POLICY
+    # 评审优化任务（含文本自动识别）在创建时固化逐条建议处置标记：摘要与收口
+    # 语义不能因为义务晚一点创建而前后不一致。
+    review_probe = RP.review_optimization({
+        "review_opt": review_opt,
+        "intent": (intent or "").strip(),
+    })
+    review_hit = (review_opt is True or (review_opt is None
+                                         and bool(review_probe.get("hit"))))
     state = _default_state()
     state.update({
         "task_id": task_id,
@@ -913,6 +923,10 @@ def start_state(path: str, goal: str, *, contract: str = "", criteria: object = 
         # 评审优化标记（v9.17）：None=按文本自动识别，True=显式强制，False=显式
         # 关闭。只影响“是否至少一次真实主模型 CONSULT/PLAN”，不是门禁。
         "review_opt": review_opt,
+        # 逐条建议处置（v9.19）：评审优化任务（有强制主模型义务）默认启用；
+        # 其它任务保持原有收口语义，可用 `advice-tracking --enable` 显式开启。
+        # 历史状态没有该标记，不追溯重算已归档结论。
+        "advice_tracking": (ADVICE_TRACKING_VERSION if review_hit else ""),
         "mode": (mode or "").strip().upper(),
         "note": (note or "").strip(),
         "risk": risk,
@@ -3974,9 +3988,62 @@ def _evidence_entry(state: dict, eid: str) -> dict | None:
 CAPTURE_CMD_MAX = 4000
 
 
+def _resolve_evidence_path(raw: str, state: dict, task_dir: str = "") -> dict:
+    """统一证据路径解析：一个显式基准 + 可审计的原样输入。
+
+    - `task:` 前缀 → 任务目录；`ws:` 前缀 → 任务工作区；
+    - 绝对路径（含 `~`）原样使用，允许外部截图/运行时文件，不强制迁入仓库；
+    - 相对路径统一以工作区为基准（无工作区时用任务目录，最后才回落到 CWD），
+      不再随调用者的当前目录漂移；
+    - 解析后用 realpath 校验仍在基准内，拒绝 `..` 逃逸；符号链接按真实目标取证。
+    """
+    text = str(raw or "").strip()
+    if not text:
+        raise GovernanceError("证据文件路径为空。")
+    base_dir = os.path.realpath(task_dir) if task_dir else ""
+    workspace = str(state.get("workspace") or "").strip()
+    workspace_dir = os.path.realpath(workspace) if workspace else ""
+    if text.startswith("task:"):
+        rel = text[len("task:"):].strip()
+        base, label = base_dir, "task"
+        if not base:
+            raise GovernanceError("task: 路径需要任务目录上下文（CLI 调用可解析）。")
+    elif text.startswith("ws:"):
+        rel = text[len("ws:"):].strip()
+        base, label = workspace_dir, "workspace"
+        if not base:
+            raise GovernanceError("ws: 路径需要任务工作区（state.workspace 为空）。")
+    else:
+        expanded = os.path.expanduser(text)
+        if os.path.isabs(expanded):
+            return {"path": os.path.realpath(expanded), "input": text,
+                    "base": "absolute", "relative": ""}
+        rel = expanded
+        if workspace_dir:
+            base, label = workspace_dir, "workspace"
+        elif base_dir:
+            base, label = base_dir, "task"
+        else:
+            base, label = os.path.realpath(os.getcwd()), "cwd"
+    if not rel:
+        raise GovernanceError("证据文件路径为空。")
+    joined = os.path.realpath(os.path.join(base, rel))
+    try:
+        inside = os.path.commonpath([base, joined]) == base
+    except ValueError:
+        inside = False
+    if not inside:
+        raise GovernanceError(
+            f"证据路径 {text!r} 解析后逃逸出基准目录 {base}："
+            "相对路径必须保持在任务工作区/任务目录内；外部文件请给出绝对路径。")
+    return {"path": joined, "input": text, "base": label,
+            "relative": os.path.relpath(joined, base)}
+
+
 def register_evidence(state: dict, eid: str, *, kind: str = "",
                       text: str | None = None, file_path: str | None = None,
-                      note: str = "", capture_cmd: str = "") -> dict:
+                      note: str = "", capture_cmd: str = "",
+                      task_dir: str = "") -> dict:
     # 证据是既成事实；登记不解除阻塞，也不跳过 G2 的文件重读校验。
     _assert_open(state, "登记证据", allow_blocked=True)
     eid = (eid or "").strip()
@@ -3991,17 +4058,20 @@ def register_evidence(state: dict, eid: str, *, kind: str = "",
             "不会被静默截断。请缩短为可核对的命令（长脚本放进脚本文件，命令里"
             "只调用脚本），否则无法与合同 test_policy.commands 对应。")
     if file_path:
-        path = os.path.abspath(file_path)
+        resolved = _resolve_evidence_path(file_path, state, task_dir=task_dir)
+        path = resolved["path"]
         if not os.path.isfile(path):
             raise GovernanceError(f"证据文件不存在或不是普通文件：{path}")
         digest = _sha256_file(path)
         size = os.path.getsize(path)
         hint = path
+        path_meta = resolved
     else:
         raw = text or ""
         digest = _sha256_text(raw)
         size = len(raw.encode("utf-8"))
         hint = "<inline>"
+        path_meta = {"path": "", "input": "", "base": "inline", "relative": ""}
     for entry in state.get("evidence") or []:
         if str(entry.get("id") or "") != eid:
             continue
@@ -4011,6 +4081,18 @@ def register_evidence(state: dict, eid: str, *, kind: str = "",
             raise GovernanceError(
                 f"证据 {eid} 已登记且摘要不同：历史证据不得被静默替换；请使用新 id。")
         return entry
+    name_collisions: list[str] = []
+    basename = os.path.basename(path_meta["path"]) if path_meta["path"] else ""
+    if basename:
+        for other in state.get("evidence") or []:
+            if not isinstance(other, dict) or other.get("dropped"):
+                continue
+            other_hint = str(other.get("path_hint") or "")
+            if not other_hint or other_hint == "<inline>":
+                continue
+            if (os.path.basename(other_hint) == basename
+                    and str(other.get("sha256") or "") != digest):
+                name_collisions.append(str(other.get("id") or ""))
     entry = {
         "id": eid,
         "kind": (kind or "file").strip()[:64],
@@ -4019,6 +4101,11 @@ def register_evidence(state: dict, eid: str, *, kind: str = "",
         "captured_at": now_iso(),
         "task_id": str(state.get("task_id") or ""),
         "path_hint": hint,
+        # 路径身份：原样输入、解析基准与规范化绝对路径。复核只认 path_hint 的
+        # 实际字节；这些字段用于解释“同一个名字为什么指向不同文件”。
+        "path_input": path_meta["input"],
+        "path_base": path_meta["base"],
+        "path_key": path_meta["path"],
         "note": (note or "").strip()[:500],
         # 采集命令决定“这份证据能证明哪条测试真的跑过”：合同 test_policy 的
         # 执行验证按命令核对，而不是只看是否登记了某个文件。
@@ -4026,6 +4113,9 @@ def register_evidence(state: dict, eid: str, *, kind: str = "",
         "dropped": False,
         "dropped_reason": "",
     }
+    if name_collisions:
+        # 同名不是身份：只记录事实，不按文件名合并/覆盖任何证据。
+        entry["name_collision_with"] = name_collisions
     state.setdefault("evidence", []).append(entry)
     _history(state, "evidence_registered", {"id": eid, "sha256": digest,
                                             "kind": entry["kind"]})
@@ -4153,46 +4243,74 @@ def _gate_criteria(state: dict, *, cache: dict | None = None) -> dict:
             reasons.append({"code": "criterion_without_evidence",
                             "detail": f"{cid} 判定为 met 但没有证据引用"})
             continue
-        for ref in refs:
-            eid = str(ref.get("id") or "")
-            entry = evidence.get(eid)
-            if entry is None or entry.get("dropped"):
-                reasons.append({"code": "evidence_missing",
-                                "detail": f"{cid} 引用的 {eid} 未登记或已归档"})
-                continue
-            if str(entry.get("task_id") or "") != task_id:
-                reasons.append({"code": "evidence_foreign",
-                                "detail": f"{eid} 不属于任务 {task_id}"})
-            if str(ref.get("sha256") or "") != str(entry.get("sha256") or ""):
-                reasons.append({"code": "evidence_sha_changed",
-                                "detail": f"{cid} 引用的 {eid} 摘要与登记不一致"})
-            hint = str(entry.get("path_hint") or "")
-            if hint and hint != "<inline>":
-                if not os.path.isfile(hint):
-                    reasons.append({"code": "evidence_file_missing",
-                                    "detail": f"{eid} 证据文件已不存在或不是普通文件：{hint}"})
-                    continue
-                try:
-                    # 同一文件被多条条件引用时只重读一次；键里带 mtime/size，
-                    # 进程内文件被改写仍会重新计算，不把旧摘要当成本次结果。
-                    stat = os.stat(hint)
-                    key = ("evidence_sha256", hint, stat.st_mtime_ns,
-                           stat.st_size)
-                    actual = cache.get(key) if cache is not None else None
-                    if actual is None:
-                        actual = _sha256_file(hint)
-                        if cache is not None:
-                            cache[key] = actual
-                    if actual != str(entry.get("sha256") or ""):
-                        reasons.append({"code": "evidence_tampered",
-                                        "detail": f"{eid} 文件内容已被改动"
-                                                  "（证据不可替换：恢复原文件内容，"
-                                                  "或登记新证据并重新核销条件；"
-                                                  "不要用旧引用指向新内容）"})
-                except OSError as exc:
-                    reasons.append({"code": "evidence_unreadable",
-                                    "detail": f"{eid} 无法重读：{exc}"})
+        _verify_evidence_refs(evidence, task_id, cid, refs, cache, reasons)
+    # 建议处置引用的证据与条件证据同等对待：文件被替换、归档或删除都必须在这里
+    # 失败，不能因为“只是采纳记录”就跳过重读。
+    if advice_tracking_enabled(state):
+        for label, refs in _advice_ref_groups(state):
+            _verify_evidence_refs(evidence, task_id, label, refs, cache, reasons)
     return {"passed": not reasons, "reasons": reasons}
+
+
+def _advice_ref_groups(state: dict) -> list[tuple[str, list[str]]]:
+    groups: list[tuple[str, list[str]]] = []
+    for record in state.get("cognition_calls") or []:
+        if not isinstance(record, dict):
+            continue
+        for entry in _advice_entries(record):
+            label = f"{cognition_call_id(record)}/{entry.get('advice_id')}"
+            for key in ("evidence_refs", "verification_refs"):
+                refs = list(entry.get(key) or [])
+                if refs:
+                    groups.append((label + "/" + key, refs))
+    return groups
+
+
+def _verify_evidence_refs(evidence: dict, task_id: str, label: str,
+                          refs, cache: dict | None,
+                          reasons: list[dict]) -> None:
+    """重读引用证据：登记/归属/摘要/文件存在/内容未变。"""
+    for ref in refs:
+        eid = (str(ref.get("id") or "") if isinstance(ref, dict)
+               else str(ref or ""))
+        entry = evidence.get(eid)
+        if entry is None or entry.get("dropped"):
+            reasons.append({"code": "evidence_missing",
+                            "detail": f"{label} 引用的 {eid} 未登记或已归档"})
+            continue
+        if str(entry.get("task_id") or "") != task_id:
+            reasons.append({"code": "evidence_foreign",
+                            "detail": f"{eid} 不属于任务 {task_id}"})
+        if isinstance(ref, dict) and (extra_sha := str(ref.get("sha256") or "")):
+            if extra_sha != str(entry.get("sha256") or ""):
+                reasons.append({"code": "evidence_sha_changed",
+                                "detail": f"{label} 引用的 {eid} 摘要与登记不一致"})
+        hint = str(entry.get("path_hint") or "")
+        if hint and hint != "<inline>":
+            if not os.path.isfile(hint):
+                reasons.append({"code": "evidence_file_missing",
+                                "detail": f"{eid} 证据文件已不存在或不是普通文件：{hint}"})
+                continue
+            try:
+                # 同一文件被多条条件引用时只重读一次；键里带 mtime/size，
+                # 进程内文件被改写仍会重新计算，不把旧摘要当成本次结果。
+                stat = os.stat(hint)
+                key = ("evidence_sha256", hint, stat.st_mtime_ns,
+                       stat.st_size)
+                actual = cache.get(key) if cache is not None else None
+                if actual is None:
+                    actual = _sha256_file(hint)
+                    if cache is not None:
+                        cache[key] = actual
+                if actual != str(entry.get("sha256") or ""):
+                    reasons.append({"code": "evidence_tampered",
+                                    "detail": f"{eid} 文件内容已被改动"
+                                              "（证据不可替换：恢复原文件内容，"
+                                              "或登记新证据并重新核销条件；"
+                                              "不要用旧引用指向新内容）"})
+            except OSError as exc:
+                reasons.append({"code": "evidence_unreadable",
+                                "detail": f"{eid} 无法重读：{exc}"})
 
 
 def _gate_stalled(state: dict) -> dict:
@@ -4294,7 +4412,8 @@ def closure_verification_digest(state: dict) -> str:
         for item in state.get("evidence") or []
         if isinstance(item, dict) and not item.get("dropped")
         and str(item.get("capture_cmd") or "").strip()])
-    return _sha256_text(canonical_json({
+    advice_rows = advice_digest_rows(state)
+    digest: dict = {
         "task_id": state.get("task_id"),
         "iteration": _current_iteration_id(state),
         "contract_sha256": state.get("contract_sha256"),
@@ -4323,7 +4442,12 @@ def closure_verification_digest(state: dict) -> str:
         # 材料生成口径也参与摘要：材料内容变了（合同正文来源、字段口径等），旧收口
         # 判断就不能再覆盖新材料下的结论——即使验证事实本身一字未改。
         "materials_schema": _materials_schema_version(),
-    }))[:16]
+    }
+    # 逐条建议是收口结论的一部分：适用建议集合（含待处置）或任一处置、证据绑定
+    # 变化都产生新摘要。未启用该机制的历史任务不写这个键，旧摘要保持原值。
+    if advice_tracking_enabled(state):
+        digest["advice"] = advice_rows
+    return _sha256_text(canonical_json(digest))[:16]
 
 
 def _materials_schema_version() -> str:
@@ -5659,6 +5783,362 @@ def record_cognition_acceptance(path: str, call_id: str, *, status: str,
     }
 
 
+# ── 逐条建议处置（P10）：稳定身份 + 四态 + 证据/验证绑定 ────────────────────
+ADVICE_SCHEMA = "copilot-advice-disposition/v1"
+ADVICE_TRACKING_VERSION = "v1"
+# 只有“可行动建议”进入处置清单。judgment / risks / alternatives / tradeoffs /
+# agenda / verify 是判断与审查信息，不是待执行条项；把它们也算成建议会让处置
+# 变成机械打勾，反而掩盖真正被采纳的行动。
+ADVICE_KINDS = ("strategy", "priority", "decision")
+ADVICE_DISPOSITIONS = ("accepted", "partially_accepted", "rejected", "deferred")
+ADVICE_STATUS_LABELS = {
+    "accepted": "ACCEPTED",
+    "partially_accepted": "PARTIALLY_ACCEPTED",
+    "rejected": "REJECTED",
+    "deferred": "DEFERRED",
+}
+ADVICE_STATUS_ALIASES = {
+    "partial": "partially_accepted",
+    "modified": "partially_accepted",
+    "accepted": "accepted",
+    "partially_accepted": "partially_accepted",
+    "rejected": "rejected",
+    "deferred": "deferred",
+}
+
+
+def advice_tracking_enabled(state: dict) -> bool:
+    """任务是否启用逐条建议处置（只看状态标记，不依赖义务创建时点）。
+
+    新评审优化任务（含按用户意图自动识别的）在 start 时写入标记；升级前创建
+    的在建任务用 `advice-tracking --enable` 显式开启。普通任务默认不启用，
+    保持原有收口语义与历史摘要不变。
+    """
+    return str(state.get("advice_tracking") or "") == ADVICE_TRACKING_VERSION
+
+
+def enable_advice_tracking(path: str, *, reason: str,
+                           by: str = "zcode") -> dict:
+    """为在建任务启用逐条建议处置（升级前创建的任务需要显式开启）。
+
+    这是一个可审计的状态变更：写历史事件（原因、操作者、原值），不改阶段、
+    合同或既有认知结论。已启用时幂等返回，不重复写历史。
+    """
+    state = load_state(path)
+    _assert_open(state, "启用逐条建议处置", allow_blocked=True)
+    reason = str(reason or "").strip()
+    if not reason:
+        raise GovernanceError("启用逐条建议处置必须说明原因（--reason）。")
+    previous = str(state.get("advice_tracking") or "")
+    if previous == ADVICE_TRACKING_VERSION:
+        return {"enabled": True, "previous": previous, "changed": False}
+    state["advice_tracking"] = ADVICE_TRACKING_VERSION
+    _history(state, "advice_tracking_enabled", {
+        "previous": previous,
+        "version": ADVICE_TRACKING_VERSION,
+        "reason": reason,
+        "by": str(by or "zcode"),
+    })
+    save_state(path, state)
+    return {"enabled": True, "previous": previous, "changed": True,
+            "version": ADVICE_TRACKING_VERSION}
+
+
+def advice_id_for(call_id: str, kind: str, index: int, text: str) -> str:
+    """稳定建议身份：调用 + 栏目 + 位置；文本摘要只作完整性证据。
+
+    内容哈希单独做主键会在 SOL 复述同一条建议时产生“新建议”，也会让同一
+    建议在改写后失去连续性；调用 ID 与栏目位置在冻结回答内不可变，因此用它
+    做身份，`text_sha256` 负责发现“同一位置被换成了别的话”。
+    """
+    seed = canonical_json({
+        "call_id": str(call_id or ""),
+        "kind": str(kind or ""),
+        "index": int(index),
+    })
+    return "ADV-" + _sha256_text(seed)[:10]
+
+
+def _advice_text(value: object) -> str:
+    return str(value or "").strip()
+
+
+def advice_items(record: dict) -> list[dict]:
+    """从冻结的 SOL 回答派生可行动建议（只读；不落盘）。"""
+    call_id = cognition_call_id(record)
+    rows: list[dict] = []
+    strategy = _advice_text(record.get("strategy"))
+    if strategy:
+        rows.append({
+            "advice_id": advice_id_for(call_id, "strategy", 0, strategy),
+            "kind": "strategy", "index": 0, "text": strategy,
+            "text_sha256": _sha256_text(strategy),
+        })
+    for kind, key in (("priority", "priority"), ("decision", "decisions")):
+        for index, value in enumerate(record.get(key) or []):
+            text = _advice_text(value)
+            if not text:
+                continue
+            rows.append({
+                "advice_id": advice_id_for(call_id, kind, index, text),
+                "kind": kind, "index": index, "text": text,
+                "text_sha256": _sha256_text(text),
+            })
+    return rows
+
+
+def _advice_entries(record: dict) -> list[dict]:
+    raw = record.get("advice") if isinstance(record, dict) else None
+    return [item for item in raw or [] if isinstance(item, dict)] \
+        if isinstance(raw, list) else []
+
+
+def _advice_entry(record: dict, advice_id: str) -> dict | None:
+    for item in _advice_entries(record):
+        if str(item.get("advice_id") or "") == advice_id:
+            return item
+    return None
+
+
+def advice_pending(state: dict) -> list[dict]:
+    """启用任务内所有可行动建议中尚未处置的条目（只读）。
+
+    范围由任务级标记（`advice_tracking`）决定，**不按迭代收窄**：迭代更替、
+    重开或自动推进都不是处置，扩大迭代就丢掉待处置建议会形成绕过。历史任务
+    没有标记，不受影响；升级前已启用的任务同样在启用时纳入既有调用。
+    """
+    if not advice_tracking_enabled(state):
+        return []
+    pending: list[dict] = []
+    for record in state.get("cognition_calls") or []:
+        if not isinstance(record, dict):
+            continue
+        if str(record.get("status") or "") != "completed":
+            continue
+        if cognition_call_mode(record) not in ("CONSULT", "PLAN"):
+            continue
+        for item in advice_items(record):
+            if _advice_entry(record, item["advice_id"]) is None:
+                pending.append({
+                    "call_id": cognition_call_id(record),
+                    "advice_id": item["advice_id"],
+                    "kind": item["kind"],
+                    "text": item["text"],
+                })
+    return pending
+
+
+def advice_digest_rows(state: dict) -> list[list]:
+    """收口摘要输入：适用建议集合（含待处置）+ 当前有效处置与证据绑定。
+
+    只有启用逐条处置的任务才产生这些行；历史状态没有该标记，摘要保持原值，
+    已归档结论不因升级被重算。
+    """
+    if not advice_tracking_enabled(state):
+        return []
+    evidence = {str(item.get("id") or ""): item
+                for item in state.get("evidence") or [] if isinstance(item, dict)}
+
+    def _ref_rows(refs) -> list[list[str]]:
+        rows: list[list[str]] = []
+        for ref in refs or []:
+            eid = (str(ref.get("id") or "") if isinstance(ref, dict)
+                   else str(ref or ""))
+            if not eid:
+                continue
+            rows.append([eid, str((evidence.get(eid) or {}).get("sha256") or "")])
+        return sorted(rows)
+
+    rows: list[list] = []
+    for record in state.get("cognition_calls") or []:
+        if not isinstance(record, dict):
+            continue
+        if str(record.get("status") or "") != "completed":
+            continue
+        if cognition_call_mode(record) not in ("CONSULT", "PLAN"):
+            continue
+        call_id = cognition_call_id(record)
+        for item in advice_items(record):
+            entry = _advice_entry(record, item["advice_id"]) or {}
+            rows.append([
+                call_id, item["advice_id"], item["kind"], item["text_sha256"],
+                str(entry.get("disposition") or ""),
+                _sha256_text(str(entry.get("decision") or "")),
+                _sha256_text(str(entry.get("not_done") or "")),
+                _sha256_text(str(entry.get("reason") or "")),
+                _sha256_text(str(entry.get("trigger") or "")),
+                _ref_rows(entry.get("evidence_refs")),
+                _ref_rows(entry.get("verification_refs")),
+                sorted(str(x) for x in entry.get("work_item_refs") or []),
+            ])
+    return sorted(rows)
+
+
+def _advice_evidence_ok(entry: dict, key: str, resolution: dict) -> bool:
+    return (bool(entry.get(key)) and not resolution.get("unresolved")
+            and not resolution.get("archived"))
+
+
+def record_advice_disposition(path: str, call_id: str, advice_id: str, *,
+                              disposition: str, decision: str = "",
+                              not_done: str = "", reason: str = "",
+                              trigger: str = "", evidence_refs: list | None = None,
+                              verification_refs: list | None = None,
+                              work_item_refs: list | None = None,
+                              note: str = "") -> dict:
+    """登记一条建议的处置结论（四态）。校验在登记时完成，不做事后宽限。
+
+    - ACCEPTED：必须给出实际做法 + 已登记修改证据 + 已登记验证证据；
+    - PARTIALLY_ACCEPTED：必须分别说明“做了什么 / 没做什么”；
+    - REJECTED：必须给出理由；
+    - DEFERRED：必须给出理由与可检查的后续触发条件。
+
+    处置是追加式记录：同一建议再次登记会保留上一次快照，不允许“删掉一条建议”
+    来制造完整；建议身份来自冻结回答，不能凭空构造未知 ID。
+    """
+    state = load_state(path)
+    _assert_open(state, "登记建议处置", allow_blocked=True)
+    record = _find_cognition_call(state, call_id)
+    if not isinstance(record, dict) or str(record.get("status") or "") != "completed":
+        raise GovernanceError("只能对已完成的认知调用登记建议处置。")
+    items = {item["advice_id"]: item for item in advice_items(record)}
+    target = items.get(str(advice_id or ""))
+    if target is None:
+        raise GovernanceError(
+            f"建议 {advice_id!r} 不属于调用 {call_id} 的可行动建议"
+            f"（可选：{'、'.join(sorted(items)) or '无'}）。")
+    value = ADVICE_STATUS_ALIASES.get(
+        str(disposition or "").strip().lower(), "")
+    if not value:
+        raise GovernanceError(
+            "建议处置必须是 accepted / partially_accepted / rejected / deferred。")
+    decision = str(decision or "").strip()
+    not_done = str(not_done or "").strip()
+    reason = str(reason or "").strip()
+    trigger = str(trigger or "").strip()
+    if value == "accepted":
+        if not decision:
+            raise GovernanceError("ACCEPTED 必须写明实际做法（--decision）。")
+        if not evidence_refs:
+            raise GovernanceError("ACCEPTED 必须提供实际修改证据（--evidence）。")
+        if not verification_refs:
+            raise GovernanceError("ACCEPTED 必须提供匹配的验证证据（--verification）。")
+    elif value == "partially_accepted":
+        if not decision:
+            raise GovernanceError(
+                "PARTIALLY_ACCEPTED 必须说明做了什么（--decision）。")
+        if not not_done:
+            raise GovernanceError(
+                "PARTIALLY_ACCEPTED 必须说明没做什么（--not-done）。")
+    elif value == "rejected":
+        if not reason:
+            raise GovernanceError("REJECTED 必须给出理由（--reason）。")
+    elif value == "deferred":
+        if not reason:
+            raise GovernanceError("DEFERRED 必须给出理由（--reason）。")
+        if not trigger:
+            raise GovernanceError(
+                "DEFERRED 必须给出后续触发条件（--trigger）。")
+    changes = _normalize_acceptance_evidence_refs(evidence_refs)
+    verifications = _normalize_acceptance_evidence_refs(verification_refs)
+    change_resolution = resolve_acceptance_evidence(state, changes)
+    verify_resolution = resolve_acceptance_evidence(state, verifications)
+    for label, refs, resolution in (
+            ("修改证据", changes, change_resolution),
+            ("验证证据", verifications, verify_resolution)):
+        if resolution.get("unresolved"):
+            raise GovernanceError(
+                f"{label}未登记：{'、'.join(resolution['unresolved'])}；"
+                "先登记证据再绑定建议。")
+        if resolution.get("archived"):
+            raise GovernanceError(
+                f"{label}已归档：{'、'.join(resolution['archived'])}；"
+                "归档证据不能充当处置依据。")
+    if value == "accepted" and not _advice_evidence_ok(
+            {"evidence_refs": changes}, "evidence_refs", change_resolution):
+        raise GovernanceError("ACCEPTED 缺少可复核的修改证据。")
+    if value == "accepted" and not _advice_evidence_ok(
+            {"verification_refs": verifications}, "verification_refs",
+            verify_resolution):
+        raise GovernanceError("ACCEPTED 缺少可复核的验证证据。")
+    work_items = _normalize_acceptance_work_item_refs(state, work_item_refs)
+    stamp = now_iso()
+    previous = _advice_entry(record, target["advice_id"])
+    history = list(previous.get("history") or []) if previous else []
+    if previous:
+        history.append({
+            "disposition": str(previous.get("disposition") or ""),
+            "decision": str(previous.get("decision") or "")[:1000],
+            "not_done": str(previous.get("not_done") or "")[:1000],
+            "reason": str(previous.get("reason") or "")[:1000],
+            "trigger": str(previous.get("trigger") or "")[:1000],
+            "at": str(previous.get("at") or ""),
+        })
+    entry = {
+        "schema": ADVICE_SCHEMA,
+        "advice_id": target["advice_id"],
+        "kind": target["kind"],
+        "index": int(target["index"]),
+        "text_sha256": target["text_sha256"],
+        "disposition": value,
+        "decision": decision[:4000],
+        "not_done": not_done[:2000],
+        "reason": reason[:1000],
+        "trigger": trigger[:1000],
+        "evidence_refs": changes,
+        "evidence_resolution": change_resolution,
+        "verification_refs": verifications,
+        "verification_resolution": verify_resolution,
+        "work_item_refs": work_items["linked"],
+        "work_item_resolution": work_items,
+        "note": str(note or "")[:2000],
+        "at": stamp,
+        "history": history,
+    }
+    entries = [item for item in _advice_entries(record)
+               if str(item.get("advice_id") or "") != target["advice_id"]]
+    entries.append(entry)
+    entries.sort(key=lambda item: (str(item.get("kind") or ""),
+                                   int(item.get("index") or 0)))
+    record["advice"] = entries
+    _history(state, "cognition_advice_disposition", {
+        "call_id": cognition_call_id(record),
+        "advice_id": entry["advice_id"],
+        "kind": entry["kind"],
+        "disposition": value,
+        "evidence_refs": list(changes),
+        "verification_refs": list(verifications),
+        "work_item_refs": list(work_items["linked"]),
+    })
+    save_state(path, state)
+    return {
+        "call_id": cognition_call_id(record),
+        "advice": entry,
+        "status_label": ADVICE_STATUS_LABELS[value],
+        "text": target["text"],
+        "pending": [item["advice_id"] for item in advice_pending(state)],
+    }
+
+
+def advice_view(state: dict, call_id: str) -> dict:
+    """只读视图：冻结回答中的可行动建议 + 当前处置（不写状态）。"""
+    record = _find_cognition_call(state, call_id)
+    items = advice_items(record)
+    for item in items:
+        entry = _advice_entry(record, item["advice_id"]) or {}
+        item["disposition"] = str(entry.get("disposition") or "")
+        item["status_label"] = ADVICE_STATUS_LABELS.get(
+            item["disposition"], "PENDING")
+        item["decision"] = str(entry.get("decision") or "")
+        item["not_done"] = str(entry.get("not_done") or "")
+        item["reason"] = str(entry.get("reason") or "")
+        item["trigger"] = str(entry.get("trigger") or "")
+        item["evidence_refs"] = list(entry.get("evidence_refs") or [])
+        item["verification_refs"] = list(entry.get("verification_refs") or [])
+        item["work_item_refs"] = list(entry.get("work_item_refs") or [])
+    return {"call_id": cognition_call_id(record), "advice": items}
+
+
 def acceptance_quality(calls: list[dict]) -> dict:
     """认知采纳记录质量（只读）：完整性、证据关联与排除量分别披露。
 
@@ -5760,7 +6240,9 @@ def record_cognition_call_failure(path: str, *, mode: str = "CONSULT",
                             fallback_skipped: str = "",
                             fallback_exhausted: bool = False,
                             attempt_trail: list[dict] | None = None,
-                            attempt_count: int = 0) -> dict:
+                            attempt_count: int = 0,
+                            image_delivery: dict | None = None,
+                            visual_review: dict | None = None) -> dict:
     """登记一次失败的认知调用；失败不改变任务阶段，也不阻断主代理继续。
 
     除错误码外保留原始 HTTP 状态、上游 code、Retry-After 与 trace 标识，供后续
@@ -5814,6 +6296,14 @@ def record_cognition_call_failure(path: str, *, mode: str = "CONSULT",
         "model": model,
         "provider": provider,
         "model_key": (f"{provider}:{model}" if provider and model else ""),
+        # 失败也是视觉证据的一部分：请求构造阶段就失败的调用必须留下“图片是否
+        # 曾进入请求”的三态，不能被当成一次普通的文字失败。
+        "input_type": (
+            "content_blocks"
+            if int(((image_delivery or {}).get("payload_attached") or {})
+                   .get("payload_image_count") or 0) else "text"),
+        "image_delivery": image_delivery or {},
+        "visual_review": visual_review or {},
         "created_at": now_iso(),
     }
     # 主/备模型与逐次尝试：成功记录与失败记录同一口径，统计不需要按模式猜测。
@@ -6553,7 +7043,7 @@ def _stale_forced_message(stale: dict) -> str:
     """
     return (
         "收口认知结论已不覆盖当前交付版本，不能收口"
-        "（评审优化任务的强制主模型答复必须对应当前最终验证）：\n"
+        "（评审优化 / 逐条建议处置任务的答复必须对应当前最终验证）：\n"
         f"- 收口调用 {stale.get('call_id') or 'unknown'}"
         f"（{stale.get('called_at') or '时间未知'}）记录摘要 "
         f"{str(stale.get('recorded_digest') or '')[:12]}，当前摘要 "
@@ -6566,6 +7056,26 @@ def _stale_forced_message(stale: dict) -> str:
         "--quote \"<用户授权放弃的原话>\" --reason <依据>\n"
         "  说明：只在新证据、条件重核销或交付物改变最终验证摘要时触发；任务账本或"
         "无关文件的变化不改变摘要。")
+
+
+def _advice_gap_message(pending: list[dict]) -> str:
+    """收口前仍有未处置的可行动建议：列出 ID 与可直接执行的登记命令。"""
+    lines = ["逐条建议尚未处置，不能收口"
+             "（启用建议处置的任务要求每条可行动建议有明确去向）："]
+    for item in pending[:10]:
+        text = str(item.get("text") or "").replace("\n", " ")[:120]
+        lines.append(f"- {item['advice_id']}（{item['kind']}，"
+                     f"{item['call_id']}）：{text}")
+        lines.append("  登记：copilot_dispatch.py cognition-accept "
+                     f"--state <state> --call-id {item['call_id']} "
+                     f"--advice {item['advice_id']} "
+                     "--disposition accepted|partially_accepted|rejected|deferred")
+    if len(pending) > 10:
+        lines.append(f"- 另有 {len(pending) - 10} 条，用 "
+                     "`cognition-advice --state <state> --call-id <id> --list` 查看")
+    lines.append("说明：处置变更会改变最终验证摘要，收口认知必须针对新摘要重跑；"
+                 "不存在绕过该检查的 force 开关。")
+    return "\n".join(lines)
 
 
 def _forced_gap_message(gaps: list[dict]) -> str:
@@ -6639,7 +7149,10 @@ def close_task(path: str, *, by: str = "zcode-native", cognition_entry: str = ""
     cognition_acceptance = {
         "required": False,
         "pending_call_id": (pending_acceptance or {}).get("call_id") or "",
-        "note": "认知采纳是可选审计事实，不是收口门禁（G1–G3 只由工程事实判定）。",
+        "advice_tracking": advice_tracking_enabled(state),
+        "advice_pending": len(advice_pending(state)),
+        "note": "认知采纳是可选审计事实，不是收口门禁（G1–G3 只由工程事实判定）；"
+                "逐条建议处置在启用该机制的任务上由收口准入单独检查。",
     }
     quality = check["quality"] if isinstance(check.get("quality"), dict) \
         else quality_summary(state, cache=cache)
@@ -6675,11 +7188,17 @@ def close_task(path: str, *, by: str = "zcode-native", cognition_entry: str = ""
     gaps = forced_cognition_gaps(state)
     if gaps:
         raise GovernanceError(_forced_gap_message(gaps))
+    # 逐条建议的处置是收口结论的一部分：启用该机制的任务必须对当前迭代内所有
+    # 可行动建议给出四态之一。没有处置不等于“没有建议”，而是没有把建议与修改、
+    # 验证关联起来；这里失败关闭，不能靠“零处置”绕过。
+    pending_advice = advice_pending(state)
+    if pending_advice:
+        raise GovernanceError(_advice_gap_message(pending_advice))
     # 义务“已核销”不等于“答复对应当前交付版本”（v9.18）：评审优化任务的强制
     # 答复若绑定的是旧最终验证摘要，收口会把过期结论当成交付证据。普通任务仍只
     # 提示、不阻断（认知不是门禁），只有强制主模型契约才失败关闭。
     stale = stale_closure_cognition(state)
-    if stale and forced_primary_task(state):
+    if stale and (forced_primary_task(state) or advice_tracking_enabled(state)):
         raise GovernanceError(_stale_forced_message(stale))
     schedule_snapshot = SCH.summary(state)
     schedule_snapshot["at_close"] = {
