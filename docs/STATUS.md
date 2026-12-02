@@ -30,6 +30,56 @@ v9.13.1（认知策略作用域分离，**已交付 `main` `d4f171b`**，与 v9.
 任务 `sol-cognition-governance-p1p3-2026-11-23` 经用户授权一次性 `reopen` 后，已于
 `2026-11-24T07:40:07` 在**最终代码**上重新收口 **CLOSED / PASS**（周期 2，G1–G3 全 PASS）。
 
+## SKILL 精简与渐进式加载（2026-12-02，任务 `skill-slim-2026-12-02`）
+
+- **基线复核（现场）**：`main` `a763ee6`；`SKILL.md` 99,690 B / 1,147 行；`description`
+  1,012 字符；运行时副本与仓库逐字节一致；`--check` 0/0；全量 `1365 OK`。
+- **结果**：`SKILL.md` **78,649 B / 931 行**（−21,041 B，−21.1%；行数 −216）；
+  `description` **526 字符**（−486）。按字符启发式估算（CJK×0.6–1.0 + 其他字符 /4–/3.5，
+  本机无官方 tokenizer，非精确值），正文约 **20,198–29,550 → 15,946–23,334 tokens**，
+  description 约 607–1,012 → 316–526。
+- **下沉与合并**（只做容量与结构，不加功能、不改治理架构）：
+  - v9.10.0–v9.18.1 逐版变更正文（14,712 B）迁入 `references/history.md`（现 72,900 B），
+    `SKILL.md` 版本段只保留当前版本、近期版本索引、跨版本不变量与读取指引；
+  - 「生命周期主动调度 / 策略的两个作用域 / 义务终态与审计」保留有界执行、优先级、双作用域
+    表、不互相写回、结算来源、`policy_at_open`、四类合法终态、不自动消解等契约，字段级
+    口径改为指向 `references/runtime.md` §5；
+  - 两节 Finding 台账合并为一节（稳定 ID / 生命周期 / 阻断口径 / 不重报）；
+  - 模型与兜底细则（故障分类、回显校验）改为契约 + 指向 `references/review.md`；
+    设计审美咨询、核心循环中的策略段、Agent 调度 `Explore` 清单、原生执行入口等按需细节收窄。
+- **保留的行为契约**：T0–T3 与原始意图、评审优化强制真实主模型 CONSULT、`require_primary_model`
+  收口 fail-closed、`closure_readiness` 收口准入与最终摘要绑定、用户输入落地（`input --consume`）、
+  PARTIAL 强制续跑、G1–G3、授权与安全边界、模型路由与单次兜底、`cognition-stats`/`cognition-audit`
+  口径全部不变；关键规则仍在 `SKILL.md` 正文内自足，参考文档只承载字段级细节。
+- **验证**：全量 `1365 tests OK`；legacy 853 项 `99 fail / 47 error / 32 skip`，且 146 个
+  失败/错误用例 ID 集合与 `a763ee6` 干净工作树逐行相同（失败原因未逐条比对）；`sync_runtime.py
+  --apply` 写入 2 个文件，`--check` 缺失 0 / 不同 0；`--baseline` 28 个 Git 跟踪文件，
+  `--verify-baseline` 通过。
+- **真实会话验证**（`CreateSession`，非本会话）：新会话 `sess_83f36cb9` 加载到新 description
+  （含“多步骤工程任务 / 单步小改不进入”），用 Skill 工具读取正文并确认 `references/runtime.md`
+  第 266 行存在 `## 5.`；反例会话 `sess_7d3564c8` **不读 references**，仅凭正文正确判定六项
+  高风险规则（评审优化强制主模型、命令级 off 不改任务策略、收口 fail-closed 与四类终态、
+  用户输入落地、项级阻塞、PARTIAL 非终点）。证据：`E5`、`E11`。
+- **认知**：4 次真实 `gpt-6.2-sol` 调用（A `SC305d41…`、B `SC5e4c90…`、E `SC284d6d…`、
+  E `SCc599e1…`），`requested=actual`、`fallback_used=false`、`attempts=1`；评审优化强制义务
+  SO1 由主模型答复满足；E 结论按“有条件收口”采纳（`modified`，差异已登记），未宣称无条件
+  目标 PASS。
+- **收口**：`closure --close` 通过，`verdict=pass`，`final_verification_digest=c5ae5c5d23e586cf`，
+  8/8 条件 met，G1–G3 PASS；义务 SO1–SO4 均 `satisfied/completed`。
+- **未验证/剩余风险**：只测量静态容量与字符启发式 Token，未测量真实会话的首次注入与典型任务
+  累计读取成本；未构造“参考文件不可读”的对照实验（C4 的验收对象是“参考未加载”，已由 E11
+  覆盖）；legacy 失败原因未逐条比对。
+- **正式交付（2026-12-02）**：功能提交 `aceecf7` → PR #36（CI `46785404959`，Python 3.10 /
+  3.12 各 pass 1m1s）→ Squash Merge `main` **`df217bb`**；合并后 main push CI
+  `46785601188` 通过。交付仅 `SKILL.md`、`references/history.md`、
+  `manifests/source-baseline.sha256` 三个文件（`docs/STATUS.md` 本节由独立 docs PR 记录，
+  最终 tip 不在此固化）。功能分支 `feat/skill-slim-2026-12-02` 随合并删除，`git ls-remote
+  --heads` 只剩 `main`；运行时与合并源码逐字节一致（`--check` 0/0、`--verify-baseline`
+  通过、28 个分发文件）。未建 Tag/Release，未 force push、未绕过 Ruleset 27797379。
+- **交付时的未验证项**：本轮交付只核验了提交/CI/合并/同步，不重新测量宿主真实注入量与
+  典型任务累计 Token（结论仍是静态容量 + 字符启发式估算）；SOL 认知在本交付任务中按用户
+  指令以 `user-waived` 跳过，不新增评审优化义务。
+
 ## 收口后采纳提示可执行（2026-12-02，v9.18.1 已交付 `edee61c`）
 
 - **根因（真实任务实测）**：`closure --close` 在写入 CLOSED 之后才打印「可选：
