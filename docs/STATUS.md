@@ -11,9 +11,11 @@
 
 更新：2026-12-02 CST。本文件只记录现场可核实的事实；规划与未完成事项单独标注。
 当前工作区：**v9.18.1（收口后采纳提示可执行 + v9.18.0 强制义务收口 fail-closed、
-off 可见性与证据采集加固）**，基于 `main` `6c8159c`（v9.17.0 PR #33 的 recall 词表扩充与
-按源扫描状态）；v9.17.0 机制交付 `cea5e66`（PR #32）、`6c8159c`（PR #33）均已在 main。
-v9.18.0 / v9.18.1 的改动**尚未提交/推送**，本任务授权不含 commit/push/PR/Release。
+off 可见性与证据采集加固）已交付**：功能提交 `69e6f69` → PR #34 → Squash 合并 main
+**`edee61c`**（2026-12-02）；PR CI 与 main CI 的 Python 3.10 / 3.12 均 success。基线
+`6c8159c` 为 PR #33（recall 词表扩充与按源扫描状态）；v9.17.0 机制交付 `cea5e66`（PR #32）。
+本地 main、本地 origin/main 与 GitHub main 均为 `edee61c`（0/0）；运行时 `--check`
+缺失 0 / 不同 0，`--verify-baseline` 通过（28 文件）。
 已交付版本：v9.17.0（强制真实 SOL 认知，已交付
 `main` `cea5e66`/`6c8159c`）；v9.16.0 现场认知（**已交付 `main` `3501f7d`**，PR #31，CI
 双版本各 1232 项 OK）；v9.15.0（SOL 主导 + Astra 单次故障兜底 + 认知缓存模型身份隔离，
@@ -28,20 +30,23 @@ v9.13.1（认知策略作用域分离，**已交付 `main` `d4f171b`**，与 v9.
 任务 `sol-cognition-governance-p1p3-2026-11-23` 经用户授权一次性 `reopen` 后，已于
 `2026-11-24T07:40:07` 在**最终代码**上重新收口 **CLOSED / PASS**（周期 2，G1–G3 全 PASS）。
 
-## 收口后采纳提示可执行（2026-12-02，v9.18.1 工作区）
+## 收口后采纳提示可执行（2026-12-02，v9.18.1 已交付 `edee61c`）
 
 - **根因（真实任务实测）**：`closure --close` 在写入 CLOSED 之后才打印「可选：
   `cognition-accept …`」，CLOSED 上 `_assert_open` 拒绝普通登记（EXIT=2）；`drive` PASS 与
   `status` 属同一提示面。
 - **修复**：`cognition_accept_command(state, call_id)` 按状态决定 `--historical`；`closure` 与
   `drive` PASS 的采纳提示只在收口成功之后打印，拒绝路径不打印；`status` 语义不变。
-- **验证**：`tests/test_v9181_post_closure_accept.py` 7 项；全量回归与运行时同步结果见本任务
-  证据（E1–E…）。采纳仍 advisory，不改变收口结论、G1–G3 与摘要绑定。
+- **验证**：`tests/test_v9181_post_closure_accept.py` 7 项；全量 `1365 tests OK`，legacy
+  853 项失败集合与 `6c8159c` 逐行相同（99 fail / 47 error / 32 skip），无新增回归。采纳仍
+  advisory，不改变收口结论、G1–G3 与摘要绑定。
+- **交付**：`69e6f69` → PR #34 → Squash `edee61c`（main CI 双版本 success）；功能分支已删除；
+  未创建 Tag/Release。运行时同步为同一内容（0/0），新会话加载 `Copilot v9.18.1`。
 
-## 强制义务收口与证据采集加固（2026-12-01，v9.18.0 工作区）
+## 强制义务收口与证据采集加固（2026-12-01，v9.18.0；随 v9.18.1 交付 `edee61c`）
 
-- **基线**：`main` `6c8159c`（工作区 4 改 + 1 新增测试，未提交、未推送）。本任务授权
-  不含 commit/push/PR/Release/部署。
+- **基线**：`main` `6c8159c`（工作区 4 改 + 1 新增测试）。v9.18.0 改动与 v9.18.1 最小修复
+  同批交付：`69e6f69` → PR #34 → Squash `edee61c`；未创建 Tag/Release。
 - **已核实缺陷（真实任务记录）**：
   - D1 强制义务能穿过收口：`lele-honor-gdt-interstitial-review-2026-11-30` 的 SO1 在
     `closure --close` 时由 due 写成 `not-executed`，任务 PASS；`designwise-review-opt-
