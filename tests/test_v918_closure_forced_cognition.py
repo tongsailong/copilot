@@ -93,6 +93,21 @@ class ClosureBase(unittest.TestCase):
     def meet(self, cid: str = "C1", evidence: str = "E1") -> None:
         G.record_criterion(self.state_path, cid, "met", evidence_ids=[evidence])
 
+    def dispose_advice(self, disposition: str = "rejected",
+                       reason: str = "回归测试：该条建议不是本任务的交付对象") -> None:
+        """评审优化任务的逐条建议在收口前必须有明确处置（v9.19）。"""
+        state = self.state()
+        for record in state.get("cognition_calls") or []:
+            if not isinstance(record, dict):
+                continue
+            if str(record.get("status") or "") != "completed":
+                continue
+            for item in G.advice_items(record):
+                G.record_advice_disposition(
+                    self.state_path, G.cognition_call_id(record),
+                    item["advice_id"], disposition=disposition,
+                    reason=reason)
+
     def forced(self) -> dict:
         rows = [item for item in SCH.obligations(self.state())
                 if isinstance(item, dict)
@@ -234,6 +249,7 @@ class ClosureBehaviourTests(ClosureBase):
             self.state_path, think_result(), mode="CONSULT",
             materials_sha256="e" * 64,
             obligation_id=str(obligation["obligation_id"]))
+        self.dispose_advice()
         self._ready()
         closure = G.close_task(self.state_path)
         self.assertTrue(closure["closed"])
@@ -358,6 +374,7 @@ class StaleClosureTests(ClosureBase):
             materials_sha256="e" * 64)
         # 收口结论之后最终验证又变了（新采集证据）→ 旧结论不覆盖当前交付物。
         self.add_evidence(eid="E2", text="第二次采集", capture_cmd="cmd-two")
+        self.dispose_advice()
         self.assertTrue(G.forced_primary_task(self.state()))
         with self.assertRaises(G.GovernanceError) as ctx:
             G.close_task(self.state_path)
@@ -394,6 +411,7 @@ class StaleClosureTests(ClosureBase):
             obligation_id=str(obligation["obligation_id"]))
         self.add_evidence(capture_cmd="cmd-one")
         self.meet()
+        self.dispose_advice()
         closure = G.close_task(self.state_path)
         self.assertTrue(closure["closed"])
 
