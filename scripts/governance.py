@@ -4313,6 +4313,35 @@ def _verify_evidence_refs(evidence: dict, task_id: str, label: str,
                                 "detail": f"{eid} 无法重读：{exc}"})
 
 
+def _gate_action_evidence(state: dict, *, cache: dict | None = None) -> dict:
+    """G2：工作项/执行结果引用的证据必须仍可复核。
+
+    回填时 `record` 会拒绝未登记或已归档的证据；这里防的是**回填之后**证据被
+    归档、文件被改动、或执行结果引用的摘要已过期。此前这些只出现在非阻断提醒里，
+    交付正文失去依据也能收口；现在与条件证据同口径失败关闭。
+    """
+    evidence = {str(item.get("id") or ""): item
+                for item in state.get("evidence") or [] if isinstance(item, dict)}
+    task_id = str(state.get("task_id") or "")
+    reasons: list[dict] = []
+    for action in _tracked_actions(state):
+        aid = str(action.get("id") or "")
+        refs = list(action.get("evidence_ids") or [])
+        if refs:
+            _verify_evidence_refs(evidence, task_id, f"{aid} 工作项证据",
+                                  refs, cache, reasons)
+    for record in state.get("native_results") or []:
+        if not isinstance(record, dict):
+            continue
+        wid = str(record.get("work_item_id") or "")
+        refs = [item for item in record.get("evidence") or []
+                if isinstance(item, dict) and item.get("id")]
+        if refs:
+            _verify_evidence_refs(evidence, task_id, f"{wid} 执行结果证据",
+                                  refs, cache, reasons)
+    return {"passed": not reasons, "reasons": reasons}
+
+
 def _gate_stalled(state: dict) -> dict:
     reasons = [{"code": "stalled", "detail": f"{a.get('id')}：{reason}"}
                for a, reason in stalled_actions(state)]
@@ -4661,12 +4690,15 @@ def final_acceptance(state: dict, *, task_dir: str = "",
                 + cognition_schedule_warnings(state))
     if deep or not blockers:
         criteria_gate = _gate_criteria(state, cache=cache)
+        action_gate = _gate_action_evidence(state, cache=cache)
         quality_gate = _gate_quality(state, cache=cache)
         findings_gate = facts["findings"]
-        g2_reasons = (criteria_gate["reasons"] + quality_gate["reasons"]
+        g2_reasons = (criteria_gate["reasons"] + action_gate["reasons"]
+                      + quality_gate["reasons"]
                       + findings_gate["reasons"])
         gates["G2"] = {
-            "passed": (criteria_gate["passed"] and quality_gate["passed"]
+            "passed": (criteria_gate["passed"] and action_gate["passed"]
+                       and quality_gate["passed"]
                        and findings_gate["passed"]),
             "reasons": g2_reasons,
         }
@@ -5797,6 +5829,30 @@ def record_cognition_acceptance(path: str, call_id: str, *, status: str,
 # ── 逐条建议处置（P10）：稳定身份 + 四态 + 证据/验证绑定 ────────────────────
 ADVICE_SCHEMA = "copilot-advice-disposition/v1"
 ADVICE_TRACKING_VERSION = "v1"
+# 验证结论与处置分离（v9.22）：处置回答“这条建议是否被采纳”，验证回答
+# “采纳后的实际效果是否被证实”。采纳不再自动等于验证通过；新任务首次登记
+# 带验证状态的处置时写入 `advice_verification` 标记，历史任务保持旧摘要口径。
+ADVICE_VERIFICATION_VERSION = "v1"
+ADVICE_VERIFICATION_SCHEMA = "copilot-advice-verification/v1"
+ADVICE_VERIFICATION_STATUSES = ("pending", "passed", "failed", "partial")
+ADVICE_VERIFICATION_LABELS = {
+    "pending": "PENDING",
+    "passed": "PASSED",
+    "failed": "FAILED",
+    "partial": "PARTIAL",
+    "legacy_unknown": "LEGACY_UNKNOWN",
+}
+ADVICE_VERIFICATION_ALIASES = {
+    "pending": "pending",
+    "unverified": "pending",
+    "passed": "passed",
+    "pass": "passed",
+    "verified": "passed",
+    "failed": "failed",
+    "fail": "failed",
+    "partial": "partial",
+    "partially_verified": "partial",
+}
 # 只有“可行动建议”进入处置清单。judgment / risks / alternatives / tradeoffs /
 # agenda / verify 是判断与审查信息，不是待执行条项；把它们也算成建议会让处置
 # 变成机械打勾，反而掩盖真正被采纳的行动。
@@ -5826,6 +5882,178 @@ def advice_tracking_enabled(state: dict) -> bool:
     保持原有收口语义与历史摘要不变。
     """
     return str(state.get("advice_tracking") or "") == ADVICE_TRACKING_VERSION
+
+
+def advice_verification_enabled(state: dict) -> bool:
+    """任务是否采用“处置 ≠ 验证结论”的新口径。
+
+    由首次登记带验证状态的处置写入，或由 start 在评审优化任务上固化。历史任务
+    没有该标记：它们的处置条目按 `legacy_unknown` 只读展示，不因升级被重算摘要
+    或被追溯判成验证失败。
+    """
+    return str(state.get("advice_verification") or "") \
+        == ADVICE_VERIFICATION_VERSION
+
+
+def advice_verification_of(entry: dict) -> dict:
+    """读取建议条目的验证结论；缺失字段返回 legacy_unknown 视图（不写状态）。"""
+    raw = entry.get("verification") if isinstance(entry, dict) else None
+    if not isinstance(raw, dict):
+        return {"schema": ADVICE_VERIFICATION_SCHEMA,
+                "status": "legacy_unknown", "outcome": "",
+                "evidence_refs": [], "at": "", "source": "legacy",
+                "legacy": True}
+    status = str(raw.get("status") or "").strip().lower()
+    if status not in ADVICE_VERIFICATION_STATUSES:
+        status = "legacy_unknown"
+    # 引用必须是字符串列表：`list("E2")` 会变成 ['E','2']，`list({"E2": 1})`
+    # 会变成键集合——畸形形态一旦被 `list()` 展开，就可能在收口时被当成本任务
+    # 的有效证据，因此只接受严格形态，其余一律读作“无引用”。
+    refs_raw = raw.get("evidence_refs")
+    refs = [str(x) for x in refs_raw
+            if isinstance(x, str) and x.strip()] \
+        if isinstance(refs_raw, list) else []
+    history_raw = raw.get("history")
+    history = [x for x in history_raw if isinstance(x, dict)] \
+        if isinstance(history_raw, list) else []
+    return {
+        "schema": str(raw.get("schema") or ADVICE_VERIFICATION_SCHEMA),
+        "status": status,
+        "outcome": str(raw.get("outcome") or ""),
+        "evidence_refs": refs,
+        "at": str(raw.get("at") or ""),
+        "source": str(raw.get("source") or ""),
+        "legacy": bool(raw.get("legacy")) or status == "legacy_unknown",
+        "history": history,
+    }
+
+
+def advice_verification_gaps(state: dict) -> list[dict]:
+    """已采纳/部分采纳但没有可接受验证结论的条目（收口失败关闭输入）。
+
+    - 新口径任务（`advice_verification` 已启用）：
+      `pending`、`legacy_unknown`、缺失/非法状态、以及残缺的 `failed`（缺结果
+      说明或缺验证证据）都算缺口；`partial`（写明覆盖结果与未覆盖部分）与
+      **有据的 `failed`** 是合法验证终态，放行收口但仍进摘要（`failed` 永不
+      改判为 passed，另见 `advice_failed_verifications`）。
+    - 历史任务：只把带 `verification` 字段的条目纳入；纯历史条目一律不判缺口，
+      避免升级把已归档结论追溯改成失败。
+    """
+    if not advice_tracking_enabled(state):
+        return []
+    strict = advice_verification_enabled(state)
+    gaps: list[dict] = []
+    for record in state.get("cognition_calls") or []:
+        if not isinstance(record, dict):
+            continue
+        if str(record.get("status") or "") != "completed":
+            continue
+        if cognition_call_mode(record) not in ("CONSULT", "PLAN"):
+            continue
+        for entry in _advice_entries(record):
+            disposition = str(entry.get("disposition") or "")
+            if disposition not in ("accepted", "partially_accepted"):
+                continue
+            has_field = isinstance(entry.get("verification"), dict)
+            if not strict and not has_field:
+                continue
+            verification = advice_verification_of(entry)
+            status = verification["status"]
+            reason = ""
+            if status in ("pending", "legacy_unknown"):
+                reason = ("已采纳但尚未给出验证结论"
+                          if status == "pending" else
+                          "已采纳但缺少验证结论字段")
+            elif status in ("passed", "partial", "failed"):
+                # 有据的 failed（结果说明 + 仍有效的验证证据）是合法验证终态：
+                # 放行收口但不改判 passed，另见 advice_failed_verifications。
+                # 登记时已校验引用有效性，但证据可能在登记后被归档
+                # （`drop_evidence`）。收口时复核引用：未登记 / 已归档 / 无引用都不能
+                # 只凭“列表非空”认定验证证据仍可用。
+                refs = [str(x) for x in (verification.get("evidence_refs") or [])]
+                resolution = resolve_acceptance_evidence(state, refs)
+                if status == "failed" and not str(
+                        verification.get("outcome") or "").strip():
+                    reason = "验证失败缺少结果说明（--outcome）"
+                elif status == "partial" and not str(
+                        verification.get("outcome") or "").strip():
+                    reason = "部分验证缺少覆盖说明"
+                elif status == "partial" and not str(
+                        entry.get("not_done") or "").strip():
+                    reason = "部分验证缺少未覆盖部分说明"
+                elif not refs:
+                    reason = "验证结论缺少验证证据"
+                elif (resolution.get("unresolved")
+                      or resolution.get("archived")
+                      or not resolution.get("linked")):
+                    reason = "验证证据未登记或已归档"
+            if not reason:
+                continue
+            gaps.append({
+                "call_id": cognition_call_id(record),
+                "advice_id": str(entry.get("advice_id") or ""),
+                "disposition": disposition,
+                "verification_status": status,
+                "reason": reason,
+            })
+    return gaps
+
+
+def advice_failed_verifications(state: dict) -> list[dict]:
+    """已采纳/部分采纳且“有据地验证失败”的条目（只在摘要显式列出）。
+
+    这些不是收口缺口（验证义务已诚实完成），但必须让收口方一眼看到“有验证
+    结论为失败”的建议，避免被折叠成成功。永不改判为 passed。
+    """
+    if not advice_tracking_enabled(state):
+        return []
+    failed: list[dict] = []
+    for record in state.get("cognition_calls") or []:
+        if not isinstance(record, dict):
+            continue
+        if str(record.get("status") or "") != "completed":
+            continue
+        if cognition_call_mode(record) not in ("CONSULT", "PLAN"):
+            continue
+        for entry in _advice_entries(record):
+            disposition = str(entry.get("disposition") or "")
+            if disposition not in ("accepted", "partially_accepted"):
+                continue
+            if not isinstance(entry.get("verification"), dict):
+                continue
+            verification = advice_verification_of(entry)
+            if verification["status"] != "failed":
+                continue
+            if not str(verification.get("outcome") or "").strip():
+                continue
+            if not verification.get("evidence_refs"):
+                continue
+            refs = [str(x) for x in verification.get("evidence_refs") or []]
+            resolution = resolve_acceptance_evidence(state, refs)
+            if (resolution.get("unresolved") or resolution.get("archived")
+                    or not resolution.get("linked")):
+                # 验证证据已被归档/未登记：这不是“有据失败”，而是收口缺口，
+                # 由 advice_verification_gaps 拦截，避免同一结论既算缺口又算有据。
+                continue
+            failed.append({
+                "call_id": cognition_call_id(record),
+                "advice_id": str(entry.get("advice_id") or ""),
+                "disposition": disposition,
+                "outcome": str(verification.get("outcome") or ""),
+            })
+    return failed
+
+
+def _advice_verification_gap_message(gaps: list[dict]) -> str:
+    details = []
+    for gap in gaps:
+        details.append(
+            f"{gap.get('call_id')}/{gap.get('advice_id')}"
+            f"[{gap.get('verification_status')}]：{gap.get('reason')}")
+    return ("存在已采纳但验证未闭环的建议，不能收口："
+            + "；".join(details)
+            + "。请先补齐验证证据并登记 --verification-status "
+              "passed/partial/failed，或把建议改判为 rejected/deferred。")
 
 
 def enable_advice_tracking(path: str, *, reason: str,
@@ -5961,6 +6189,7 @@ def advice_digest_rows(state: dict, *, exclude_call: str = "") -> list[list]:
         return sorted(rows)
 
     rows: list[list] = []
+    verify_aware = advice_verification_enabled(state)
     for record in state.get("cognition_calls") or []:
         if not isinstance(record, dict):
             continue
@@ -5973,7 +6202,7 @@ def advice_digest_rows(state: dict, *, exclude_call: str = "") -> list[list]:
             continue
         for item in advice_items(record):
             entry = _advice_entry(record, item["advice_id"]) or {}
-            rows.append([
+            row = [
                 call_id, item["advice_id"], item["kind"], item["text_sha256"],
                 str(entry.get("disposition") or ""),
                 _sha256_text(str(entry.get("decision") or "")),
@@ -5983,7 +6212,15 @@ def advice_digest_rows(state: dict, *, exclude_call: str = "") -> list[list]:
                 _ref_rows(entry.get("evidence_refs")),
                 _ref_rows(entry.get("verification_refs")),
                 sorted(str(x) for x in entry.get("work_item_refs") or []),
-            ])
+            ]
+            if verify_aware:
+                verification = advice_verification_of(entry)
+                row.append([
+                    verification["status"],
+                    _sha256_text(verification["outcome"]),
+                    _ref_rows(verification.get("evidence_refs")),
+                ])
+            rows.append(row)
     return sorted(rows)
 
 
@@ -5997,14 +6234,19 @@ def record_advice_disposition(path: str, call_id: str, advice_id: str, *,
                               not_done: str = "", reason: str = "",
                               trigger: str = "", evidence_refs: list | None = None,
                               verification_refs: list | None = None,
+                              verification_status: str = "",
+                              outcome: str = "",
                               work_item_refs: list | None = None,
                               note: str = "") -> dict:
-    """登记一条建议的处置结论（四态）。校验在登记时完成，不做事后宽限。
+    """登记一条建议的处置结论（四态）与独立验证结论。
 
-    - ACCEPTED：必须给出实际做法 + 已登记修改证据 + 已登记验证证据；
+    - ACCEPTED：必须给出实际做法 + 已登记修改证据；验证结论默认为
+      `pending`（待验证），不再把“采纳”自动当成“验证通过”；
     - PARTIALLY_ACCEPTED：必须分别说明“做了什么 / 没做什么”；
     - REJECTED：必须给出理由；
-    - DEFERRED：必须给出理由与可检查的后续触发条件。
+    - DEFERRED：必须给出理由与可检查的后续触发条件；
+    - `verification_status=passed/partial/failed` 必须有验证证据；
+      `failed`/`partial` 必须写明结果（--outcome）。
 
     处置是追加式记录：同一建议再次登记会保留上一次快照，不允许“删掉一条建议”
     来制造完整；建议身份来自冻结回答，不能凭空构造未知 ID。
@@ -6029,13 +6271,31 @@ def record_advice_disposition(path: str, call_id: str, advice_id: str, *,
     not_done = str(not_done or "").strip()
     reason = str(reason or "").strip()
     trigger = str(trigger or "").strip()
+    outcome = str(outcome or "").strip()
+    requested_status = str(verification_status or "").strip().lower()
+    if requested_status and requested_status not in ADVICE_VERIFICATION_ALIASES:
+        raise GovernanceError(
+            "验证结论必须是 pending / passed / partial / failed。")
+    verify_status = ADVICE_VERIFICATION_ALIASES.get(requested_status, "")
+    if value in ("rejected", "deferred"):
+        if verify_status or outcome:
+            raise GovernanceError(
+                "只有 accepted / partially_accepted 才能登记验证结论；"
+                "未采纳的建议请用 disposition 表达。")
+    else:
+        verify_status = verify_status or "pending"
+        if verify_status in ("passed", "partial", "failed") and not verification_refs:
+            raise GovernanceError(
+                "验证结论为 passed/partial/failed 时必须提供匹配的验证证据"
+                "（--verification）。")
+        if verify_status in ("failed", "partial") and not outcome:
+            raise GovernanceError(
+                "验证失败或部分验证必须写明实际结果（--outcome）。")
     if value == "accepted":
         if not decision:
             raise GovernanceError("ACCEPTED 必须写明实际做法（--decision）。")
         if not evidence_refs:
             raise GovernanceError("ACCEPTED 必须提供实际修改证据（--evidence）。")
-        if not verification_refs:
-            raise GovernanceError("ACCEPTED 必须提供匹配的验证证据（--verification）。")
     elif value == "partially_accepted":
         if not decision:
             raise GovernanceError(
@@ -6070,23 +6330,54 @@ def record_advice_disposition(path: str, call_id: str, advice_id: str, *,
     if value == "accepted" and not _advice_evidence_ok(
             {"evidence_refs": changes}, "evidence_refs", change_resolution):
         raise GovernanceError("ACCEPTED 缺少可复核的修改证据。")
-    if value == "accepted" and not _advice_evidence_ok(
-            {"verification_refs": verifications}, "verification_refs",
-            verify_resolution):
-        raise GovernanceError("ACCEPTED 缺少可复核的验证证据。")
     work_items = _normalize_acceptance_work_item_refs(state, work_item_refs)
     stamp = now_iso()
     previous = _advice_entry(record, target["advice_id"])
     history = list(previous.get("history") or []) if previous else []
     if previous:
+        previous_verification = advice_verification_of(previous)
         history.append({
             "disposition": str(previous.get("disposition") or ""),
             "decision": str(previous.get("decision") or "")[:1000],
             "not_done": str(previous.get("not_done") or "")[:1000],
             "reason": str(previous.get("reason") or "")[:1000],
             "trigger": str(previous.get("trigger") or "")[:1000],
+            "verification_status": previous_verification["status"],
+            "verification_outcome": previous_verification["outcome"][:1000],
             "at": str(previous.get("at") or ""),
         })
+    verification = None
+    if value in ("accepted", "partially_accepted"):
+        verification_history = []
+        if previous:
+            prior = advice_verification_of(previous)
+            if not prior.get("legacy"):
+                verification_history = list(prior.get("history") or [])
+                if prior["status"] != verify_status or \
+                        prior["outcome"] != outcome:
+                    verification_history.append({
+                        "status": prior["status"],
+                        "outcome": prior["outcome"][:1000],
+                        "evidence_refs": list(prior.get("evidence_refs") or []),
+                        "at": prior.get("at") or "",
+                    })
+        verification = {
+            "schema": ADVICE_VERIFICATION_SCHEMA,
+            "status": verify_status,
+            "outcome": outcome[:2000],
+            "evidence_refs": list(verifications),
+            "at": stamp,
+            "source": "declared" if requested_status else "default-pending",
+            "history": verification_history,
+        }
+        if not advice_verification_enabled(state):
+            state["advice_verification"] = ADVICE_VERIFICATION_VERSION
+            _history(state, "advice_verification_enabled", {
+                "version": ADVICE_VERIFICATION_VERSION,
+                "reason": "首次登记带验证结论的建议处置",
+                "call_id": cognition_call_id(record),
+                "advice_id": target["advice_id"],
+            })
     entry = {
         "schema": ADVICE_SCHEMA,
         "advice_id": target["advice_id"],
@@ -6102,6 +6393,7 @@ def record_advice_disposition(path: str, call_id: str, advice_id: str, *,
         "evidence_resolution": change_resolution,
         "verification_refs": verifications,
         "verification_resolution": verify_resolution,
+        "verification": verification,
         "work_item_refs": work_items["linked"],
         "work_item_resolution": work_items,
         "note": str(note or "")[:2000],
@@ -6119,6 +6411,7 @@ def record_advice_disposition(path: str, call_id: str, advice_id: str, *,
         "advice_id": entry["advice_id"],
         "kind": entry["kind"],
         "disposition": value,
+        "verification_status": (verification or {}).get("status", ""),
         "evidence_refs": list(changes),
         "verification_refs": list(verifications),
         "work_item_refs": list(work_items["linked"]),
@@ -6129,6 +6422,9 @@ def record_advice_disposition(path: str, call_id: str, advice_id: str, *,
         "call_id": cognition_call_id(record),
         "advice": entry,
         "status_label": ADVICE_STATUS_LABELS[value],
+        "verification_status": (verification or {}).get("status", ""),
+        "verification_label": ADVICE_VERIFICATION_LABELS.get(
+            (verification or {}).get("status", ""), ""),
         "text": target["text"],
         "pending": [item["advice_id"] for item in advice_pending(state)],
     }
@@ -6199,6 +6495,11 @@ def advice_view(state: dict, call_id: str) -> dict:
         item["trigger"] = str(entry.get("trigger") or "")
         item["evidence_refs"] = list(entry.get("evidence_refs") or [])
         item["verification_refs"] = list(entry.get("verification_refs") or [])
+        verification = advice_verification_of(entry)
+        item["verification_status"] = verification["status"]
+        item["verification_label"] = ADVICE_VERIFICATION_LABELS.get(
+            verification["status"], "LEGACY_UNKNOWN")
+        item["verification_outcome"] = verification["outcome"]
         item["work_item_refs"] = list(entry.get("work_item_refs") or [])
     return {"call_id": cognition_call_id(record), "advice": items}
 
@@ -6462,11 +6763,14 @@ def list_findings(state: dict) -> dict:
 
 def record_finding_status(path: str, finding_id: str, status: str, *,
                           evidence_ids: list[str] | None = None,
-                          note: str = "") -> dict:
+                          note: str = "",
+                          fixed_by: str = "",
+                          fixed_by_source: str = "") -> dict:
     """推进 Finding 生命周期（本地、可审计、不触发复核）。
 
     `fixed`/`verified` 必须有证据；`closed` 只能从 verified 进入。定向测试
-    结果登记为证据即可验证局部修复，不需要重新派发完整 Reviewer。
+    结果登记为证据即可验证局部修复，不需要重新派发完整 Reviewer。修复者与
+    发现者分开记录：`fixed_by` 缺省按执行方 zcode，显式声明优先。
     """
     state = load_state(path)
     _assert_open(state, "更新 finding 台账", allow_blocked=True)
@@ -6476,7 +6780,9 @@ def record_finding_status(path: str, finding_id: str, status: str, *,
         _validate_evidence_refs(state, list(evidence_ids))
     try:
         item = RP.transition(state, finding_id, status,
-                             evidence_ids=evidence_ids, note=note)
+                             evidence_ids=evidence_ids, note=note,
+                             fixed_by=fixed_by,
+                             fixed_by_source=fixed_by_source)
     except RP.ReviewPolicyError as exc:
         raise GovernanceError(str(exc)) from None
     _history(state, "finding_status_changed", {
@@ -6484,7 +6790,33 @@ def record_finding_status(path: str, finding_id: str, status: str, *,
         "status": str(item.get("status") or ""),
         "severity": str(item.get("severity") or ""),
         "evidence_ids": [str(item) for item in (evidence_ids or [])],
+        "fixed_by": str(item.get("fixed_by") or ""),
+        "fixed_by_source": str(item.get("fixed_by_source") or ""),
         "note": str(note or "")[:500],
+    })
+    save_state(path, state)
+    return item
+
+
+def declare_finding_source(path: str, finding_id: str, source: str, *,
+                           detail: str = "", by: str = "",
+                           note: str = "") -> dict:
+    """显式登记 Finding 来源（唯一允许 unknown → 可证来源的入口）。
+
+    只改来源/发现者，不改状态、严重度或证据；每次声明写入 `source_history`。
+    """
+    state = load_state(path)
+    _assert_open(state, "登记 finding 来源", allow_blocked=True)
+    try:
+        item = RP.declare_finding_source(
+            state, finding_id, source, detail=detail, by=by, note=note)
+    except RP.ReviewPolicyError as exc:
+        raise GovernanceError(str(exc)) from None
+    _history(state, "finding_source_declared", {
+        "finding_id": str(item.get("finding_id") or ""),
+        "source": str(item.get("source") or ""),
+        "by": str(by or "zcode"),
+        "detail": str(detail or "")[:200],
     })
     save_state(path, state)
     return item
@@ -7215,8 +7547,14 @@ def close_task(path: str, *, by: str = "zcode-native", cognition_entry: str = ""
         "pending_call_id": (pending_acceptance or {}).get("call_id") or "",
         "advice_tracking": advice_tracking_enabled(state),
         "advice_pending": len(advice_pending(state)),
+        "advice_verification": advice_verification_enabled(state),
+        "advice_verification_gaps": len(advice_verification_gaps(state)),
+        "advice_verification_failed": len(advice_failed_verifications(state)),
+        "advice_failed_items": advice_failed_verifications(state),
         "note": "认知采纳是可选审计事实，不是收口门禁（G1–G3 只由工程事实判定）；"
-                "逐条建议处置在启用该机制的任务上由收口准入单独检查。",
+                "逐条建议处置在启用该机制的任务上由收口准入单独检查。"
+                "有据的验证失败（advice_verification_failed）不是收口缺口，"
+                "但在此显式列出，绝不折叠成通过。",
     }
     quality = check["quality"] if isinstance(check.get("quality"), dict) \
         else quality_summary(state, cache=cache)
@@ -7258,6 +7596,12 @@ def close_task(path: str, *, by: str = "zcode-native", cognition_entry: str = ""
     pending_advice = advice_pending(state)
     if pending_advice:
         raise GovernanceError(_advice_gap_message(pending_advice))
+    # “已采纳”不等于“已验证”（v9.22）：启用验证闭环的新任务，任何已采纳/
+    # 部分采纳的建议都必须有可接受的验证结论；待验证、验证失败、缺字段或非法
+    # 状态都在这里失败关闭，且失败/部分验证会进入收口摘要，不能被折叠隐藏。
+    verification_gaps = advice_verification_gaps(state)
+    if verification_gaps:
+        raise GovernanceError(_advice_verification_gap_message(verification_gaps))
     # 义务“已核销”不等于“答复对应当前交付版本”（v9.18）：评审优化任务的强制
     # 答复若绑定的是旧最终验证摘要，收口会把过期结论当成交付证据。普通任务仍只
     # 提示、不阻断（认知不是门禁），只有强制主模型契约才失败关闭。

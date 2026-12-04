@@ -4,7 +4,7 @@
 锁定十类事实（不联网、不调用模型）：
 
 1. 建议身份由调用 + 栏目位置决定，改写文本不会产生“新建议”；
-2. ACCEPTED 必须同时有实际修改证据与匹配验证证据；
+2. ACCEPTED 必须有实际修改证据；验证结论独立记录（默认 pending，待验证）；
 3. PARTIALLY_ACCEPTED 必须分别说明做了/没做；
 4. REJECTED 必须有理由；
 5. DEFERRED 必须有理由与可检查的后续触发；
@@ -138,25 +138,155 @@ class AdviceDispositionTests(AdviceBase):
         self.evidence("E1", "修改后的实现文件")
         self.evidence("E2", "定向测试输出")
 
-    def test_accepted_requires_change_and_verification_evidence(self):
+    def test_accepted_requires_change_evidence_and_defaults_to_pending(self):
         with self.assertRaises(G.GovernanceError) as ctx:
             self.dispose(self.call_id, self.ids[0], disposition="accepted",
                          decision="先写失败测试")
         self.assertIn("修改证据", str(ctx.exception))
-        with self.assertRaises(G.GovernanceError) as ctx:
-            self.dispose(self.call_id, self.ids[0], disposition="accepted",
-                         decision="先写失败测试", evidence_refs=["E1"])
-        self.assertIn("验证证据", str(ctx.exception))
         result = self.dispose(self.call_id, self.ids[0],
                               disposition="accepted",
                               decision="先写失败测试再改实现",
-                              evidence_refs=["E1"],
-                              verification_refs=["E2"])
+                              evidence_refs=["E1"])
         entry = result["advice"]
         self.assertEqual(entry["disposition"], "accepted")
         self.assertEqual(result["status_label"], "ACCEPTED")
         self.assertEqual(entry["evidence_resolution"]["linked"], ["E1"])
-        self.assertEqual(entry["verification_resolution"]["linked"], ["E2"])
+        # 采纳不等于验证通过：默认待验证，且不能以“零验证证据”冒充通过。
+        self.assertEqual(entry["verification"]["status"], "pending")
+        self.assertEqual(result["verification_status"], "pending")
+        self.assertEqual(entry["verification"]["evidence_refs"], [])
+
+    def test_verification_states_require_matching_evidence(self):
+        for status in ("passed", "partial", "failed"):
+            with self.assertRaises(G.GovernanceError) as ctx:
+                self.dispose(self.call_id, self.ids[0],
+                             disposition="accepted", decision="已实现",
+                             evidence_refs=["E1"],
+                             verification_status=status,
+                             outcome="验证结果")
+            self.assertIn("验证证据", str(ctx.exception))
+        with self.assertRaises(G.GovernanceError) as ctx:
+            self.dispose(self.call_id, self.ids[0], disposition="accepted",
+                         decision="已实现", evidence_refs=["E1"],
+                         verification_status="failed",
+                         verification_refs=["E2"])
+        self.assertIn("实际结果", str(ctx.exception))
+        result = self.dispose(self.call_id, self.ids[0],
+                              disposition="accepted", decision="已实现",
+                              evidence_refs=["E1"],
+                              verification_status="passed",
+                              verification_refs=["E2"],
+                              outcome="定向测试 12/12 通过")
+        self.assertEqual(result["verification_label"], "PASSED")
+        self.assertEqual(result["advice"]["verification"]["outcome"],
+                         "定向测试 12/12 通过")
+
+    def test_partial_verification_needs_outcome_and_not_done(self):
+        with self.assertRaises(G.GovernanceError) as ctx:
+            self.dispose(self.call_id, self.ids[0],
+                         disposition="partially_accepted",
+                         decision="补了单测", not_done="端到端未验",
+                         evidence_refs=["E1"],
+                         verification_status="partial",
+                         verification_refs=["E2"])
+        self.assertIn("实际结果", str(ctx.exception))
+        result = self.dispose(self.call_id, self.ids[0],
+                              disposition="partially_accepted",
+                              decision="补了单测", not_done="端到端未验",
+                              evidence_refs=["E1"],
+                              verification_status="partial",
+                              verification_refs=["E2"],
+                              outcome="单测通过，端到端覆盖缺失")
+        self.assertEqual(result["verification_status"], "partial")
+
+    def test_rejected_or_deferred_cannot_carry_verification(self):
+        with self.assertRaises(G.GovernanceError) as ctx:
+            self.dispose(self.call_id, self.ids[0], disposition="rejected",
+                         reason="无关", verification_status="passed",
+                         verification_refs=["E2"])
+        self.assertIn("只有 accepted", str(ctx.exception))
+
+    def test_verification_status_moves_digest(self):
+        self.dispose(self.call_id, self.ids[0], disposition="accepted",
+                     decision="已实现", evidence_refs=["E1"])
+        pending = G.closure_verification_digest(self.state())
+        self.dispose(self.call_id, self.ids[0], disposition="accepted",
+                     decision="已实现", evidence_refs=["E1"],
+                     verification_status="failed",
+                     verification_refs=["E2"],
+                     outcome="回归失败 3 项")
+        failed = G.closure_verification_digest(self.state())
+        self.assertNotEqual(pending, failed,
+                            "验证结论必须进入摘要，失败不能被隐藏")
+        self.dispose(self.call_id, self.ids[0], disposition="accepted",
+                     decision="已实现", evidence_refs=["E1"],
+                     verification_status="passed",
+                     verification_refs=["E2"],
+                     outcome="修复后通过")
+        passed = G.closure_verification_digest(self.state())
+        self.assertNotIn(passed, (pending, failed))
+        entry = self.state()["cognition_calls"][-1]["advice"][0]
+        self.assertEqual(len(entry["verification"]["history"]), 2,
+                         "验证状态变更保留历史，失败不被覆盖抹掉")
+
+    def test_verification_gaps_block_new_style_closure(self):
+        self.dispose(self.call_id, self.ids[0], disposition="accepted",
+                     decision="已实现", evidence_refs=["E1"])
+        gaps = G.advice_verification_gaps(self.state())
+        self.assertEqual([gap["advice_id"] for gap in gaps], [self.ids[0]])
+        self.assertEqual(gaps[0]["verification_status"], "pending")
+        # 有据的 failed（结果说明 + 验证证据）是合法验证终态：不再算“未完成
+        # 验证”缺口，但仍会进入摘要并在收口摘要显式列出（v9.22.x）。
+        self.dispose(self.call_id, self.ids[0], disposition="accepted",
+                     decision="已实现", evidence_refs=["E1"],
+                     verification_status="failed",
+                     verification_refs=["E2"], outcome="回归失败")
+        self.assertEqual(G.advice_verification_gaps(self.state()), [])
+        self.assertEqual(
+            [item["advice_id"]
+             for item in G.advice_failed_verifications(self.state())],
+            [self.ids[0]])
+        self.dispose(self.call_id, self.ids[0], disposition="accepted",
+                     decision="已实现", evidence_refs=["E1"],
+                     verification_status="passed",
+                     verification_refs=["E2"], outcome="修复后通过")
+        self.assertEqual(G.advice_verification_gaps(self.state()), [])
+        self.assertEqual(G.advice_failed_verifications(self.state()), [])
+
+    def test_malformed_failed_is_still_a_gap(self):
+        # 残缺的 failed（缺结果说明）不是合法终态，仍是未完成验证缺口；直接注入
+        # 以绕开登记入口的必填校验，模拟历史/手工畸形数据。
+        self.dispose(self.call_id, self.ids[0], disposition="accepted",
+                     decision="已实现", evidence_refs=["E1"])
+        state = self.state()
+        entry = state["cognition_calls"][-1]["advice"][0]
+        entry["verification"] = {
+            "schema": G.ADVICE_VERIFICATION_SCHEMA,
+            "status": "failed", "outcome": "", "evidence_refs": ["E2"],
+        }
+        self.save(state)
+        gaps = G.advice_verification_gaps(self.state())
+        self.assertEqual([gap["advice_id"] for gap in gaps], [self.ids[0]])
+        self.assertIn("结果说明", gaps[0]["reason"])
+        self.assertEqual(G.advice_failed_verifications(self.state()), [])
+
+    def test_legacy_disposition_without_verification_is_not_a_gap(self):
+        # 升级前登记的历史条目没有 verification 字段：只读展示 legacy_unknown，
+        # 不追溯判成失败，也不阻断旧任务。
+        self.state()
+        state = self.state()
+        state["cognition_calls"][0]["advice"] = [{
+            "schema": G.ADVICE_SCHEMA, "advice_id": self.ids[0],
+            "kind": "priority", "index": 0, "text_sha256": "x",
+            "disposition": "accepted", "decision": "历史做法",
+            "evidence_refs": ["E1"], "verification_refs": ["E2"],
+        }]
+        state.pop("advice_verification", None)
+        self.save(state)
+        self.assertEqual(G.advice_verification_gaps(self.state()), [])
+        view = G.advice_view(self.state(), self.call_id)["advice"][0]
+        self.assertEqual(view["verification_status"], "legacy_unknown")
+        self.assertNotIn("verification", self.state()["cognition_calls"][0]["advice"][0])
 
     def test_partially_accepted_requires_done_and_not_done(self):
         with self.assertRaises(G.GovernanceError) as ctx:
@@ -207,6 +337,37 @@ class AdviceDispositionTests(AdviceBase):
                          decision="已修改", evidence_refs=["E1"],
                          verification_refs=["E2"])
         self.assertIn("已归档", str(ctx.exception))
+
+    def test_closure_rechecks_verification_evidence_still_valid(self):
+        # 登记时通过、登记后验证证据被归档：收口复核必须重新发现，不能只凭
+        # “注册时有效”放行（v9.22.x：R1 验证闭环的证据有效性复核）。
+        self.dispose(self.call_id, self.ids[0], disposition="accepted",
+                     decision="已实现", evidence_refs=["E1"],
+                     verification_status="passed",
+                     verification_refs=["E2"], outcome="定向测试通过")
+        self.assertEqual(G.advice_verification_gaps(self.state()), [])
+        state = self.state()
+        G.drop_evidence(state, "E2", "证据文件被替换，需重新采集")
+        self.save(state)
+        gaps = G.advice_verification_gaps(self.state())
+        self.assertEqual([gap["advice_id"] for gap in gaps], [self.ids[0]])
+        self.assertIn("已归档", gaps[0]["reason"])
+
+    def test_malformed_verification_refs_are_not_expanded(self):
+        # `list("E2")` → ['E','2']、`list({"E2": 1})` → 键集合：畸形引用一旦被
+        # 展开，就可能在收口时被当成本任务的有效验证证据。
+        view = G.advice_verification_of({
+            "verification": {"status": "passed", "outcome": "x",
+                             "evidence_refs": "E2"}})
+        self.assertEqual(view["evidence_refs"], [])
+        view = G.advice_verification_of({
+            "verification": {"status": "failed", "outcome": "x",
+                             "evidence_refs": {"E2": 1}}})
+        self.assertEqual(view["evidence_refs"], [])
+        view = G.advice_verification_of({
+            "verification": {"status": "passed", "outcome": "x",
+                             "evidence_refs": ["E2", 3, None, " "]}})
+        self.assertEqual(view["evidence_refs"], ["E2"])
 
     def test_unknown_advice_or_unfinished_call_is_refused(self):
         with self.assertRaises(G.GovernanceError) as ctx:
@@ -297,6 +458,30 @@ class AdviceClosureTests(AdviceBase):
                      reason="该建议不在本轮交付范围")
         closure = G.close_task(self.state_path)
         self.assertTrue(closure["closed"])
+
+    def test_pending_verification_blocks_closure_until_passed(self):
+        self.start()
+        self.call_id = self.record_call()
+        advice_id = self.advice_ids(self.call_id)[0]
+        self._ready()
+        self.evidence("E2", "定向验证输出")
+        self.dispose(self.call_id, advice_id, disposition="accepted",
+                     decision="已实现建议", evidence_refs=["E1"])
+        with self.assertRaises(G.GovernanceError) as ctx:
+            G.close_task(self.state_path)
+        message = str(ctx.exception)
+        self.assertIn(advice_id, message)
+        self.assertIn("验证未闭环", message)
+        self.assertFalse(bool((self.state().get("closure") or {}).get("closed")))
+        self.dispose(self.call_id, advice_id, disposition="accepted",
+                     decision="已实现建议", evidence_refs=["E1"],
+                     verification_status="passed",
+                     verification_refs=["E2"], outcome="定向测试通过")
+        closure = G.close_task(self.state_path)
+        self.assertTrue(closure["closed"])
+        self.assertTrue(closure["cognition_acceptance"]["advice_verification"])
+        self.assertEqual(
+            closure["cognition_acceptance"]["advice_verification_gaps"], 0)
 
     def test_iteration_change_does_not_hide_pending_advice(self):
         self.start()

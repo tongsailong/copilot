@@ -68,13 +68,23 @@ python3 -B scripts/context_engine.py site --workspace <workspace> \
   `context/`，不写工作区外。
 - **脱敏**：召回片段与 `capture` 去重片段统一走 `lib_common.redact`；命中路径按
   `is_sensitive_path` 整体替换为占位符。
-- **可信度**：上下文包对每条命中输出 `核验时间 · source_commit · 状态`；缺失标注「视为
-  未核实」，`source_commit` 与当前 HEAD 不一致标注「基线漂移」；冲突处理统一为
-  「以现场为准 + 写出卡路径/差异/核验时间」，不静默采用旧结论。
+- **可信度**：每条命中带 `freshness.state`（`verified` / `unverified` / `stale`）与原因：
+  卡片 `status` 为 deprecated/superseded/obsolete/stale、`source_commit` 与当前 HEAD
+  不一致、`last_verified` 距今超过 180 天都算 `stale`；缺少核验时间或来源基线算
+  `unverified`。召回结果另有 `quality`（命中/过期/未核实/冲突计数）与 `precedence`：
+  历史线索不覆盖现场，冲突时以当前仓库代码、Git 基线与用户最新决定为准。
+- **路径冲突提示**：项目 Memory 命中片段里提到的仓库相对路径（至少一段目录 + 已知扩展名）
+  若在当前工作区不存在，记入 `conflicts` 并汇总为“可能过期”；只做存在性检查、不读文件、
+  不判断语义，也不对 Vault 跨项目卡片启用。上下文包把过期状态与路径冲突写进
+  「可信度与冲突提示」章节。
 - **沉淀**：`capture` 只读任务状态与证据，生成符合 `candidate_write.py` 校验契约的草稿
   （`created` 日期、`source_commit: null`、必填标题与顺序、去重前置），住所判定留作
   `candidate_target: 待判定`，由主 Agent 核验后补全；工具本身不写 Vault、不写原生 Memory。
-  完成条件的证据引用同时兼容治理写入的 `{id, sha256}` 对象与字符串 id。
+  草稿含「沉淀质量检查」：事实来源（已闭合条件/证据/未闭合条件）、出处（任务/状态文件/
+  代码基线）、沉淀类型待判定、必需补全项、去重检索状态与可检索性提示。返回摘要的
+  `quality.durable_ready` 只在同时存在已闭合条件与证据时为真；`draft_only` 恒为真，
+  表示这是草稿而不是入库批准。完成条件的证据引用同时兼容治理写入的 `{id, sha256}`
+  对象与字符串 id。
 
 ### 工程现场事实（`site`，`copilot-site-digest/v1`）
 

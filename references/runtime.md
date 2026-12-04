@@ -204,10 +204,11 @@ BLOCKED/PASS 规避上限、以及新回合先 `status --json` 核实再继续�
 - **不可处置即不打扰**：低信号文本（“继续看看”“嗯”）、已处置事件、CLOSED 任务不进入提醒；
   判定由 `copilot_inbox.actionable` 统一给出，避免钩子与 CLI 口径分叉。
 
-**下一步持久化（`state.next_step`，v9.13.0）**：任何输出续跑判定的命令（`drive`、回填类、
-`input`、`unblock`）都把下一步写入状态（`copilot-next-step/v1`：`phase`/`action`/`required`/
-`reason`/`next_command`/`executable`/`derivable`/`pending_inputs`/`owner`/`session`/`at`）。
-只有内容变化才落盘，CLOSED 任务不写。跨回合、用满 xmc=3、进程重启或新会话恢复时，
+**下一步持久化（`state.next_step`，v9.13.0；`start` 起写，v9.21）**：`start` 在创建后立即写
+一次，任何输出续跑判定的命令（`drive`、回填类、`input`、`unblock`）持续更新
+（`copilot-next-step/v1`：`phase`/`action`/`required`/`reason`/`next_command`/`executable`/
+`derivable`/`pending_inputs`/`owner`/`session`/`at`）。只有内容变化才落盘，CLOSED 任务不写；
+`start` 的快照写入失败只提示、不阻断任务创建。跨回合、用满 xmc=3、进程重启或新会话恢复时，
 `SessionStart` 与 `status` 都读同一事实，而不是重新推断对话上下文。
 
 **单回合上限（`xmc=3`）**：ZCode 每回合最多接受 3 次 Stop 自动续跑（发行版硬编码，无配置项，
@@ -489,7 +490,8 @@ triggered（条件成立）/ invoked（真正发起请求，只认带 `call_id` 
   `status` / `window` / `opened_at` / `opened_by` / `closed_at` / `closed_reason` /
   `finished_at` / `disposition` / `disposition_reason` / `disposition_basis` /
   `policy_at_open` / `responsible` / `resolution_condition` / `skip_by` / `skip_reason` /
-  `call_id` / `failure` / `missed`。`finished_at` 在窗口关闭（`_mark_terminal`）或显式处置
+  `call_id` / `failure` / `missed`；被强制主模型规则重开时另记 `reopened_at` /
+  `reopen_count` / `reopen_history`。`finished_at` 在窗口关闭（`_mark_terminal`）或显式处置
   （`resolve_cognition_obligation`）时写入，之前为空。
 - **关闭即终态**：窗口关闭时仍 `due`/`claimed` 的义务写
   `disposition=not-executed` + `disposition_basis`（`window-closed`），
@@ -507,6 +509,14 @@ triggered（条件成立）/ invoked（真正发起请求，只认带 `call_id` 
   取代）、`failed`（失败已记录，仍可被后续有界调度重试，同一认知对象不重复付费）。
 - **不自动消解**：`PASS`、G1–G3 通过、工作项关闭、`cognition-accept` 都不改写义务终态；
   `cognition-skip` 只登记处置事实，不写 `satisfied`。
+- **重开与 Stop 口径**：`opened_at` 始终保留原始打开时间；重开只追加 `reopened_at`，
+  不改旧事实。Stop 钩子只读判断“本次请求之后是否已有强制义务被满足”时取
+  `opened_at` 与 `reopened_at` 的较晚值，并要求义务的 `contract_sha256` 与当前合同一致
+  （两侧都有值时）；收口仍按调用记录逐项核验真实主模型身份。两者不是同一门禁：Stop
+  放行不等于义务已核销。
+- **审计日志缺口**：`cognition-audit` 除义务终态外，还汇总
+  `calls_without_audit`（调用记录 `audit_written=false`）并列出调用 id；这是只读缺口
+  披露，不补写审计行，也不改变任何终态。
 - **审计**：`cognition-audit --state S [--obligation-id O…] [--json]` 只读列字段并汇总
   `total`/`open`/`unexecuted`/`dangling`/`missed`/`missing_audit`；`closure-check` 打印
   未执行/漏调摘要（非阻断）。历史义务缺字段时按周期快照回推，回推不出记 `unknown`，

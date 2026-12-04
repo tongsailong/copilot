@@ -29,6 +29,100 @@ LEDGER_SCHEMA = "copilot-finding-ledger/v1"
 COMPLEXITY_SCHEMA = "copilot-task-complexity/v2"
 COGNITION_ADVICE_SCHEMA = "copilot-cognition-advice/v4"
 
+# Finding 来源（v9.22）：只记录可证的发现来源，不从历史推断。旧条目没有该
+# 字段，读取时按 unknown 展示；`discovered_by` / `recorded_by` / `fixed_by`
+# 分开记录，避免把“复核报告了问题”当成“复核修复了问题”。
+FINDING_SOURCES = ("user", "zcode", "copilot_sol", "tool", "external", "unknown")
+FINDING_SOURCE_ALIASES = {
+    "user": "user",
+    "human": "user",
+    "zcode": "zcode",
+    "agent": "zcode",
+    "sol": "copilot_sol",
+    "copilot": "copilot_sol",
+    "copilot_sol": "copilot_sol",
+    "cognition": "copilot_sol",
+    "review": "copilot_sol",
+    "tool": "tool",
+    "test": "tool",
+    "tests": "tool",
+    "external": "external",
+    "unknown": "unknown",
+    "": "unknown",
+}
+
+
+def normalize_finding_source(value: object) -> str:
+    """把来源声明规范化为六类之一；无法识别的一律 unknown（不猜）。"""
+    return FINDING_SOURCE_ALIASES.get(_text(value).lower(), "unknown")
+
+
+def finding_source(item: dict) -> str:
+    """读取来源；缺失字段的历史条目返回 unknown，不写状态。"""
+    return normalize_finding_source((item or {}).get("source"))
+
+
+def finding_attribution(item: dict) -> dict:
+    """来源三元视图：发现者 / 登记者 / 修复者。
+
+    历史条目缺失字段一律读取为 unknown，**不回填**：没有可复核的原始声明时，
+    既不猜成 zcode，也不猜成 copilot_sol。
+    """
+    item = item or {}
+    source = finding_source(item)
+    discovered = item.get("discovered_by")
+    if not isinstance(discovered, dict) or not _text(discovered.get("actor")):
+        discovered = {"actor": source, "detail": ""}
+    else:
+        discovered = {
+            "actor": normalize_finding_source(discovered.get("actor")),
+            "detail": _text(discovered.get("detail")),
+        }
+    return {
+        "source": source,
+        "discovered_by": discovered,
+        "recorded_by": _text(item.get("recorded_by")) or "unknown",
+        "fixed_by": _text(item.get("fixed_by")) or "unknown",
+        "fixed_by_source": (_text(item.get("fixed_by_source"))
+                            or ("legacy" if "fixed_by" not in item else "")),
+    }
+
+
+def declare_finding_source(state: dict, finding_id: str, source: str, *,
+                           detail: str = "", by: str = "",
+                           note: str = "", at: str = "") -> dict:
+    """显式登记来源：唯一允许把 unknown 升级为可证来源的入口。
+
+    只改发现者/来源，不改状态与严重度；每次声明都写入 `source_history`
+    （含原值），因此“后来补充的归因”与“首次可证来源”可区分。登记者固定为
+    执行声明的 actor（`by`），不是被声明的来源。
+    """
+    item = get_item(state, finding_id)
+    if item is None:
+        raise ReviewPolicyError(f"finding 台账中没有 {finding_id!r}。")
+    normalized = normalize_finding_source(source)
+    if normalized == "unknown":
+        raise ReviewPolicyError(
+            "来源声明必须是 user/zcode/copilot_sol/tool/external 之一；"
+            "unknown 不是可声明来源（无法确认时保持缺省）。")
+    actor = _text(by) or "zcode"
+    stamp = at or _now()
+    previous = finding_source(item)
+    item["source"] = normalized
+    item["discovered_by"] = {"actor": normalized,
+                             "detail": _text(detail)[:200]}
+    if not _text(item.get("recorded_by")):
+        item["recorded_by"] = actor
+    item.setdefault("source_history", []).append({
+        "source": normalized,
+        "previous": previous,
+        "at": stamp,
+        "review_sha256": "",
+        "note": _text(note)[:500] or "declared by " + actor,
+    })
+    return item
+
+
 # 任务认知复杂度只使用状态里已有的确定性事实：不引入第二个模型，也不引入
 # 评分模型。每个信号都对应一条可复核的现场证据；0 个信号即低复杂度。
 COMPLEXITY_SIGNALS = {
@@ -714,14 +808,19 @@ def _match(items: list[dict], finding: dict) -> dict | None:
 
 
 def _append_history(item: dict, status: str, *, at: str, review_sha: str = "",
-                   note: str = "", evidence_ids: list[str] | None = None) -> None:
-    item.setdefault("history", []).append({
+                   note: str = "", evidence_ids: list[str] | None = None,
+                   extra: dict | None = None) -> None:
+    entry = {
         "status": status,
         "at": at,
         "review_sha256": review_sha,
         "note": note[:500],
         "evidence_ids": list(evidence_ids or []),
-    })
+    }
+    for key, value in (extra or {}).items():
+        if value not in (None, "", [], {}):
+            entry[key] = value
+    item.setdefault("history", []).append(entry)
 
 
 def merge_review(state: dict, review: dict, *, at: str = "",
@@ -742,6 +841,17 @@ def merge_review(state: dict, review: dict, *, at: str = "",
     items = ledger["items"]
     review_sha = _text(review.get("result_sha256"))
     stamp = at or _text(review.get("received")) or _now()
+    # 来源只取调用方声明；认知复核（唯一会自动合并 Finding 的模型复核）按调用
+    # 模式可证地归为 copilot_sol。其余缺省一律 unknown，不从报告内容猜测。
+    declared_source = _text(review.get("source"))
+    if declared_source:
+        merge_source = normalize_finding_source(declared_source)
+    elif _text(review.get("mode")).upper() == "REVIEW":
+        merge_source = "copilot_sol"
+    else:
+        merge_source = "unknown"
+    source_detail = _text(review.get("source_detail")
+                          or review.get("trigger"))[:200]
     refs: list[dict] = []
     created: list[str] = []
     matched: list[str] = []
@@ -769,6 +879,15 @@ def merge_review(state: dict, review: dict, *, at: str = "",
                 "line": finding.get("line"),
                 "summary": _text(finding.get("summary")),
                 "status": "open",
+                # 来源三元与生命周期三元分开：发现者、登记者、修复者不是同一
+                # 个事实。历史条目缺失字段时读取为 unknown，不回填。
+                "source": merge_source,
+                "discovered_by": {"actor": merge_source,
+                                  "detail": source_detail},
+                "recorded_by": "zcode",
+                "fixed_by": "",
+                "fixed_by_source": "",
+                "source_history": [],
                 # 认知复核只提供建议（advisory）；v7 及更早的正式复核记录
                 # （authoritative）仍按原保护级别读取。advisory 的 blocking/major
                 # 可以由主代理在给出反证后 dismiss；authoritative 的只能修复并
@@ -784,6 +903,18 @@ def merge_review(state: dict, review: dict, *, at: str = "",
             items.append(item)
             created.append(item["finding_id"])
             action = "created"
+        elif action == "matched":
+            # 来源只补不覆：首次可证来源保留；后续复核只追加来源观察，不改写
+            # 首次归因。历史条目（缺 source 字段）完全不写来源字段，读取时仍
+            # 为 unknown；只有显式 declare_finding_source 才能升级。
+            if "source" in item and merge_source != "unknown" and \
+                    merge_source != _text(item.get("source")):
+                item.setdefault("source_history", []).append({
+                    "source": merge_source,
+                    "at": stamp,
+                    "review_sha256": review_sha,
+                    "note": "subsequent review source (first source kept)",
+                })
         # 同一复核重复合并：完全幂等——不重复累计 occurrence，不重放生命周期，
         # 也不覆盖之后由 ZCode 人工推进的 fixed/verified 状态。
         already = any(entry.get("review_sha256") == review_sha
@@ -1016,7 +1147,9 @@ def get_item(state: dict, finding_id: str) -> dict | None:
 
 def transition(state: dict, finding_id: str, status: str, *,
                evidence_ids: list[str] | None = None,
-               note: str = "", at: str = "") -> dict:
+               note: str = "", at: str = "",
+               fixed_by: str = "",
+               fixed_by_source: str = "") -> dict:
     """推进 Finding 生命周期；不合法的跳转直接拒绝。
 
     * `fixed` 需要修复证据（文件/日志/测试输出），`verified` 需要定向验证证据；
@@ -1085,7 +1218,20 @@ def transition(state: dict, finding_id: str, status: str, *,
         item["verified_at"] = stamp
     if value == "closed":
         item["closed_at"] = stamp
-    _append_history(item, value, at=stamp, note=note, evidence_ids=evidence)
+    history_extra: dict = {}
+    if value in ("fixed", "verified", "closed"):
+        # 修复者是独立事实：默认记为执行修复的 zcode，但可以显式声明为
+        # user/copilot_sol/external。不因“谁发现了问题”推断“谁修好了问题”。
+        if _text(fixed_by):
+            item["fixed_by"] = _text(fixed_by)[:120]
+            item["fixed_by_source"] = _text(fixed_by_source) or "declared"
+        elif not _text(item.get("fixed_by")):
+            item["fixed_by"] = "zcode"
+            item["fixed_by_source"] = "default"
+        history_extra = {"fixed_by": item.get("fixed_by"),
+                         "fixed_by_source": item.get("fixed_by_source")}
+    _append_history(item, value, at=stamp, note=note, evidence_ids=evidence,
+                    extra=history_extra)
     return item
 
 
@@ -1129,6 +1275,21 @@ def ledger_summary(state: dict) -> dict:
              if isinstance(item, dict)]
     by_status: dict[str, int] = {}
     by_severity: dict[str, int] = {}
+    by_source: dict[str, int] = {}
+    by_discovered_by: dict[str, int] = {}
+    by_recorded_by: dict[str, int] = {}
+    by_fixed_by: dict[str, int] = {}
+    if items:
+        attributed = [finding_attribution(item) for item in items]
+        for entry in attributed:
+            by_source[entry["source"]] = by_source.get(entry["source"], 0) + 1
+            disc = entry["discovered_by"]["actor"]
+            by_discovered_by[disc] = by_discovered_by.get(disc, 0) + 1
+            rec = entry["recorded_by"]
+            by_recorded_by[rec] = by_recorded_by.get(rec, 0) + 1
+            if entry["fixed_by"] != "unknown":
+                fix = entry["fixed_by"]
+                by_fixed_by[fix] = by_fixed_by.get(fix, 0) + 1
     for item in items:
         status = _text(item.get("status")) or "open"
         by_status[status] = by_status.get(status, 0) + 1
@@ -1139,11 +1300,19 @@ def ledger_summary(state: dict) -> dict:
         "total": len(items),
         "by_status": dict(sorted(by_status.items())),
         "by_severity": dict(sorted(by_severity.items())),
+        "by_source": dict(sorted(by_source.items())),
+        "by_discovered_by": dict(sorted(by_discovered_by.items())),
+        "by_recorded_by": dict(sorted(by_recorded_by.items())),
+        "by_fixed_by": dict(sorted(by_fixed_by.items())),
         "blocking": [item["finding_id"] for item in blocking_findings(state)],
         "pending_verification": [
             item["finding_id"] for item in pending_verification(state)],
         "rereported": [item["finding_id"] for item in items
                        if int(item.get("occurrences") or 0) > 1],
+        # 只读视图：历史条目缺字段时这里显示 unknown，不回写状态。
+        "attributions": {
+            str(item.get("finding_id")): finding_attribution(item)
+            for item in items if _text(item.get("finding_id"))},
         "items": items,
     }
 

@@ -1467,17 +1467,20 @@ def _review_opt_ts(value: object):
 
 
 def _review_opt_obligation_opened_at(item: dict):
-    """义务窗口的打开时点；缺时间戳返回 None。
+    """义务窗口的**本轮**打开时点；缺时间戳返回 None。
 
     “本请求建立的新义务”只能由窗口打开时间证明：一次在请求**之前**就已打开、
     却因调用迟到而在请求之后才完成的旧义务，不能替新请求结清（2026-12-02 评审
-    指出的交错反例）。缺时间戳按关联不明处理，不清标记。
+    指出的交错反例）。重开义务保留原始 `opened_at`，但 `reopened_at` 才是当前
+    这一轮等待的起点；取两者较晚值，既保留 `opened_at` 语义，也不会让重开后
+    的真实主模型答复一直被判定为“早于请求”。缺时间戳按关联不明处理，不清标记。
     """
-    for key in ("opened_at", "window_opened_at", "created_at"):
+    points = []
+    for key in ("opened_at", "window_opened_at", "created_at", "reopened_at"):
         parsed = _review_opt_ts(item.get(key))
         if parsed is not None:
-            return parsed
-    return None
+            points.append(parsed)
+    return max(points) if points else None
 
 
 def _review_opt_settled(root: str, rows: list[dict], session: str,
@@ -1527,6 +1530,13 @@ def _review_opt_settled(root: str, rows: list[dict], session: str,
             if not isinstance(item, dict) or not item.get("require_primary_model"):
                 continue
             if str(item.get("status") or "").lower() != "satisfied":
+                continue
+            # 收口只认当前合同的强制义务；同一任务改过合同后，旧合同下的 satisfied
+            # 不能替这次请求清标记（两侧都有值时严格比对，缺失值不猜测）。
+            current_contract = str(state.get("contract_sha256") or "")
+            recorded_contract = str(item.get("contract_sha256") or "")
+            if (current_contract and recorded_contract
+                    and recorded_contract != current_contract):
                 continue
             if not_before is None:
                 return True

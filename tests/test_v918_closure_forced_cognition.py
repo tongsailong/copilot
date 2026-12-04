@@ -481,7 +481,11 @@ class CaptureTimeoutTests(unittest.TestCase):
     def test_default_and_env_override(self):
         import unittest.mock as mock
         import copilot_dispatch as D
-        self.assertEqual(D.capture_timeout(), D.CAPTURE_TIMEOUT_DEFAULT)
+        # 默认值断言必须显式移除环境变量：外层用 COPILOT_EVIDENCE_TIMEOUT 放大
+        # 采集超时时，测试进程会继承它，否则这条断言测到的是外层设置而不是默认值。
+        with mock.patch.dict(os.environ):
+            os.environ.pop(D.CAPTURE_TIMEOUT_ENV, None)
+            self.assertEqual(D.capture_timeout(), D.CAPTURE_TIMEOUT_DEFAULT)
         with mock.patch.dict(os.environ, {D.CAPTURE_TIMEOUT_ENV: "42"}):
             self.assertEqual(D.capture_timeout(), 42.0)
         with mock.patch.dict(os.environ, {D.CAPTURE_TIMEOUT_ENV: "abc"}):

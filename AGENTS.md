@@ -14,7 +14,44 @@ Copilot 是运行于 ZCode 内的**轻量协作治理 Skill**：负责任务承�
 归因**的模型级/传输级故障时唯一的单次兜底目标）。没有第二认知通道、没有 `--model` 切换；
 兜底只有一次、同一认知对象、不写默认模型、不切 Provider、不产生第三次尝试。
 
-当前基线 **v9.19.0**（视觉认知交付证据、逐条建议处置与证据收口）：视觉判断任务必须有真实
+当前基线 **v9.22.0**（建议-验证强绑定、Finding 来源追踪、评测基线逐文件完整性）：三处都是
+把“已有的说法”变成“可复核的事实”，不新增状态机、门禁或调用通道。
+
+- **建议-验证分离**（R1）：`advice-tracking` 任务的逐条建议在处置之外另有独立 `verification`
+  结论（`pending`/`passed`/`failed`/`partial`），**采纳不等于验证通过**；ACCEPTED 默认
+  `pending`，收口时已采纳/部分采纳却仍 `pending`、`failed`、缺失或非法状态一律失败关闭；
+  `partial` 必须写明覆盖结果（`--outcome`）与未覆盖部分（`--not-done`）并留在摘要里，不能被
+  收口折叠；验证状态与证据绑定进入 `closure_verification_digest`，状态变化会使旧收口认知失效。
+  历史条目没有该字段时按 `legacy_unknown` 只读展示，不追溯改判、不重算旧摘要。
+- **Finding 来源追踪**（R2）：`copilot-finding-ledger/v1` 条目新增六类来源
+  （`user`/`zcode`/`copilot_sol`/`tool`/`external`/`unknown`）、`discovered_by`（发现者与细节）、
+  `recorded_by`（登记者）与 `fixed_by`/`fixed_by_source`（修复者），发现/登记/修复三者分离；
+  **来源只补不覆**：首次可证来源保留，后续复核只追加 `source_history`；旧条目没有来源时一律读
+  作 `unknown`，只有显式 `finding --source` 才升级，**不从历史记录推断或伪造来源**。
+- **评测基线逐文件完整性**（R3）：能力评测新增 `copilot-capability-baseline/v2`
+  （规则版本 `2026-12-04.1`），逐案例、逐文件记录相对路径、sha256、字节数与角色/范围，并绑定
+  Git commit 与 tree；校验区分 `unchanged`/`evolved`（生命周期推进）/`modified`/`missing`/`added`，
+  漂移即退出码 3。v1 聚合基线只读保留、不改写；`baseline.json` 175/4 与报告 173/6 的差异已逐项
+  归因到 `SKILL.md` 与 `references/history.md` 的修改（口径差异，不是样本缺失），无法重建的
+  历史基线如实记为不可重建，不补造。新基线可重复生成、可独立校验。
+
+上一版 **v9.21.0**（可靠性加固、真实能力评测与长期运行，三方向同批交付）：`model-inference/v1`
+增加同 `caller + request_id + 规范化摘要` 的幂等边界——重复返回 `duplicate`（回放本机 0600
+结果缓存）、同键执行中返回 `in_flight`、上一次结果不可证明返回 `unknown_outcome` 且默认不
+重发（仅显式 `allow_retry=true` 才允许一次新请求）；`caller` 白名单如实标注 `trust=declared`，
+不冒充身份认证。认知义务重开记 `reopened_at`（保留 `opened_at` 语义），`cognition-audit`
+列出状态有调用而审计日志缺失的缺口，G2 复核工作项与执行结果引用的证据。新增只读能力评测
+`scripts/capability_eval.py`（16 例冻结样本、五维指标与口径、历史基线、可重复渲染，首份报告
+在 `docs/capability-eval/`）；召回带 `freshness`/`quality`/`precedence`，项目记忆路径不存在记
+“可能过期”，历史线索不覆盖现场；`capture` 增加沉淀质量检查与 `durable_ready`；`start` 即写
+`state.next_step`。跨会话已用真实宿主新会话验证任务指针与同任务续读，原会话 `resume` 无法用
+现有宿主 API 触发，如实记为未验证。
+
+上一版 **v9.20.0**（通用模型推理 `model-inference/v1`）：新增 `copilot model infer` 通用推理
+入口，只复用本机 CPA 与已注册模型、零工具 `store=false` 单轮、默认禁止 fallback、只记录
+摘要与元数据；协议见 `references/model-inference.md`。
+
+此前基线 **v9.19.0**（视觉认知交付证据、逐条建议处置与证据收口）：视觉判断任务必须有真实
 图片，带图调用记录 `path_registered` / `payload_attached` / `received_by_model` 三态，
 payload 与登记图片不一致时拒绝发送，取图失败也登记失败事实，显式文字降级不得冒充视觉评审；
 评审优化任务的可行动建议获得稳定 ID 与四态处置（ACCEPTED 必须同时有修改与验证证据），处置与

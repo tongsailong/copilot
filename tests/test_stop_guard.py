@@ -1119,19 +1119,25 @@ class ReviewOptStopWiringTests(StopGuardBase):
                                        "session_id": SESSION, "prompt": text})
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
-    def satisfy_obligation(self, opened_at=None, closed_at=None) -> None:
+    def satisfy_obligation(self, opened_at=None, closed_at=None, *,
+                           reopened_at=None, contract_sha256=None) -> None:
         state = self.state()
+        obligation = {"id": "SO1", "obligation_id": "SO1",
+                      "event": "start", "stage": "understanding",
+                      "mode": "consult", "status": "satisfied",
+                      "require_primary_model": True,
+                      "review_optimization": True,
+                      "opened_at": (G.now_iso() if opened_at is None
+                                    else opened_at),
+                      "closed_at": (G.now_iso() if closed_at is None
+                                    else closed_at)}
+        if reopened_at is not None:
+            obligation["reopened_at"] = reopened_at
+        if contract_sha256 is not None:
+            obligation["contract_sha256"] = contract_sha256
         state["cognition_schedule"] = {
             "schema": "copilot-cognition-schedule/v1", "next_id": 2,
-            "obligations": [{"id": "SO1", "obligation_id": "SO1",
-                             "event": "start", "stage": "understanding",
-                             "mode": "consult", "status": "satisfied",
-                             "require_primary_model": True,
-                             "review_optimization": True,
-                             "opened_at": (G.now_iso() if opened_at is None
-                                           else opened_at),
-                             "closed_at": (G.now_iso() if closed_at is None
-                                           else closed_at)}],
+            "obligations": [obligation],
         }
         self.save(state)
 
@@ -1192,6 +1198,25 @@ class ReviewOptStopWiringTests(StopGuardBase):
         # 之后才完成——完成时间晚于标记，但它不是本请求的义务。
         self.prompt()
         self.satisfy_obligation(opened_at="2026-01-01T00:00:00Z")
+        proc = self.run_guard()
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("评审优化接线", proc.stderr)
+        self.assertTrue(os.path.exists(self.marker_path()))
+
+    def test_reopened_obligation_satisfied_after_request_clears_marker(self):
+        # 重开义务保留原始 opened_at；只要本轮重开时间在请求之后且已由主模型
+        # 答复，就必须清标记，不能因为 opened_at 早于请求而永久误拦。
+        self.prompt()
+        self.satisfy_obligation(opened_at="2026-01-01T00:00:00Z",
+                                reopened_at=G.now_iso())
+        proc = self.run_guard()
+        self.assertNotIn("评审优化接线", proc.stderr)
+        self.assertFalse(os.path.exists(self.marker_path()))
+
+    def test_obligation_from_previous_contract_does_not_clear_marker(self):
+        # 同一任务改过合同后，旧合同下的 satisfied 不能替当前请求结清。
+        self.prompt()
+        self.satisfy_obligation(contract_sha256="0" * 64)
         proc = self.run_guard()
         self.assertEqual(proc.returncode, 2, proc.stderr)
         self.assertIn("评审优化接线", proc.stderr)
