@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import json
 import os
@@ -82,6 +83,15 @@ PACK_TARGET_ALIASES = {"sol": "cognition"}
 PACK_MAX_HIT_FILES = 8
 PACK_MAX_SNIPPETS = 3
 PACK_MAX_POINTERS = 8
+
+# 召回质量：卡片自身状态、基线漂移与核验时间只影响“历史线索的可信度提示”，
+# 不改变命中取舍，也不构成门禁。历史永远不覆盖当前现场。
+STALE_STATUSES = {"deprecated", "superseded", "obsolete", "stale"}
+HISTORY_STALE_DAYS = 180
+# 只识别“仓库相对路径”形态（至少一段目录 + 已知扩展名）；裸文件名歧义太大，不猜。
+_PATH_TOKEN_RE = re.compile(
+    r"(?<![\w/.-])((?:[\w.-]+/)+[\w.-]+\.(?:py|md|json|ya?ml|toml|sh|ini|cfg|txt))"
+    r"(?![\w/.-])")
 
 
 class EngineError(Exception):
@@ -423,7 +433,8 @@ def _cache_key(project: dict, terms: list[str], scope: list[str], max_lines: int
         # 规则版本：白名单或预算语义改变时旧缓存必须失效。
         "rules": hashlib.sha256(
             ("|".join(VAULT_WHITELIST) + f"|{DEFAULT_MAX_LINES}|{MAX_SNIPPET}"
-             f"|{PER_FILE_HITS}|{','.join(sorted(EXCLUDED_DIR_NAMES))}")
+             f"|{PER_FILE_HITS}|{','.join(sorted(EXCLUDED_DIR_NAMES))}"
+             f"|freshness-v1|{HISTORY_STALE_DAYS}|{','.join(sorted(STALE_STATUSES))}")
             .encode("utf-8")).hexdigest()[:16],
     }
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True)
@@ -493,6 +504,64 @@ def _task_dir(state_path: str) -> str:
     return os.path.dirname(os.path.abspath(state_path))
 
 
+def _age_days(value: str, today: str):
+    try:
+        then = datetime.date.fromisoformat(str(value or "")[:10])
+        now = datetime.date.fromisoformat(str(today or "")[:10])
+    except ValueError:
+        return None
+    return max(0, (now - then).days)
+
+
+def _freshness_of(meta: dict, head: str, today: str) -> dict:
+    """历史卡片的可信度：状态、基线漂移、核验时间。
+
+    只产出提示，不做取舍；`verified` 也只表示“卡片自述可核验”，不等于与现场一致。
+    """
+    stale: list[str] = []
+    unverified: list[str] = []
+    status = str(meta.get("status") or "").strip().lower()
+    if status in STALE_STATUSES:
+        stale.append(f"卡片状态为 {status}")
+    commit = str(meta.get("source_commit") or "").strip().lower()
+    head_norm = str(head or "").strip().lower()
+    if commit and re.fullmatch(r"[0-9a-f]{7,40}", commit):
+        if head_norm and not (head_norm.startswith(commit)
+                              or commit.startswith(head_norm)):
+            stale.append("source_commit 与当前 HEAD 不同")
+    elif not commit:
+        unverified.append("未标注 source_commit")
+    last_verified = str(meta.get("last_verified") or "").strip()
+    if not last_verified:
+        unverified.append("未标注 last_verified")
+    else:
+        age = _age_days(last_verified, today)
+        if age is not None and age > HISTORY_STALE_DAYS:
+            stale.append(f"核验时间距今 {age} 天（阈值 {HISTORY_STALE_DAYS}）")
+    state = "stale" if stale else ("unverified" if unverified else "verified")
+    return {"state": state, "reasons": stale + unverified}
+
+
+def _snippet_conflicts(root: str, snippets: list[str]) -> list[str]:
+    """历史片段提到的仓库相对路径若已不存在，如实标为“可能过期”的线索。
+
+    只做存在性检查，不读文件、不判断语义；错误可能来自跨项目描述，因此只作提示。
+    """
+    conflicts: list[str] = []
+    for text in snippets:
+        for token in _PATH_TOKEN_RE.findall(text or ""):
+            rel = token.strip("./")
+            if not rel or rel.startswith("../") or os.path.isabs(rel):
+                continue
+            if not os.path.exists(os.path.join(root, rel)):
+                message = f"引用路径不存在：{token}"
+                if message not in conflicts:
+                    conflicts.append(message)
+            if len(conflicts) >= 3:
+                return conflicts
+    return conflicts
+
+
 def recall(project: dict, terms: list[str], *, scope: list[str],
            max_lines: int = DEFAULT_MAX_LINES, max_files: int = DEFAULT_MAX_FILES,
            max_bytes: int = DEFAULT_MAX_BYTES,
@@ -519,6 +588,8 @@ def recall(project: dict, terms: list[str], *, scope: list[str],
             payload["generated"] = C.now_iso()
             return payload
     lowered = [t.lower() for t in terms]
+    head = str((project.get("git") or {}).get("head") or "")
+    today = C.now_iso()[:10]
     hits: list[dict] = []
     sources: dict[str, dict] = {}
     files_scanned = bytes_read = lines_examined = 0
@@ -605,14 +676,18 @@ def recall(project: dict, terms: list[str], *, scope: list[str],
                     if len(hits) - src_before >= src_limit:
                         truncated, src_stop = True, "lines"
                         break
-                    if not meta:
-                        meta = _frontmatter(file_path)
                     rel = os.path.relpath(file_path, src["root"]) if src["name"] == "vault" \
                         else os.path.relpath(file_path, os.path.dirname(path))
                     # 与 capture 同一口径：片段可能是凭据形态，必须先脱敏再进输出与缓存。
                     snippet = C.redact(_snippet(line))
-                    if C.is_sensitive_path(file_path):
+                    sensitive = C.is_sensitive_path(file_path)
+                    if sensitive:
                         snippet = "[敏感路径：片段已省略]"
+                    if not meta:
+                        meta = _frontmatter(file_path)
+                        hit_freshness = _freshness_of(meta, head, today)
+                    conflicts = [] if sensitive or src["name"] != "memory" \
+                        else _snippet_conflicts(project["project"]["root"], [snippet])
                     hits.append({
                         "source": src["name"],
                         "path": file_path,
@@ -621,6 +696,8 @@ def recall(project: dict, terms: list[str], *, scope: list[str],
                         "score": score,
                         "snippet": snippet,
                         "meta": meta,
+                        "freshness": hit_freshness,
+                        "conflicts": conflicts,
                     })
                     if sum(1 for h in hits if h["path"] == file_path) >= PER_FILE_HITS:
                         break
@@ -679,6 +756,19 @@ def recall(project: dict, terms: list[str], *, scope: list[str],
         notes.append(f"预算截断：{stop_reason}；结果不完整，不得当作零命中或完整结论")
     if dropped:
         notes.append(f"按得分裁剪：另有 {dropped} 条命中未列出（未丢弃证据，可提高 --max-lines 或收窄关键词）")
+    stale_hits = sum(1 for hit in hits
+                     if (hit.get("freshness") or {}).get("state") == "stale")
+    unverified_hits = sum(1 for hit in hits
+                          if (hit.get("freshness") or {}).get("state") == "unverified")
+    conflicting_hits = sum(1 for hit in hits if hit.get("conflicts"))
+    if stale_hits:
+        notes.append(f"过期线索：{stale_hits} 条命中的卡片标记为过期/基线漂移，"
+                     "引用前必须现场复核")
+    if unverified_hits:
+        notes.append(f"未核实线索：{unverified_hits} 条命中缺少核验时间或来源基线")
+    if conflicting_hits:
+        notes.append(f"冲突提示：{conflicting_hits} 条命中引用的仓库路径已不存在，"
+                     "按历史线索处理，不覆盖当前现场")
     result = {
         "ok": status != "failed",
         "schema": SCHEMA,
@@ -692,6 +782,14 @@ def recall(project: dict, terms: list[str], *, scope: list[str],
         "cache": "miss" if cache_path else "disabled",
         "sources": sources,
         "hits": hits,
+        "quality": {
+            "hits": len(hits),
+            "stale": stale_hits,
+            "unverified": unverified_hits,
+            "conflicting": conflicting_hits,
+            "precedence": "历史线索不覆盖现场：与当前仓库代码、Git 基线和用户最新决定"
+                          "冲突时，以现场为准并写明差异。",
+        },
         "truncated": truncated,
         "counters": {"files_scanned": files_scanned, "bytes_read": bytes_read,
                      "lines_examined": lines_examined},
@@ -1552,11 +1650,14 @@ def _registry(meta: dict) -> str:
     return " · ".join(parts) if parts else "核验时间与来源未标注（视为未核实）"
 
 
-def _credibility(files: list[dict], head: str, level: int) -> list[str]:
+def _credibility(files: list[dict], head: str, level: int,
+                 root: str = "") -> list[str]:
     """可信度与冲突提示：未核实、核验基线漂移必须显式呈现，不能静默当成当前事实。"""
     if level > 2 or not files:
         return []
     unverified = [f["rel"] for f in files if not f["meta"].get("last_verified")]
+    stale_status = [f["rel"] for f in files
+                    if str(f["meta"].get("status") or "").lower() in STALE_STATUSES]
     drifted = []
     head_norm = (head or "").lower()
     for entry in files:
@@ -1565,14 +1666,27 @@ def _credibility(files: list[dict], head: str, level: int) -> list[str]:
             continue
         if not head_norm.startswith(commit) and not commit.startswith(head_norm):
             drifted.append(entry["rel"])
-    if not unverified and not drifted:
+    conflicts: list[tuple[str, list[str]]] = []
+    for entry in files:
+        if entry.get("source") != "memory" or not root:
+            continue
+        found = _snippet_conflicts(root, entry.get("snippets") or [])
+        if found:
+            conflicts.append((entry["rel"], found))
+    if not (unverified or drifted or stale_status or conflicts):
         return []
     lines = ["### 可信度与冲突提示", ""]
+    for rel in stale_status:
+        lines.append(f"- 已标记过期：`{rel}` 的卡片状态为 deprecated/superseded；"
+                     "不得作为当前结论。")
     for rel in unverified:
         lines.append(f"- 未核实：`{rel}` 未标注核验时间/来源；按线索处理，引用前先核实现场。")
     for rel in drifted:
         lines.append(f"- 基线漂移：`{rel}` 的 source_commit 与当前 HEAD "
                      f"{(head or '')[:12]} 不同；结论可能已过期，需现场复核。")
+    for rel, found in conflicts:
+        lines.append(f"- 冲突提示：`{rel}` 引用的路径已不存在（"
+                     + "；".join(found) + "）；按历史线索处理，不覆盖现场。")
     lines.append("- 以上线索与当前代码/配置冲突时以现场为准，并在报告中写明卡路径、"
                  "差异与核验时间，不得静默采用旧结论。")
     lines.append("")
@@ -1685,7 +1799,8 @@ def _compose(*, project: dict, snapshot: dict | None, terms: list[str],
     if handoff_text.strip() and level <= 2:
         lines += [handoff_text.rstrip(), ""]
 
-    lines += _credibility(files, str((project.get("git") or {}).get("head") or ""), level)
+    lines += _credibility(files, str((project.get("git") or {}).get("head") or ""),
+                          level, project["project"]["root"])
 
     if requirement.strip():
         lines += ["### 验收要求（来自主 Agent）", "", requirement.strip(), ""]
@@ -1871,6 +1986,24 @@ def build_capture(*, project: dict, snapshot: dict, state_path: str,
         else:
             head.append(f"- 检索状态 {dedupe.get('status')}；"
                         "零命中不等于不存在，正式落库前仍需人工确认。")
+    dedupe_status = str((dedupe or {}).get("status") or "")
+    head += [
+        "",
+        "## 沉淀质量检查",
+        "",
+        f"- 事实来源：已闭合条件 {len(met)} 条 / 已登记证据 {len(evidence)} 条；"
+        f"未闭合条件 {len(unmet)} 条不得写成已确认结论。",
+        f"- 出处：任务 {snapshot['task_id'] or '未知'}；"
+        f"状态文件 `{os.path.abspath(state_path)}`；"
+        f"代码基线 {(head_commit or '未知')[:12]}；"
+        "source_commit 未回填前不得当作已交付结论。",
+        "- 沉淀类型：待判定（决策 / 规则 / 经验）；判定前不把不同类别混成一条。",
+        "- 必需补全：可复用范围、不适用范围、失效条件、动态状态判定、敏感信息复核。",
+        f"- 去重：检索状态 {dedupe_status or '未执行'}；"
+        f"命中 {len((dedupe or {}).get('hits') or [])} 条；零命中不等于唯一结论。",
+        "- 可检索性：标题与首段应包含项目/模块/版本关键词，便于后续 recall 命中。",
+        "- 认知判断与未闭合条件只是任务内线索，验证前不得作为长期事实沉淀。",
+    ]
     head += [
         "",
         "## 建议动作",
@@ -1887,6 +2020,8 @@ def build_capture(*, project: dict, snapshot: dict, state_path: str,
     text = "\n".join(head) + "\n"
     slug = _slugify(title or snapshot["task_id"] or "capture")
     name = f"{stamp}-{slug}-candidate.md"
+    missing_required = ["可复用范围", "不适用范围", "失效条件",
+                        "动态状态判定", "敏感信息复核"]
     summary = {
         "ok": True,
         "schema": CAPTURE_SCHEMA,
@@ -1898,6 +2033,13 @@ def build_capture(*, project: dict, snapshot: dict, state_path: str,
         "evidence": [str(e.get("id")) for e in evidence],
         "cognition_calls": len(cognition),
         "dedupe_hits": len((dedupe or {}).get("hits") or []),
+        # 沉淀质量是“草稿是否具备可判定条件”的确定性事实，不是入库批准。
+        "quality": {
+            "durable_ready": bool(met and evidence),
+            "missing_required": list(missing_required),
+            "dedupe_status": dedupe_status or "not-run",
+            "draft_only": True,
+        },
         "file_name": name,
         "sha256": C.sha256_text(text),
     }
@@ -1951,7 +2093,14 @@ def _human_recall(result: dict) -> str:
             line += f" · 错误 {len(info['errors'])}"
         lines.append(line)
     for hit in result["hits"][:20]:
-        lines.append(f"{hit['rel']}:{hit['line']}: {hit['snippet']}")
+        tags = []
+        freshness = (hit.get("freshness") or {}).get("state")
+        if freshness and freshness != "verified":
+            tags.append(freshness)
+        if hit.get("conflicts"):
+            tags.append("可能过期")
+        marker = f" [{'/'.join(tags)}]" if tags else ""
+        lines.append(f"{hit['rel']}:{hit['line']}{marker}: {hit['snippet']}")
     if len(result["hits"]) > 20:
         lines.append(f"…（另有 {len(result['hits']) - 20} 行，用 --json 查看全部）")
     for note in result.get("notes") or []:

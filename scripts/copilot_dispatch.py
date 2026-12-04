@@ -55,7 +55,7 @@ import cognition_call as CC  # noqa: E402
 import cognition_schedule as SCH  # noqa: E402
 import model_inference as MI  # noqa: E402
 
-__version__ = "9.20.0"
+__version__ = "9.22.0"
 
 
 class CLIError(Exception):
@@ -1071,6 +1071,16 @@ def cmd_start(args) -> int:
             print(f"下一步：{advice['command']}")
     else:
         print(f"认知默认流程：跳过（{advice.get('reason')}）")
+    # 启动即写一次下一步快照：新会话或宿主续跑上限之后，`state.next_step` 是唯一的
+    # 下一步事实来源。只在 `start` 上补，不改变任何判定；失败只提示，不影响创建。
+    try:
+        fresh = G.load_state(state_path)
+        cont = G.continuation(fresh)
+        G.persist_next_step(state_path, cont,
+                            phase=str(cont.get("phase") or ""))
+    except Exception as exc:  # noqa: BLE001 - 快照失败不阻断任务创建
+        print(f"提示：下一步快照未写入（{type(exc).__name__}）；"
+              "任务已创建，可稍后 drive 重新生成。")
     return 0
 
 
@@ -1590,20 +1600,47 @@ def cmd_finding(args) -> int:
             items = summary.get("items") or []
             print(f"Finding 台账：{summary.get('total', 0)} 条；"
                   f"未闭合 blocking/major：{len(summary.get('blocking') or [])}")
+            by_source = summary.get("by_source") or {}
+            if by_source:
+                print("来源分布：" + ", ".join(
+                    f"{key}={value}" for key, value in by_source.items()))
             for item in items:
                 where = str(item.get("file") or "")
                 if item.get("line") is not None:
                     where += f":{item.get('line')}"
+                attribution = RP.finding_attribution(item)
                 print(f"- {item.get('finding_id')} [{item.get('severity')}] "
                       f"{item.get('status')} {where} {item.get('summary')}")
+                print(f"  来源={attribution['source']}"
+                      f" 发现={attribution['discovered_by']['actor']}"
+                      f" 登记={attribution['recorded_by']}"
+                      f" 修复={attribution['fixed_by']}"
+                      + (f"（{attribution['fixed_by_source']}）"
+                         if attribution["fixed_by_source"] else ""))
         return 0
+    if args.source:
+        if args.status:
+            raise CLIError("--source 只登记来源，不能与 --status 同时使用。")
+        item = G.declare_finding_source(
+            path, args.id, args.source,
+            detail=args.source_detail, by=args.declare_by, note=args.note)
+        attribution = RP.finding_attribution(item)
+        print(f"Finding {item['finding_id']} 来源 → "
+              f"{attribution['source']}（发现者 "
+              f"{attribution['discovered_by']['actor']}）")
+        return _print_continuation(path, args)
     if not args.status:
-        raise CLIError("更新 finding 需要 --status。")
+        raise CLIError("更新 finding 需要 --status（或 --source 登记来源）。")
     item = G.record_finding_status(
         path, args.id, args.status,
-        evidence_ids=_evidence_ids(args.evidence), note=args.note)
+        evidence_ids=_evidence_ids(args.evidence), note=args.note,
+        fixed_by=args.fixed_by,
+        fixed_by_source="declared" if args.fixed_by else "")
     print(f"Finding {item['finding_id']} → {item['status']}"
           f"（{item.get('severity')}）")
+    if item.get("fixed_by"):
+        print(f"修复者：{item['fixed_by']}"
+              f"（来源 {item.get('fixed_by_source') or '-'}）")
     if item["status"] == "fixed":
         print("下一步：运行定向测试/检查并登记证据，再标记 verified；"
               "不需要重新派发完整复核。")
@@ -2786,6 +2823,9 @@ def cmd_cognition_accept(args) -> int:
             trigger=str(getattr(args, "trigger", "") or ""),
             evidence_refs=args.evidence_ref or [],
             verification_refs=getattr(args, "verification", None) or [],
+            verification_status=str(
+                getattr(args, "verification_status", "") or ""),
+            outcome=str(getattr(args, "outcome", "") or ""),
             work_item_refs=getattr(args, "work_item_ref", None) or [],
             note=args.note or "")
         if args.json:
@@ -2807,6 +2847,10 @@ def cmd_cognition_accept(args) -> int:
             "修改 " + ("、".join(entry.get("evidence_refs") or []) or "无"),
             "验证 " + ("、".join(entry.get("verification_refs") or []) or "无"),
             "工作项 " + ("、".join(entry.get("work_item_refs") or []) or "无")]))
+        if result.get("verification_status"):
+            outcome = str((entry.get("verification") or {}).get("outcome") or "")
+            print(f"验证结论：{result['verification_label']}"
+                  + (f"（{outcome}）" if outcome else ""))
         if result.get("pending"):
             print("仍待处置的建议（收口前必须逐条给出处置）："
                   + "、".join(result["pending"]))
@@ -3166,7 +3210,11 @@ def cmd_cognition_audit(args) -> int:
     print(f"任务 {state.get('task_id')} 认知义务审计：共 {audit['total']} 条"
           f"（未终结 {audit['open']}、未执行 {audit['unexecuted']}、"
           f"漏调 {audit['missed']}、无终态 {audit['dangling']}、"
-          f"缺审计字段 {audit['missing_audit']}）")
+          f"缺审计字段 {audit['missing_audit']}、"
+          f"缺审计日志 {audit['calls_without_audit']}）")
+    if audit["calls_without_audit"]:
+        print("警告：以下调用有状态记录但审计日志写入失败（审计行缺失，不能当作"
+              "已留痕）：" + "、".join(audit["audit_gap_call_ids"]))
     for row in audit["rows"]:
         label = row["disposition"] or ("未终结" if row["window"] == "open"
                                        else "无终态")
@@ -4122,6 +4170,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="DEFERRED 的后续触发条件（可检查的事实）")
     p.add_argument("--verification", action="append", default=[],
                    help="匹配的验证证据编号（与 --evidence 分开登记）；可重复")
+    p.add_argument("--verification-status", default="",
+                   choices=("", *G.ADVICE_VERIFICATION_STATUSES),
+                   help="验证结论：pending（默认，待验证）/passed/partial/failed；"
+                        "passed/partial/failed 必须同时给 --verification")
+    p.add_argument("--outcome", default="",
+                   help="验证结果说明：failed/partial 必填，passed 可选")
     p.add_argument("--note", default="", help="实际采用范围或补充说明")
     p.add_argument("--reason", default="",
                    help="拒绝或修改的理由（--rationale 省略时作为理由）")
@@ -4197,6 +4251,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--evidence", action="append", default=[],
                    help="修复/定向验证证据 id（fixed/verified/regressed 必填）")
     p.add_argument("--note", default="", help="状态变更说明（regressed/dropped/open 必填）")
+    p.add_argument("--source", choices=RP.FINDING_SOURCES, default="",
+                   help="显式登记来源（只改来源，不改状态；unknown 不可声明）")
+    p.add_argument("--source-detail", default="",
+                   help="来源说明（例如触发方式/报告标识）")
+    p.add_argument("--declare-by", default="zcode",
+                   help="来源声明的执行者（记录为登记者，默认 zcode）")
+    p.add_argument("--fixed-by", default="",
+                   help="修复者（fixed/verified/closed；缺省记 zcode）")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_finding)
     _add_cognition_policy(p, default=REGISTRATION_POLICY)

@@ -1,0 +1,173 @@
+{
+  "case_ids": [
+    "C01",
+    "C02",
+    "C03",
+    "C04",
+    "C05",
+    "C06",
+    "C07",
+    "C08",
+    "C09",
+    "C10",
+    "C11",
+    "C12",
+    "C13",
+    "C14",
+    "C15",
+    "C16"
+  ],
+  "cases": {
+    "C01": {
+      "category": "visual",
+      "closed": true,
+      "task_id": "copilot-generic-inference-2026-12-02",
+      "verdict": "pass"
+    },
+    "C02": {
+      "category": "cross_session",
+      "closed": true,
+      "task_id": "e2e-v913-handover",
+      "verdict": "pass"
+    },
+    "C03": {
+      "category": "intervention",
+      "closed": true,
+      "task_id": "copilot-review-v930",
+      "verdict": "pass"
+    },
+    "C04": {
+      "category": "cognition",
+      "closed": true,
+      "task_id": "copilot-gpt-cognition-enhancement-2026-11-28",
+      "verdict": "pass"
+    },
+    "C05": {
+      "category": "complex",
+      "closed": true,
+      "task_id": "copilot-cpa-sol-reliability-20261125",
+      "verdict": "pass"
+    },
+    "C06": {
+      "category": "bugfix",
+      "closed": true,
+      "task_id": "task-3d67b9921789fb59",
+      "verdict": "pass"
+    },
+    "C07": {
+      "category": "release",
+      "closed": true,
+      "task_id": "copilot-astra-v990-release-20261125",
+      "verdict": "pass"
+    },
+    "C08": {
+      "category": "mechanical",
+      "closed": true,
+      "task_id": "task-b46d30d83541261f",
+      "verdict": "pass"
+    },
+    "C09": {
+      "category": "ordinary",
+      "closed": true,
+      "task_id": "copilot-astra-default-brain-optimization-20261125",
+      "verdict": "pass"
+    },
+    "C10": {
+      "category": "cognition",
+      "closed": true,
+      "task_id": "copilot-retro-review-opt-2026-12-01",
+      "verdict": "pass"
+    },
+    "C11": {
+      "category": "cognition",
+      "closed": true,
+      "task_id": "copilot-self-review-2026-11-27",
+      "verdict": "pass"
+    },
+    "C12": {
+      "category": "intervention",
+      "closed": true,
+      "task_id": "copilot-site-cognition-2026-11-29",
+      "verdict": "pass"
+    },
+    "C13": {
+      "category": "release",
+      "closed": true,
+      "task_id": "copilot-sol-reliability-release-20261125",
+      "verdict": "pass"
+    },
+    "C14": {
+      "category": "ordinary",
+      "closed": true,
+      "task_id": "copilot-sol-revalidation-2026-11-28",
+      "verdict": "pass"
+    },
+    "C15": {
+      "category": "intervention",
+      "closed": true,
+      "task_id": "copilot-v9.13-autonomy-2026-11-26",
+      "verdict": "pass"
+    },
+    "C16": {
+      "category": "release",
+      "closed": true,
+      "task_id": "copilot-v914-sol-default-release-2026-11-28",
+      "verdict": "pass"
+    }
+  },
+  "frozen_at": "2026-12-03T14:41:10+00:00",
+  "metrics_version": "2026-12-03.1",
+  "schema": "copilot-capability-eval/v1",
+  "values": {
+    "advice_accepted": 5,
+    "advice_deferred": 1,
+    "advice_disposed_rate": 1.0,
+    "advice_modified": 3,
+    "advice_pending": 0,
+    "advice_rejected": 0,
+    "advice_total": 9,
+    "cases_available": 16,
+    "cases_drift": 0,
+    "cases_total": 16,
+    "cases_unavailable": 0,
+    "cognition_calls": 22,
+    "cognition_cases_with_calls": 6,
+    "cognition_latency_p50": 52075.0,
+    "cognition_latency_p95": 90182.0,
+    "cognition_tokens": 191244,
+    "delivered_defects_known": 0,
+    "efficiency_actions_done": 22,
+    "efficiency_actions_failed": 0,
+    "efficiency_duration_p50": 0.416,
+    "efficiency_duration_p95": 1.512,
+    "efficiency_reopens": 3,
+    "efficiency_reruns": 0,
+    "efficiency_tokens_per_call": 8692.909,
+    "evidence_criteria_coverage": 1.0,
+    "evidence_dropped": 17,
+    "evidence_files_checked": 179,
+    "evidence_files_mismatch": 4,
+    "evidence_files_missing": 0,
+    "evidence_files_ok": 175,
+    "evidence_refs": 337,
+    "evidence_total": 209,
+    "evidence_unique_ratio": 0.472,
+    "goal_deviation_major": 0,
+    "goal_deviation_minor": 0,
+    "goal_deviation_unverified": 16,
+    "intervention_blocks": 1,
+    "intervention_blocks_resolved": 1,
+    "intervention_multi_session_cases": 1,
+    "intervention_reopened_cases": 2,
+    "intervention_user_inputs": 4,
+    "quality_pass_with_warnings": 0,
+    "quality_warnings": 0,
+    "review_findings": 9,
+    "success_recheck_coverage": 0.0,
+    "success_recheck_failed": 0,
+    "success_recheck_verified": 0,
+    "success_self_reported_pass": 16,
+    "success_self_reported_rate": 1.0,
+    "tests_required_cases": 14
+  }
+}

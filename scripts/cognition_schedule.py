@@ -382,6 +382,10 @@ def _reopen_for_primary(obligation: dict, *, now: str,
     obligation["upgraded_at"] = now
     obligation["upgrade_reason"] = (
         "既有答复不能证明主模型身份：义务重新打开，等待真实主模型答复")
+    # 重开是新一轮等待：`opened_at` 保留原始事实（审计口径不变），另记
+    # `reopened_at` 供 Stop 钩子判断“这次重开之后是否真的被主模型答复”，
+    # 避免旧答复时间戳让重开义务永远清不掉机械提醒。
+    obligation["reopened_at"] = now
     obligation["refreshed_at"] = now
     return True
 
@@ -1410,6 +1414,13 @@ def audit_summary(state: dict) -> dict:
     missing_audit = [row for row in rows
                      if row["disposition"] == "not-executed"
                      and not (row["responsible"] and row["resolution_condition"])]
+    # 状态与 `cognition-audit.jsonl` 的一致性：调用记录说审计写失败时，台账里
+    # 只有状态事实、没有对应审计行。这里只读列出缺口，不补写、不改终态。
+    calls = [item for item in state.get("cognition_calls") or []
+             if isinstance(item, dict)]
+    audit_gaps = [str(item.get("call_id") or item.get("review_id")
+                      or item.get("advisory_id") or "")
+                  for item in calls if item.get("audit_written") is False]
     return {
         "schema": "copilot-cognition-audit/v1",
         "total": len(rows),
@@ -1418,6 +1429,8 @@ def audit_summary(state: dict) -> dict:
         "dangling": len(dangling),
         "missing_audit": len(missing_audit),
         "missed": len([row for row in rows if row["missed"]]),
+        "calls_without_audit": len(audit_gaps),
+        "audit_gap_call_ids": audit_gaps[:20],
         "rows": rows,
     }
 

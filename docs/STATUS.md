@@ -9,7 +9,85 @@
 > 仍没有 `--model` 开关。历史段落里的旧名只作事实与审计记录，不代表当前角色、模型、命令或
 > 默认配置。
 
-更新：2026-12-02 CST。本文件只记录现场可核实的事实；规划与未完成事项单独标注。
+更新：2026-12-04 CST。本文件只记录现场可核实的事实；规划与未完成事项单独标注。
+当前工作区：**v9.22.0（建议-验证强绑定 + Finding 来源追踪 + 评测基线逐文件）本地已实现，
+未提交**：代码基线 `main` `8680d6a` + 工作树改动（含 v9.21.0 三方向与 v9.22.0 三项）。
+本轮未 commit / push / PR / Tag / Release（未授权）。
+
+- **R1 建议与验证分离**：`advice_verification` 标记任务上，逐条建议的 `verification`
+  独立于处置（`pending`/`passed`/`failed`/`partial`）；ACCEPTED 默认 `pending`，收口时
+  未闭环（pending/failed/缺字段/非法）失败关闭；`partial` 必须有 `--outcome` 与
+  `--not-done` 并进摘要；验证状态进入 `closure_verification_digest`。历史条目只读
+  `legacy_unknown`，不追溯改判。测试：`tests/test_v919_advice_ledger.py`（25 项）。
+- **R2 Finding 来源追踪**：六类来源 + 发现/登记/修复三分离，来源只补不覆，旧条目读作
+  `unknown`，仅显式 `finding --source` 升级；`ledger_summary` 输出分组与逐条归因。
+  测试：`tests/test_v922_finding_source.py`（8 项）。
+- **R3 评测基线 v2**：`copilot-capability-baseline/v2`（规则 `2026-12-04.1`）逐案例逐文件
+  path/sha256/size/role/scope + Git commit/tree；`--verify-baseline-v2` 区分
+  unchanged/evolved/modified/missing/added，漂移退出 3；16 例/364 文件，当前校验
+  `unchanged=362 / missing=2`（均为 C12 的 `/tmp` 外部证据，系统清理所致，单列
+  `external.missing` 如实报出、不计 corpus 身份失败；外部内容变化仍失败关闭）；
+  175/4 与 173/6 的差异逐项归因（见 `docs/capability-eval/baseline-v2-notes.md`）。
+  测试：`tests/test_v922_baseline_v2.py`（12 项）。
+
+**v9.22.x 可靠性专项（2026-12-04，仍在 v9.22.0 版本号下，未单独提版）**：修两处已证实的
+问题，复用现有架构、不新增状态/门禁/通道（关联任务 `copilot-v922x-reliability-2026-12-04`）。
+
+- **A 模型调用崩溃窗口**：`model_inference.infer` 在真正 `poster()` 前、同一逻辑请求
+  （`caller`+`request_id`）的锁内先落盘发送意图 `prepared`（`call_sent=false`）→ `dispatched`
+  （`call_sent=true`），落盘成功才发送。锁键按逻辑请求身份（非同含 digest 的缓存键），
+  同键异 digest 的并发也会被挡在 `in_flight`。恢复走既有 `_read_previous(sent_only=True)`：
+  末条 `dispatched` 无终态默认 `unknown_outcome`（exit 7，不静默重发），仅 `allow_retry=true` 才新发一次；仅 `prepared`
+  被 `sent_only` 跳过、视为“可证明未发送”。若已有本机回放缓存则直接回放（不重复计费、不丢
+  结果）。审计文件存在但不可读抛 `AuditReadError`→`audit_unreadable`（保护性停止，**不**把
+  “读不到”当“没发过”）；仅 `FileNotFoundError`/`NotADirectoryError` 才按全新请求。审计不可写或
+  请求锁无法建立时**不发送**（`audit_write_failed` / `lock_unavailable`，`status=failed`、
+  `retryable=true`）；已发送调用的终态审计在释放请求锁前落盘，避免 `allow_retry` 并发再发一次。真实 `SIGKILL` + 本机 CPA
+  `usage_events` 对账：杀后磁盘留 `prepared`+`dispatched`（无终态）→ 重放 `unknown_outcome`、
+  CPA 0 新行；并发同键 `in_flight`、CPA 仅 1 次。**边界**：传输签名固定、不透传幂等键，无法保证
+  绝对 exactly-once，只保证“不静默重发”。
+- **B R1 验证终态补齐**：有据 `failed`（`--outcome` + 验证证据齐全）从“未闭环缺口”移出、
+  不再拦收口，但**绝不改判 passed**——进 `closure_verification_digest` 并在收口摘要
+  `cognition_acceptance.advice_verification_failed` 显式列出；残缺 `failed`（缺 `--outcome`
+  或缺证据）仍是缺口；`pending`/`legacy_unknown`/`partial` 拦截不变。用真实 `closure --close`
+  旧入口双向验证：`pending` 拦收口（exit 2）、有据 `failed` 放行（`advice_verification_failed=1`、
+  `gaps=0`）。E78 的“19 条未验证阻断”保护未降低。
+- **C 历史报告勘误**：确认 E75/E76 引用错位（E75/E76 实为 report/认知，旧报告把它们错标成
+  `closure-check`/`closure --close`），以短附件在本任务侧建立正确引用，原报告/附件/证据与
+  CLOSED 历史任务未改。
+
+运行时同步、全量回归与收口数字见文末新增小节。
+
+上一现场：2026-12-03 CST。
+当前工作区：**v9.21.0（可靠性加固 + 真实能力评测 + 长期运行）本地已实现，未提交**：
+代码基线 `main` `8680d6a`（v9.20.0 已交付）+ 工作树改动（19 个跟踪文件修改、8 个新文件：
+`scripts/capability_eval.py`、3 个测试文件、`docs/capability-eval/` 4 个文件）。本轮未
+commit / push / PR / Tag / Release（未授权）。三个方向同批交付：
+
+- **可靠性**：`model-inference/v1` 增加幂等键（`caller + request_id + 规范化摘要`）、
+  `duplicate` / `in_flight` / `unknown_outcome` 三态、0600 本机结果回放缓存、显式
+  `allow_retry`、`caller` 白名单信任级别标注；G2 复核工作项/执行结果引用证据；义务重开记
+  `reopened_at`；`cognition-audit` 输出 `calls_without_audit` 缺口。
+- **评测**`scripts/capability_eval.py`（`copilot-capability-eval/v1`，只读零模型调用）：
+  16 例冻结历史样本（`docs/capability-eval/cases.json`）、五维指标与 measured/proxy/
+  unavailable 口径、历史基线（`baseline.json`，2026-12-03T14:41:10+00:00 冻结）、
+  `report-2026-12-03.md` 初始结果；可比性要求同 `case_ids` + 同 `metrics_version`。
+- **长期运行**：召回 `freshness`（verified/unverified/stale + 原因）、项目记忆路径不存在记
+  “可能过期”、`quality` 计数与 `precedence`（历史不覆盖现场）；`capture` 沉淀质量检查与
+  `durable_ready`/`draft_only`；`start` 即写 `state.next_step`。
+
+跨会话真实验证：新会话 `sess_a4f2e116-3d40-4b16-bb0c-70769929a89f` 收到
+`<copilot-task-pointer>`（任务、PARTIAL、可派生 AUTO-C1…C7）与 `<copilot-recall>`，未收到
+`<copilot-session-recovery>`（按设计只用于 resume/compact）；第二个只读回合跨会话读到同一
+`state.json`（任务 id、0 条已 met、0 证据、调用身份、SO1 satisfied）。**compact/中断续跑已
+在真实宿主观察到**（E18，2026-12-03 23:2x）：原任务会话上下文耗尽后由宿主继续，SessionStart
+注入 `<copilot-session-recovery>`（含任务、阶段、唯一下一步命令、项目现场与记忆可用性），
+恢复后按快照与 `state.next_step` 继续同一任务、未重建任务、未重复登记证据。原会话
+“Stop 后 resume”与「上游已受理但本地未落账即中断 → 恢复」窗口仍无法用现有宿主 API 触发，
+**如实记为未验证**，不用新会话或 compact 代证。本版运行时同步、全量回归与收口数字见文末
+「v9.21.0（2026-12-03）」节。
+
+上一现场：2026-12-02 CST。本文件只记录现场可核实的事实；规划与未完成事项单独标注。
 当前工作区：**v9.19.0（视觉认知图片交付三态 + 逐条建议处置账本）本地已实现，未提交**：
 代码基线 `main` `8279754` + 工作树改动（12 个跟踪文件修改、2 个新测试文件），本轮未
 commit / push / PR / Tag / Release（未授权）。运行时 `sync_runtime.py --apply` 写入
@@ -5275,3 +5353,66 @@ Bash 白名单、rollout 强依赖与重复校验入口退役。
    （需新的一次性授权）。
 3. 达成后按固定流程开发：源码修改 → 测试 → 检查 diff → 同步 → `--check` → 新会话加载。
 4. Phase 4 剩余范围（Reviewer 自动派发、可信复核记录升级）需单独授权与实现。
+
+## v9.21.0（2026-12-03）验证数字
+
+- **活动测试**：`python3 -B -m unittest discover -s tests -p 'test_*.py'` → `Ran 1475 tests`,
+  `OK`（E4，环境隔离修正后；含 v9.21 新增 `test_model_inference` 幂等/未知结果/跨进程
+  持锁、`test_stop_guard` 重开时间戳与合同比对、`test_v921_reliability`（6 项）、
+  `test_v921_context_quality`（16 项）、`test_capability_eval`（11 项））。
+- **legacy 历史回归**：`Ran 853 tests`，`FAILED (failures=99, errors=47, skipped=32)`；
+  失败/错误测试名集合与 HEAD `8680d6a` 的临时 worktree 逐条相同（`SET-IDENTICAL`，146 条），
+  均为退役模块/历史契约类，无实现回归；worktree 已移除。
+- **运行时**：`sync_runtime.py --apply` 写入 12 个文件（含新增 `scripts/capability_eval.py`；
+  分发集合 31 个），`--check` 缺失 0 / 不同 0；运行时仍有 3 个升级前遗留的未受管理文件
+  （`docs/CONTEXT-ENGINE.md`、`docs/DECISIONS.md`、`hm.txt`，按规则保留）。`--baseline`
+  重录 31 个 Git 跟踪文件，`--verify-baseline` 通过；`copilot_dispatch.py` `__version__=9.21.0`。
+- **能力评测首份结果**（`docs/capability-eval/report-2026-12-03.md`，指标版本
+  `2026-12-03.1`）：16 例历史任务全部可按当前数据评估（0 例数据漂移、0 例不可读）；
+  自报收口 PASS 16/16（`proxy`，来自 ZCode 自检）、独立复核 0/16（`measured`，
+  覆盖率 0.000，因此成功率只能按自报口径解读）；6/16 例有认知调用，共 22 次、
+  191,244 tokens，延迟 P50 52.1 s / P95 90.2 s；9 条可行动建议全部处置（5 采纳、
+  3 部分采纳、0 拒绝、1 暂缓、0 未处置）；证据 209 条、引用 337 次、条件覆盖 1.000、
+  文件型证据评测时点重读 179 条（173 一致、6 不符、0 缺失；6 条为任务后合法源码
+  修改导致“现在不可复核”，其中 5 条来自本轮对 `model_inference.py` 等的修改，不作篡改）；用户输入共 4 条、2 例任务重开、1 例阻塞
+  已解除；目标偏差 16/16 未验证（台账无客观标注，不猜测）。**不宣称**“Copilot 让
+  ZCode 更快或更准确”的归因结论。
+- **跨会话**：真实新会话收到任务指针并可跨会话读取同一 `state.json`；**compact/中断续跑**
+  已在真实宿主观察到（E18：宿主注入 `<copilot-session-recovery>`，恢复后按
+  `state.next_step` 继续同一任务）；原会话 “Stop→resume” 与「上游已受理、本地未落账即中断」
+  窗口未触发、未验证。
+- **收口**（任务 `copilot-next-stage-upgrade-2026-12-03`）：`closure --close` 于
+  `2026-12-03T23:29:12+08:00` 收口 **CLOSED**，G1–G3 全 PASS，verdict=`pass`，
+  C1–C7 全部 `met`，最终验证摘要 `7d6e2bc301345798`。收口前逐条处置两轮 closure 认知的
+  6 条建议（2 采纳、1 部分采纳、3 暂缓），无未处置；全任务 17 条建议累计 12 采纳、
+  2 部分采纳、0 拒绝、3 暂缓（暂缓项含“原会话 resume 不可触发”与“是否接受 PARTIAL
+  缺口属用户验收取舍”）。四次认知调用均为
+  `gpt-6.2-sol`（`requested==actual`、`fallback_used=false`、`zero_tool=true`、
+  `effort=high`），共 54,212 tokens：`SC1265c0fb…`（A）、`SCfcdafed8…`（B）、
+  `SC0bf23ed5…`（E，摘要 a3b9948e）、`SC0f61c986…`（E 重跑，覆盖 E18）。
+  **交付结论为 PARTIAL**（两次 closure 认知判断一致）：三条线均有实质交付，但原会话
+  resume、上游已受理未落账窗口、评测归因与独立复核仍未验证；任务治理收口 PASS 只表示
+  G1–G3 与 C1–C7 的交付证据就绪，不表示工程收益已证实。收口后新增本条记录（文档性补充，
+  不改动分发的 `SKILL.md`/`scripts/**`/`references/**`，`--check` 与 baseline 仍应 0/0）。
+
+## v9.22.x 可靠性专项（2026-12-04）验证数字
+
+- **定向测试**：`test_model_inference` 44 OK（含 prepared 可证明未发送 / dispatched 无终态为
+  unknown / dispatched 有缓存回放 / 审计不可读保护 / 逻辑请求锁挡异 digest 并发）、
+  `test_v919_advice_ledger` 26 OK（含有据 failed 非缺口 + 畸形 failed 仍缺口）、
+  `test_v922_baseline_v2` 12 OK、`test_v922_finding_source` 8 OK、`test_sync_runtime` 20 OK。
+- **全量活动回归**：`Ran 1510 tests in 141.756s`，`OK`（0 failures / 0 errors）。
+- **legacy 历史回归**：当前树与 HEAD `8680d6a` 工作树均 `Ran 853 / failures=99 / errors=47 /
+  skipped=32`，146 条失败/错误测试名集合 `diff` 为空（`SET-IDENTICAL`），无实现回归；worktree 已移除。
+- **运行时一致性**：`--apply` 写 5 文件、`--check` 缺失 0 / 不同 0、`--baseline` 31 文件、
+  `--verify-baseline` 通过；运行时 `--version` = 9.22.0。
+- **真实宿主取证**：A2 真实 `SIGKILL` + 本机 CPA `usage_events` 对账（回放 `duplicate` 0 新增、
+  杀后磁盘留 `prepared`+`dispatched` 无终态→重放 `unknown_outcome` 0 新增、并发同键 1 次）；
+  B2 真实 `closure --close` 旧入口（pending 拦截 exit 2；有据 failed 放行 verdict=pass、gaps=0）。
+- **收口**：任务 `copilot-v922x-reliability-2026-12-04` 经 `closure --close` 于
+  `2026-12-04T15:30:09+08:00` 收口 **CLOSED**，G1–G3 全 PASS，verdict=pass，
+  C1–C7 全部 `met`，最终验证摘要 `f6b828cfa538347c`；5 条启动认知建议全部处置
+  （accepted，验证 passed，`advice_verification_gaps=0`/`failed=0`）；contract 要求的两条
+  测试命令均由 `capture_cmd` 采集（E11 全量、E12 legacy）。遗留/未验 5 项见任务
+  `final-report.md`。收口时以 `--cognition off` 执行，未触发收口 E 认知（SO2/SO4 计漏调，
+  advisory）。本轮未 commit / push / PR / Tag / Release / 部署。

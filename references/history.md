@@ -50,6 +50,85 @@
   摘要必须与记录时一致才允许重锚定；先用新证据改动交付物再逐条处置建议，仍失败关闭。
 - 协议文档与最小示例：`references/model-inference.md`；实现：`scripts/model_inference.py`。
 
+## v9.22.0（2026-12-04）建议-验证强绑定、Finding 来源追踪、评测基线逐文件完整性
+
+- **建议与验证分离（R1）**：逐条建议的处置（accepted / partially_accepted / rejected /
+  deferred）回答“是否采纳”，独立的 `verification` 回答“效果是否被证实”
+  （`pending`/`passed`/`failed`/`partial`）。ACCEPTED 默认 `pending`，不再把“已采纳”
+  当成“已验证”；`passed/partial/failed` 必须有验证证据，`failed/partial` 必须写结果，
+  `partial` 还必须写未覆盖部分。收口准入新增：启用 `advice_verification` 的任务上，
+  已采纳/部分采纳仍是 `pending`、`failed`、缺字段或非法状态时失败关闭；`partial` 的
+  覆盖说明与未覆盖部分进入摘要，不能靠“部分验证”隐藏关键验收项未测。验证状态与证据
+  绑定进入 `closure_verification_digest`，状态改变会使旧收口认知失效。历史任务无该标记
+  时条目按 `legacy_unknown` 只读展示，不重算摘要、不追溯改判。
+- **Finding 来源追踪（R2）**：`copilot-finding-ledger/v1` 增加六类来源
+  （`user`/`zcode`/`copilot_sol`/`tool`/`external`/`unknown`），并把发现（`discovered_by`）、
+  登记（`recorded_by`）、修复（`fixed_by`/`fixed_by_source`）三者分离；来源只补不覆：
+  首次可证来源保留，后续复核只追加 `source_history`。旧条目没有来源时读作 `unknown`，
+  只有显式 `finding --source` 才升级——不从历史记录推断或伪造来源。`ledger_summary`
+  增加 by_source / by_discovered_by / by_recorded_by / by_fixed_by 与逐条归因视图。
+- **评测基线逐文件完整性（R3）**：新增 `copilot-capability-baseline/v2`
+  （规则版本 `2026-12-04.1`），逐案例、逐文件记录相对路径、sha256、字节数、
+  角色/范围与（Git 跟踪时的）版本，并绑定 Git commit 与 tree；`--verify-baseline-v2`
+  区分 `unchanged`/`evolved`（生命周期推进且内容不变）/`modified`/`missing`/`added`，
+  有漂移返回 3。v1 聚合基线只读保留、不改写。`baseline.json` 的 175/4 与报告 173/6
+  的差异已逐项归因为 `SKILL.md` 与 `references/history.md` 的修改（同一快照的口径差，
+  不是样本缺失）；无法重建的历史基线如实记为不可重建，不补造。同日口径修正（规则版本
+  不变）：删除的文件按“基线登记过 sha256、当前读不到内容”记 `missing`，不因路径仍能从
+  `state.json` 枚举出来就降级成 `modified`；`scope=external` 的文件（如 `/tmp` 下的命令
+  输出）缺失时单列 `external.missing` 如实报出、不计 corpus 身份失败，外部内容变化仍按
+  `modified` 失败关闭，工作区内文件口径不放松。当前 16 例核对为
+  `unchanged=362 / missing=2`（两项均为 C12 的 `/tmp` 外部证据被系统清理）。
+- **验证边界**：v9.22 三项均以单元/回归测试与真实产物校验；A/B 实验与宿主中断调查的
+  结论与限制见任务记录，不并入版本承诺。
+
+### v9.22.x 可靠性专项（2026-12-04，仍记在 v9.22 基线下、未单独提升版本号）
+
+- **模型调用崩溃窗口（工作包 A）**：发送前于同一幂等锁内**写前意图落盘**——先 `prepared`
+  （`call_sent=false`）再 `dispatched`（`call_sent=true`）后才 `poster()`；进程在“已发送、
+  终态未落盘”之间被 `SIGKILL` 时磁盘留 `dispatched`，重放返回 `unknown_outcome`（不静默
+  重发）。恢复区分“确无历史/未发送”与“历史不可读”：后者 `error.code=audit_unreadable`
+  保护性停止、不放行新请求；非终态但已有成功回放缓存时回放缓存；审计不可写或请求锁无法
+  建立时**不发送**（`audit_write_failed` / `lock_unavailable`，`failed`），不再存在“降级后
+  仍发送”的路径；已发送调用的终态审计在释放请求锁前落盘，避免 `allow_retry` 并发再发一次。
+  真实取证：`SIGKILL` 后 CPA 无第二次计费、并发同键
+  第二进程 `in_flight` 仅一次调用。因传输层无幂等键，仍**不承诺绝对 exactly-once**，只保证
+  “不静默重发、未知默认不重发”。
+- **R1 失败终态（工作包 B）**：有据 `failed`（`--outcome` + 验证证据）从“未完成验证缺口”
+  移出、成为合法验证终态：放行收口但进 `closure_verification_digest` 并在收口摘要
+  `cognition_acceptance.advice_verification_failed` 显式列出，**绝不改判 `passed`**；仅残缺
+  `failed` 仍为缺口；`pending`/`legacy_unknown` 拦截不变（E78 保护不退化）。真实默认 legacy
+  入口实测：pending → `closure --close` 失败关闭；同一条改为有据 `failed` → 收口通过且失败被列出。
+- **文档勘误（工作包 C）**：核实历史报告 E75/E76 编号笔误与既有 `final-report-addendum.md`
+  正确；不改原报告、不改 CLOSED 历史任务，仅在本任务建立引用指针。
+
+## v9.21.0（2026-12-03）可靠性加固、真实能力评测与长期运行
+
+- **幂等与未知结果**：`model-inference/v1` 增加幂等键 `caller + request_id + 规范化请求
+  摘要`（`allow_retry` 不进摘要）。同一键：已完成且有原输出 → `duplicate`（`replayed=true`，
+  从 `0600` 本机结果缓存回放）；另一个进程正在执行 → `in_flight`（不发起第二次调用）；
+  上一次记录无法证明完成 → `unknown_outcome`，默认不重发，只有调用方显式
+  `allow_retry=true` 才允许一次新的真实请求。超时/中断不再被当作“未发出”。
+- **caller 边界**：白名单仍可来自环境变量或 `0600` 同属主文件，但响应/审计如实写
+  `caller_trust=declared` 与来源；文档明确它不是身份认证，不虚构安全保证。
+- **义务与证据一致性**：重开义务记 `reopened_at`，Stop 机械提醒按“本轮重开之后”的答复
+  判断；`cognition-audit` 输出 `calls_without_audit` / `audit_gap_call_ids`（状态写成功、
+  审计日志失败），不补写；G2 新增工作项与执行结果引用证据的复核，回填后证据归档/改动/
+  摘要过期即失败关闭。
+- **能力评测**：新增只读 `scripts/capability_eval.py`（`copilot-capability-eval/v1`），
+  16 例冻结历史任务样本、五维指标（任务成功/认知增益/执行效率/人工介入/证据质量，
+  各带 measured/proxy/unavailable 口径）、历史基线、可重复 Markdown/JSON 渲染；冻结判据，
+  基线只在同 `case_ids` + 同 `metrics_version` 时可比，缺测单列不记零。首份报告：
+  `docs/capability-eval/report-2026-12-03.md`。
+- **召回与沉淀质量**：`recall` 命中带 `freshness.state`（verified/unverified/stale）与
+  原因，项目记忆片段引用不存在的仓库路径记 `conflicts`（“可能过期”），结果带 `quality`
+  计数与 `precedence`（历史不覆盖现场/最新用户决定）；缓存保留质量字段。`capture` 增加
+  「沉淀质量检查」章节与 `quality.durable_ready`/`draft_only`。
+- **连续性**：`start` 写入 `state.next_step`；真实宿主新会话已验证任务指针与跨会话同任务
+  续读，原会话 `resume` / compact 无法用现有宿主 API 触发，未验证如实记录。
+- 文档：`references/model-inference.md`、`references/workflow.md`、`references/runtime.md`、
+  `docs/CONTEXT-ENGINE.md`、`docs/capability-eval/README.md`。
+
 ## v9.19.1（2026-12-02）收口认知重锚定
 
 - **缺陷**：`closure_verification_digest` 包含全部已完成 CONSULT/PLAN 调用的

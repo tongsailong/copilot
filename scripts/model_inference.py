@@ -61,6 +61,10 @@ STATUSES = (
     "success", "failed", "timeout", "cancelled", "identity_mismatch",
     "identity_unverified", "fallback_used", "invalid_request",
     "output_invalid", "model_unavailable", "caller_not_authorized",
+    # v9.21.0：幂等与未知结果边界。duplicate 表示“没有发起新调用”的重复请求
+    # （replayed=true 时附带缓存的原输出）；in_flight 表示同 request_id 正在执行；
+    # unknown_outcome 表示上一次调用结果不可证明，默认不再花钱重试。
+    "duplicate", "in_flight", "unknown_outcome",
 )
 EXIT_CODES = {
     "success": 0,
@@ -73,20 +77,33 @@ EXIT_CODES = {
     "identity_unverified": 4,
     "output_invalid": 5,
     "fallback_used": 6,
+    "duplicate": 0,
+    "in_flight": 7,
+    "unknown_outcome": 7,
     "cancelled": 130,
 }
 
 CALLERS_ENV = "COPILOT_MODEL_INFERENCE_CALLERS"
+CALLERS_FILE_ENV = "COPILOT_MODEL_INFERENCE_CALLERS_FILE"
 AUDIT_ENV = "COPILOT_MODEL_INFERENCE_AUDIT"
 CONCURRENCY_ENV = "COPILOT_MODEL_INFERENCE_MAX_CONCURRENCY"
+REPLAY_ENV = "COPILOT_MODEL_INFERENCE_REPLAY"
 DEFAULT_CALLER = "copilot-internal"
 DEFAULT_AUDIT = "~/.zcode/skills/copilot/.audit/model-inference.jsonl"
 DEFAULT_MAX_CONCURRENCY = 2
+# 重复请求的回放只依赖本机 0600 结果缓存；默认开启，可用 REPLAY_ENV=off 关闭
+# （关闭后重复请求仍然不会重新调用模型，只是拿不到原输出）。
+REPLAY_DEFAULT = "on"
+RESULT_CACHE_SCHEMA = "copilot-model-inference-replay/v1"
+TERMINAL_SUCCESS = ("success", "fallback_used")
 
 REQUEST_FIELDS = frozenset({
     "protocol_version", "request_id", "caller", "task_type",
     "requested_model", "instructions", "input", "output_schema",
     "data_classification", "require_exact_model", "timeout",
+    # v9.21.0：上一次同 request_id 的调用结果不可证明时，调用方必须显式声明
+    # 允许再花一次费用；缺省为 false，避免“超时/中断后悄悄重发”。
+    "allow_retry",
 })
 REQUIRED_FIELDS = (
     "protocol_version", "request_id", "caller", "task_type",
@@ -121,6 +138,14 @@ class InferenceError(Exception):
         self.trace_id = trace_id
 
 
+class AuditReadError(Exception):
+    """本地审计历史存在但不可读。
+
+    与“审计文件不存在、确无记录”必须区分：前者的历史无法证明，绝不能当作
+    “未发送”而放行新请求（否则进程中断后可能静默重复发送/重复计费）。
+    """
+
+
 # ── 请求协议 ────────────────────────────────────────────────────────────────
 def _canonical(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True,
@@ -137,10 +162,47 @@ def _now_iso() -> str:
 
 
 def _allowed_callers() -> set[str]:
+    return set(_caller_policy()["allowed"])
+
+
+def _caller_policy() -> dict:
+    """调用方白名单的来源与信任级别（声明式，不是身份认证）。
+
+    `caller` 是调用方自报字符串：同机同用户可以设置环境变量、也可以直接调用脚本，
+    所以白名单只提供“误用/越界调用”的运维约束，不构成安全边界。这里把来源与
+    信任级别如实写进响应与审计，避免下游把声明式白名单当成认证。
+    文件来源（0600、属主为当前 euid）比环境变量更难被无关进程继承，但仍然只是
+    同用户信任域内的约定。
+    """
+    file_path = os.path.expanduser(
+        str(os.environ.get(CALLERS_FILE_ENV) or "").strip())
+    if file_path:
+        try:
+            info = os.stat(file_path)
+            if info.st_uid != os.getuid():
+                return {"allowed": [DEFAULT_CALLER], "source": "file-rejected",
+                        "trust": "declared", "note": "白名单属主不是当前用户，已忽略"}
+            if info.st_mode & 0o077:
+                return {"allowed": [DEFAULT_CALLER], "source": "file-rejected",
+                        "trust": "declared", "note": "白名单权限宽于 0600，已忽略"}
+            with open(file_path, "r", encoding="utf-8") as handle:
+                raw = handle.read()
+        except OSError:
+            return {"allowed": [DEFAULT_CALLER], "source": "file-unreadable",
+                    "trust": "declared", "note": "白名单文件不可读，已回落到默认值"}
+        allowed = [item.strip() for item in re.split(r"[,\n]", raw) if item.strip()]
+        return {"allowed": allowed or [DEFAULT_CALLER], "source": "file",
+                "trust": "declared",
+                "note": "文件白名单（0600、同属主）；仍是同用户信任域内的约定"}
     raw = str(os.environ.get(CALLERS_ENV) or "").strip()
     if not raw:
-        return {DEFAULT_CALLER}
-    return {item.strip() for item in raw.split(",") if item.strip()}
+        return {"allowed": [DEFAULT_CALLER], "source": "default",
+                "trust": "declared",
+                "note": "默认只允许 copilot-internal"}
+    allowed = [item.strip() for item in raw.split(",") if item.strip()]
+    return {"allowed": allowed or [DEFAULT_CALLER], "source": "env",
+            "trust": "declared",
+            "note": "环境变量白名单；同机同用户可修改，不构成身份认证"}
 
 
 def _audit_path() -> str:
@@ -378,6 +440,12 @@ def parse_request(raw: object) -> dict:
             f"timeout 必须在 {MIN_TIMEOUT:g}–{MAX_TIMEOUT:g} 秒之间。",
             request_id=request_id, caller=caller)
 
+    allow_retry = request.get("allow_retry", False)
+    if not isinstance(allow_retry, bool):
+        raise InferenceError(
+            "allow_retry_invalid", "allow_retry 必须是布尔值。",
+            request_id=request_id, caller=caller)
+
     normalized = {
         "protocol_version": PROTOCOL_VERSION,
         "request_id": request_id,
@@ -390,8 +458,12 @@ def parse_request(raw: object) -> dict:
         "data_classification": classification,
         "require_exact_model": require_exact,
         "timeout": timeout,
+        "allow_retry": allow_retry,
     }
-    digest = _digest(normalized)
+    # allow_retry 是控制开关，不是请求内容：它不能改变幂等摘要，否则调用方把
+    # allow_retry 从 false 改成 true 重试就会被误判成 request_id_conflict。
+    digest = _digest({key: value for key, value in normalized.items()
+                      if key != "allow_retry"})
     normalized["request_digest"] = digest
     return normalized
 
@@ -637,7 +709,37 @@ def _slot(max_slots: int):
         status="failed", retryable=True)
 
 
-def _read_previous(audit_log: str, caller: str, request_id: str) -> dict | None:
+def _was_sent(record: dict) -> bool:
+    """该记录是否真的发出过请求。
+
+    幂等只对“可能产生上游调用”的记录生效。请求构造/校验类失败（例如同
+    request_id 不同内容的 `request_id_conflict`）没有发出请求，把它当作
+    `previous` 会让一个从未发送的失败永久占住这个 request_id——真实事故：
+    一次改参数的重试写下一行 `invalid_request`，之后正确的重试也一直被拒。
+    旧版本审计行没有 `phases` 字段时按“已发送”保守处理，不放松既有保护。
+    """
+    phases = record.get("phases")
+    if not isinstance(phases, dict):
+        return True
+    # 只有形态自洽、显式为布尔 false 的记录才算“可证明未发送”。null / 0 / ""
+    # 等畸形值不能当作未发送，否则一条残缺的意图记录会让恢复流程重发。
+    if phases.get("call_sent") is False:
+        return False
+    return True
+
+
+def _read_previous(audit_log: str, caller: str, request_id: str,
+                   *, sent_only: bool = True) -> dict | None:
+    """最后一条同 caller+request_id 的记录。
+
+    `sent_only=True`（默认）只认真正发出过请求的记录：未发送的校验失败不构成
+    幂等状态，也不应该阻塞后续合法重试。审计仍完整保留这些事实。
+
+    文件不存在 → 返回 None（可证明此前没有任何记录）；文件存在但不可读 →
+    抛 `AuditReadError`，调用方必须按“历史不可证明”保护性处理，不得当作未发送。
+    文件可读但含损坏行（非法 JSON / 非对象）同样抛 `AuditReadError`：被截断的
+    `dispatched` 或终态行可能正是唯一能证明“已发送”的记录，跳过它会退化成静默重发。
+    """
     try:
         with open(audit_log, "r", encoding="utf-8") as handle:
             found = None
@@ -648,17 +750,32 @@ def _read_previous(audit_log: str, caller: str, request_id: str) -> dict | None:
                 try:
                     record = json.loads(line)
                 except ValueError:
-                    continue
+                    # 损坏行可能是被截断的 `dispatched`/终态记录。跳过它等于把
+                    # “可能已发送”当成“没有历史”，恢复时就会静默重发。
+                    raise AuditReadError(
+                        "审计行不是合法 JSON，历史不可证明") from None
                 if not isinstance(record, dict):
-                    continue
+                    raise AuditReadError(
+                        "审计行不是对象，历史不可证明")
                 if record.get("caller") == caller \
                         and record.get("request_id") == request_id:
+                    if sent_only and not _was_sent(record):
+                        continue
                     found = record
             return found
     except FileNotFoundError:
         return None
-    except OSError:
+    except NotADirectoryError:
+        # 路径的某个中间分量不是目录：该审计路径根本不可能存在任何记录，
+        # 属于“确无历史”（例如审计目录被同名文件占位）。此时按全新请求处理；
+        # 若随后意图落盘失败，调用会 fail-closed 不发送。
         return None
+    except UnicodeDecodeError as exc:
+        # 审计内容无法按 UTF-8 解析：历史不可证明，必须按“读取失败”保护性停止，
+        # 不能因为读取异常不是 OSError 就放行成一次新的真实调用。
+        raise AuditReadError(f"审计内容无法解码：{exc}") from None
+    except OSError as exc:
+        raise AuditReadError(str(exc)) from None
 
 
 def _append_audit(path: str, record: dict) -> None:
@@ -670,6 +787,281 @@ def _append_audit(path: str, record: dict) -> None:
                                 sort_keys=True) + "\n")
         handle.flush()
         os.fsync(handle.fileno())
+
+
+def _intent_record(request: dict, response: dict, phase: str, *,
+                   sent: bool) -> dict:
+    """发送意图审计行（非终态）。
+
+    `prepared`（sent=False）证明“已准备但尚未发送”，`dispatched`（sent=True）
+    证明“已发送或可能已发送”。两行都在真正 `poster()` 之前落盘，使进程中断后
+    能凭磁盘记录区分“可证明未发送”与“可能已发送、结果未知”，而不是因缺少
+    终态审计就把缺记录误当作未发送而静默重发。
+    """
+    return {
+        "invocation_id": response["invocation_id"],
+        "request_id": request["request_id"],
+        "caller": request["caller"],
+        "task_type": request["task_type"],
+        "provider": response["provider"],
+        "requested_model": request["requested_model"],
+        "request_digest": request["request_digest"],
+        "status": phase,
+        "intent": True,
+        "intent_phase": phase,
+        "phases": {
+            "request_accepted": True,
+            "call_sent": bool(sent),
+            "model_returned": False,
+            "output_validated": False,
+            "success": False,
+        },
+        "invoked_at": _now_iso(),
+        "data_classification": request["data_classification"],
+    }
+
+
+# ── 幂等：请求锁、结果缓存与重复请求处置 ──────────────────────────────────
+def _request_key(request: dict) -> str:
+    """幂等键：caller + request_id + 规范化请求摘要。
+
+    只做文件路径用，不承载语义；摘要变化（同 request_id 不同内容）仍按冲突拒绝。
+    回放缓存用它做文件名，因此必须包含 digest。
+    """
+    return hashlib.sha256(
+        "|".join((request["caller"], request["request_id"],
+                  request["request_digest"])).encode("utf-8")
+    ).hexdigest()[:32]
+
+
+def _lock_key(request: dict) -> str:
+    """并发锁键：只按**逻辑请求身份** caller + request_id。
+
+    锁域必须覆盖同一逻辑请求：同 caller + request_id、不同 digest 的并发请求若用
+    含 digest 的键取锁，会各自拿到不同的锁、同时通过冲突检查并各发一次真实请求
+    （对抗性反例）。按 caller + request_id 取锁后，同键异 digest 的并发也会串行：
+    先到者持锁发送，后到者拿不到锁返回 `in_flight`、不发送；之后串行重试才读到冲突。
+    回放缓存仍用 `_request_key`（含 digest），两者职责分离。
+    """
+    return hashlib.sha256(
+        "|".join((request["caller"], request["request_id"])).encode("utf-8")
+    ).hexdigest()[:32]
+
+
+def _replay_enabled() -> bool:
+    raw = str(os.environ.get(REPLAY_ENV) or REPLAY_DEFAULT).strip().lower()
+    return raw not in ("off", "0", "false", "no", "none")
+
+
+def _results_dir(audit_log: str) -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(audit_log)),
+                        "model-inference-results")
+
+
+def _audit_namespace(audit_log: str) -> str:
+    """回放缓存的审计命名空间：同一审计文件的记录才能回放同一份缓存。
+
+    缓存目录由审计文件所在目录推导；若同一目录下的两份审计文件（日志轮转、
+    `--audit-log` 切换）共用请求键，仅校验 `request_key` 就会让 B 的缓存被
+    A 当成自己的结果回放。命名空间取审计文件绝对路径，写入与读取双侧校验。
+    """
+    return hashlib.sha256(
+        os.path.abspath(audit_log).encode("utf-8")).hexdigest()[:16]
+
+
+def _read_cached_result(audit_log: str, key: str) -> dict | None:
+    path = os.path.join(_results_dir(audit_log), key + ".json")
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("schema") != RESULT_CACHE_SCHEMA:
+        return None
+    if data.get("request_key") != key:
+        return None
+    if data.get("audit_namespace") != _audit_namespace(audit_log):
+        return None
+    # 缓存文件在磁盘上可能被截断或被改写：摘要必须由当前输出重算核对，
+    # 不能直接信任文件里的 `response_digest` 字段自洽。
+    digest = data.get("response_digest")
+    if digest:
+        try:
+            if _digest(data.get("output")) != digest:
+                return None
+        except (TypeError, ValueError):
+            return None
+    return data
+
+
+def _write_cached_result(audit_log: str, key: str, request: dict,
+                         response: dict) -> bool:
+    """把已校验的输出写成本机 0600 回放缓存；失败只记录，不影响本次结果。"""
+    directory = _results_dir(audit_log)
+    payload = {
+        "schema": RESULT_CACHE_SCHEMA,
+        "request_key": key,
+        "audit_namespace": _audit_namespace(audit_log),
+        "request_id": request["request_id"],
+        "caller": request["caller"],
+        "request_digest": request["request_digest"],
+        "invocation_id": response["invocation_id"],
+        "response_digest": response["response_digest"] or _digest(response["output"]),
+        "actual_model": response["actual_model"],
+        "identity_verified": bool(response["identity_verified"]),
+        "fallback_used": bool(response["fallback_used"]),
+        "token_usage": response["token_usage"],
+        "status": response["status"],
+        "output": response["output"],
+        "written_at": _now_iso(),
+    }
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        descriptor, tmp = tempfile.mkstemp(prefix=".replay-", dir=directory,
+                                           text=True)
+        try:
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, sort_keys=True)
+            os.replace(tmp, os.path.join(directory, key + ".json"))
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    except OSError:
+        return False
+    return True
+
+
+@contextlib.contextmanager
+def _request_lock(audit_log: str, key: str):
+    """同一幂等键的非阻塞互斥：拿不到锁就说明另一个进程正在执行。
+
+    锁不可用（缺少 `fcntl`、锁目录不可写）时**不发送**：发送前没有本地并发保护
+    就无法排除同键重复发送，与“未知结果默认不重发”的 fail-closed 口径一致。
+    """
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - 非 POSIX 平台
+        raise InferenceError(
+            "lock_unavailable",
+            "当前平台缺少 fcntl，无法建立本地请求锁；为避免重复发送，本次未发送请求。",
+            status="failed", retryable=True) from None
+    directory = os.path.join(os.path.dirname(os.path.abspath(audit_log)),
+                             ".request-locks")
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        handle = open(os.path.join(directory, key + ".lock"), "a+",
+                      encoding="utf-8")
+    except OSError as exc:
+        raise InferenceError(
+            "lock_unavailable",
+            f"无法建立本地请求锁（{exc}）；为避免重复发送，本次未发送请求。",
+            status="failed", retryable=True) from None
+    try:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # 只有“锁已被其他进程持有”才是竞争；此时不发送、按 in_flight 上报。
+            yield False
+            return
+        except OSError as exc:
+            # 其他 flock 失败（不支持的锁类型、I/O 错误）不能当成竞争：把它报成
+            # in_flight 会掩盖真实故障，也让调用方误以为稍后重试就会成功。
+            raise InferenceError(
+                "lock_unavailable",
+                f"无法建立本地请求锁（{exc}）；为避免重复发送，本次未发送请求。",
+                status="failed", retryable=True) from None
+        try:
+            yield True
+        finally:
+            # 终态已经在锁内落盘；释放锁时的 I/O 错误不能让成功结果变成异常，
+            # 但也不能静默吞掉描述性事实——记录到请求锁的告警集合。
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            finally:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+    finally:
+        if not handle.closed:
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+
+def _resolve_duplicate(audit_log: str, key: str, request: dict,
+                       response: dict, previous: dict) -> bool:
+    """处置同 request_id 的既有记录；返回 True 才允许再发一次真实请求。"""
+    prior_status = str(previous.get("status") or "")
+    previous_invocation = str(previous.get("invocation_id") or "")
+    # 沿链追溯最初那次真实调用：unknown_outcome / duplicate 记录本身没有发请求，
+    # 回放与重试都应指向真正产生结果的 invocation。
+    origin = str(previous.get("origin_invocation") or "") or previous_invocation
+    response["origin_invocation"] = origin
+    # `duplicate` 记录本身只代表“某次已完成请求的后续查询”，语义上仍是完成态；
+    # 否则第三次同 request_id 查询会退化成 unknown_outcome。
+    completed = prior_status in TERMINAL_SUCCESS or prior_status == "duplicate"
+    if completed and previous.get("response_digest"):
+        cached = _read_cached_result(audit_log, key) if _replay_enabled() else None
+        # 缓存必须由**产生这条结果的那次发送**写入：同目录、同请求键的其他调用
+        # （日志轮转 / 上一次尝试）即使摘要巧合相同，也不能把它的输出认给自己。
+        if cached and cached.get("response_digest") == previous.get("response_digest") \
+                and str(cached.get("invocation_id") or "") == previous_invocation:
+            response["output"] = cached.get("output")
+            response["response_digest"] = str(previous.get("response_digest") or "")
+            response["actual_model"] = str(cached.get("actual_model") or "")
+            response["identity_verified"] = bool(cached.get("identity_verified"))
+            response["fallback_used"] = bool(cached.get("fallback_used"))
+            response["token_usage"] = cached.get("token_usage")
+            response["status"] = "duplicate"
+            response["replayed"] = True
+            response["replay_of"] = previous_invocation
+            response["phases"]["output_validated"] = True
+            return False
+        response["status"] = "duplicate"
+        response["replayed"] = False
+        response["replay_of"] = previous_invocation
+        # 只保留摘要（不含原始输出），让后续重复查询仍能判定“这是同一次完成调用”。
+        response["response_digest"] = str(previous.get("response_digest") or "")
+        _set_error(response, InferenceError(
+            "duplicate_result_unavailable",
+            "同一 request_id 已完成，但本机没有可回放的原输出；"
+            "未重新调用模型（未产生新费用）。",
+            status="duplicate"))
+        return False
+    # 上一次记录不是终态（例如 dispatched：已发送但终态审计未落盘），但本机已有
+    # 该逻辑请求的成功回放缓存——说明那次调用其实已完成并写盘，只是终态审计行
+    # 因进程中断而缺失。直接回放原结果：既不重复计费，也不丢结果。
+    if _replay_enabled():
+        cached = _read_cached_result(audit_log, key)
+        if cached and cached.get("request_digest") == request["request_digest"] \
+                and cached.get("status") in TERMINAL_SUCCESS \
+                and cached.get("response_digest") \
+                and str(cached.get("invocation_id") or "") == previous_invocation:
+            response["output"] = cached.get("output")
+            response["response_digest"] = str(cached.get("response_digest") or "")
+            response["actual_model"] = str(cached.get("actual_model") or "")
+            response["identity_verified"] = bool(cached.get("identity_verified"))
+            response["fallback_used"] = bool(cached.get("fallback_used"))
+            response["token_usage"] = cached.get("token_usage")
+            response["status"] = "duplicate"
+            response["replayed"] = True
+            response["replay_of"] = previous_invocation
+            response["phases"]["output_validated"] = True
+            return False
+    if request.get("allow_retry"):
+        response["retry_of"] = origin
+        return True
+    _set_error(response, InferenceError(
+        "previous_outcome_unknown",
+        f"同一 request_id 的上一次调用状态为 {prior_status or 'unknown'}，"
+        "结果不可证明；未重新调用模型。确认需要重试时显式设置 allow_retry=true。",
+        status="unknown_outcome", retryable=True))
+    return False
 
 
 # ── 响应与错误 ──────────────────────────────────────────────────────────────
@@ -686,8 +1078,7 @@ def _base_response(invocation_id: str) -> dict:
         "fallback_used": False,
         "output": None,
         "request_digest": "",
-        "response_digest": "",
-        "duration_ms": 0,
+        "response_digest": "",        "duration_ms": 0,
         "token_usage": None,
         "error": None,
         "phases": {
@@ -696,8 +1087,17 @@ def _base_response(invocation_id: str) -> dict:
             "model_returned": False,
             "output_validated": False,
             "success": False,
+            "intent_persisted": False,
         },
         "duplicate_request": False,
+        "replayed": False,
+        "replay_of": "",
+        "retry_of": "",
+        "origin_invocation": "",
+        "cache_written": False,
+        "previous": None,
+        "caller_trust": None,
+        "idempotency_degraded": False,
         "log_written": False,
         "log_error": "",
     }
@@ -890,70 +1290,179 @@ def infer(raw: object, *, audit_log: str = "", transport=None,
     response["request_digest"] = request["request_digest"]
     response["phases"]["request_accepted"] = True
 
+    audit = audit_log or _audit_path()
+    key = _request_key(request)
+    lock_key = _lock_key(request)
+    policy = _caller_policy()
+    response["caller_trust"] = {
+        "level": policy["trust"],
+        "authenticated": False,
+        "allowlist_source": policy["source"],
+        "note": policy["note"],
+    }
+
+    finalized = False
+
+    def _finalize() -> None:
+        """补写终态审计行；幂等（同一次 infer 只落一条终态）。
+
+        已真实发送的调用必须在**仍持有请求锁**时调用：终态审计是后续
+        `allow_retry` 判断“上次是否已有已知结果”的唯一依据，若在释放锁之后才
+        写入，并发的同 request_id 请求会读到 `dispatched` 而再发一次真实请求。
+        """
+        nonlocal finalized
+        if finalized:
+            return
+        finalized = True
+        response["duration_ms"] = int((time.monotonic() - started) * 1000)
+        if response["output"] is not None:
+            response["response_digest"] = _digest(response["output"])
+        record = {
+            "invocation_id": response["invocation_id"],
+            "request_id": request["request_id"],
+            "caller": request["caller"],
+            "task_type": request["task_type"],
+            "provider": response["provider"],
+            "requested_model": response["requested_model"],
+            "actual_model": response["actual_model"],
+            "identity_verified": response["identity_verified"],
+            "fallback_used": response["fallback_used"],
+            "request_digest": response["request_digest"],
+            "response_digest": response["response_digest"],
+            "status": response["status"],
+            "duration_ms": response["duration_ms"],
+            "token_usage": response["token_usage"],
+            "invoked_at": _now_iso(),
+            "error_code": ((response["error"] or {}).get("code") or ""),
+            "data_classification": request["data_classification"],
+            "phases": dict(response["phases"]),
+            "duplicate_request": response["duplicate_request"],
+            "replayed": bool(response.get("replayed")),
+            "replay_of": response.get("replay_of") or "",
+            "retry_of": response.get("retry_of") or "",
+            "origin_invocation": (response.get("origin_invocation")
+                                  or response["invocation_id"]),
+            "allow_retry": bool(request.get("allow_retry")),
+            "caller_trust": dict(response.get("caller_trust") or {}),
+            "intent_persisted": bool(response["phases"].get("intent_persisted")),
+            "idempotency_degraded": bool(response.get("idempotency_degraded")),
+        }
+        try:
+            _append_audit(audit, record)
+            response["log_written"] = True
+        except OSError:
+            response["log_error"] = "audit_write_failed"
+
     try:
-        if request["caller"] not in _allowed_callers():
+        if request["caller"] not in set(policy["allowed"]):
             raise InferenceError(
                 "caller_not_authorized",
                 "调用方不在本机允许列表；未发送请求。",
                 status="caller_not_authorized")
-        previous = _read_previous(
-            audit_log or _audit_path(), request["caller"],
-            request["request_id"])
-        if previous:
-            if previous.get("request_digest") != request["request_digest"]:
+        with _request_lock(audit, lock_key) as acquired:
+            if not acquired:
+                # 同一逻辑请求（caller + request_id）正在另一个进程里执行：不发
+                # 第二次请求，也不猜结果。锁域按 caller + request_id，因此同键异
+                # digest 的并发也会在这里被挡住（先到者持锁，后到者 in_flight）。
                 raise InferenceError(
-                    "request_id_conflict",
-                    "同一 caller 的 request_id 已用于不同请求内容；"
-                    "请为新请求使用新的 request_id。",
-                    status="invalid_request")
-            response["duplicate_request"] = True
-
-        try:
-            with _slot(_max_concurrency()):
-                _invoke(request, response, transport=transport,
-                        api_key=api_key, base_url=base_url)
-        except InferenceError:
-            raise
-        except CC.CognitionError as exc:
-            raise _error_from_cc(
-                exc, fallback_used=response["fallback_used"]) from None
-        except KeyboardInterrupt:
-            raise InferenceError(
-                "cancelled", "调用被中断；结果未知，未重试。",
-                status="cancelled") from None
+                    "request_in_flight",
+                    "同一 request_id 正在执行；未发送第二次请求，请稍后用同一 "
+                    "request_id 查询或显式 allow_retry=true 重试。",
+                    status="in_flight", retryable=True,
+                    request_id=request["request_id"],
+                    request_digest=request["request_digest"],
+                    caller=request["caller"])
+            try:
+                try:
+                    previous = _read_previous(audit, request["caller"],
+                                              request["request_id"])
+                except AuditReadError:
+                    # 审计历史存在但不可读：既不能证明“上一次未发送”，也不能证明
+                    # 是否已完成。保护性停止发送，按 unknown_outcome 处理（默认不
+                    # 自动重发），绝不放行成一次新的真实调用。
+                    raise InferenceError(
+                        "audit_unreadable",
+                        "本地审计历史不可读，无法证明上一次请求是否已发送；"
+                        "本次未发送请求。请修复审计目录可读性后用同一 request_id 查询。",
+                        status="unknown_outcome", retryable=True,
+                        request_id=request["request_id"],
+                        request_digest=request["request_digest"],
+                        caller=request["caller"]) from None
+                skip_invoke = False
+                if previous:
+                    if previous.get("request_digest") != request["request_digest"]:
+                        raise InferenceError(
+                            "request_id_conflict",
+                            "同一 caller 的 request_id 已用于不同请求内容；"
+                            "请为新请求使用新的 request_id。",
+                            status="invalid_request")
+                    response["duplicate_request"] = True
+                    response["previous"] = {
+                        "invocation_id": str(previous.get("invocation_id") or ""),
+                        "status": str(previous.get("status") or ""),
+                        "response_digest": str(previous.get("response_digest") or ""),
+                        "invoked_at": str(previous.get("invoked_at") or ""),
+                    }
+                    skip_invoke = not _resolve_duplicate(
+                        audit, key, request, response, previous)
+                if not skip_invoke:
+                    # 并发槽位必须在写意图之前拿到：无槽位时根本没有发送，也就不该
+                    # 留下 `dispatched`（call_sent=true）——否则下一次默认调用会读到
+                    # 这条记录并误报“上次结果未知”，把可证明未发送变成永久不可重试。
+                    with _slot(_max_concurrency()):
+                        # 发送前先落盘意图（同一幂等锁内）：dispatched 落盘成功后
+                        # 才允许真正 poster()。这样进程中断后，磁盘上一定有“已发送
+                        # 或可能已发送”的证据，恢复时不会被当成全新请求静默重发。
+                        try:
+                            _append_audit(
+                                audit, _intent_record(request, response,
+                                                      "prepared", sent=False))
+                            _append_audit(
+                                audit, _intent_record(request, response,
+                                                      "dispatched", sent=True))
+                        except OSError:
+                            # 意图无法持久化时崩溃保护与并发锁同时退化：一旦发送，
+                            # 就可能出现“上游已计费、本地零记录”，恢复时会当作全新
+                            # 请求再发一次。按 fail-closed 拒绝发送，不隐藏结果是因为
+                            # 根本没有产生结果。
+                            raise InferenceError(
+                                "audit_write_failed",
+                                "无法持久化发送意图（审计目录不可写）；为避免崩溃后"
+                                "静默重复计费，本次未发送请求。",
+                                status="failed", retryable=True) from None
+                        response["phases"]["intent_persisted"] = True
+                        try:
+                            _invoke(request, response, transport=transport,
+                                    api_key=api_key, base_url=base_url)
+                        except InferenceError:
+                            raise
+                        except CC.CognitionError as exc:
+                            raise _error_from_cc(
+                                exc,
+                                fallback_used=response["fallback_used"]) from None
+                        except KeyboardInterrupt:
+                            raise InferenceError(
+                                "cancelled", "调用被中断；结果未知，未重试。",
+                                status="cancelled") from None
+                    if response["status"] in TERMINAL_SUCCESS \
+                            and response["output"] is not None \
+                            and _replay_enabled():
+                        response["cache_written"] = _write_cached_result(
+                            audit, key, request, response)
+                    # 已真实发送：终态必须在释放请求锁之前落盘，否则并发的
+                    # allow_retry 请求可能读到 dispatched 而再发一次真实调用。
+                    _finalize()
+            except InferenceError as exc:
+                # 锁内把错误落到响应；已真实发送的调用仍在同一把锁内补写终态，
+                # 未发送路径（锁冲突 / 重复 / 审计不可读）不持有“已发送”事实，
+                # 由函数末尾在锁外补写即可。
+                _set_error(response, exc)
+                if response["phases"].get("intent_persisted"):
+                    _finalize()
     except InferenceError as exc:
         _set_error(response, exc)
 
-    response["duration_ms"] = int((time.monotonic() - started) * 1000)
-    if response["output"] is not None:
-        response["response_digest"] = _digest(response["output"])
-
-    record = {
-        "invocation_id": response["invocation_id"],
-        "request_id": request["request_id"],
-        "caller": request["caller"],
-        "task_type": request["task_type"],
-        "provider": response["provider"],
-        "requested_model": response["requested_model"],
-        "actual_model": response["actual_model"],
-        "identity_verified": response["identity_verified"],
-        "fallback_used": response["fallback_used"],
-        "request_digest": response["request_digest"],
-        "response_digest": response["response_digest"],
-        "status": response["status"],
-        "duration_ms": response["duration_ms"],
-        "token_usage": response["token_usage"],
-        "invoked_at": _now_iso(),
-        "error_code": ((response["error"] or {}).get("code") or ""),
-        "data_classification": request["data_classification"],
-        "phases": dict(response["phases"]),
-        "duplicate_request": response["duplicate_request"],
-    }
-    try:
-        _append_audit(audit_log or _audit_path(), record)
-        response["log_written"] = True
-    except OSError:
-        response["log_error"] = "audit_write_failed"
+    _finalize()
     return response
 
 

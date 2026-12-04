@@ -1,0 +1,3851 @@
+{
+  "case_ids": [
+    "C01",
+    "C02",
+    "C03",
+    "C04",
+    "C05",
+    "C06",
+    "C07",
+    "C08",
+    "C09",
+    "C10",
+    "C11",
+    "C12",
+    "C13",
+    "C14",
+    "C15",
+    "C16"
+  ],
+  "cases": [
+    {
+      "case_id": "C01",
+      "category": "visual",
+      "closed_at": "",
+      "files": [
+        {
+          "path": ".copilot-tasks/copilot-generic-inference-2026-12-02/.cognition.lock",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-generic-inference-2026-12-02/.state.json.lock",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-generic-inference-2026-12-02/capture/audit-check.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "656c9b81527b38d30ea65946ea39b5b07b5fcbde42a5d8fa54402a819fdfb941",
+          "size": 1488,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-generic-inference-2026-12-02/capture/baseline.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "9f19656c2d54d7d83e689d69cc42847f4b07d4cd732ca9e29846077d92843f6c",
+          "size": 1607,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-generic-inference-2026-12-02/capture/consult-audit.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "0b71f5a44bfc8271857d90d30e13aa98ed9adf9f9e04041576664eaf85016425",
+          "size": 3767,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-generic-inference-2026-12-02/capture/full-tests.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "50bd692333dfaef3a8578203a47a877164d33efe210f943cc963442153381901",
+          "size": 24985,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-generic-inference-2026-12-02/capture/no-overreach.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "3eb2cbe6f66eea6ff26cf7bf1d2e652aef71d6a6ed20b2ef4b995c48ec87fd99",
+          "size": 1155,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-generic-inference-2026-12-02/capture/real-inference-response.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "4462e5c59cb0c2d5e9255b889926cf1da46ebb9a2f86bca7fd68bd2483abdf31",
+          "size": 1421,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-generic-inference-2026-12-02/capture/real-inference-stderr.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-generic-inference-2026-12-02/capture/runtime-9.19.1-drift.patch",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "213e0675aeea4ecf7275ab9c7888c957886326f2883825aa8df134169fdb616e",
+          "size": 9744,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-generic-inference-2026-12-02/capture/runtime-inference-request.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "debddb8c2404ed44f5e397273be652f647af1f80e0d93f66d303ed3a0a56b631",
+          "size": 1847,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-generic-inference-2026-12-02/capture/runtime-inference-response.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "ee9663144321d3de97a071d9fb0151aefe242e6a18372fa0305fe2e803ea0728",
+          "size": 1469,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-generic-inference-2026-12-02/capture/runtime-inference-stderr.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-generic-inference-2026-12-02/capture/unauthorized-request.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "65d4110997ee92f58894a5d59757d6647a6c3304adace97a5d68db3778cf7a5d",
+          "size": 624,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-generic-inference-2026-12-02/capture/unauthorized-response.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "76ac72697e774fd3eff31de56f07da06690b695860643d8460af74f36998cd70",
+          "size": 805,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-generic-inference-2026-12-02/capture/unauthorized-stderr.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "a0bedf25117f90d3a855c7d6009df874cb8626ef512a64dc2b2e4244da094d50",
+          "size": 70,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-generic-inference-2026-12-02/cognition-audit.jsonl",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "555455bb80b306b30055be1eab279a5fc902271d91992a64b8959560fc3b16af",
+          "size": 4001,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-generic-inference-2026-12-02/cognition-consult/SCd61dde61854ce26eccbe8cd1.raw.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e00a5520c6152e395bb80667ae73e78b972633be4ecff0c8fed2a3148dab65d4",
+          "size": 9110,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-generic-inference-2026-12-02/cognition-consult/SCd74f848706caee9e7d4d5710.raw.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "676af25befeede631dc01e4a579ea7073e024ec622f076e99bdf22525b5652d4",
+          "size": 6405,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-generic-inference-2026-12-02/evidence/E15.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "4074bb8bbb036a1deb7419bba6de626a0ff59e290d6c314345f592eece58b78e",
+          "size": 26247,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-generic-inference-2026-12-02/session.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "0309e9ba90a71c0f4298c3d8e628e8b6a68b0d2954554d93d896fe7f74ed7756",
+          "size": 239,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-generic-inference-2026-12-02/state.json",
+          "readable": true,
+          "role": "state",
+          "scope": "workspace",
+          "sha256": "0e40972363dc3577155e17fc1b7171641706d495ca04d43ac1e9c69f81e9f9ec",
+          "size": 137712,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": "SKILL.md",
+          "readable": true,
+          "role": "evidence",
+          "scope": "workspace",
+          "sha256": "46277c29eb0dd54a45d37afd430c5bf7bd8112068f4791e4387eca4152846710",
+          "size": 87830,
+          "symlink": false,
+          "version": "git"
+        },
+        {
+          "path": "examples/model-inference/README.md",
+          "readable": true,
+          "role": "evidence",
+          "scope": "workspace",
+          "sha256": "49499853bb80cb66ccb0d6df0a8a8d544388bf78942b84dea06d7de94759eb6c",
+          "size": 865,
+          "symlink": false,
+          "version": "git"
+        },
+        {
+          "path": "examples/model-inference/request.json",
+          "readable": true,
+          "role": "evidence",
+          "scope": "workspace",
+          "sha256": "c22269d0645231ef6cab5dc9d39ffd4f6c6eb6f3cd5b93a9c38149fe75d00a42",
+          "size": 1423,
+          "symlink": false,
+          "version": "git"
+        },
+        {
+          "path": "references/history.md",
+          "readable": true,
+          "role": "evidence",
+          "scope": "workspace",
+          "sha256": "45e6d33264066ca80d2566b404aac5c160bed4ddac5d27e7bb4f6f182a34e3ff",
+          "size": 83526,
+          "symlink": false,
+          "version": "git"
+        },
+        {
+          "path": "references/model-inference.md",
+          "readable": true,
+          "role": "evidence",
+          "scope": "workspace",
+          "sha256": "d493c618e9b80ed3e44f9c02efe8680d3f2a278d5eae29359e54bf6492e934d2",
+          "size": 16217,
+          "symlink": false,
+          "version": "git"
+        },
+        {
+          "path": "scripts/model_inference.py",
+          "readable": true,
+          "role": "evidence",
+          "scope": "workspace",
+          "sha256": "b51e075683f908344e5f0ebe58f1e6290b48971c1b3c8754a2784bb7f42bab91",
+          "size": 54246,
+          "symlink": false,
+          "version": "git"
+        },
+        {
+          "path": "tests/test_model_inference.py",
+          "readable": true,
+          "role": "evidence",
+          "scope": "workspace",
+          "sha256": "766540408729338f7d352ca5c8392779d6f58fa70d2fdbb3d1d05974911cacb9",
+          "size": 26426,
+          "symlink": false,
+          "version": "git"
+        }
+      ],
+      "state_path": ".copilot-tasks/copilot-generic-inference-2026-12-02/state.json",
+      "state_sha256": "0e40972363dc3577155e17fc1b7171641706d495ca04d43ac1e9c69f81e9f9ec",
+      "status": "",
+      "task_id": "copilot-generic-inference-2026-12-02"
+    },
+    {
+      "case_id": "C02",
+      "category": "cross_session",
+      "closed_at": "",
+      "files": [
+        {
+          "path": ".copilot-tasks/e2e-v913-handover-2026-11-26/.capture.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "cfff14292e3a383f09be1b347f37f9fa232cad56ef5ce98f3d02442ee1a03a57",
+          "size": 481,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/e2e-v913-handover-2026-11-26/.state.json.lock",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/e2e-v913-handover-2026-11-26/.user-inputs.jsonl",
+          "readable": true,
+          "role": "user-input",
+          "scope": "workspace",
+          "sha256": "4812b96ae1742c5dccaaeeea1fd3236312aece409811dc901c0a4dd555904e0b",
+          "size": 739,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/e2e-v913-handover-2026-11-26/capture/2026-11-26T18-16-v913-blocked-candidate.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "dae264b831afb13ffbfe013af08f121438ca08164d75fdb950ce6ea45a50da8f",
+          "size": 5528,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/e2e-v913-handover-2026-11-26/capture/2026-11-26T18-22-v913-candidate.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "dd4ff892810140d93d10b3f859126af9964eb688ad3a6059e621f8b5bbf360f2",
+          "size": 4888,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/e2e-v913-handover-2026-11-26/contract.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "104f901db2f1c581798fa2520580989e3d644024f3c0b618388cf29ce49b15ac",
+          "size": 225,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/e2e-v913-handover-2026-11-26/criteria.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "a908eaff1a08a65d41340da86ebcb24b168e6901ae695727f65a7157039b5765",
+          "size": 90,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/e2e-v913-handover-2026-11-26/plan.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "4476a6f27d9d152dc4800a9345b6fd68d126a4ff35f76712e818f0cfe79c8d81",
+          "size": 415,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/e2e-v913-handover-2026-11-26/session.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "b59b8e862beacadd6b57098ae6c0e9e862b7adb4dcf642ceb4f2940dabb4a7ad",
+          "size": 465,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/e2e-v913-handover-2026-11-26/state.json",
+          "readable": true,
+          "role": "state",
+          "scope": "workspace",
+          "sha256": "48c7ce29b1c090ec26521dc18f1d36aed21a2678594fde9410ef3567b271e3c0",
+          "size": 21764,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/e2e-v913-handover-2026-11-26/work/impl.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "b602ddc6c5a4abdce4240fea4a8b31226e1644ebf8586cb58064fe0bffac3ab5",
+          "size": 17,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/e2e-v913-handover-2026-11-26/work/verify.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "68d49dff2aae1e7c29ce73213e4df29e3f0e24e0941d816990d30922556d8e82",
+          "size": 107,
+          "symlink": false,
+          "version": "worktree"
+        }
+      ],
+      "state_path": ".copilot-tasks/e2e-v913-handover-2026-11-26/state.json",
+      "state_sha256": "48c7ce29b1c090ec26521dc18f1d36aed21a2678594fde9410ef3567b271e3c0",
+      "status": "",
+      "task_id": "e2e-v913-handover"
+    },
+    {
+      "case_id": "C03",
+      "category": "intervention",
+      "closed_at": "",
+      "files": [
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/.state.json.lock",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/contract.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "dc4cfba4e776c9208011873d4f7cf43a9a3eb276249806333aa9b0f80e99e434",
+          "size": 1881,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/delivery-final.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "ebf48ae853e877859bdd8faca6406a24366e3196f76930b4146ed5b68adda448",
+          "size": 4527,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/delivery.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "805feb1999aa9579570d2054ce130b639970be6fcc859d6d775c815c89b2e10b",
+          "size": 8095,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/evidence/authorization-review.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "90482b1455ee27e63348668f22c10fba90b919464ecab679edadb04ac5e25642",
+          "size": 7663,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/evidence/clean-checkout.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "2766b3b7f5810a0578a602b86f1029aab6f8222f986cf2e5b0a4bae089bcc3bc",
+          "size": 936,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/evidence/git-delivery.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "f5a196cebd0ba045bd62de8e6e0d61b1f07614316b98365d13ecc5c7c18de951",
+          "size": 2241,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/evidence/hooks-e2e.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b5345d3c30d47b65f2623fb885f4116e856c6ef4e074f82075eafd3ad83a11",
+          "size": 1363,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/evidence/latency.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "fe28adad256130b1b7f92efce064290a1e14cd996dd3f293a51a30584635d44b",
+          "size": 610,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/evidence/legacy-baseline-names.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "6f60f22b3f23a063e10e3199497a4ff0a8df0298405b3f9e38171a6f997b4bc5",
+          "size": 7075,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/evidence/legacy-baseline-raw.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "f6d1ffd49f7e90143da8aabf86dbef20366857f4c2321dca20864fa5ac6ad9f4",
+          "size": 20091,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/evidence/legacy-current-names.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "6f60f22b3f23a063e10e3199497a4ff0a8df0298405b3f9e38171a6f997b4bc5",
+          "size": 7075,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/evidence/legacy-final-names.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "6f60f22b3f23a063e10e3199497a4ff0a8df0298405b3f9e38171a6f997b4bc5",
+          "size": 7075,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/evidence/legacy-parity.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "58e211dc3bdf7a31bec40388688b6b5272bf31bdb8c6a2e08f15f4b66da75d51",
+          "size": 445,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/evidence/review-audit.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "206822c438723f43bbe12e846bc28f187a68741d1de7f75b1112e9963dc15849",
+          "size": 8834,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/evidence/review-findings.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "43fd1d8905c7912b93a9f6e92600826bd5104abc2ca5e7047540e98c8713a28c",
+          "size": 5641,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/evidence/runtime-sync-final.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "d6ae7959e4c893816a5e2e4e76dae6c882ed907d8214ca12331b9ab2ac10a4e7",
+          "size": 1805,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/evidence/sync-baseline-2.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e1bdd0d6eb3265aef5388a0d8393d068e443fd58e6ab2543ccc708b5ce79605e",
+          "size": 1956,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/evidence/sync-baseline.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "fbafd3b681fdc4af1c0a5990ca4a53cccadedba590ba6bebe555d7eb30f9a45f",
+          "size": 599,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/evidence/test-count-diff.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "1081b0fad8067a661b9d8aeeb8de6e6c9b946674ef417f2599af0a57573f18bc",
+          "size": 5844,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/evidence/tests-active-707.log",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "db7346d8de789121feb0038d1cab543a7831af7bd35771c5e9242865d5aa5f57",
+          "size": 8915,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/evidence/tests-active-708.log",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "59a22e42ccabf761c7c52b1c452c1cb8f3a69a398a1867af197f58b8c20fa9a0",
+          "size": 8916,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/evidence/tests-active.log",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "18ddc36403972868951a4b9809a3ecf43c0dbaa42796925fd0067162017f6471",
+          "size": 8914,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/evidence/tests-legacy-final.log",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "c5938c2664b37825ff929778d2a121b6a69ed67fa96d79d88d9685b93529064c",
+          "size": 171930,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/evidence/tests-legacy.log",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "fdf1bf91107d934f01a799634a60a1b01d745fcb31b69066aacee08407e45abb",
+          "size": 172243,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/evidence/timing-comparison.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "802425fa607a6cddc7882ea9f373c4a5c7b06670a5227fe109ede51063125790",
+          "size": 5533,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/evidence/worktree.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "2809f09fc5ea39abea1f12f62416ccf0aad8cc673c8e0d2ebd76187f2ced6b32",
+          "size": 2205,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/materials-consult.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "726c8770a2ba10afd17c26e880e936ca9b469c1f12366d379f42d3a7052296ce",
+          "size": 3986,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/session.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "dd1f98d23d608a4c5d136e143c9059cd10408973793e6cde0a65bf9ec4525b35",
+          "size": 229,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/state.json",
+          "readable": true,
+          "role": "state",
+          "scope": "workspace",
+          "sha256": "06cd3e2f39042b8be4b605b64ef991d717423226e2229d8a7e6e1315ea597827",
+          "size": 65551,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-review-2026-11-21/test-policy.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "d8b731465ddb6225b1efc0f4a9bac6f77b85fba0084af828b994c64e4ef04c1c",
+          "size": 383,
+          "symlink": false,
+          "version": "worktree"
+        }
+      ],
+      "state_path": ".copilot-tasks/copilot-review-2026-11-21/state.json",
+      "state_sha256": "06cd3e2f39042b8be4b605b64ef991d717423226e2229d8a7e6e1315ea597827",
+      "status": "",
+      "task_id": "copilot-review-v930"
+    },
+    {
+      "case_id": "C04",
+      "category": "cognition",
+      "closed_at": "",
+      "files": [
+        {
+          "path": ".copilot-tasks/copilot-gpt-cognition-enhancement-2026-11-28/.capture.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "31f09085ef098d6f00163e541a1dab86517104270d11ca0e789f1f9ea459c917",
+          "size": 631,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-gpt-cognition-enhancement-2026-11-28/.cognition.lock",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-gpt-cognition-enhancement-2026-11-28/.state.json.lock",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-gpt-cognition-enhancement-2026-11-28/capture/2026-11-28T11-38-copilot-v9150-sol-astra-candidate.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "a0cfd9bc9f62f4d1b2f1c51e2cf3babd99ce50aa629b6a3d198314b176dc85ba",
+          "size": 11047,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-gpt-cognition-enhancement-2026-11-28/cognition-audit.jsonl",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "41270bcff206bab9fd4cbcf774fa3b28d3ac2168acadfbf04a518331efef9813",
+          "size": 7111,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-gpt-cognition-enhancement-2026-11-28/cognition-consult/SC06a8ca04485098d97d49789b.raw.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "9f76c195d7b03be9d9f24986c042e0a23c883aad168dc0da3cc4ab877833a716",
+          "size": 8552,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-gpt-cognition-enhancement-2026-11-28/cognition-consult/SC53ea34475c02b37ff7cec754.raw.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "7395c329d5e206ab357f8ec0259aa7d7f5b222349b6c9caf87d5b630b21b9d54",
+          "size": 6582,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-gpt-cognition-enhancement-2026-11-28/cognition-consult/SCa75c222ffc9737f05a5ea1e4.raw.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "950852eec7c4a7c2dd606155b034b93a51a6dce5f16d0e1bee2437a78287685f",
+          "size": 5909,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-gpt-cognition-enhancement-2026-11-28/cognition-plans/SCa28d058419e4d4a7ad65ae53.raw.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "2e919cb77085542acdcdf7c467e25e7bfe758a7c17ed00704aa1b3ac40d4b2af",
+          "size": 8598,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-gpt-cognition-enhancement-2026-11-28/cognition-reviews/SCad4d5a5182b5e2b3789fd3a0.raw.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "2e5807868042fd88fc1af0b5ec5764ff1a748757f88e071466f2f103ebcb08fb",
+          "size": 5874,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-gpt-cognition-enhancement-2026-11-28/contract.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "f8ebd11c5ce02954cbd38d2b0838001e504cf7ddebe34c5da93dc9b2edb31fd2",
+          "size": 1332,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-gpt-cognition-enhancement-2026-11-28/criteria.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "fa5c107869090f4d9601c6b5424bfc0cd18a2fd256035c9cb565110621032ee9",
+          "size": 1131,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-gpt-cognition-enhancement-2026-11-28/evidence-src/fallback-tests-verbose.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "26a84783e928c075762c061e1e3082516ab06a3944b65c6f42612e683fcceb70",
+          "size": 4559,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-gpt-cognition-enhancement-2026-11-28/evidence-src/legacy-run.log",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "9099f411c5c8b6e2897ef632f98077feaca24ea15f9c5f08c2280cdb59763b6d",
+          "size": 171930,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-gpt-cognition-enhancement-2026-11-28/evidence-src/legacy-vs-head.diff",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-gpt-cognition-enhancement-2026-11-28/evidence-src/real-model-calls.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "39130048088854632a719718c650ff1196ce484a7e9d3d3f50c699cf016b4cbb",
+          "size": 4562,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-gpt-cognition-enhancement-2026-11-28/evidence/E1.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "ecc43e94f4b795701cd41c08689e07fd214f765ee8d9baf003aae8cdf728e146",
+          "size": 24170,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-gpt-cognition-enhancement-2026-11-28/intent.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "4210c821852834ce9cda9b617e33be63a6551ea377986fa1288ab44a68e3547f",
+          "size": 721,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-gpt-cognition-enhancement-2026-11-28/materials-plan.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "92fcdeaeee83c8c4b2d196b67a772ef5dcb9c313057483ad3b2f23d07c0c5e46",
+          "size": 3720,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-gpt-cognition-enhancement-2026-11-28/materials-review.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "9c6a31022fcccae78edbedede4382c73684c1d798311b60fee7c71213c484e63",
+          "size": 5647,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-gpt-cognition-enhancement-2026-11-28/session.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "9bcdeed3e384ee819f396c8505ea4699f744cf79388a60d98e884f62a2e01eba",
+          "size": 229,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-gpt-cognition-enhancement-2026-11-28/state.json",
+          "readable": true,
+          "role": "state",
+          "scope": "workspace",
+          "sha256": "2274404f93507a46253a293388d78f571507bf8bcd4480afa65da65a8d37c4d5",
+          "size": 175916,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-gpt-cognition-enhancement-2026-11-28/test-policy.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "47bd10eeba1c5b45f8fd8b8d0a09a3d730b308b6cc20f30dc0cde7042cd6dbfb",
+          "size": 176,
+          "symlink": false,
+          "version": "worktree"
+        }
+      ],
+      "state_path": ".copilot-tasks/copilot-gpt-cognition-enhancement-2026-11-28/state.json",
+      "state_sha256": "2274404f93507a46253a293388d78f571507bf8bcd4480afa65da65a8d37c4d5",
+      "status": "",
+      "task_id": "copilot-gpt-cognition-enhancement-2026-11-28"
+    },
+    {
+      "case_id": "C05",
+      "category": "complex",
+      "closed_at": "",
+      "files": [
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/.capture.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "722a8cb072ce1c2f6c1e16e15dcfaf22cf8b26d2698dca0ebc1f34d4ab62c753",
+          "size": 562,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/.sol.lock",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/.state.json.lock",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/capture/2026-11-25T15-59-copilot-cpa-gpt-62-sol-2026-11-25-candidate.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "755fc3a3db421edb77b7b8e8fa896527358b9d93ca8598027f1167ac7f6a8d90",
+          "size": 7565,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/closure-addendum.md",
+          "readable": true,
+          "role": "report",
+          "scope": "workspace",
+          "sha256": "a08fae9cf7831d477f234c08e5d16c070b7522322819424f3ce72f896bc2c6f8",
+          "size": 1345,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/collect_failures.py",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "fd5ba1e74951f5fb8be7aab75158da546647f3d77fcf203559eada6b5149212b",
+          "size": 2912,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/contract.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "0d52d18928a8dd5a697cb73fa308242d8ae281a91e3ab1923cd3cc6078d6b87a",
+          "size": 3227,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/cpa-env-evidence.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "8b3cd7630699a55c212b7b3b4abf610b2799ba8888ae7c2b1386e35fc6bb2d16",
+          "size": 2606,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/evidence/E1.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e9cc00634842be82b8506c50255eeacd8b6bfd7c6069e934db2a875fe2931044",
+          "size": 5495,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/evidence/E10.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "c6b5a176e94e4f3c362dda38f866798822cc347f62b6565c238422a808596482",
+          "size": 11434,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/evidence/E2.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "b0108f1acd0bad1d958e4f1ffcc6ffac4b630850d7a26b867d479d311fef9f2a",
+          "size": 1670,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/evidence/E3.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "b9718eea4c3443329d876c156f66746e67909067df2442a5f4b74687a1983637",
+          "size": 6476,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/evidence/E4.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "f59a0451adb76d8d0b786147e0d9a1db7ff515b9b08e0170672e179a304f4681",
+          "size": 11433,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/evidence/E5.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "cb0f5bd8860fff2109a67de804a1a23643b52529161243496d2053003bc5a503",
+          "size": 1216,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/evidence/E6.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "c3eac9b8a49b5167c6553f5713e19d2079e8bcc1d7f2dc93e36ea3048a3c1784",
+          "size": 1024,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/evidence/E7.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "8144a439ba62f049bc53454d745ebaeea15ec4ca4df316e2f8772b5ec20f3dc6",
+          "size": 830,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/evidence/E8.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "5f29a8495825795d6793ec420814bf457a362646a343c6e4986e6c0ef023aab7",
+          "size": 1225,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/evidence/E9.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "6be7eb2a2c719a824e785fa5f1d2c4040327d8797b0aad8702dcf19d5660b60e",
+          "size": 3691,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/legacy_parity.py",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "90b98f3ea784617d6bfb1f93f14ae261029197f11bdb38e38dc4b88f1f80b2a4",
+          "size": 3169,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/plan.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "1aaf431d912d86b8820a38999f10f251dfea255e27e8447b5245886e52d8465c",
+          "size": 4404,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/real_call_evidence.py",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "35cee7b143e06ebae0d50075a3d43891fff90228a01667e6b2808b3a311b3053",
+          "size": 3359,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/report.md",
+          "readable": true,
+          "role": "report",
+          "scope": "workspace",
+          "sha256": "137b5cd379de7b4bab0eca8eba88e0f38b735eb8d0fb2ca06f055a69d88f72c6",
+          "size": 4697,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/session.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "7d148724c1254b5485fa38dc55ff0ae90576da411e37d775c86667ecda1c60a9",
+          "size": 229,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/sol-audit.jsonl",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e0cc0f36b3c00389fb277bcc03665bd9d77383b70a4423c618104ca1e9994719",
+          "size": 1213,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/state.json",
+          "readable": true,
+          "role": "state",
+          "scope": "workspace",
+          "sha256": "c1e4b0f1a616b45729fb9946318a4dc743638e98812206814ccba5680b5063c1",
+          "size": 77754,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/test-policy.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "8f3c3c27c3b975b9ed9b0a47bfb2ada6c5bc7d73318999137e58043b5206d097",
+          "size": 304,
+          "symlink": false,
+          "version": "worktree"
+        }
+      ],
+      "state_path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/state.json",
+      "state_sha256": "c1e4b0f1a616b45729fb9946318a4dc743638e98812206814ccba5680b5063c1",
+      "status": "",
+      "task_id": "copilot-cpa-sol-reliability-20261125"
+    },
+    {
+      "case_id": "C06",
+      "category": "bugfix",
+      "closed_at": "",
+      "files": [
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-followup-2026-11-25/.capture.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "91396001bbcfe7454e94dcc55f6e3123b6a8f2d79b73d7ac6787ff3391221435",
+          "size": 565,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-followup-2026-11-25/.state.json.lock",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-followup-2026-11-25/capture/2026-11-25T16-22-cpa-408-retry-after-2026-11-25-candidate.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "74e7309c8b38563e8ead8fe35927596b63a5b32594cef1d5cf933ef88d802eef",
+          "size": 6766,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-followup-2026-11-25/capture/inbox-candidate.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "f30a111365c70eae3777516c3b62cfc21289b7dc722127381e86c81c4758a750",
+          "size": 4575,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-followup-2026-11-25/class_count.py",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "c3bb52f2cc7cb5436b4d9828f3503b98288712af0883e8975875f614e4886f7d",
+          "size": 379,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-followup-2026-11-25/contract.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "928b7a317adce7dfeaf68df5893be83617821b815207ce057c29d15500087fc7",
+          "size": 3563,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-followup-2026-11-25/cpa-408-diagnosis.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "a607cbd812f40dbc68b90180e120f7c0560f2c403e8585abb9e0151e6b6a1962",
+          "size": 11567,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-followup-2026-11-25/delivery-correction.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "d3f35ec09171544738e15f41816ad0dee715ac044c8fc1b5c5b9cb6e7ad95432",
+          "size": 4443,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-followup-2026-11-25/evidence/E10.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "9cb7b66248722a437cfc95067d06cd2bdfed08b97cc42d83f38aa6036a0f3cde",
+          "size": 1112,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-followup-2026-11-25/evidence/E13.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e7f15ca095b638fcfdad426a27580f8cc05a2293a443261d1d221240f345a5bd",
+          "size": 8942,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-followup-2026-11-25/evidence/E3.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "cd954df78f085f3c4dfad98531423341f39d9244f350bc13b422534d1af7ca4e",
+          "size": 8939,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-followup-2026-11-25/evidence/E4.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "3508da44503c825474b1b036db4588d09f7f74eb964672bd768344adf9b5d664",
+          "size": 6992,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-followup-2026-11-25/evidence/E5.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "9b75c4973d3bfa6618572c2c248673ded8475ac0220dc4a3a5c5350cc516d31e",
+          "size": 1109,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-followup-2026-11-25/evidence/E6.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "f6b09c868ae3ba4d1cb7276140afb4e7c6c86cfe41ab4a745975427d5dc0a3bd",
+          "size": 1088,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-followup-2026-11-25/evidence/E7.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "9983d580c81cbae354b6b831fff939011e40f4c846004fc91dfe785f12d13c71",
+          "size": 1201,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-followup-2026-11-25/evidence/E8.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "959f84d774c2cbd306c461dba51b33453fc1d8d6ab9d601795ab062aea9f37fb",
+          "size": 1009,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-followup-2026-11-25/evidence/E9.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "6fcf95eac3278677ae40d5811c747d4c68cc3486c3a7a83014a1fff39f1fe9c8",
+          "size": 1172,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-followup-2026-11-25/report.md",
+          "readable": true,
+          "role": "report",
+          "scope": "workspace",
+          "sha256": "4ae539672fb70a50e6589a4e95c7cbe9b6b7c855427d9c4947c7d3fa30f1eb52",
+          "size": 7467,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-followup-2026-11-25/session.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "cc6d11a359ded0945ad45db04eda9ce08f46c4334ef6a23cc0f3a05737df784b",
+          "size": 229,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-followup-2026-11-25/state.json",
+          "readable": true,
+          "role": "state",
+          "scope": "workspace",
+          "sha256": "cc2e97611f50b92d453fcee1a759244b0ccc770e5207a805d6094d6da8220fe3",
+          "size": 78135,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/cpa-sol-reliability-followup-2026-11-25/test-policy.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e51d6540ac730bdd938fce08e85e5a8722e8f914243baca2130d88dab82cfc80",
+          "size": 256,
+          "symlink": false,
+          "version": "worktree"
+        }
+      ],
+      "state_path": ".copilot-tasks/cpa-sol-reliability-followup-2026-11-25/state.json",
+      "state_sha256": "cc2e97611f50b92d453fcee1a759244b0ccc770e5207a805d6094d6da8220fe3",
+      "status": "",
+      "task_id": "task-3d67b9921789fb59"
+    },
+    {
+      "case_id": "C07",
+      "category": "release",
+      "closed_at": "",
+      "files": [
+        {
+          "path": ".copilot-tasks/astra-v990-release-2026-11-25/.capture.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "7e1319160b67286505cd6361a3e65b9023db8af4e4e959810be652d9d8fa21f5",
+          "size": 583,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-v990-release-2026-11-25/.state.json.lock",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-v990-release-2026-11-25/capture/2026-11-25T18-03-copilot-v990-candidate.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e1ca5276bcebc6a44ddb1fc63dad5190d617296aeac1cb7720659af868c241fb",
+          "size": 4502,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-v990-release-2026-11-25/closure-addendum.md",
+          "readable": true,
+          "role": "report",
+          "scope": "workspace",
+          "sha256": "4361e1386e507f5814f9ace7dbb2f740cc58ece6b5d87dc714be804c57bc6e51",
+          "size": 628,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-v990-release-2026-11-25/contract.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "82a7e37f5b1b1bd191ec8fd39fdd0b0030d7885cf87d37b0acea0db42a2f1fb5",
+          "size": 1844,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-v990-release-2026-11-25/dryrun-materials.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e53f5f1100c0bcb1641f610f4484601308f22792439fae3f815aabdff7f1afd7",
+          "size": 95,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-v990-release-2026-11-25/evidence/E1.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "98ce62950702aebeedd047d4a0370c43b6fcc24215eb345b1c45c5832072f7f2",
+          "size": 975,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-v990-release-2026-11-25/evidence/E2.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "836ba1274563c3f63a83c6a749f554683cc27e0ebf6d31eed8304624aacfd21d",
+          "size": 1091,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-v990-release-2026-11-25/evidence/E3.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "60f8734688ad4335ee873b7923456878673d35ca9146fd153b4c37ffaf8235f0",
+          "size": 983,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-v990-release-2026-11-25/evidence/E4.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "473ff72e113093dc97b9c0f1a73a00f9f2192a0927462c6f74d264e51667a362",
+          "size": 1215,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-v990-release-2026-11-25/evidence/E5.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "249d9d96a4e9eeaecca7060ca318d5a5b05e00da67ddae4fabea450bc563493a",
+          "size": 1023,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-v990-release-2026-11-25/evidence/E6.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "0e234b1dce8c9b86073f1b2f34f27690a426ebf06da1bb3174c481950b2af6a9",
+          "size": 25548,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-v990-release-2026-11-25/evidence/E7.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "c40300e1219e40596008b6155c05fbd12ff8f58b07ddfd70dc10b8e2d966d9f4",
+          "size": 2549,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-v990-release-2026-11-25/report.md",
+          "readable": true,
+          "role": "report",
+          "scope": "workspace",
+          "sha256": "c8991d67d0af96eceb50438db71023b94e5bb59ecc85ac0d056155a9b857cbaf",
+          "size": 2712,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-v990-release-2026-11-25/session.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "6ee7147a37949bd08d40327f63a4b924d590bd309cd712b3a05b606b5e988417",
+          "size": 229,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-v990-release-2026-11-25/state.json",
+          "readable": true,
+          "role": "state",
+          "scope": "workspace",
+          "sha256": "9bbe5fb9ab9d948a448b8fe2f5853d8a9153e3e799f462efdffc66bbe8a9c6df",
+          "size": 38004,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-v990-release-2026-11-25/test-policy.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "13b1a0b828bee15332265df37db8c4bdf36f37bc54fad294a82e4b016bff8c44",
+          "size": 396,
+          "symlink": false,
+          "version": "worktree"
+        }
+      ],
+      "state_path": ".copilot-tasks/astra-v990-release-2026-11-25/state.json",
+      "state_sha256": "9bbe5fb9ab9d948a448b8fe2f5853d8a9153e3e799f462efdffc66bbe8a9c6df",
+      "status": "",
+      "task_id": "copilot-astra-v990-release-20261125"
+    },
+    {
+      "case_id": "C08",
+      "category": "mechanical",
+      "closed_at": "",
+      "files": [
+        {
+          "path": ".copilot-tasks/v910-acceptance-hardening-2026-11-25/.capture.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "80a579ff842b391ec7d8993996054260724f0ae0b36da8667ae5bfd98eaf8587",
+          "size": 559,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/v910-acceptance-hardening-2026-11-25/.state.json.lock",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/v910-acceptance-hardening-2026-11-25/capture/2026-11-25T19-21-copilot-v9100-candidate.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "8ee1689cce18f0df7992bda601b3241420672881023b32dac30995219d28add8",
+          "size": 4229,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/v910-acceptance-hardening-2026-11-25/capture/final-candidate.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "d556e9fbe900a33c66bb2d008c44d66497c08f48303358cb89eb9f501e22898b",
+          "size": 6861,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/v910-acceptance-hardening-2026-11-25/criteria.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "f620147fedf4f290a97ab9a5499a248d5cbb594d0363750cb2b5356bae870d09",
+          "size": 903,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/v910-acceptance-hardening-2026-11-25/evidence/E1-test-collection-diff.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "cbbf87cccb85be6126c0827d00e3af4dd794b172dc2970e94d71fcec63d70458",
+          "size": 4240,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/v910-acceptance-hardening-2026-11-25/evidence/E2-full-suite.log",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "a924354d5018da2a693f1ce310e4ae4255311665b9621fec68c7417d45ad3293",
+          "size": 10461,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/v910-acceptance-hardening-2026-11-25/evidence/E2.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "bc3dab9788186fde2677296a7487905190984e63514ddee067256505581046f1",
+          "size": 11712,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/v910-acceptance-hardening-2026-11-25/evidence/E3-targeted-modules.log",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "c44034e2f8a40ecfffbfeaf19dd20c1bf3d6a28a29d32a889437060cf9c23aa5",
+          "size": 1751,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/v910-acceptance-hardening-2026-11-25/evidence/E4-sync-check.log",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "87b3b928f1eca2e4fb3689a65b45f385484c7563fa6b61cfd8d5de780560d2eb",
+          "size": 272,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/v910-acceptance-hardening-2026-11-25/evidence/E4a-sync-apply.log",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "745ef4a2fddf010723f4ba477657ce80bf1bf54ac55239510859a544492fb65d",
+          "size": 631,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/v910-acceptance-hardening-2026-11-25/evidence/E4b-runtime-consistency.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "715983264fa04f57f6f364e61e69526b618a8fbb6e19e3862e7fd7a30a99f589",
+          "size": 1890,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/v910-acceptance-hardening-2026-11-25/evidence/E5-verify-baseline.log",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "1235051b607c290b56152df2fbdf6543a987b187147c70d11a11c108d21d5fe0",
+          "size": 60,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/v910-acceptance-hardening-2026-11-25/evidence/E5a-baseline.log",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "d2f0717fe4d382a0511cfab3c3629b9d9260688a8688d2625d59c135c509c673",
+          "size": 108,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/v910-acceptance-hardening-2026-11-25/evidence/E6-git-state.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "0348956fedcb4420026d58bb2af39859880264d9e7d23fc35083b37d6097e6e9",
+          "size": 6767,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/v910-acceptance-hardening-2026-11-25/evidence/E7-compat-consumers.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "611652f27dae9db340d98fa33509ee3fafa133b28fdf6160f208588473269ddc",
+          "size": 20964,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/v910-acceptance-hardening-2026-11-25/session.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "5b8b283fc338f7d36a7a8659505455402010b836c33d2792a89519ccf8abdcdd",
+          "size": 229,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/v910-acceptance-hardening-2026-11-25/state.json",
+          "readable": true,
+          "role": "state",
+          "scope": "workspace",
+          "sha256": "efa68156c46450f4714b9fc8c47ceedf0b1bb1a86ddc1fe905bda7d40caecfde",
+          "size": 18834,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/v910-acceptance-hardening-2026-11-25/test-policy.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "c3a901a5e67a5c0392b7fe377f075bbe3711742af86783cdda6100d8d2bcb4aa",
+          "size": 125,
+          "symlink": false,
+          "version": "worktree"
+        }
+      ],
+      "state_path": ".copilot-tasks/v910-acceptance-hardening-2026-11-25/state.json",
+      "state_sha256": "efa68156c46450f4714b9fc8c47ceedf0b1bb1a86ddc1fe905bda7d40caecfde",
+      "status": "",
+      "task_id": "task-b46d30d83541261f"
+    },
+    {
+      "case_id": "C09",
+      "category": "ordinary",
+      "closed_at": "",
+      "files": [
+        {
+          "path": ".copilot-tasks/astra-default-brain-2026-11-25/.capture.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "4823e67c61fa8a7d5aabf11419e68e9f070964ec39c0adf0c8cb68d4c343a166",
+          "size": 621,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-default-brain-2026-11-25/.sol.lock",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-default-brain-2026-11-25/.state.json.lock",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-default-brain-2026-11-25/capture/2026-11-25T17-54-copilot-v990-astra-candidate.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "6a104d4425e3d7cfe366131ace30b7d4fd3f3b5fcb0b67a4c9497e57aac5b2c4",
+          "size": 5569,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-default-brain-2026-11-25/consult-materials.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "cc5abb7c1726554117da66e960278d91b9e42b74724a57703f2d508ca98de88f",
+          "size": 4224,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-default-brain-2026-11-25/contract.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "2bd960ca737d9d90227dbcd8fa834b42e2bb9a17f5f04f010043bd92a77fefd2",
+          "size": 3639,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-default-brain-2026-11-25/evidence/E1.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "a56941572fc2d5320f0266dcf3482ed1a53d984cfc5ca9757496a0b989015d0d",
+          "size": 11572,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-default-brain-2026-11-25/evidence/E2.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "96ceda3d20bd923f3f0ec6fe6bfdfb08900d27a274d5d117d2ea6d13d19b0091",
+          "size": 1229,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-default-brain-2026-11-25/evidence/E3.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "91f2059dc0975860b3dbea82fdf25ad53019988e4fd5c3dfc7a089484b6a34df",
+          "size": 1037,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-default-brain-2026-11-25/evidence/E4.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "3555d5b61a4aba3098a78ff21611f0633ad83df28d278039d2714701a7fc0d4c",
+          "size": 9898,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-default-brain-2026-11-25/evidence/E5.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "5a591f2bfcd85449e8962b0be0fdf64b77cbeded44bb7f9298f6ab8745748e5c",
+          "size": 1481,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-default-brain-2026-11-25/report.md",
+          "readable": true,
+          "role": "report",
+          "scope": "workspace",
+          "sha256": "c70f5e58e1c154f90f4d896b7dac374ec25d7c1ec8c5b96c3e20b4ce8c765127",
+          "size": 2539,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-default-brain-2026-11-25/session.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "69f6d323f403b92e2681454cd93526f85b8f77731ea2bbf2ee04514e3eb1f99b",
+          "size": 229,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-default-brain-2026-11-25/sol-audit.jsonl",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "032eb5a968cfa097e48c4e1048ef57337cfc98b97ade32254c73aff24e831b42",
+          "size": 1445,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-default-brain-2026-11-25/sol-consult/SCcb8295085e44fbf3e73412b3.raw.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "495a7fa875a2862a11cb39d7b42ea3205633125c3ba879595af053c95b93b640",
+          "size": 8177,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-default-brain-2026-11-25/state.json",
+          "readable": true,
+          "role": "state",
+          "scope": "workspace",
+          "sha256": "73eee1c8bfcbced927743bac44979ab0d678351a642b4ca8c75262811b65a817",
+          "size": 61112,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-default-brain-2026-11-25/test-invocation-note.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "4955610f67151a9fb1c0507d2034c6140acb470b79b64eb7a11e3334f62dca87",
+          "size": 740,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/astra-default-brain-2026-11-25/test-policy.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "bdf13fdaea7b5af768e1bed77d93fbf0941f129ea55c79f1cf44b2782f748e28",
+          "size": 362,
+          "symlink": false,
+          "version": "worktree"
+        }
+      ],
+      "state_path": ".copilot-tasks/astra-default-brain-2026-11-25/state.json",
+      "state_sha256": "73eee1c8bfcbced927743bac44979ab0d678351a642b4ca8c75262811b65a817",
+      "status": "",
+      "task_id": "copilot-astra-default-brain-optimization-20261125"
+    },
+    {
+      "case_id": "C10",
+      "category": "cognition",
+      "closed_at": "",
+      "files": [
+        {
+          "path": ".copilot-tasks/copilot-retro-review-opt-2026-12-01/.capture.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "34b24119e4af9a6bd11455699de746be5c9738e8aeeb701d1a59f16d20ce3198",
+          "size": 448,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-retro-review-opt-2026-12-01/.cognition.lock",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-retro-review-opt-2026-12-01/.state.json.lock",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-retro-review-opt-2026-12-01/capture/2026-12-01T23-40-copilot-v9180-candidate.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "57a55ab6725af4d55c2c8468a5fd804324be70446ecf1cecafb3c8336cbe6756",
+          "size": 9978,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-retro-review-opt-2026-12-01/cognition-audit.jsonl",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "720b91eb572e9b0a421e7a98a8bf5392c1ded49239125dff2dc93b83a6f46cba",
+          "size": 5843,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-retro-review-opt-2026-12-01/cognition-consult/SC373b8747c9a188d4ccc96acb.raw.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "c741a5039affd159037a3c97b245539ef8e3b50ebcf6235044ff83103a066fb6",
+          "size": 10066,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-retro-review-opt-2026-12-01/cognition-consult/SCac44c8c46769a58b7c3375d1.raw.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "cb03cf76c7632ddb2228fc88b1999d0914296403d4c74733ec21f0afbdd718e8",
+          "size": 8546,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-retro-review-opt-2026-12-01/cognition-consult/SCbdbd4ede7c839072056b1cb1.raw.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "4eb65e79e03e2497ee884ae945c1beacf4b4cee08bb964897152c865abe570d7",
+          "size": 5714,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-retro-review-opt-2026-12-01/cognition-plans/SC31c1d6b0443f7a51ce42fc5e.raw.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "37a1d8bf3ef4355e6c1b0c3907b393065b680e6a97181483ca41d65c33536cdc",
+          "size": 8079,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-retro-review-opt-2026-12-01/evidence/E1.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "b9853b509e56ea1bb287fd6cab4edd1a7118ec27d6609eb00a9d3f10ae49cd53",
+          "size": 26170,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-retro-review-opt-2026-12-01/evidence/E10.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "855106b8ab9e736da4573651d38ab7c5151e16e7de75c17e596e1ea069953d18",
+          "size": 26176,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-retro-review-opt-2026-12-01/evidence/E13.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "65ac5d7efb5d0a1de5d2fbe3ebc85602387e7304bf7f24b2f359dc7226505274",
+          "size": 26180,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-retro-review-opt-2026-12-01/evidence/E6.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "3bbbb9c0189be535f5d26227c43a41e2dc5e7fc284aeb7d3ce528c3331dff823",
+          "size": 26173,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-retro-review-opt-2026-12-01/evidence/E7.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "1ef65cb9d0b1d5bad84797cdc5e49e0c6eeaa5351892ccb0c315b0ac5b3ff274",
+          "size": 26173,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-retro-review-opt-2026-12-01/evidence/E9.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "0c8afeef3f40f5b78f8fc911f5386c1609381fa7cd2dcf019ed55df96bde44e4",
+          "size": 886,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-retro-review-opt-2026-12-01/session.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "5805644accbcaa08b8676cf42a9e7aa414a54347666fa19f5e65d89df2bedbff",
+          "size": 229,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-retro-review-opt-2026-12-01/state.json",
+          "readable": true,
+          "role": "state",
+          "scope": "workspace",
+          "sha256": "e29d7b223f37669eccba691ab7182218a7cb9861ce54f579bd5c16c3565926c2",
+          "size": 259514,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": "docs/RETROSPECTIVE-2026-12-01.md",
+          "readable": true,
+          "role": "evidence",
+          "scope": "workspace",
+          "sha256": "074164b51b93d64447c8c29452c85374930ac2f4f7a32498a30c1c69d0522959",
+          "size": 15817,
+          "symlink": false,
+          "version": "git"
+        },
+        {
+          "path": "tests/test_v918_closure_forced_cognition.py",
+          "readable": true,
+          "role": "evidence",
+          "scope": "workspace",
+          "sha256": "0da5ac6827d67a7dbc71481a7266e9071da47763101f56c7e3897b92ecf03a2d",
+          "size": 23660,
+          "symlink": false,
+          "version": "git"
+        }
+      ],
+      "state_path": ".copilot-tasks/copilot-retro-review-opt-2026-12-01/state.json",
+      "state_sha256": "e29d7b223f37669eccba691ab7182218a7cb9861ce54f579bd5c16c3565926c2",
+      "status": "",
+      "task_id": "copilot-retro-review-opt-2026-12-01"
+    },
+    {
+      "case_id": "C11",
+      "category": "cognition",
+      "closed_at": "",
+      "files": [
+        {
+          "path": ".copilot-tasks/copilot-self-review-2026-11-27/.capture.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "caeb0ba0bb2c0c8b95f0a28446cb639676d55907fa79dfda80423e7d88861434",
+          "size": 450,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-self-review-2026-11-27/.cognition.lock",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-self-review-2026-11-27/.state.json.lock",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-self-review-2026-11-27/cognition-audit.jsonl",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "cd531de494af410ecbd5caa52718a0b0e3d73f3f2ece0083fdef47a874da94be",
+          "size": 2793,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-self-review-2026-11-27/cognition-consult/SC92d0f4d51855ebd96e3bbb8a.raw.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "fa17827ddbaeb6a6f4cfca151518f043d13fc48ca0c459fb76c4a36a6283dab0",
+          "size": 4379,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-self-review-2026-11-27/cognition-reviews/SC4275426ff86069ba1d3f2ab8.raw.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "c34a7c83e61e14145ba0105dedad4cf3a6e3fb2b080ea6526475d999a1dcabbc",
+          "size": 7051,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-self-review-2026-11-27/contract.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e4a04af6c33b96049205ec15d909a926f513225afc6c63ae5700fc1f866cc94c",
+          "size": 988,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-self-review-2026-11-27/criteria.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "42be3eea526b58b389e58879e74c2478d55e92ed445ff06d24eebc8ce29bb42b",
+          "size": 1136,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-self-review-2026-11-27/evidence/E13.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "fe0bb95e442a599c435127b03fe30a37fba27a5ff3c77a1fe80c8966173a2f69",
+          "size": 884,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-self-review-2026-11-27/evidence/E14.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "2c49b9fa9c0f6d4f31fdad028db45837b41806396a92f1e66b944b008d4d95f2",
+          "size": 23484,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-self-review-2026-11-27/evidence/active-suite.log",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "066d27311e9a0419a5f5c78a8447cec1938627a88e9618ea89e130c9c4cbd26b",
+          "size": 22227,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-self-review-2026-11-27/evidence/baseline-pre-change.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "9da62cdf0664fd868040433327632de66e96203ef1931aa764cf4a102149c899",
+          "size": 1091,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-self-review-2026-11-27/evidence/baseline-verify.log",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "1235051b607c290b56152df2fbdf6543a987b187147c70d11a11c108d21d5fe0",
+          "size": 60,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-self-review-2026-11-27/evidence/byte-equality.log",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "7d2527aae243692751d36e1cee204842239a61d7d2f3ecdba8acc7baf9523bff",
+          "size": 252,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-self-review-2026-11-27/evidence/diff.patch",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "c818038963b0a4e62f3788bfeb4c8f8e088e4bd06a5110598b73b1a9cfb84a3d",
+          "size": 8199,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-self-review-2026-11-27/evidence/handoff.log",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "4addd3aa398175e27cd7a618c34ae0f998ab7b0cec3b0659b7a4913f096b800f",
+          "size": 1201,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-self-review-2026-11-27/evidence/legacy-head.log",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "82290e0175cbadd0c80f637f660a80461ca004ddbcfd3e110c9692638744d79c",
+          "size": 169222,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-self-review-2026-11-27/evidence/legacy-suite.log",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "f9c716b177ed7216ab7635d5845a373351bc70a4a9de9e0f254c9488f5fe6e24",
+          "size": 171930,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-self-review-2026-11-27/evidence/sync-check.log",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "a8c9a8203efc01ff5572a604f3bfb2341d50322123246f7cb4abad02bba8827d",
+          "size": 272,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-self-review-2026-11-27/evidence/unused-imports.log",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "4ab5ad4e89f5cd8d173f6f57b45961f4ae2cc58331a6683cd2c4f91043d12fe3",
+          "size": 18,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-self-review-2026-11-27/materials.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "b41e297a73429b34dadc4262bd524fd838c95d9e8b4218ee74a6f51bd52745d8",
+          "size": 14154,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-self-review-2026-11-27/report.md",
+          "readable": true,
+          "role": "report",
+          "scope": "workspace",
+          "sha256": "d0973c24c25a0ca812e48a66d6e1144b550c959e6a4c9780b1e6b6b4015e3f69",
+          "size": 7790,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-self-review-2026-11-27/session.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "a5ece76488a38a4051c5f97f9140477dffa333aececb4d99fedb03efe300b1b4",
+          "size": 229,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-self-review-2026-11-27/state.json",
+          "readable": true,
+          "role": "state",
+          "scope": "workspace",
+          "sha256": "dfe8fffc7f597caa2a861c0c8b14850750054ecbf1d1d226333349f016492f7c",
+          "size": 97850,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-self-review-2026-11-27/test-policy.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "26b59b341da1a983be3b67c0dceb443268f9194f7f22344071536fbfab6f39fc",
+          "size": 163,
+          "symlink": false,
+          "version": "worktree"
+        }
+      ],
+      "state_path": ".copilot-tasks/copilot-self-review-2026-11-27/state.json",
+      "state_sha256": "dfe8fffc7f597caa2a861c0c8b14850750054ecbf1d1d226333349f016492f7c",
+      "status": "",
+      "task_id": "copilot-self-review-2026-11-27"
+    },
+    {
+      "case_id": "C12",
+      "category": "intervention",
+      "closed_at": "",
+      "files": [
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/.capture.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "2e7b743536ff3e987228a1e49498f8ff4cab5dffc38d7100af2b8ee48978d517",
+          "size": 567,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/.cognition.lock",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/.state.json.lock",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/capture/2026-11-29T22-09-capture-candidate.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "80892bbf9834bb241e8345bf967f4cde63de6a19e0cebbc0e94ad18b2516d74d",
+          "size": 9436,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/capture/2026-11-29T23-03-copilot-candidate.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "54bb749a5e334068cdbbdae403f8163b7329c695545f1167a73f5458b2291af2",
+          "size": 9781,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/cognition-audit.jsonl",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "71bdc6af5ac89ef4b48bb80de40b170fa00546200d27c53c280dec720892ccb0",
+          "size": 10211,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/cognition-consult/SC023c1e36d7a884a5ec8ef1bf.raw.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "a0cad42f2fdba884c8cf4022d60f4eaa6cf3d73617debe62a44f32a239f7eb24",
+          "size": 7465,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/cognition-consult/SC183e685b4b3c070bd95f44c2.raw.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "22e77a57c9fbadd2f4762d98b0b8dc8dae4fdb1a17db281733ae86b63664066a",
+          "size": 3818,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/cognition-consult/SC196700272847d57bfff5d1d8.raw.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "6604e2799e8355a8155e3bb4c0d9b331986204959f869451eff0af59d5e0b907",
+          "size": 7086,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/cognition-consult/SC1bda117abfca4701636ef700.raw.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "8ee5547b3b9174fc42f8784835c7afda6b22cc2c0b0e1f42b2f7f6f4530a2564",
+          "size": 5278,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/cognition-consult/SC3c2cbe1d6a5955bc4e26c4a7.raw.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "b3ce6e7697fefa65ec1912ad84e2b22316501a08747f025203d52b4d1e6f8ff7",
+          "size": 6962,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/cognition-consult/SCdd6f06a8600287a54b411d99.raw.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "89ba8b887cbc791a51924209c6a530dba59c7ef48e4805242ced224248291596",
+          "size": 8437,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/cognition-plans/SCbd42365428668ff1a573fd62.raw.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "bdc824be8ac05b780c17afbdd2b0cfe705ed9b86f95f3418c95ee4111ba015a7",
+          "size": 8838,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/contract.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "f27e887c840cfa62e76852ff15aa3ad6362d8b56abb29f67ae179751e254f71c",
+          "size": 3067,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/criteria.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "982b06b4a89b6ba63fa6d20fe5f471cbcae7bf7c5b37388d67b73b2df34e04a9",
+          "size": 1102,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/E10.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "ac55d3cd6e6fac298398bab2770a9fc3c99bb8d20fdb1a4d2d4545a934c401da",
+          "size": 1169,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/E11.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "be08ce29e9c8938a7fe6e50aee743faf015dcb8becc9bd302a7f23d46ded2ab5",
+          "size": 1593,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/E12.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "60085e0a405a057e8dd98c70a11ab1249380b07856fb249dc6eeeafced1920b8",
+          "size": 4370,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/E14.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "c487bbb0dbb0b620d5424bef36dcc6336d406ff2b212fbf17f12ffc1e6a1bc73",
+          "size": 25839,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/E15.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e18a59d4160f47a6f0137d7808ad9f5c29dfabb6646d9af3a5ea4f86ff862298",
+          "size": 25974,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/E16.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "678df31f56a9ac9123badf954b233859eecc6397538130cc261b45a0d2cd2558",
+          "size": 23059,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/E21.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "54ac583fcdaca6e72927f4098fd319b9da086c21e5fe04c30512f59fade29f9e",
+          "size": 2713,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/E22.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "316cba9fd4d19cfc2e76119961dfb5ded871402518758e0f18ba1a6c3886db9c",
+          "size": 7255,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/E23.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "ce8ef9d906b32c327e1d99fc4fb94639e6bb19e86c3645293294473a57869c18",
+          "size": 1470,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/E25.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "194b54e455a0348887c6bd05347276bed2f3cd6537dd01dd18919373a93ab3db",
+          "size": 1087,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/E26.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "691dfd1eb4b6228e1ac0960a00cd9e33a99e958b313f5a718de42a6139fbf53d",
+          "size": 7255,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/E27.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "b53a43590e8332e467660c5066bbcce2ac5fb8119dc1366fd9d6fdb9c1e93223",
+          "size": 25975,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/E28.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e08663bcbb9479237f3a7a71d3b5d2edbbbc9caf2db7f8429dee87bfe345fc33",
+          "size": 7313,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/E3.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "2847ecfa1a112ad5a611a6d8feb7d62c689576e8950d66915ab4eb79a3f14fb3",
+          "size": 1125,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/E30.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "80acb65870ceb5bea0384b7f3f8125969ad055277b0f55e9a700696f0245b878",
+          "size": 1470,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/E31.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "f70f7dfa95509b5bf82ed0f6eded263d880e2e0bf10f1fce2e3f7428d1cc4b2f",
+          "size": 2715,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/E32.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "86e2ff2ea91b3f2b5b99e279840dc0ce34cce99f46d5fc8821aca288660db059",
+          "size": 7315,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/E4.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "4a1fd5762804cb30049ccac5c805c1c2c8bbdf597f60409738f19e9fcacdc081",
+          "size": 1334,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/E5.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "1e02720f20b51b2634f3b618725f7413a6bf1f3116cdc2626f32812af366f26f",
+          "size": 1027,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/E6.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "cf63a949629da3365ba3235ed6d5b3ed20a0ed23cd22ccd8d4496f0eca32ac8b",
+          "size": 7951,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/E8.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "1b1bf28b28003cf1b9c335342fb3734111a2acc2c23b80dbc069daca5ba0bfec",
+          "size": 2993,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/E9.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "fee605db5245bcc0bc99f44c7538d82896161f614abf7d6882734e062280ad44",
+          "size": 1769,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/consistency/source-runtime-sha256-final.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "b479f52162a5f2d0d5eff8527f3e7284b7cfa08be5297b145ad91a9027f7884f",
+          "size": 7055,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/consistency/source-runtime-sha256.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "6aea5ca218ba930e0a73c6d5f4b7b5e01ed8e5f6caf4595c2d75303015d00965",
+          "size": 7055,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/host-sessionstart/B-level1-unit-tests.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "f910e4f5b60f0f25d6da73275581c14b8b76da554ad39fa55f0a3eb6adb490ad",
+          "size": 2056,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/host-sessionstart/B-level2-standalone-hook.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "b0f828354842c1c205986a7f44dc45e1ae39760037e4c6fa7f3171d497d8bd06",
+          "size": 2004,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/evidence/host-sessionstart/B-level3-4-host.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "eeffcd64d2ddd459604198d90349dfda6dd2a72d85d714077c338b7b00d47214",
+          "size": 4324,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/intent.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "dfbf905b23323e24db6a6a40dc7e5687024e39e1d011470c5086503b2351b6d2",
+          "size": 653,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/session.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "9fd863c1841545bbbeaa98ae16047cbf7ddcd2764fca89aafb65cfd4823368c5",
+          "size": 229,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-site-cognition-2026-11-29/state.json",
+          "readable": true,
+          "role": "state",
+          "scope": "workspace",
+          "sha256": "43b59b6ed8c399694678fa84a0b87de3e4530b51cca4cae85bf654466d330291",
+          "size": 263221,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": "/tmp/legacy-worktree.txt",
+          "readable": true,
+          "role": "evidence",
+          "scope": "external",
+          "sha256": "f6d1ffd49f7e90143da8aabf86dbef20366857f4c2321dca20864fa5ac6ad9f4",
+          "size": 20091,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": "/tmp/site-cognition-full-suite-final.log",
+          "readable": true,
+          "role": "evidence",
+          "scope": "external",
+          "sha256": "0e08fc1992e32d57fb62aa5501f3f98e006a2dd035d13f993a7ed0f73396f562",
+          "size": 24578,
+          "symlink": false,
+          "version": "worktree"
+        }
+      ],
+      "state_path": ".copilot-tasks/copilot-site-cognition-2026-11-29/state.json",
+      "state_sha256": "43b59b6ed8c399694678fa84a0b87de3e4530b51cca4cae85bf654466d330291",
+      "status": "",
+      "task_id": "copilot-site-cognition-2026-11-29"
+    },
+    {
+      "case_id": "C13",
+      "category": "release",
+      "closed_at": "",
+      "files": [
+        {
+          "path": ".copilot-tasks/copilot-sol-reliability-release-20261125/.capture.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "54b508d7e424f1974114a07c49e1208ac0ee77b9484971562143427caf139c29",
+          "size": 598,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-reliability-release-20261125/.state.json.lock",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-reliability-release-20261125/contract.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "ef2ad21f8bbcbc34b8ff7dbf91916208b9497a8ebc32caa531ba6bd7120bde79",
+          "size": 2045,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-reliability-release-20261125/evidence/E1.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "877ff2c114576f75838d2e340e3c6a848ba476834763be59c41d88b347a7d156",
+          "size": 1595,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-reliability-release-20261125/evidence/E11.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "dcfb03d75c26e3fffd9aaa2c24b770b66ea28f9c3fd20029be9709bcf0b834f8",
+          "size": 1149,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-reliability-release-20261125/evidence/E12.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "88c9f1d20b084ed84d75b353d7c11f14cf30c795f76d25c63d281eae8c3c8b7b",
+          "size": 1444,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-reliability-release-20261125/evidence/E13.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "3db2d96a0690a86976923f3b7eaa1c5ba7db5c9b4556ef57b9a3ca98701b9c49",
+          "size": 1591,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-reliability-release-20261125/evidence/E2.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e8420ad4663f04f51e1ca5c66586aa2d8a13ee4badb78d2105dbaad3e2286b1a",
+          "size": 988,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-reliability-release-20261125/evidence/E3.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "fe0f95d8887f7a428376684dd52160e3c8024bf1337679f8d3ed56e01a776b31",
+          "size": 1058,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-reliability-release-20261125/evidence/E4.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "10abd6d0deae1fd6ba713c6ce85c5fc58efce644f11489c6405c4b9bcd652fb3",
+          "size": 1226,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-reliability-release-20261125/evidence/E5.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "b95747a1437f771c337d0a48d4ff4f22ecb2ccc736d1cdf3b99e0d825024201b",
+          "size": 1034,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-reliability-release-20261125/evidence/E6.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e109c085893f356d787852d2fe30695b03c922e9b7f160de9a45f96aeaf47bdd",
+          "size": 1154,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-reliability-release-20261125/evidence/E7.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "7a452cb81b1aa15439f2bdf2d86fc97eb24fa26e9d478028f30b4f0a51e09b81",
+          "size": 11455,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-reliability-release-20261125/report.md",
+          "readable": true,
+          "role": "report",
+          "scope": "workspace",
+          "sha256": "bfc295a96ba6742e528c8be3b3aa1fa4a16b507fd8cc815bdf4b123a04dd09af",
+          "size": 5434,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-reliability-release-20261125/runtime_hash_compare.py",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "96c9128ab17f9a6055f9c706aac565479148752538b60a51605ccabf30649ecd",
+          "size": 1045,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-reliability-release-20261125/session.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "4fbee481c4368b68b0238e0106190feaa5217a48e49d1762548379ed9476c230",
+          "size": 229,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-reliability-release-20261125/state.json",
+          "readable": true,
+          "role": "state",
+          "scope": "workspace",
+          "sha256": "3b2e1f261d218c953e9a93b8ba1218b39222ef56cec05ce61f43a4e400e36317",
+          "size": 40981,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-reliability-release-20261125/test-policy.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "8afbf42e710411363a3a8b82fb1e4d3438091e4288f7209342e9a953e4a30cb7",
+          "size": 377,
+          "symlink": false,
+          "version": "worktree"
+        }
+      ],
+      "state_path": ".copilot-tasks/copilot-sol-reliability-release-20261125/state.json",
+      "state_sha256": "3b2e1f261d218c953e9a93b8ba1218b39222ef56cec05ce61f43a4e400e36317",
+      "status": "",
+      "task_id": "copilot-sol-reliability-release-20261125"
+    },
+    {
+      "case_id": "C14",
+      "category": "ordinary",
+      "closed_at": "",
+      "files": [
+        {
+          "path": ".copilot-tasks/copilot-sol-revalidation-2026-11-28/.capture.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "a166de1aa54bc9f281d902833f322406c066cd5c97eba65b4b0bba4b9bb14366",
+          "size": 588,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-revalidation-2026-11-28/.state.json.lock",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-revalidation-2026-11-28/capture/2026-11-28T10-30-copilot-solv9140-candidate.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "a8085d156db58e2921362bf0791651aff8c198dd162cae65c66f2fca3a68a228",
+          "size": 5675,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-revalidation-2026-11-28/evidence/E3.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "c5274f62f5aa674c6beee21733c4e7bd4c4a73cb70a93e44e4d6b83d0c33a92a",
+          "size": 2973,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-revalidation-2026-11-28/evidence/E4.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "1c60c82066e472481267323fe99138851420f09e5c53cb37ab56933c2584aa8e",
+          "size": 4455,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-revalidation-2026-11-28/evidence/E5.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "138c35f1856da2006dfdd6039f74379c49dea6fc79fd52e3b0fd6dbe9e88891c",
+          "size": 23488,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-revalidation-2026-11-28/evidence/E6.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "901dd155e88a297a5348e5881344f516d0fc54caa6cd2d457629306702d9071d",
+          "size": 23060,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-revalidation-2026-11-28/evidence/E7.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "37200008063b52b07f2e6000b353aafe7053a5428290f2280c7bfb32360e0b33",
+          "size": 1821,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-revalidation-2026-11-28/evidence/E8.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "fdd7f8bf6660084fdf6c610d024f3ce5aba18560b6b8f5e6f715906f41e0be6d",
+          "size": 1803,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-revalidation-2026-11-28/evidence/contract.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "8ec717d858be75f6c59ac3e57c3a0fd499e7b93aebab1b522562b8aade236bf9",
+          "size": 1031,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-revalidation-2026-11-28/evidence/env_capture.py",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "08c41e77d35cafecacbbe05465edfb2bfe1b139268122c9ed5f4bbceb4013ddd",
+          "size": 3788,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-revalidation-2026-11-28/evidence/probe_sol.py",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "307eaee5da1003325229d80b699cd2b305fd8d0603e40f1085f3f8ecdb3a9c1f",
+          "size": 7695,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-revalidation-2026-11-28/evidence/sol-probe-result.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "a9d77ca93f8bef5affb7988c4af94f7eef2bee98ec7f87f4a1020d59023f2c04",
+          "size": 3331,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-revalidation-2026-11-28/session.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "198fa87f08edf0d497efdbb9653a2a9fefc804bdfaedbd58a3ffc8c21163bd77",
+          "size": 229,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-sol-revalidation-2026-11-28/state.json",
+          "readable": true,
+          "role": "state",
+          "scope": "workspace",
+          "sha256": "a9bf662f733cb664b78edba86b2213bce3bf8a893374415f47289beecaf40cce",
+          "size": 33766,
+          "symlink": false,
+          "version": "worktree"
+        }
+      ],
+      "state_path": ".copilot-tasks/copilot-sol-revalidation-2026-11-28/state.json",
+      "state_sha256": "a9bf662f733cb664b78edba86b2213bce3bf8a893374415f47289beecaf40cce",
+      "status": "",
+      "task_id": "copilot-sol-revalidation-2026-11-28"
+    },
+    {
+      "case_id": "C15",
+      "category": "intervention",
+      "closed_at": "",
+      "files": [
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/.capture.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e48b1bb286a7b668733390002a18277bee65adbd6fa04499cc445df3437731cd",
+          "size": 609,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/.cognition.lock",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/.state.json.lock",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/.user-inputs.jsonl",
+          "readable": true,
+          "role": "user-input",
+          "scope": "workspace",
+          "sha256": "580fea90465deda261eae56563267eda80a0feea769efb0a0108ff54a531d9d7",
+          "size": 2938,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/cognition-audit.jsonl",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "13a9f551bd1d41002b5ca5e1e484c8d635a2f3068ec0bf29e4879b665dc05dee",
+          "size": 2887,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/cognition-consult/SC228a5dc70521f14c0a927dfd.raw.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "ed1db6181dc0811927650c158dd43ef8a830c8448d80370ff7dfec811cab5b31",
+          "size": 8103,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/cognition-plans/SC4ef4e538033cf071d471a0a9.raw.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "00a7fa24ef8ea7861ee0dee312dc2ae20dfd19adbaab7d43aed5b61c356584f6",
+          "size": 7552,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/contract.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "bea76b6bf4890ac04b710dff41d91ce9e237a9304687f2cfecf9808fd10ec734",
+          "size": 2149,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/criteria.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "d42e90fae0686decefa6137a05bffe429f919734d85c44da36c27e8fafc4111d",
+          "size": 1721,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/evidence/E20.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "4465d0f3d071849520d034cea2f4a891fb414f1075449ed0ca67dd2b382249fd",
+          "size": 23466,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/evidence/E21.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "27b52f7f075898100e4253df1f22a2eee28095e8b4fd94d6ecdd9a4a7ef50b62",
+          "size": 1214,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/evidence/baseline-verify.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "2311e8cfb75a0f9ab5db32e24d97aabdc7f71c0cb13b3b8d7b3b580398524125",
+          "size": 104,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/evidence/cognition-audit-e2e.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "c5a4ed06ff71400ee36857a9f2857172c5f1e185600731115d090ea1b56aee9d",
+          "size": 1754,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/evidence/e2e-handover-state-blocked.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "0c68a02f37bb5483cc4d042e90ea7a8ef17823ed6a4129d2f1019d5e50b40041",
+          "size": 12559,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/evidence/e2e-handover-state-closed.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "48c7ce29b1c090ec26521dc18f1d36aed21a2678594fde9410ef3567b271e3c0",
+          "size": 21764,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/evidence/e2e-handover-user-inputs.jsonl",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "4812b96ae1742c5dccaaeeea1fd3236312aece409811dc901c0a4dd555904e0b",
+          "size": 739,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/evidence/e2e-host-state.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "23bbdbab50d6f9c987388261b92dce954008ea8ef29254b755fdbf6ebe07e039",
+          "size": 117675,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/evidence/e2e-host-user-inputs.jsonl",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e5d553fc2401b938307a1d3b362f53c9eba192f694c53e97eb1b19420079784a",
+          "size": 774,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/evidence/e2e-offpolicy-state.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "6ec69df4aed80f342f0802e0789526dc506dfd03efae920001230a41db61e4d4",
+          "size": 17693,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/evidence/final-full-tests.log",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "c7066ff5bf71d331c99412fea7b6fb001ef088df7cf1de25e68b0670fdacef07",
+          "size": 22205,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/evidence/final-sync-baseline.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "9289d494c59c31bb50799312d711d56d3c2e3a1a92105a19f37b843137f4e9c4",
+          "size": 415,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/evidence/full-tests.log",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "fef1c4bce65a2cc78a4339f2be018ff9f8e66c554659b3ae2a59e153ca7e2390",
+          "size": 22204,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/evidence/legacy-head-failures.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "3563634356be893cf075dc9e3b83e02b8f4dc68a8f277b18535ff6a3862d1b0b",
+          "size": 7889,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/evidence/legacy-tests.log",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "42635df4ec69af5ad70c3a704ebdb24bcfb32a2c3bbe63e9070f7a51ca5e94fe",
+          "size": 171930,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/evidence/runtime-sync-check.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "d3a32da7895e7fc2ae3262d43f3d26134dd486f4b90daddc8354862d07ec9baa",
+          "size": 364,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/evidence/v913-code-diff.txt",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "846e9b27b1d28e89cc861005ea248d3fd46f9c56911571009cb0f26bb8594a68",
+          "size": 109123,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/intent.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "49c345e2fc60b9710052f94935561db952cf9acba1cbe4400a01f0348fcd9d23",
+          "size": 2739,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/plan.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "ac405bc54fbd3b9f7d1d944730c316f6e8d203ba577572497ec4b7ecce6b0fec",
+          "size": 2808,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/report.md",
+          "readable": true,
+          "role": "report",
+          "scope": "workspace",
+          "sha256": "7b4a93aeaa784cc7cb8937443de612adbe6f4aa39b29444962730b478253a632",
+          "size": 6323,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/session.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "5bf928a54c3a5a647d425adec85221f2647d32b6af4dbb3ee43e07c15cf0636b",
+          "size": 229,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/state.json",
+          "readable": true,
+          "role": "state",
+          "scope": "workspace",
+          "sha256": "79a7e6cbd7206437e9b089610f9bb3adf2af0c4d18b8341cafac6212a764cd5e",
+          "size": 104723,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/test-policy.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "f85088e5564b0d0a50b90fef9ac0b550f8213c624cc9744d75142cb088640bc2",
+          "size": 459,
+          "symlink": false,
+          "version": "worktree"
+        }
+      ],
+      "state_path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/state.json",
+      "state_sha256": "79a7e6cbd7206437e9b089610f9bb3adf2af0c4d18b8341cafac6212a764cd5e",
+      "status": "",
+      "task_id": "copilot-v9.13-autonomy-2026-11-26"
+    },
+    {
+      "case_id": "C16",
+      "category": "release",
+      "closed_at": "",
+      "files": [
+        {
+          "path": ".copilot-tasks/copilot-v914-sol-default-release-2026-11-28/.capture.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "a5b1f2183ba553bcf3a04c1d9dc49a939ba0e28491b2ea5c208ebd2dadcf18a3",
+          "size": 540,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v914-sol-default-release-2026-11-28/.state.json.lock",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v914-sol-default-release-2026-11-28/capture/2026-11-28T10-42-copilot-v9140-sol-main-47bdc20-candidate.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "f75a4932d2369094cf99ab4bb2ab6c63df739cd49195e21ba987533e2b0d8db4",
+          "size": 3822,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v914-sol-default-release-2026-11-28/contract.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "741db4084f0404b945b2f7a67d2725a75e0427a665310c073704124302380ede",
+          "size": 1642,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v914-sol-default-release-2026-11-28/criteria.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "2b4beabd221e55a5a47bda2cc9da58ebf4ba8f75a8955256b934bf92322ce70b",
+          "size": 1030,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v914-sol-default-release-2026-11-28/evidence/E1.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "dc472b11a5f127693f5c2cc9e01ba2123fae0cba3ae8faa5887f74747efea070",
+          "size": 2193,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v914-sol-default-release-2026-11-28/evidence/E2.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "caaf8ceebbe4330e410b1cad51d90624e94d9318559a0a3e84492261f18b414b",
+          "size": 1887,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v914-sol-default-release-2026-11-28/evidence/E3.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "048c68f8d3e8d7c5c2c0a24f2d234545c8bdeb890011d912d076e52b1668b101",
+          "size": 2061,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v914-sol-default-release-2026-11-28/evidence/E4.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "68d8a2684dda9b3c882abcd8ac78db1a6e65a1a27eb543d64d6db0712ca4d184",
+          "size": 1481,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v914-sol-default-release-2026-11-28/evidence/E5.md",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "fef559e070f2986acb7bc392ba455e1335e663cf24e0da30b4d9964716e44cb6",
+          "size": 1138,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v914-sol-default-release-2026-11-28/session.json",
+          "readable": true,
+          "role": "artifact",
+          "scope": "workspace",
+          "sha256": "97f20b8e0cc33543c915f2f1486cf6432b0b8e311076d4a36ba1fb53406cef96",
+          "size": 229,
+          "symlink": false,
+          "version": "worktree"
+        },
+        {
+          "path": ".copilot-tasks/copilot-v914-sol-default-release-2026-11-28/state.json",
+          "readable": true,
+          "role": "state",
+          "scope": "workspace",
+          "sha256": "77d3dae37e115e3d504ff4149bccfb7f21b53a9e15b46dfd6a41afba7c8cf637",
+          "size": 34297,
+          "symlink": false,
+          "version": "worktree"
+        }
+      ],
+      "state_path": ".copilot-tasks/copilot-v914-sol-default-release-2026-11-28/state.json",
+      "state_sha256": "77d3dae37e115e3d504ff4149bccfb7f21b53a9e15b46dfd6a41afba7c8cf637",
+      "status": "",
+      "task_id": "copilot-v914-sol-default-release-2026-11-28"
+    }
+  ],
+  "generated_at": "2026-12-04T02:20:50+00:00",
+  "git": {
+    "available": true,
+    "commit": "8680d6a9084ba7f883795f2903afc9146a049813",
+    "dirty_entries": 28,
+    "tree": "15d3fd32578803459fa472fb3b373bd7cd5e26f3",
+    "worktree_clean": false
+  },
+  "manifest": "/media/vdb/projects/copilot/docs/capability-eval/cases.json",
+  "metrics_version": "2026-12-03.1",
+  "rules_version": "2026-12-04.1",
+  "schema": "copilot-capability-baseline/v2",
+  "workspace": "/media/vdb/projects/copilot"
+}

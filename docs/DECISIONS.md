@@ -1363,6 +1363,48 @@
 - **未验证**：真实 `resume` 事件；宿主 part 不保存 `source` 字符串，真实 hook 配置未开日志，
   因此 source 值无法从产物反推。
 
+### 模型调用写前意图记录（v9.22.x 可靠性专项，2026-12-04）
+
+- **决定**：`model_inference.infer` 在真正 `poster()` 之前、**同一幂等键的锁内**先持久化
+  发送意图：先 `prepared`（`phases.call_sent=false`，可证明尚未发送）→ 再 `dispatched`
+  （`call_sent=true`，已发送或可能已发送），两条都落盘成功才进入 `poster()`。恢复逻辑复用既有
+  `_read_previous(sent_only=True)` 与 `unknown_outcome`/`in_flight`/`duplicate` 定义，不新增状态：
+  末条 `dispatched` 无终态默认 `unknown_outcome`（exit 7，不静默重发），仅显式 `allow_retry=true`
+  才新发一次；仅 `prepared` 被 `sent_only` 跳过、视为“可证明未发送”；终态按既有回放规则处理，
+  有本机回放缓存时直接回放（不重复计费、不丢结果）。审计文件存在但不可读时抛内部 `AuditReadError`
+  →`error.code=audit_unreadable`（保护性停止，**不**把“读不到”当“没发过”）；仅 `FileNotFoundError`
+  或路径中间分量 ENOTDIR（确无历史）才按全新请求。审计不可写（意图无法落盘）或请求锁
+  无法建立时**不发送**：`error.code=audit_write_failed|lock_unavailable`、`status=failed`、
+  `retryable=true`；`idempotency_degraded` 字段保留只为兼容既有消费者，新调用恒为 `false`。
+  已真实发送的调用，终态审计在释放请求锁之前落盘（否则并发 `allow_retry` 可能读到 `dispatched`
+  再发一次）。
+- **理由**：原实现在 `_invoke` 返回后才写终态审计，SIGKILL 落在“上游已受理、本地未落账”之间时
+  磁盘无任何记录，恢复会把同一幂等键当全新请求重发并可能二次计费。写前意图把一个“不可证明”
+  的窗口缩小为“可证明未发送（prepared）/ 已发送或可能已发送（dispatched）”的二值事实。
+- **边界（如实披露，不冒充绝对 exactly-once）**：传输签名 `post_responses(url, key, body, timeout)`
+  固定、不透传幂等键/header，CPA/上游不支持真正幂等。本机制只保证“不静默重发、未知结果默认不
+  重发”；`dispatched` 落盘与真正发送之间仍有极窄“落盘但未发出”窗口，会保守按 unknown 处理
+  （可能多耗一次显式 `allow_retry`，但不会重复计费）。
+- **验证**：真实 `SIGKILL`（发送后 6s）+ 本机 CPA `usage_events` 对账——杀后磁盘留
+  `prepared`+`dispatched`（无终态）、重放 `unknown_outcome`、CPA 0 新行；并发同键 `in_flight`、
+  CPA 仅 1 次调用；`tests/test_model_inference.py` 43 OK（新增 4 项崩溃/不可读/回放）。
+
+### R1 有据 failed 作为合法验证终态（v9.22.x，2026-12-04）
+
+- **决定**：`advice_verification` 中 `status=failed` 且 **`--outcome` 与验证证据齐全**时，
+  不再算作“未闭环缺口”，不拦收口；但它**绝不改判 `passed`**——它进入
+  `closure_verification_digest`，并在收口摘要 `cognition_acceptance.advice_verification_failed`
+  （含 `advice_failed_items`）显式列出。残缺 `failed`（缺 `--outcome` 或缺验证证据）仍是缺口；
+  `pending`、`legacy_unknown`、`partial` 的拦截语义不变。
+- **理由**：原实现把所有 `failed` 与 `pending` 一样当未闭环而一律拦收口，导致“已验证确实失败
+  并如实记录结果”的任务也无法合法收口；另一方面若把 `failed` 当 `partial`/`passed` 无条件放行，
+  就会把验证失败伪装成通过。区分“有据失败（合法终态，须披露）”与“残缺失败（未闭环）”同时满足
+  两者：既不放宽到冒充通过，也不把已记录的失败结果当未验证无限阻住收口。
+- **验证**：真实旧收口入口 `copilot_dispatch.py closure --close` 双向验证——`pending` 拦收口
+  （exit 2、列出 `ADV-…`）、有据 `failed` 放行（`advice_verification_failed=1`、`gaps=0`、
+  `advice_failed_items` 含 `outcome`）；`tests/test_v919_advice_ledger.py` 26 OK（新增残缺 failed
+  仍为缺口的回归）；E78 的“19 条未验证阻断收口”保护未降低。
+
 ## 建议（未采纳）
 
 > 以下为 v5 时期记录，保留原文；其中涉及 `call_gpt.py`、SOL 预算或远程 REVIEW 的建议
@@ -2686,3 +2728,92 @@
       fallback 隔离语义全部不变。
     - **证据**：`tests/test_v9181_post_closure_accept.py`（7 项：命令按状态选择、收口后提示可
       执行且普通登记确实失败、回填不改结论/摘要、拒绝路径不打印、`drive` PASS 一致）。
+
+91. **可靠性加固、真实能力评测与长期运行（2026-12-03，v9.21.0 工作区，用户任务）。**
+    - **决定（A｜幂等与未知结果）**：幂等键是 `caller + request_id + 规范化请求摘要`
+      （`allow_retry` 是控制开关，不进摘要）。同键已完成 → `duplicate` 并从本机 0600
+      结果缓存回放原输出；同键正在执行 → `in_flight`；上一次记录不能证明完成 →
+      `unknown_outcome`，默认不重发，只有显式 `allow_retry=true` 才允许一次新的真实请求。
+      **理由**：重复标记不等于没有第二次调用；超时/中断既可能是未发出，也可能是已受理。
+      本地状态只能更准确地标记未知，不能凭空消除未知；把未知当失败自动重试会重复付费。
+    - **决定（B｜caller 信任边界）**：白名单仍可来自环境变量或 0600 同属主文件，但
+      响应/审计写 `caller_trust=declared` 与来源；文档明确它不是身份认证。**理由**：
+      同机同用户可改环境变量，虚构“更强鉴权”比如实标注更危险；不新增 Provider/账户/密钥。
+    - **决定（C｜义务与证据一致性）**：重开义务另记 `reopened_at` 供 Stop 判断“本轮
+      重开之后是否被主模型答复”，`opened_at` 原始语义不变；`cognition-audit` 只读列出
+      `calls_without_audit`（状态有调用、审计日志写失败），不补写、不改终态；G2 把工作项
+      与执行结果引用的证据纳入复核，回填后归档/改动/摘要过期即失败关闭。**理由**：迟到
+      结果、审计写失败与证据漂移会让状态、审计、报告分别看似正确却互相矛盾。
+    - **决定（D｜能力评测）**：只读 `capability_eval.py` 复用既有任务状态/审计/证据，
+      16 例冻结样本 + 五维指标（measured/proxy/unavailable 显式标注）+ 历史基线；判据由
+      `metrics_version` 冻结，基线只在同 `case_ids` + 同版本时可比；缺测单列不记零；
+      自报 PASS 与独立复核分开报告。**理由**：可重复回放不等于增益可归因；通过改判据、
+      降低标准或剔除失败来“提升”结果，等于伪造结论。
+    - **决定（E｜召回与沉淀）**：命中带 `freshness`（过期状态/基线漂移/超过 180 天未核验）
+      与原因，项目记忆引用不存在的仓库路径记“可能过期”；结果带 `quality` 计数与
+      `precedence`（历史不覆盖现场与用户最新决定）；`capture` 增加沉淀质量检查与
+      `durable_ready`/`draft_only`。**理由**：按新旧排序不足以识别过期，历史线索必须
+      保留冲突依据而不是被当作当前事实；草稿不等于入库批准。
+    - **不变量**：不新增第二套状态/证据/调用/记忆体系；G1–G3、状态机、认知窗口与
+      强制主模型义务、Provider/模型路由、正式 REVIEW 准入、advisory 性质均不变。
+    - **证据**：活动全量 `1475` OK（E4）；legacy `853`（99 失败 + 47 错误 + 32 跳过）失败集合
+      与 HEAD `8680d6a` 的临时 worktree `SET-IDENTICAL`；`sync_runtime --check` 0/0、
+      `--verify-baseline` 通过（31 个分发文件）；评测首份报告
+      `docs/capability-eval/report-2026-12-03.md`；真实宿主新会话已验证任务指针与
+      跨会话同任务续读，compact/中断续跑由宿主注入 `<copilot-session-recovery>` 实测（E18）。
+    - **收口（2026-12-03T23:29:12+08:00）**：任务 `copilot-next-stage-upgrade-2026-12-03`
+      CLOSED，G1–G3 PASS、C1–C7 `met`、摘要 `7d6e2bc301345798`；四次认知调用均为
+      `gpt-6.2-sol` 真实答复（`requested==actual`、无兜底）。**交付结论 PARTIAL**：三条线
+      均有实质交付，但原会话 resume、上游已受理未落账窗口、评测归因与独立复核未验证；
+      治理收口 PASS 不等于工程收益已证实。
+    - **未验证**：原会话 “Stop→resume” 与「上游已受理、本地未落账即中断」窗口未能在授权内
+      触发（宿主无 API），如实记为未验证，不用新会话或 compact 代证；评测的独立复核覆盖率
+      为 0，增益归因、交付缺陷与目标偏差均未验证。
+
+92. **建议与验证分离：采纳不等于通过（2026-12-04，v9.22.0 工作区，用户任务 R1）。**
+    - **决定**：逐条建议的处置（accepted / partially_accepted / rejected / deferred）与
+      验证结论（`pending` / `passed` / `failed` / `partial`）是两件事。ACCEPTED 默认
+      `pending`；`passed/partial/failed` 必须有验证证据，`failed/partial` 必须写结果，
+      `partial` 另需说明未覆盖部分。收口准入：启用 `advice_verification` 的任务上，
+      已采纳/部分采纳仍 `pending`、`failed`、缺字段或非法状态一律失败关闭；`partial`
+      的覆盖说明与未覆盖部分进入摘要。验证状态与证据绑定参与
+      `closure_verification_digest`，状态改变会使旧收口认知失效。
+    - **理由**：历史盲审发现“采纳”被当成“已验证”、失败被收口折叠；只加字段不加门禁等于
+      换个地方隐藏问题。保留 `partial` 是因为真实验收常只覆盖部分项，禁止它只会诱发
+      虚报 `passed`；代价是必须写清未覆盖部分并留在摘要里。
+    - **兼容**：历史任务没有 `advice_verification` 标记时按 `legacy_unknown` 只读展示，
+      不追溯改判、不重算旧摘要。
+    - **证据**：`tests/test_v919_advice_ledger.py`（25 项，含摘要随验证状态变化、
+      缺口失败关闭、legacy 不判缺口）；`scripts/governance.py` 的
+      `advice_verification_gaps`/`advice_digest_rows` 与收口准入。
+
+93. **Finding 来源只记录可证事实，不推断历史（2026-12-04，v9.22.0 工作区，R2）。**
+    - **决定**：`copilot-finding-ledger/v1` 增加六类来源（`user`/`zcode`/`copilot_sol`/
+      `tool`/`external`/`unknown`），发现者（`discovered_by`）、登记者（`recorded_by`）与
+      修复者（`fixed_by`/`fixed_by_source`）三分离。来源只补不覆：首次可证来源保留，
+      后续复核只追加 `source_history`。旧条目没有来源时读作 `unknown`，只有显式
+      `finding --source` 才升级。
+    - **理由**：用历史上下文或修复者倒推“谁发现的”是编造证据；`unknown` 是可接受的事实，
+      伪造来源会污染归因统计。三分离让“谁发现、谁登记、谁修”不再被合并成一个字段。
+    - **证据**：`tests/test_v922_finding_source.py`（8 项）；`review_policy.py` 的
+      `normalize_finding_source`/`finding_attribution`/`declare_finding_source` 与
+      `ledger_summary` 的分组视图。
+
+94. **评测基线逐文件可复核，聚合数字不可作为完整性证据（2026-12-04，v9.22.0，R3）。**
+    - **决定**：新增 `copilot-capability-baseline/v2`（规则 `2026-12-04.1`），逐案例逐文件
+      记录相对路径、sha256、字节数、角色/范围与版本，并绑定 Git commit 与 tree；
+      `--verify-baseline-v2` 区分 unchanged / evolved / modified / missing / added，
+      漂移返回 3。v1 聚合基线只读保留、不改写；历史差异（`baseline.json` 175/4 与报告
+      173/6）逐项归因到 `SKILL.md` 与 `references/history.md` 的修改，无法重建的历史
+      基线如实记为不可重建，不补造。
+    - **理由**：聚合计数无法证明样本与文件未被替换；“总数对得上”也可能是不同文件的巧合。
+      逐文件摘要 + Git 身份才使基线可独立复核。`evolved` 区分“生命周期推进但内容未变”，
+      避免把正常状态变化误判为样本漂移。
+    - **证据**：`tests/test_v922_baseline_v2.py`；`docs/capability-eval/baseline-v2.json`
+      （16 例/364 文件，`--verify-baseline-v2` PASS）与 `baseline-v2-notes.md`。
+    - **补充（同日口径修正，规则版本不变）**：删除的文件记 `missing`——判据是“基线登记过
+      sha256、当前读不到内容”，而不是“路径还在 now_files 里”，否则已删除的证据会被记成
+      `modified`。`scope=external` 的文件不受本仓库控制（如 `/tmp` 被系统清理），其缺失
+      单列在 `external.missing` 并如实报出，不计入 corpus 身份失败；但外部文件的**内容
+      变化仍按 `modified` 失败关闭**，工作区内文件的 `missing/modified/added` 口径不放松。
+      当前核对为 `unchanged=362 / missing=2（均为外部 /tmp 证据）`。

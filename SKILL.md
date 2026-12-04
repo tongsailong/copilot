@@ -1,6 +1,6 @@
 ---
 name: copilot
-description: "Copilot v9.20.0 轻量协作治理：任务承接、合同与完成条件、状态与证据登记、用户输入落地（`input --consume`）、PARTIAL 强制续跑、认知咨询与 G1–G3 收口。用于多步骤工程任务、跨会话续跑、需要证据与审计绑定、用户明确要求独立复核（REVIEW）或评审优化的场景；单步小改与纯问答不进入。只做治理，不实施工程、不替代技术决策；ZCode 原生 Agent 才是执行与技术决策主体。用户批准/授权/解除阻塞必须落到原任务，钩子只记录不推断授权。PARTIAL 不是终点：仍有授权内可执行工作就继续；阻塞按工作项成立，单项缺授权不冻结整个任务。认知默认 gpt-6.2-sol（Astra 可显式选择且是唯一单次兜底；high、零工具单轮），为 advisory：按 T0–T3 与用户原始意图决定窗口，评审优化任务强制一次真实主模型 CONSULT（兜底不算、未兑现则收口失败关闭）；命令行 --cognition 只影响当次调用，任务级策略由 start/cognition-policy 持久化。REVIEW 仅在用户明确要求时执行。不新增第二套规则系统，不修改 Provider、模型路由与凭据。G4 已退役。"
+description: "Copilot v9.22.0 轻量协作治理：任务承接、合同与完成条件、状态与证据登记、用户输入落地（`input --consume`）、PARTIAL 强制续跑、认知咨询与 G1–G3 收口。用于多步骤工程任务、跨会话续跑、需要证据与审计绑定、用户明确要求独立复核（REVIEW）或评审优化的场景；单步小改与纯问答不进入。只做治理，不实施工程、不替代技术决策；ZCode 原生 Agent 才是执行与技术决策主体。用户批准/授权/解除阻塞必须落到原任务，钩子只记录不推断授权。PARTIAL 不是终点：仍有授权内可执行工作就继续；阻塞按工作项成立，单项缺授权不冻结整个任务。认知默认 gpt-6.2-sol（Astra 可显式选择且是唯一单次兜底；high、零工具单轮），为 advisory：按 T0–T3 与用户原始意图决定窗口，评审优化任务强制一次真实主模型 CONSULT（兜底不算、未兑现则收口失败关闭）；命令行 --cognition 只影响当次调用，任务级策略由 start/cognition-policy 持久化。REVIEW 仅在用户明确要求时执行。不新增第二套规则系统，不修改 Provider、模型路由与凭据。G4 已退役。另含模型推理幂等与未知结果边界、只读能力评测入口、召回过期/冲突标记与沉淀质量检查、建议-验证分离与逐条验证失败关闭、Finding 来源追踪（不推断历史来源）、评测基线逐文件校验。"
 when_to_use: >
   需要把多步骤工程任务纳入可追踪治理时：合同/完成条件需要固定、证据与审计需要绑定、
   长任务需要 PARTIAL 持续推进与上下文恢复、存在真实认知价值信号（架构取舍、多方案
@@ -8,7 +8,7 @@ when_to_use: >
   或只读查看历史调用与台账。简单、单步、低风险任务直接由 ZCode 原生完成，不进入本 Skill。
 ---
 
-# copilot：轻量协作治理（v9.20.0）
+# copilot：轻量协作治理（v9.22.0）
 
 Copilot 是运行在 ZCode 内的**协作治理层**，不是决策模型，也不是执行体。它负责把任务变成可
 追踪的合同、状态、证据与收口条件，并在任务没有真正完成时继续推进。
@@ -922,7 +922,51 @@ python3 -B scripts/efficiency_report.py --workspace <ws> [--workspace <ws2>] \
 
 ## 版本
 
-当前 **v9.20.0（通用模型推理 model-inference/v1）**：新增与工程认知并列的通用推理入口
+当前 **v9.22.0（建议-验证强绑定、Finding 来源追踪、评测基线逐文件完整性）**：三处都是把
+“已有的说法”变成可复核的事实，不新增状态机、门禁或调用通道。
+
+- **建议与验证分离**：逐条建议的处置回答“是否采纳”，独立的 `verification` 回答“效果是否
+  证实”（`pending`/`passed`/`failed`/`partial`）。ACCEPTED 默认 `pending`，收口时未闭环的
+  已采纳建议失败关闭；`partial` 必须同时有 `--outcome`（覆盖结果）与 `--not-done`（未覆盖
+  部分），并进入收口摘要，不能靠“部分验证”隐藏关键项未测。验收失败不因收口而被折叠。
+  历史条目缺字段时只读显示 `legacy_unknown`，不追溯改判、不重算旧摘要。
+- **Finding 来源追踪**：六类来源 + 发现者/登记者/修复者三分离；来源只补不覆，后续复核
+  只追加 `source_history`；旧条目保留 `unknown`，只有显式 `finding --source` 才升级，
+  不从历史记录推断或编造来源。
+- **评测基线逐文件**：`copilot-capability-baseline/v2` 记录逐案例逐文件 path/sha256/size、
+  Git commit 与 tree、规则版本，校验区分 unchanged/evolved/modified/missing/added，漂移
+  退出码 3；v1 聚合基线只读保留，历史差异（175/4 vs 173/6）逐项归因，不可重建的如实标注。
+
+上一版 **v9.21.0（可靠性加固、真实能力评测与长期运行）**：三个方向同批交付，不新增第二套
+状态、证据或调用体系。
+
+- **模型推理幂等边界**（`model-inference/v1` 内）：同一 `caller + request_id + 规范化请求
+  摘要` 只可能发出一次真实调用。重复请求返回 `duplicate`（可回放本机 0600 结果缓存中的原
+  输出）；同键正在执行返回 `in_flight`（不做第二次调用）；上一次结果不可证明时返回
+  `unknown_outcome`，默认**不重发**，只有调用方显式 `allow_retry=true` 才允许一次新的真实
+  请求。超时与中断不自动等同于“未发出”。`allow_retry` 不进幂等摘要。
+- **caller 信任边界如实标注**：`caller` 是自报字符串，白名单（环境变量或 0600 同属主文件）
+  只约束误用与路由，响应与审计写 `trust=declared` 及来源，不冒充身份认证；不新增
+  Provider、账户或密钥。
+- **认知义务与证据一致性**：重开义务另记 `reopened_at`（保留 `opened_at` 原始语义），
+  Stop 机械提醒按本轮重开时点判断；`cognition-audit` 列出“状态有调用、审计日志写失败”的
+  缺口（`calls_without_audit`），不补写、不改终态；G2 把工作项与执行结果引用的证据纳入
+  复核，回填后证据被归档/改动/摘要过期即失败关闭。
+- **真实能力评测**：只读 `scripts/capability_eval.py`（`copilot-capability-eval/v1`），
+  复用既有任务状态、审计、证据与交付结果，不另建评测平台。16 例冻结样本 + 五维指标
+  （任务成功、认知增益、执行效率、人工介入、证据质量，各带 measured/proxy/unavailable
+  口径）+ 历史基线 + 可重复渲染；判据与 `metrics_version` 冻结，基线只在与样本集和版本
+  一致时可比，缺测单列不记零。首份报告见 `docs/capability-eval/`。
+- **长期运行**：召回命中带 `freshness.state`（verified/unverified/stale）与原因（过期状态、
+  基线漂移、核验超过 180 天），项目记忆引用不存在的仓库路径记为“可能过期”；结果带
+  `quality` 计数与 `precedence`——历史线索不覆盖现场与用户最新决定。`capture` 增加
+  「沉淀质量检查」与 `quality.durable_ready`/`draft_only`（草稿不等于入库批准）。`start`
+  即写 `state.next_step`，新会话、compact 与宿主续跑上限之后以它为唯一下一步事实来源。
+- **验证边界**：跨会话已用真实宿主新会话验证任务指针与同任务续读；原会话 `resume` 无法用
+  现有宿主 API 触发，如实记为未验证，不用模拟代替。协议与命令见
+  `references/model-inference.md`、`docs/CONTEXT-ENGINE.md`、`docs/capability-eval/README.md`。
+
+上一版 **v9.20.0（通用模型推理 model-inference/v1）**：新增与工程认知并列的通用推理入口
 `copilot model infer`。它接收调用方声明的 `caller` / `task_type` / `data_classification`
 与版本化 JSON Schema，返回稳定结构的响应；不创建任务、不进入认知生命周期、不复用认知
 提示词或输出契约。只复用本机 CPA 传输与已注册模型（默认 `gpt-6.2-sol`），零工具、

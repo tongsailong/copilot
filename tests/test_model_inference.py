@@ -2,6 +2,7 @@
 """model-inference/v1：通用推理协议、身份、fallback、Schema、CLI 与安全边界。"""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -305,14 +306,22 @@ class ModelInferenceTests(unittest.TestCase):
             input="SECRET-INPUT-BETA")
         self.assertEqual(response["status"], "success")
         lines = self.audit_lines()
-        self.assertEqual(len(lines), 1)
-        raw = json.dumps(lines[0], ensure_ascii=False)
-        self.assertNotIn("SECRET-INSTRUCTION-ALPHA", raw)
-        self.assertNotIn("SECRET-INPUT-BETA", raw)
-        self.assertNotIn('"answer"', raw)
-        self.assertIn("request_digest", lines[0])
-        self.assertIn("response_digest", lines[0])
-        self.assertIn("invoked_at", lines[0])
+        # 发送前先落盘 prepared（未发送）、dispatched（已发送），最后才是终态行。
+        self.assertEqual([row.get("status") for row in lines],
+                         ["prepared", "dispatched", "success"])
+        self.assertFalse(lines[0]["phases"]["call_sent"])
+        self.assertTrue(lines[1]["phases"]["call_sent"])
+        for row in lines:
+            raw = json.dumps(row, ensure_ascii=False)
+            self.assertNotIn("SECRET-INSTRUCTION-ALPHA", raw)
+            self.assertNotIn("SECRET-INPUT-BETA", raw)
+            self.assertNotIn('"answer"', raw)
+        terminal = lines[-1]
+        self.assertIn("request_digest", terminal)
+        self.assertIn("response_digest", terminal)
+        self.assertIn("invoked_at", terminal)
+        self.assertTrue(terminal["intent_persisted"])
+        self.assertFalse(terminal["idempotency_degraded"])
 
     # 23 request_id 冲突
     def test_request_id_conflict(self):
@@ -325,13 +334,266 @@ class ModelInferenceTests(unittest.TestCase):
         self.assertEqual(second["error"]["code"], "request_id_conflict")
         self.assertEqual(second_channel.calls, [])
 
-    # 24 相同请求重放：允许并标记 duplicate
-    def test_duplicate_same_digest_is_marked(self):
+    # 24 相同请求重复：不重新调用模型，回放已校验结果
+    def test_duplicate_same_digest_does_not_call_model(self):
         first = self.infer(FakeTransport(channel()), request_id="req-00000011")
-        self.assertEqual(first["duplicate_request"], False)
-        second = self.infer(FakeTransport(channel()), request_id="req-00000011")
-        self.assertEqual(second["status"], "success")
+        self.assertEqual(first["status"], "success")
+        self.assertFalse(first["duplicate_request"])
+        second_channel = FakeTransport()
+        second = self.infer(second_channel, request_id="req-00000011")
+        # 关键行为：命中幂等键后不得再发一次真实请求（不产生第二次费用）。
+        self.assertEqual(second_channel.calls, [])
+        self.assertEqual(second["status"], "duplicate")
         self.assertTrue(second["duplicate_request"])
+        self.assertTrue(second["replayed"])
+        self.assertEqual(second["replay_of"], first["invocation_id"])
+        self.assertEqual(second["output"], {"answer": "2"})
+        self.assertEqual(second["response_digest"], first["response_digest"])
+        self.assertFalse(second["phases"]["call_sent"])
+        self.assertFalse(second["phases"]["model_returned"])
+        self.assertTrue(second["log_written"])
+        self.assertEqual(MI.exit_code(second), 0)
+
+    # 24b 回放关闭：仍不重复调用，但明确“拿不到原输出”
+    def test_duplicate_without_replay_cache_does_not_call_model(self):
+        self.infer(FakeTransport(channel()), request_id="req-00000012")
+        # 删除结果缓存，保留审计：模拟“记录在、原输出不在”的场景。
+        result_dir = os.path.join(os.path.dirname(self.audit),
+                                  "model-inference-results")
+        for name in os.listdir(result_dir):
+            os.unlink(os.path.join(result_dir, name))
+        second_channel = FakeTransport()
+        second = self.infer(second_channel, request_id="req-00000012")
+        self.assertEqual(second_channel.calls, [])
+        self.assertEqual(second["status"], "duplicate")
+        self.assertFalse(second["replayed"])
+        self.assertIsNone(second["output"])
+        self.assertEqual(second["error"]["code"],
+                         "duplicate_result_unavailable")
+
+    # 24c 结果未知：默认不再花钱重试，显式 allow_retry 才允许一次
+    def test_unknown_outcome_requires_explicit_retry(self):
+        first_channel = FakeTransport(timeout())
+        first = self.infer(first_channel, request_id="req-00000013")
+        self.assertEqual(first["status"], "timeout")
+        self.assertEqual(len(first_channel.calls), 1)
+
+        second_channel = FakeTransport()
+        second = self.infer(second_channel, request_id="req-00000013")
+        self.assertEqual(second_channel.calls, [])
+        self.assertEqual(second["status"], "unknown_outcome")
+        self.assertEqual(second["error"]["code"], "previous_outcome_unknown")
+        self.assertEqual(second["previous"]["status"], "timeout")
+        self.assertEqual(MI.exit_code(second), 7)
+
+        retry_channel = FakeTransport(channel())
+        retry = self.infer(retry_channel, request_id="req-00000013",
+                           allow_retry=True)
+        self.assertEqual(len(retry_channel.calls), 1)
+        self.assertEqual(retry["status"], "success")
+        self.assertEqual(retry["retry_of"], first["invocation_id"])
+
+    # 24c-2 未发送的校验失败不得占住 request_id（真实事故回归，v9.22）
+    def test_unsent_conflict_row_does_not_poison_retry(self):
+        first_channel = FakeTransport(timeout())
+        first = self.infer(first_channel, request_id="req-00000016")
+        self.assertEqual(first["status"], "timeout")
+        # 同 id 不同内容 → 冲突且未发送；审计仍保留这次失败事实
+        conflict = self.infer(FakeTransport(), request_id="req-00000016",
+                              input="different input")
+        self.assertEqual(conflict["status"], "invalid_request")
+        self.assertFalse(conflict["phases"]["call_sent"])
+        # 回到正确内容 + 显式 allow_retry：不应被“未发送的失败行”挡住
+        retry_channel = FakeTransport(channel())
+        retry = self.infer(retry_channel, request_id="req-00000016",
+                           allow_retry=True)
+        self.assertEqual(retry["status"], "success")
+        self.assertEqual(len(retry_channel.calls), 1)
+        self.assertEqual(retry["retry_of"], first["invocation_id"])
+
+    # 24c-3 旧审计行没有 phases 字段：仍按“已发送”保守处理
+    def test_legacy_audit_row_without_phases_still_blocks(self):
+        parsed = MI.parse_request(request(request_id="req-00000017"))
+        with open(self.audit, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "invocation_id": "MIlegacy0001",
+                "caller": "app-growth-engine",
+                "request_id": "req-00000017",
+                "request_digest": parsed["request_digest"],
+                "status": "timeout",
+            }) + "\n")
+        channel_ = FakeTransport()
+        result = self.infer(channel_, request_id="req-00000017")
+        self.assertEqual(channel_.calls, [])
+        self.assertEqual(result["status"], "unknown_outcome")
+        self.assertEqual(result["previous"]["invocation_id"], "MIlegacy0001")
+
+    # 24c-4 崩溃窗口：只有 prepared（call_sent=false）→ 可证明未发送，允许发送
+    def test_prepared_only_is_provably_not_sent(self):
+        parsed = MI.parse_request(request(request_id="req-00000020"))
+        with open(self.audit, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "invocation_id": "MIprepared01",
+                "caller": "app-growth-engine",
+                "request_id": "req-00000020",
+                "request_digest": parsed["request_digest"],
+                "status": "prepared",
+                "intent_phase": "prepared",
+                "phases": {"request_accepted": True, "call_sent": False},
+            }) + "\n")
+        channel_ = FakeTransport(channel())
+        result = self.infer(channel_, request_id="req-00000020")
+        self.assertEqual(len(channel_.calls), 1)
+        self.assertEqual(result["status"], "success")
+
+    # 24c-5 崩溃窗口：dispatched（已发送）但无终态 → unknown，不静默重发
+    def test_dispatched_without_terminal_is_unknown(self):
+        parsed = MI.parse_request(request(request_id="req-00000021"))
+        with open(self.audit, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "invocation_id": "MIdispatch01",
+                "caller": "app-growth-engine",
+                "request_id": "req-00000021",
+                "request_digest": parsed["request_digest"],
+                "status": "dispatched",
+                "intent_phase": "dispatched",
+                "phases": {"request_accepted": True, "call_sent": True},
+            }) + "\n")
+        channel_ = FakeTransport()
+        result = self.infer(channel_, request_id="req-00000021")
+        # 上游可能已受理：不得静默再发一次（默认 unknown_outcome，exit 7）
+        self.assertEqual(channel_.calls, [])
+        self.assertEqual(result["status"], "unknown_outcome")
+        self.assertEqual(result["error"]["code"], "previous_outcome_unknown")
+        self.assertEqual(result["previous"]["status"], "dispatched")
+        self.assertEqual(MI.exit_code(result), 7)
+
+    # 24c-6 崩溃窗口：dispatched 但本机已有成功回放缓存 → 回放，不重发
+    def test_dispatched_with_cache_is_replayed(self):
+        first = self.infer(FakeTransport(channel()), request_id="req-00000022")
+        self.assertEqual(first["status"], "success")
+        # 模拟“发送成功并写了缓存，但终态审计行未落盘就崩溃”：只剩
+        # prepared + dispatched。
+        lines = self.audit_lines()
+        kept = [row for row in lines if row.get("status") in
+                ("prepared", "dispatched")]
+        with open(self.audit, "w", encoding="utf-8") as handle:
+            for row in kept:
+                handle.write(json.dumps(row) + "\n")
+        second_channel = FakeTransport()
+        second = self.infer(second_channel, request_id="req-00000022")
+        self.assertEqual(second_channel.calls, [])
+        self.assertEqual(second["status"], "duplicate")
+        self.assertTrue(second["replayed"])
+        self.assertEqual(second["output"], {"answer": "2"})
+
+    # 24c-7 审计历史不可读（路径是目录）→ 保护性停止，不发新请求
+    def test_unreadable_audit_blocks_new_send(self):
+        audit_dir = os.path.join(self.dir, "audit_as_dir")
+        os.makedirs(audit_dir)
+        channel_ = FakeTransport()
+        result = MI.infer(
+            request(request_id="req-00000023"), audit_log=audit_dir,
+            transport=channel_, api_key="test-key",
+            base_url="http://127.0.0.1:8317/v1")
+        self.assertEqual(channel_.calls, [])
+        self.assertEqual(result["status"], "unknown_outcome")
+        self.assertEqual(result["error"]["code"], "audit_unreadable")
+        self.assertEqual(MI.exit_code(result), 7)
+
+    # 24d allow_retry 不改变幂等摘要，旧记录仍可复用
+    def test_allow_retry_is_not_part_of_digest(self):
+        base = MI.parse_request(request(request_id="req-00000014"))
+        retry = MI.parse_request(request(request_id="req-00000014",
+                                         allow_retry=True))
+        self.assertEqual(base["request_digest"], retry["request_digest"])
+
+    # 24e 执行中：同一 request_id 已有进程持锁，不发第二次请求
+    def test_in_flight_duplicate_is_not_sent(self):
+        parsed = MI.parse_request(request(request_id="req-00000015"))
+        key = MI._lock_key(parsed)
+        lock_dir = os.path.join(os.path.dirname(self.audit), ".request-locks")
+        os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+        handle = open(os.path.join(lock_dir, key + ".lock"), "a+",
+                      encoding="utf-8")
+        try:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            transport = FakeTransport()
+            response = self.infer(transport, request_id="req-00000015")
+        finally:
+            handle.close()
+        self.assertEqual(transport.calls, [])
+        self.assertEqual(response["status"], "in_flight")
+        self.assertEqual(response["error"]["code"], "request_in_flight")
+        self.assertEqual(MI.exit_code(response), 7)
+
+    # 24e-2 执行中（跨进程）：另一个真实进程持锁时，本进程不得再发请求。
+    # 同进程双句柄只能证明 flock 用法；这里的子进程才区分“跨进程接管”。
+    def test_in_flight_is_detected_across_processes(self):
+        parsed = MI.parse_request(request(request_id="req-00000016"))
+        key = MI._lock_key(parsed)
+        lock_dir = os.path.join(os.path.dirname(self.audit), ".request-locks")
+        os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+        lock_path = os.path.join(lock_dir, key + ".lock")
+        child = subprocess.Popen(
+            [sys.executable, "-c",
+             "import fcntl,sys,time;"
+             "h=open(sys.argv[1],'a+');"
+             "fcntl.flock(h.fileno(), fcntl.LOCK_EX|fcntl.LOCK_NB);"
+             "print('locked', flush=True); time.sleep(30)",
+             lock_path],
+            stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(child.stdout.readline().strip(), "locked")
+            transport = FakeTransport()
+            response = self.infer(transport, request_id="req-00000016")
+        finally:
+            child.kill()
+            child.wait(timeout=10)
+        # 关键行为：另一个进程正在执行同一 request_id 时，不产生第二次真实调用。
+        self.assertEqual(transport.calls, [])
+        self.assertEqual(response["status"], "in_flight")
+        self.assertFalse(response["phases"]["call_sent"])
+
+    # 24e-3 锁域按逻辑请求（caller + request_id），不按含 digest 的缓存键：同 request_id、
+    # 不同内容的并发请求也不得同时发送（SOL 反例）。持锁时另一 digest 也必须 in_flight。
+    def test_different_digest_is_blocked_by_logical_request_lock(self):
+        digest_a = MI.parse_request(request(request_id="req-00000017",
+                                            input="合成输入 A"))
+        digest_b = MI.parse_request(request(request_id="req-00000017",
+                                            input="合成输入 B"))
+        # 前提：两请求同 request_id 但 digest 不同，缓存键也不同
+        self.assertNotEqual(digest_a["request_digest"], digest_b["request_digest"])
+        self.assertNotEqual(MI._request_key(digest_a), MI._request_key(digest_b))
+        # 但逻辑请求锁键相同
+        self.assertEqual(MI._lock_key(digest_a), MI._lock_key(digest_b))
+        key = MI._lock_key(digest_a)
+        lock_dir = os.path.join(os.path.dirname(self.audit), ".request-locks")
+        os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+        handle = open(os.path.join(lock_dir, key + ".lock"), "a+",
+                      encoding="utf-8")
+        try:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            transport = FakeTransport()
+            # 用与持锁者不同的 digest 发起，仍必须被挡下、不发送
+            response = self.infer(transport, request_id="req-00000017",
+                                  input="合成输入 B")
+        finally:
+            handle.close()
+        self.assertEqual(transport.calls, [])
+        self.assertEqual(response["status"], "in_flight")
+        self.assertFalse(response["phases"]["call_sent"])
+
+    # 24f 调用方边界是声明式白名单，响应如实标注
+    def test_caller_trust_is_declared_not_authenticated(self):
+        response = self.infer(FakeTransport(channel()))
+        trust = response["caller_trust"]
+        self.assertEqual(trust["level"], "declared")
+        self.assertFalse(trust["authenticated"])
+        self.assertEqual(trust["allowlist_source"], "env")
+        self.assertIn("不构成身份认证", trust["note"])
 
     # 25 零工具、store=false、单轮
     def test_zero_tool_and_store_false(self):
@@ -380,19 +642,225 @@ class ModelInferenceTests(unittest.TestCase):
         self.assertNotEqual(first["request_digest"], second["request_digest"])
         self.assertEqual(first["response_digest"], second["response_digest"])
 
-    # 29 审计不可写时仍返回真实结果
-    def test_audit_failure_does_not_hide_result(self):
+    # 29 审计不可写时 fail-closed：不发送、不产生结果
+    def test_audit_write_failure_fails_closed_without_send(self):
+        path = os.path.join(self.dir, "readonly-audit.jsonl")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("")
+        os.chmod(path, 0o400)
+        self.addCleanup(os.chmod, path, 0o600)
+        channel_ = FakeTransport(channel())
+        response = MI.infer(
+            request(request_id="req-00000014"), audit_log=path,
+            transport=channel_, api_key="test-key",
+            base_url="http://127.0.0.1:8317/v1")
+        # 意图无法落盘就发送 → 崩溃后磁盘零记录、恢复时静默重复计费。
+        self.assertEqual(channel_.calls, [])
+        self.assertEqual(response["status"], "failed")
+        self.assertEqual(response["error"]["code"], "audit_write_failed")
+        self.assertFalse(response["phases"]["call_sent"])
+        self.assertEqual(MI.exit_code(response), MI.EXIT_CODES["failed"])
+
+    # 29b 锁不可用（锁目录无法建立）→ fail-closed，不发送
+    def test_lock_unavailable_fails_closed_without_send(self):
         blocker = os.path.join(self.dir, "blocker")
         with open(blocker, "w", encoding="utf-8") as handle:
             handle.write("x")
+        channel_ = FakeTransport(channel())
         response = MI.infer(
-            request(request_id="req-00000014"),
+            request(request_id="req-00000018"),
             audit_log=os.path.join(blocker, "audit.jsonl"),
-            transport=FakeTransport(channel()), api_key="test-key",
+            transport=channel_, api_key="test-key",
             base_url="http://127.0.0.1:8317/v1")
+        self.assertEqual(channel_.calls, [])
+        self.assertEqual(response["status"], "failed")
+        self.assertEqual(response["error"]["code"], "lock_unavailable")
+        self.assertTrue(response["error"]["retryable"])
+
+    # 29c 审计内容无法解码（非 OSError）→ 按不可读保护性停止
+    def test_undecodable_audit_blocks_new_send(self):
+        with open(self.audit, "wb") as handle:
+            handle.write(b"\xff\xfe\x00bad\n")
+        channel_ = FakeTransport()
+        result = self.infer(channel_, request_id="req-00000019")
+        self.assertEqual(channel_.calls, [])
+        self.assertEqual(result["status"], "unknown_outcome")
+        self.assertEqual(result["error"]["code"], "audit_unreadable")
+        self.assertEqual(MI.exit_code(result), 7)
+
+    # 29d 意图记录形态：缺 call_sent 不能当成“未发送”
+    def test_was_sent_is_conservative_without_call_sent(self):
+        self.assertTrue(MI._was_sent({}))
+        self.assertTrue(MI._was_sent({"phases": {}}))
+        self.assertTrue(MI._was_sent({"phases": {"call_sent": True}}))
+        self.assertFalse(MI._was_sent({"phases": {"call_sent": False}}))
+
+    # 29e 回放必须保留 fallback 事实，不能把兜底结论伪装成主模型结果
+    def test_replay_restores_fallback_used(self):
+        first = self.infer(
+            FakeTransport(overload(), channel(model="gpt-6.2-astra")),
+            request_id="req-00000024", require_exact_model=False)
+        self.assertEqual(first["status"], "fallback_used")
+        self.assertTrue(first["fallback_used"])
+        second_channel = FakeTransport()
+        second = self.infer(second_channel, request_id="req-00000024",
+                            require_exact_model=False)
+        self.assertEqual(second_channel.calls, [])
+        self.assertEqual(second["status"], "duplicate")
+        self.assertTrue(second["replayed"])
+        self.assertTrue(second["fallback_used"])
+        self.assertEqual(second["actual_model"], "gpt-6.2-astra")
+
+    # 29f 回放关闭时不写结果缓存（不制造用不上的本地副本）
+    def test_replay_disabled_writes_no_cache(self):
+        os.environ[MI.REPLAY_ENV] = "off"
+        self.addCleanup(os.environ.pop, MI.REPLAY_ENV, None)
+        response = self.infer(FakeTransport(channel()),
+                              request_id="req-00000025")
         self.assertEqual(response["status"], "success")
-        self.assertFalse(response["log_written"])
-        self.assertEqual(response["log_error"], "audit_write_failed")
+        self.assertFalse(response["cache_written"])
+        self.assertFalse(os.path.exists(
+            os.path.join(self.dir, "model-inference-results")))
+
+    # 29g 已发送调用的终态审计必须在释放请求锁之前落盘
+    def test_terminal_record_written_before_lock_release(self):
+        order = []
+        original_lock = MI._request_lock
+        original_append = MI._append_audit
+
+        @contextlib.contextmanager
+        def spy_lock(audit_log, key):
+            with original_lock(audit_log, key) as acquired:
+                try:
+                    yield acquired
+                finally:
+                    order.append("lock-released")
+
+        def spy_append(path, record):
+            order.append("audit:" + str(record.get("status")))
+            return original_append(path, record)
+
+        with mock.patch.object(MI, "_request_lock", spy_lock), \
+                mock.patch.object(MI, "_append_audit", spy_append):
+            response = self.infer(FakeTransport(channel()),
+                                  request_id="req-00000026")
+        self.assertEqual(response["status"], "success")
+        self.assertIn("audit:success", order)
+        self.assertLess(order.index("audit:success"),
+                        order.index("lock-released"))
+
+    # 29h 无并发槽位时根本没发送：不得留下 prepared/dispatched 意图行
+    def test_no_slot_leaves_no_dispatched_intent(self):
+        with mock.patch.object(MI, "_max_concurrency", return_value=0):
+            blocked = self.infer(FakeTransport(), request_id="req-00000027")
+        self.assertEqual(blocked["status"], "failed")
+        self.assertEqual(blocked["error"]["code"], "concurrency_limit")
+        statuses = [r.get("status") for r in self.audit_lines()
+                    if r.get("request_id") == "req-00000027"]
+        self.assertNotIn("dispatched", statuses)
+        self.assertNotIn("prepared", statuses)
+        # 调用方修复后不必 allow_retry：同 request_id 直接重试就该真正发送，
+        # 而不是被一条“已发送”的幽灵意图判成 unknown_outcome。
+        retry_channel = FakeTransport(channel())
+        retried = self.infer(retry_channel, request_id="req-00000027")
+        self.assertEqual(len(retry_channel.calls), 1)
+        self.assertEqual(retried["status"], "success")
+
+    # 29i flock 的非竞争错误不是 in_flight：按锁不可用 fail-closed
+    def test_lock_oserror_is_not_reported_as_in_flight(self):
+        import fcntl
+        channel_ = FakeTransport()
+        with mock.patch.object(fcntl, "flock",
+                               side_effect=OSError("lock failed")):
+            response = self.infer(channel_, request_id="req-00000028")
+        self.assertEqual(channel_.calls, [])
+        self.assertEqual(response["status"], "failed")
+        self.assertEqual(response["error"]["code"], "lock_unavailable")
+
+    # 29j 锁被占用（BlockingIOError）才是 in_flight
+    def test_lock_contention_is_in_flight(self):
+        import fcntl
+        with mock.patch.object(fcntl, "flock",
+                               side_effect=BlockingIOError()):
+            response = self.infer(FakeTransport(), request_id="req-00000029")
+        self.assertEqual(response["status"], "in_flight")
+        self.assertEqual(response["error"]["code"], "request_in_flight")
+
+    # 29k 审计含损坏行：可能正是被截断的 dispatched/终态，不能跳过当无历史
+    def test_corrupt_audit_line_blocks_new_send(self):
+        with open(self.audit, "w", encoding="utf-8") as handle:
+            handle.write('{"caller": "app-growth-engine", "request_id": "req-\n')
+        channel_ = FakeTransport()
+        result = self.infer(channel_, request_id="req-00000030")
+        self.assertEqual(channel_.calls, [])
+        self.assertEqual(result["status"], "unknown_outcome")
+        self.assertEqual(result["error"]["code"], "audit_unreadable")
+
+    # 29l 畸形 call_sent（null）不能当“可证明未发送”
+    def test_null_call_sent_is_treated_as_sent(self):
+        normalized = MI.parse_request(request(request_id="req-00000031"))
+        MI._append_audit(self.audit, {
+            "invocation_id": "MIdeadbeef",
+            "caller": normalized["caller"],
+            "request_id": normalized["request_id"],
+            "request_digest": normalized["request_digest"],
+            "status": "dispatched",
+            "phases": {"call_sent": None},
+        })
+        result = self.infer(FakeTransport(), request_id="req-00000031")
+        self.assertEqual(result["status"], "unknown_outcome")
+        self.assertFalse(result["phases"]["call_sent"])
+
+    # 29m 回放缓存按审计文件命名空间隔离（日志轮转/换 --audit-log）
+    def test_replay_cache_is_namespaced_by_audit_path(self):
+        response = self.infer(FakeTransport(channel()),
+                              request_id="req-00000032")
+        self.assertTrue(response["cache_written"])
+        key = MI._request_key(
+            MI.parse_request(request(request_id="req-00000032")))
+        rotated = os.path.join(self.dir, "rotated-audit.jsonl")
+        self.assertIsNotNone(MI._read_cached_result(self.audit, key))
+        self.assertIsNone(MI._read_cached_result(rotated, key))
+
+    # 29n 回放必须由产生结果的那次发送回放，不能认给同键的其他调用
+    def test_replay_requires_producing_invocation(self):
+        first = self.infer(FakeTransport(channel()),
+                           request_id="req-00000033")
+        normalized = MI.parse_request(request(request_id="req-00000033"))
+        MI._append_audit(self.audit, {
+            "invocation_id": "MIfabricated",
+            "caller": normalized["caller"],
+            "request_id": normalized["request_id"],
+            "request_digest": normalized["request_digest"],
+            "status": "success",
+            "response_digest": first["response_digest"],
+            "phases": {"call_sent": True},
+        })
+        channel_ = FakeTransport()
+        second = self.infer(channel_, request_id="req-00000033")
+        self.assertEqual(channel_.calls, [])
+        self.assertEqual(second["status"], "duplicate")
+        self.assertFalse(second["replayed"])
+        self.assertEqual(second["error"]["code"],
+                         "duplicate_result_unavailable")
+
+    # 29o 缓存输出被改写：摘要重算不符就不回放
+    def test_tampered_replay_cache_is_not_served(self):
+        self.infer(FakeTransport(channel()), request_id="req-00000034")
+        key = MI._request_key(
+            MI.parse_request(request(request_id="req-00000034")))
+        path = os.path.join(self.dir, "model-inference-results",
+                            key + ".json")
+        with open(path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        payload["output"] = {"answer": "3"}
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        channel_ = FakeTransport()
+        second = self.infer(channel_, request_id="req-00000034")
+        self.assertEqual(channel_.calls, [])
+        self.assertEqual(second["status"], "duplicate")
+        self.assertFalse(second["replayed"])
 
     # 30 CLI：stdout 只有机器可解析 JSON
     def test_cli_invalid_request_is_machine_readable(self):

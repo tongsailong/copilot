@@ -1,0 +1,213 @@
+{
+  "cases": [
+    {
+      "case_id": "C01",
+      "categories": [
+        "visual",
+        "cognition",
+        "complex"
+      ],
+      "category": "visual",
+      "goal_excerpt": "建设 Copilot 正式通用 AI 推理能力：model-inference/v1 非交互式结构化模型调用接口，独立于工程认知体系，并完成真实 GPT 调用、测试、运行时同步与文档",
+      "state_path": ".copilot-tasks/copilot-generic-inference-2026-12-02/state.json",
+      "state_sha256": "0e40972363dc3577155e17fc1b7171641706d495ca04d43ac1e9c69f81e9f9ec",
+      "task_id": "copilot-generic-inference-2026-12-02"
+    },
+    {
+      "case_id": "C02",
+      "categories": [
+        "cross_session",
+        "intervention"
+      ],
+      "category": "cross_session",
+      "goal_excerpt": "跨会话交接验证",
+      "state_path": ".copilot-tasks/e2e-v913-handover-2026-11-26/state.json",
+      "state_sha256": "48c7ce29b1c090ec26521dc18f1d36aed21a2678594fde9410ef3567b271e3c0",
+      "task_id": "e2e-v913-handover"
+    },
+    {
+      "case_id": "C03",
+      "categories": [
+        "intervention",
+        "long_running"
+      ],
+      "category": "intervention",
+      "goal_excerpt": "全面评审 Copilot 治理 Skill 并自主实施有明确价值的优化升级（轻量/高效/可靠/自主/易维护），交付 v9.3.0",
+      "state_path": ".copilot-tasks/copilot-review-2026-11-21/state.json",
+      "state_sha256": "06cd3e2f39042b8be4b605b64ef991d717423226e2229d8a7e6e1315ea597827",
+      "task_id": "copilot-review-v930"
+    },
+    {
+      "case_id": "C04",
+      "categories": [
+        "cognition",
+        "complex"
+      ],
+      "category": "cognition",
+      "goal_excerpt": "提升 GPT-6.2 SOL 在 Copilot 生命周期中的认知参与，并实现 SOL 故障时 Astra 单次自动兜底；ZCode 仍为唯一执行与技术决策主体",
+      "state_path": ".copilot-tasks/copilot-gpt-cognition-enhancement-2026-11-28/state.json",
+      "state_sha256": "2274404f93507a46253a293388d78f571507bf8bcd4480afa65da65a8d37c4d5",
+      "task_id": "copilot-gpt-cognition-enhancement-2026-11-28"
+    },
+    {
+      "case_id": "C05",
+      "categories": [
+        "complex"
+      ],
+      "category": "complex",
+      "goal_excerpt": "Copilot 经 CPA 调用 GPT-6.2 SOL 的可靠性专项：还原 408/502/503 根因，修复 Copilot 侧错误分类/Retry-After/恢复与幂等缺陷，补定向测试，同步运行时并交付报告",
+      "state_path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/state.json",
+      "state_sha256": "c1e4b0f1a616b45729fb9946318a4dc743638e98812206814ccba5680b5063c1",
+      "task_id": "copilot-cpa-sol-reliability-20261125"
+    },
+    {
+      "case_id": "C06",
+      "categories": [
+        "bugfix"
+      ],
+      "category": "bugfix",
+      "goal_excerpt": "Copilot 经 CPA 调用 SOL 的遗留可靠性问题：Retry-After 最短等待语义、408 跨阶段退避、CPA 408 冷却诊断（只读）、交付记录一致性；交付可验证修复与独立 follow-up 报告",
+      "state_path": ".copilot-tasks/cpa-sol-reliability-followup-2026-11-25/state.json",
+      "state_sha256": "cc2e97611f50b92d453fcee1a759244b0ccc770e5207a805d6094d6da8220fe3",
+      "task_id": "task-3d67b9921789fb59"
+    },
+    {
+      "case_id": "C07",
+      "categories": [
+        "release"
+      ],
+      "category": "release",
+      "goal_excerpt": "Copilot v9.9.0 正式交付：提交、推送、PR 合并与运行时同步",
+      "state_path": ".copilot-tasks/astra-v990-release-2026-11-25/state.json",
+      "state_sha256": "9bbe5fb9ab9d948a448b8fe2f5853d8a9153e3e799f462efdffc66bbe8a9c6df",
+      "task_id": "copilot-astra-v990-release-20261125"
+    },
+    {
+      "case_id": "C08",
+      "categories": [
+        "mechanical"
+      ],
+      "category": "mechanical",
+      "goal_excerpt": "v9.10.0 最终验收补强：解释测试数量差异、收敛无消费者的 SOL 兼容入口、修复旧格式写入缺陷、补齐旧调度只读兼容，并核实 Git/运行时状态",
+      "state_path": ".copilot-tasks/v910-acceptance-hardening-2026-11-25/state.json",
+      "state_sha256": "efa68156c46450f4714b9fc8c47ceedf0b1bb1a86ddc1fe905bda7d40caecfde",
+      "task_id": "task-b46d30d83541261f"
+    },
+    {
+      "case_id": "C09",
+      "categories": [
+        "ordinary"
+      ],
+      "category": "ordinary",
+      "goal_excerpt": "GPT-6.2 Astra 默认认知引擎迁移与调用效率优化",
+      "state_path": ".copilot-tasks/astra-default-brain-2026-11-25/state.json",
+      "state_sha256": "73eee1c8bfcbced927743bac44979ab0d678351a642b4ca8c75262811b65a817",
+      "task_id": "copilot-astra-default-brain-optimization-20261125"
+    },
+    {
+      "case_id": "C10",
+      "categories": [
+        "cognition",
+        "long_running",
+        "complex"
+      ],
+      "category": "cognition",
+      "goal_excerpt": "复盘 Copilot 最近真实使用记录并修复强制认知调度/收口时序/证据采集/建议落实缺陷，完成运行时同步与 G1–G3 收口",
+      "state_path": ".copilot-tasks/copilot-retro-review-opt-2026-12-01/state.json",
+      "state_sha256": "e29d7b223f37669eccba691ab7182218a7cb9861ce54f579bd5c16c3565926c2",
+      "task_id": "copilot-retro-review-opt-2026-12-01"
+    },
+    {
+      "case_id": "C11",
+      "categories": [
+        "cognition",
+        "complex"
+      ],
+      "category": "cognition",
+      "goal_excerpt": "对 /media/vdb/projects/copilot 源码与运行时做独立评审，并实施有真实收益的最小修改",
+      "state_path": ".copilot-tasks/copilot-self-review-2026-11-27/state.json",
+      "state_sha256": "dfe8fffc7f597caa2a861c0c8b14850750054ecbf1d1d226333349f016492f7c",
+      "task_id": "copilot-self-review-2026-11-27"
+    },
+    {
+      "case_id": "C12",
+      "categories": [
+        "intervention",
+        "cognition",
+        "long_running"
+      ],
+      "category": "intervention",
+      "goal_excerpt": "让 Copilot 认知真正接触 ZCode 工程现场：自动装配确定性现场事实（Git 基线/改动文件/证据文件一致性/相关历史知识），支持方案挑战与跨会话认知连续性；ZCode 仍为唯一执行与技术决策主体",
+      "state_path": ".copilot-tasks/copilot-site-cognition-2026-11-29/state.json",
+      "state_sha256": "43b59b6ed8c399694678fa84a0b87de3e4530b51cca4cae85bf654466d330291",
+      "task_id": "copilot-site-cognition-2026-11-29"
+    },
+    {
+      "case_id": "C13",
+      "categories": [
+        "release"
+      ],
+      "category": "release",
+      "goal_excerpt": "将 SOL 可靠性专项 9 项改动作为单个原子提交交付到 origin/main，同步 ZCode 运行时并逐文件核验",
+      "state_path": ".copilot-tasks/copilot-sol-reliability-release-20261125/state.json",
+      "state_sha256": "3b2e1f261d218c953e9a93b8ba1218b39222ef56cec05ce61f43a4e400e36317",
+      "task_id": "copilot-sol-reliability-release-20261125"
+    },
+    {
+      "case_id": "C14",
+      "categories": [
+        "ordinary"
+      ],
+      "category": "ordinary",
+      "goal_excerpt": "真实验证 gpt-6.2-sol 可用性；成功则把 Copilot 默认认知模型回切为 gpt-6.2-sol 并保留 Astra 显式可选，失败则保持 Astra",
+      "state_path": ".copilot-tasks/copilot-sol-revalidation-2026-11-28/state.json",
+      "state_sha256": "a9bf662f733cb664b78edba86b2213bce3bf8a893374415f47289beecaf40cce",
+      "task_id": "copilot-sol-revalidation-2026-11-28"
+    },
+    {
+      "case_id": "C15",
+      "categories": [
+        "intervention",
+        "cognition",
+        "long_running",
+        "complex"
+      ],
+      "category": "intervention",
+      "goal_excerpt": "Copilot v9.13.0 自主执行闭环与生命周期可靠性升级：以友盟真实停止事件为样本修复决策承接、PARTIAL 真实续跑、Astra 不阻断、Stop/跨会话恢复、义务终态与状态机一致性，并完成 T1–T7 与真实宿主验收",
+      "state_path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/state.json",
+      "state_sha256": "79a7e6cbd7206437e9b089610f9bb3adf2af0c4d18b8341cafac6212a764cd5e",
+      "task_id": "copilot-v9.13-autonomy-2026-11-26"
+    },
+    {
+      "case_id": "C16",
+      "categories": [
+        "release"
+      ],
+      "category": "release",
+      "goal_excerpt": "Copilot v9.14.0：把已验证的 GPT-6.2 SOL 默认认知模型回切正式提交、推送、PR + CI 合并，并从 main 同步运行时",
+      "state_path": ".copilot-tasks/copilot-v914-sol-default-release-2026-11-28/state.json",
+      "state_sha256": "77d3dae37e115e3d504ff4149bccfb7f21b53a9e15b46dfd6a41afba7c8cf637",
+      "task_id": "copilot-v914-sol-default-release-2026-11-28"
+    }
+  ],
+  "metrics_version": "2026-12-03.1",
+  "note": "冻结案例清单：state_sha256 用于发现案例数据漂移；新增案例只追加，不改写既有 case_id。",
+  "schema": "copilot-capability-eval/v1",
+  "selection": {
+    "categories": [
+      "visual",
+      "cross_session",
+      "intervention",
+      "cognition",
+      "long_running",
+      "complex",
+      "bugfix",
+      "release",
+      "mechanical",
+      "ordinary"
+    ],
+    "max_cases": 16,
+    "rule": "确定性分层：按固定类别顺序各取一个，再按 task_id 补齐；排除未收口任务与评测任务自身。"
+  },
+  "workspace": "/media/vdb/projects/copilot"
+}
