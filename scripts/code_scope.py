@@ -594,19 +594,3 @@ def capture_code_snapshot(workspace: str = "",
     if cache_key is not None:
         cache[cache_key] = copy.deepcopy(snapshot)
     return snapshot
-
-
-def _snapshot_known_paths(items: object) -> set[str]:
-    """收集快照中顶层/子模块/嵌套仓库的文件相对路径（path 均为仓库根相对）。"""
-    out: set[str] = set()
-    if not isinstance(items, list):
-        return out
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        base = str(item.get("path") or "").strip("/")
-        for entry in item.get("files") or []:
-            if isinstance(entry, dict) and entry.get("path"):
-                out.add((base + "/" + str(entry["path"])).strip("/"))
-        out |= _snapshot_known_paths(item.get("nested") or [])
-    return out

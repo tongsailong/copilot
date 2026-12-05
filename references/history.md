@@ -50,6 +50,38 @@
   摘要必须与记录时一致才允许重锚定；先用新证据改动交付物再逐条处置建议，仍失败关闭。
 - 协议文档与最小示例：`references/model-inference.md`；实现：`scripts/model_inference.py`。
 
+## v9.23.0（2026-12-04）Occam 专项：UserPromptSubmit 作用域、单次读取、按需解析、死代码
+
+全部改动先测量后修改；只有第一项产生可测墙钟收益，其余不声称性能。测量口径与全部数值见
+`.copilot-tasks/copilot-occam-2026-12-04/measure.md`（任务目录，不入库）。
+
+- **UserPromptSubmit 作用域求值**：钩子原来每回合 `collect(session="")` 全量解析工作区所有
+  任务（当前现场 78 任务 / 8.01 MB `state.json`，进程内 105.6 ms），再在内存里筛本会话行。
+  改为先按 `session.json` 绑定过滤、只读本会话任务的状态（7.5 ms），存在其它会话/未绑定
+  任务时注入一行**无计数**披露；本会话无绑定任务时退回全量路径，保留未绑定候选选择、
+  歧义退出码与记录语义。实测 UserPromptSubmit 218.3 → 130.5 ms（−40.2%，n=21 交替；
+  首轮 215.2 → 120.0 为同量级）。生产入口差分回放（绑定会话/无会话/损坏绑定/无绑定正例）
+  证明退出码、用户输入登记与 `save_seq` 与 v9.22.0 逐项相同；已知诊断差异是本会话有
+  绑定时不再播报其它会话的读取异常，该告警仍在该任务所属会话恢复时与 `status` 中保留。
+- **状态写入单次读取**：`save_state` 的并发校验与内容比较共用同一次盘上读取（`_read_current_state`），
+  不再为 `_same_content` 再解析一遍；实测在 17 KB–81 KB 状态上低于噪声，收益是少一次全量解析。
+- **按需主模型解析**：`cognition_advice_summary` 原来无条件 `cognition_required_model()`
+  （首调用 `import cognition_call` 12.2–12.5 ms）。改为只有评审优化命中才解析并注入；
+  普通任务首调用降到 0.4 ms。CLI 侧无收益（`build_parser` 已引用该模块常量），收益只在
+  不导入 dispatch 的钩子进程。
+- **调度历史摘要化**：`_history` 的 `cognition_schedule_sync` 条目改记摘要（总数/待办/漏调/
+  周期/待决义务）而非整段调度快照；样例状态 17,221 → 16,178 B（−6.1%）。
+- **死代码清理**：`cognition_schedule.dispatch_path`/`runnable_command`、
+  `copilot_dispatch.TASK_POLICY_COMMANDS`、`copilot_stop_guard.CAPTURE_MAX_TARGETS`、
+  `efficiency_report.HOST_DB_DEFAULT`、`governance.ADVICE_KINDS`、
+  `model_inference._allowed_callers`、`native_agent._PAYLOAD_PATH_KEYS`、
+  `code_scope._snapshot_known_paths`、`prompt_recall.MAX_SNIPPETS`；`agent_policy` 改为
+  命令内导入。均零引用，不声称性能收益。
+- **未做（记录理由）**：`cognition_call`/`model_inference` 顶层导入无法惰性化
+  （`build_parser` 用其常量作 argparse 默认值）；认知调用时序、`_context_lines` 去重、
+  SKILL.md 再瘦身、sha256/now_iso 合并、`persist_next_step` 内存复用均因改变语义或
+  并发正确性未做。
+
 ## v9.22.0（2026-12-04）建议-验证强绑定、Finding 来源追踪、评测基线逐文件完整性
 
 - **建议与验证分离（R1）**：逐条建议的处置（accepted / partially_accepted / rejected /

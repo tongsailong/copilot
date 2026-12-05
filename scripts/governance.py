@@ -386,20 +386,27 @@ def _fsync_dir(path: str) -> None:
         os.close(fd)
 
 
-def _check_expect(path: str, expect: dict) -> None:
-    if expect.get("absent"):
-        if os.path.exists(path):
-            raise GovernanceError(
-                f"任务状态在初始化落盘前已被创建：{path}；拒绝覆盖已有任务。")
+def _read_current_state(path: str) -> dict:
+    """读取盘上状态，供并发校验与内容比较共用（一次读取，两处复用）。
+
+    不存在按空状态处理（首次写入）；解析失败一律失败关闭：调用方要么要覆盖它、
+    要么要与它比较，两种情况下“读不懂当前状态”都不能当成“没有变化”。
+    """
     try:
         with open(path, "r", encoding="utf-8") as fh:
             current = json.load(fh)
     except FileNotFoundError:
-        current = {}
+        return {}
     except (OSError, ValueError) as exc:
         raise GovernanceError(f"无法读取任务状态 {path} 做并发校验：{exc}") from None
-    if not isinstance(current, dict):
-        current = {}
+    return current if isinstance(current, dict) else {}
+
+
+def _check_expect(current: dict, expect: dict, path: str = "") -> None:
+    if expect.get("absent"):
+        if path and os.path.exists(path):
+            raise GovernanceError(
+                f"任务状态在初始化落盘前已被创建：{path}；拒绝覆盖已有任务。")
     if "save_seq" in expect:
         actual = _save_seq(current)
         want = _save_seq({"save_seq": expect["save_seq"]})
@@ -409,12 +416,7 @@ def _check_expect(path: str, expect: dict) -> None:
                 "请重新读取状态后再提交。")
 
 
-def _same_content(path: str, payload: dict) -> bool:
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            current = json.load(fh)
-    except (OSError, ValueError):
-        return False
+def _same_content(current: dict, payload: dict) -> bool:
     if not isinstance(current, dict):
         return False
     keys = ("updated", "save_seq")
@@ -432,16 +434,19 @@ def save_state(path: str, state: dict, expect: dict | None = None) -> None:
     with open(lock_path, "a+", encoding="utf-8") as lock_fh:
         _lock_file(lock_fh)
         try:
+            # 一次读取同时服务「save_seq 并发校验」与「内容未变则不写」：
+            # 大状态下这两次全量解析曾各做一遍，是每次写入的固定浪费。
+            current = _read_current_state(target)
             if expect is not None:
                 expect = dict(expect)
                 expect.setdefault("save_seq", _save_seq(state))
-                _check_expect(target, expect)
+                _check_expect(current, expect, target)
             elif os.path.exists(target):
-                _check_expect(target, {"save_seq": _save_seq(state)})
+                _check_expect(current, {"save_seq": _save_seq(state)}, target)
             payload = dict(state)
             payload["save_seq"] = _save_seq(state) + 1
             payload["updated"] = now_iso()
-            if _same_content(target, payload):
+            if _same_content(current, payload):
                 return
             fd, tmp = tempfile.mkstemp(prefix=".copilot-governance-", dir=directory,
                                        text=True)
@@ -5856,7 +5861,6 @@ ADVICE_VERIFICATION_ALIASES = {
 # 只有“可行动建议”进入处置清单。judgment / risks / alternatives / tradeoffs /
 # agenda / verify 是判断与审查信息，不是待执行条项；把它们也算成建议会让处置
 # 变成机械打勾，反而掩盖真正被采纳的行动。
-ADVICE_KINDS = ("strategy", "priority", "decision")
 ADVICE_DISPOSITIONS = ("accepted", "partially_accepted", "rejected", "deferred")
 ADVICE_STATUS_LABELS = {
     "accepted": "ACCEPTED",
@@ -8410,6 +8414,21 @@ def cognition_required_model() -> str:
         return ""
 
 
+def advice_required_model(state: dict) -> str:
+    """只有评审优化命中时才解析规范主模型标识。
+
+    `required_model` 的唯一消费者是评审优化路径（`review_policy.cognition_advice`
+    仅在 `review_optimization.hit` 时把它写进建议与义务）。普通任务的建议不含该
+    字段，却会因此加载 124 KB 的 `cognition_call`（连带 urllib 与网络栈），实测约
+    20 ms/次——这是 Hook 每回合都付的固定成本。命中判定本身是纯本地正则，约 0.1 ms。
+    """
+    try:
+        hit = bool((RP.review_optimization(state) or {}).get("hit"))
+    except Exception:  # pragma: no cover - 判定失败时退回旧行为（解析并注入）
+        hit = True
+    return cognition_required_model() if hit else ""
+
+
 def cognition_advice_summary(state: dict, *, gates_passed: bool = False,
                        user_request: bool = False, review_requested: bool = False,
                        triggers: list[str] | None = None,
@@ -8440,7 +8459,7 @@ def cognition_advice_summary(state: dict, *, gates_passed: bool = False,
         user_request=user_request,
         review_requested=review_requested,
         workspace=str(state.get("workspace") or ""),
-        required_model=cognition_required_model())
+        required_model=advice_required_model(state))
 
 
 def sync_cognition_schedule(state: dict, *, closed: bool = False,
@@ -8491,11 +8510,32 @@ def sync_cognition_schedule(state: dict, *, closed: bool = False,
                        command_policy=command_policy,
                        command_source=command_source)
     if changes:
+        # history 里只留可复核的计数与待办编号：完整 `summary` 可由状态重算，
+        # 内嵌进每条历史会让 state 随命令次数单调膨胀（实测占全量状态 10%，
+        # 其中 8.5% 是这份可重算的快照），进而拖慢每次 load/save 与 Hook 扫描。
         _history(state, "cognition_schedule_sync", {
             "changes": changes,
-            "summary": SCH.summary(state),
+            "summary": _schedule_history_summary(state),
         })
     return {"advice": advice, "changes": changes, "schedule": SCH.summary(state)}
+
+
+def _schedule_history_summary(state: dict) -> dict:
+    """调度历史的紧凑摘要（字段固定、体积有界）。"""
+    summary = SCH.summary(state)
+    return {
+        "total": summary.get("total"),
+        "pending": summary.get("pending"),
+        "missed": summary.get("missed"),
+        "cycle": summary.get("cycle"),
+        "task_policy": summary.get("task_policy"),
+        "pending_obligations": [
+            item.get("obligation_id")
+            for item in summary.get("pending_obligations") or []
+            if isinstance(item, dict)],
+        "next": (summary.get("next") or {}).get("obligation_id")
+        if isinstance(summary.get("next"), dict) else "",
+    }
 
 
 def resolve_cognition_obligation(state: dict, obligation_id: str, *, status: str,

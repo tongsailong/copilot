@@ -161,10 +161,6 @@ def _now_iso() -> str:
         timespec="seconds")
 
 
-def _allowed_callers() -> set[str]:
-    return set(_caller_policy()["allowed"])
-
-
 def _caller_policy() -> dict:
     """调用方白名单的来源与信任级别（声明式，不是身份认证）。
 

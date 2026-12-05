@@ -124,7 +124,6 @@ CAPTURE_ACK_FILE = ".capture.json"
 CAPTURE_ACK_SCHEMA = "copilot-capture-ack/v1"
 CAPTURE_PROMPT_LIMIT = 1700
 CAPTURE_STATUSES = ("done", "skipped", "failed")
-CAPTURE_MAX_TARGETS = 2
 
 
 def _env_off() -> bool:
@@ -490,6 +489,7 @@ def _pending_inputs(task_dir: str, state: dict) -> list[dict]:
 
 def collect(root: str, *, session: str = "",
             include_open: bool = False, include_pending: bool = False,
+            stats: dict | None = None,
             ) -> tuple[list[dict], list[dict]]:
     """返回 (要求续跑的任务, 异常)。
 
@@ -502,9 +502,14 @@ def collect(root: str, *, session: str = "",
     `include_pending=True` 额外纳入“没有续跑动作但有未处置且可处置的用户输入”的
     任务：Stop 必须先把用户刚给出的授权/决策落地（`input --consume/--dismiss`），
     否则“用户说继续”会在回合结束时被静默丢弃。
+
+    `stats` 可选：调用方传入空字典时回填按会话过滤时的绑定计数
+    （`bound`/`corrupt`/`others`），用于在不读其它任务状态的前提下给出
+    “另有其它会话任务”的提示。
     """
     rows: list[dict] = []
     anomalies: list[dict] = []
+    counts = stats if isinstance(stats, dict) else None
     base = os.path.join(root, TASKS_DIR)
     try:
         names = sorted(os.listdir(base))
@@ -538,7 +543,13 @@ def collect(root: str, *, session: str = "",
         else:
             binding = "foreign"
         if session and binding not in ("bound", "corrupt"):
+            if counts is not None:
+                counts["others"] = int(counts.get("others") or 0) + 1
             continue
+        if counts is not None:
+            counts["corrupt" if binding == "corrupt" else "bound"] = \
+                int(counts.get("corrupt" if binding == "corrupt" else "bound")
+                    or 0) + 1
         if bind_error:
             anomalies.append({"kind": "binding", "task_id": name,
                               "task_dir": task_dir, "state_path": path,
@@ -555,7 +566,10 @@ def collect(root: str, *, session: str = "",
         if _task_disabled(state):
             continue
         try:
-            cont = G.continuation(state)
+            # `G.continuation(state)` 内部先跑一次完整 evaluate，而 evaluate 尾部
+            # 又会算一遍 continuation（实测 78 个任务 = eval 78 / cont 156）。
+            # 直接取 evaluate 的结果：语义等价，少一遍重复计算。
+            cont = G.evaluate(state).get("continuation") or {}
         except Exception as exc:  # noqa: BLE001 - 任何异常都不能变成静默放行
             anomalies.append({"kind": "evaluate", "task_id": name,
                               "task_dir": task_dir, "state_path": path,
@@ -1105,12 +1119,19 @@ def _pointer_text(rows: list[dict], anomalies: list[dict] | None = None,
 
 
 def _user_prompt_text(rows: list[dict], anomalies: list[dict] | None = None,
-                      session: str = "") -> str:
+                      session: str = "", scoped: bool = False,
+                      hidden_others: bool = False) -> str:
     """用户回合提示：只展开归属本会话的任务，其它任务收敛成一行。
 
     这个块每一轮用户输入都会注入，所以细节必须有界：只有本会话负责的任务可能因为
     这条消息恢复执行，展开其它会话/未绑定任务的完整阻塞原因只会挤占上下文、并把
     会话引向不该由它接管的旧任务（实测一条无关的“你好”也会带上 636 字旧任务原因）。
+
+    `scoped` 表示本回合只求值了本会话的任务（`hidden_others`：扫描时还跳过了其它
+    会话/未绑定任务）。作用域求值下 `others` 只可能来自绑定文件损坏的兜底读取，
+    拿它计数会给出一个“看起来精确但不完整”的数字，所以只给无计数提示——精确的
+    未闭合条数需要全量求值（实测约 100 ms/回合），而这条提示的作用是“不并发接管”，
+    不依赖具体数字。全量求值时计数完整准确，保持原有措辞。
     """
     bound: list[dict] = []
     others: list[dict] = []
@@ -1138,9 +1159,15 @@ def _user_prompt_text(rows: list[dict], anomalies: list[dict] | None = None,
         if len(bound) > USER_PROMPT_MAX_TASKS:
             lines.append(f"- 本会话另有 {len(bound) - USER_PROMPT_MAX_TASKS} 个未闭合任务；"
                          "用 status 查看。")
-        if others:
+        if others and not scoped:
+            # 全量求值路径：`others` 就是全部其它任务，计数是准确的。
             lines.append(f"- 另有 {len(others)} 个未闭合任务归属其它会话或未绑定会话"
                          "（只读；不并发接管，需要时先 status --json 核对）。")
+        elif others or hidden_others:
+            # 作用域求值路径：`others` 只包含因绑定文件损坏而被迫读取的任务，
+            # 其余任务只由绑定扫描知道存在，所以只说存在性、不给计数。
+            lines.append("- 另有任务归属其它会话或未绑定会话（本回合只求值本会话任务，"
+                         "不并发接管；需要时先 status --json 核对）。")
     if anomalies:
         lines.append(f"- 另有 {len(anomalies)} 处任务状态读取异常；先按 status 的 fix 提示"
                      "处理，不得忽略，也不得伪造 PASS。")
@@ -1684,8 +1711,22 @@ def cmd_user_prompt() -> int:
         tasks_n = 0
         input_note = "none"
         if root:
-            rows, anomalies = collect(root, session="", include_open=True,
-                                      include_pending=True)
+            stats: dict = {}
+            if session:
+                # 有会话标识时只求值本会话的任务：全量求值要解析工作区里所有
+                # 任务的 state JSON（实测 78 个任务 / 8 MB ≈ 100 ms/回合），
+                # 而过滤后只需要 1 个任务（≈ 9 ms）。选中行为完全相同。
+                rows, anomalies = collect(root, session=session, include_open=True,
+                                          include_pending=True, stats=stats)
+                if not rows:
+                    # 没有本会话任务时退回全量视图：保留“工作区唯一未绑定候选”
+                    # 的记录语义与归属判定，这类会话本来就要求值全部任务。
+                    rows, anomalies = collect(root, session="", include_open=True,
+                                              include_pending=True)
+                    stats = {}
+            else:
+                rows, anomalies = collect(root, session="", include_open=True,
+                                          include_pending=True)
             # 先把本回合用户原话落到候选任务（只记录，不解除阻塞）：用户批准/授权
             # 必须成为可审计的任务事实，否则模型漏跑一次 unblock 就会随上下文丢失。
             input_note = _record_prompt(root, session, payload, rows)
@@ -1705,7 +1746,8 @@ def cmd_user_prompt() -> int:
             if mine or corrupt or ambiguous:
                 task_text = _user_prompt_text(
                     rows, anomalies if (mine or ambiguous) else corrupt,
-                    session=session)
+                    session=session, scoped=bool(stats),
+                    hidden_others=bool(stats.get("others")))
                 tasks_n = len(mine)
         if not task_text and not recall_text and not review_text:
             _log(0, root or start, session=session,
