@@ -870,7 +870,8 @@ class UserPromptHookTests(StopGuardBase):
         self.assertEqual(proc.stdout.strip(), "")
 
     def test_own_task_suppresses_foreign_detail(self):
-        # 本会话有任务时只展开本会话的，其它任务给一行计数，不展开原因。
+        # 本会话有任务时只展开本会话的，其它任务只给一行存在性提示，不展开原因。
+        # 作用域求值没有解析其它任务，所以这一行不带计数（计数只属于全量路径）。
         other_task = os.path.join(self.workspace, ".copilot-tasks", "t2")
         os.makedirs(other_task, exist_ok=True)
         other_state = os.path.join(other_task, "state.json")
@@ -883,7 +884,27 @@ class UserPromptHookTests(StopGuardBase):
         text = self.injected(self.run_prompt())
         self.assertIn(self.state()["task_id"], text)
         self.assertIn("归属其它会话或未绑定会话", text)
+        self.assertIn("本回合只求值本会话任务", text)
+        self.assertNotIn("另有 1 个未闭合任务", text)
         self.assertNotIn("别人的阻塞原因", text)
+
+    def test_foreign_corrupt_binding_is_flagged_without_count(self):
+        # 作用域求值会因绑定文件损坏而被迫读取别的会话任务（fail-closed），此时
+        # 拿它计数会给出“看起来精确但不完整”的数字：只报存在性，同时保留异常提示。
+        other_task = os.path.join(self.workspace, ".copilot-tasks", "t2")
+        os.makedirs(other_task, exist_ok=True)
+        other_state = os.path.join(other_task, "state.json")
+        G.start_state(other_state, goal="别人的任务", contract=CONTRACT,
+                      test_policy={"required": False}, workspace=self.workspace)
+        G.plan_state(other_state, PLAN)
+        with open(os.path.join(other_task, "session.json"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("{bad\n")
+        text = self.injected(self.run_prompt())
+        self.assertIn(self.state()["task_id"], text)
+        self.assertIn("本回合只求值本会话任务", text)
+        self.assertIn("任务状态读取异常", text)
+        self.assertNotIn("另有 1 个未闭合任务", text)
 
     def test_missing_session_id_still_points_at_single_task(self):
         # 宿主没给会话标识且只有一个候选任务：归属无歧义，不能整块静默。

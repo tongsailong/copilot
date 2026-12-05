@@ -234,9 +234,6 @@ def _rollout_model(meta: dict, override: str = "") -> str:
         "无法确认实际模型。")
 
 
-_PAYLOAD_PATH_KEYS = ("file_path", "path", "pattern")
-
-
 def _usage(meta: dict) -> dict:
     data = meta["data"]
     raw = data.get("usage") if isinstance(data.get("usage"), dict) else {}

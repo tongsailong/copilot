@@ -35,7 +35,6 @@ from datetime import datetime, timedelta, timezone
 SCHEMA = "copilot-efficiency-report/v1"
 DEFAULT_RECALL = "~/.zcode/copilot-runs/context-recall/events.jsonl"
 SKILL_LIMIT_BYTES = 100_000
-HOST_DB_DEFAULT = "~/.zcode/cli/db/db.sqlite"
 
 
 def _now() -> datetime:

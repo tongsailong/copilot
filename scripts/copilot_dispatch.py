@@ -49,13 +49,14 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import governance as G  # noqa: E402
-import agent_policy as AP  # noqa: E402
 import review_policy as RP  # noqa: E402
 import cognition_call as CC  # noqa: E402
 import cognition_schedule as SCH  # noqa: E402
 import model_inference as MI  # noqa: E402
+# `agent_policy` 只服务 `agent-policy` 子命令，且不参与 `build_parser` 的默认值，
+# 因此在命令内部按需导入（其余三个模块被 argparse 默认值引用，顶层导入无法省）。
 
-__version__ = "9.22.0"
+__version__ = "9.23.0"
 
 
 class CLIError(Exception):
@@ -475,9 +476,6 @@ DISPATCH_COMMANDS = frozenset({
     "start", "plan", "record", "rerun", "criterion", "unblock", "reopen",
     "closure", "cognition-schedule", "drive",
 })
-# 只有这两个命令可以持久化任务级策略：一个是任务创建（`start`），一个是显式的
-# 任务策略设置入口（`cognition-policy`）。
-TASK_POLICY_COMMANDS = frozenset({"start", "cognition-policy"})
 
 # 策略来源：显式命令参数 / 环境变量 / 任务级策略 / 命令默认。
 POLICY_SCOPE_COMMAND = "command"
@@ -3283,6 +3281,8 @@ def cmd_agent_policy(args) -> int:
 
     这是决策支持，不是调度器：不创建任务、不派发子代理、不设调用配额。
     """
+    import agent_policy as AP
+
     decision = AP.dispatch_advice(
         needs_independent_context=bool(args.needs_independent_context),
         parallelizable=bool(args.parallel),

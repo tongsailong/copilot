@@ -17,13 +17,13 @@
    关闭；不在当前状态上倒推历史，也不把“待执行”当成“已放弃”。
 3. **漏调是派生的，不是写死的**。`due` / `claimed` 状态在窗口关闭时即为漏调；
    `in_flight`（已发出请求但未落盘）单列为未决，不冒充成功也不冒充漏调。
-4. **命令必须可直接执行**。建议命令一律由 `runnable_command()` 生成完整路径与
-   阶段，材料缺省时由 `build_materials()` 从状态生成，不留给调用方补占位符。
+4. **命令必须可直接执行**。建议命令一律带完整路径与阶段（由 `copilot_dispatch.py`
+   的 `_obligation_argv` 与 `review_policy._advice_command` 生成），材料缺省时由
+   `build_materials()` 从状态生成，不留给调用方补占位符。
 """
 from __future__ import annotations
 
 import os
-import shlex
 
 import review_policy as RP
 
@@ -1433,31 +1433,6 @@ def audit_summary(state: dict) -> dict:
         "audit_gap_call_ids": audit_gaps[:20],
         "rows": rows,
     }
-
-
-def dispatch_path() -> str:
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                        "copilot_dispatch.py")
-
-
-def runnable_command(state_path: str, obligation: dict, *, round_two: bool,
-                     reason: str = "") -> str:
-    """生成可直接粘贴执行的认知命令：无占位符、材料缺省自动生成。"""
-    mode = _text(obligation.get("mode")).upper() or "CONSULT"
-    stage = _text(obligation.get("stage")) or "development"
-    question = _text(obligation.get("question")) or RP.question_for(
-        _text(obligation.get("event")) or stage)
-    sub = {"PLAN": "cognition-plan", "REVIEW": "cognition-review"}.get(mode, "cognition-consult")
-    parts = ["python3", "-B", dispatch_path(), sub,
-             "--state", state_path, "--stage", stage,
-             "--question", question]
-    if round_two:
-        trigger = RP.COGNITION_EVENT_TRIGGERS.get(
-            _text(obligation.get("event")), "new-evidence")
-        parts += ["--force", "--trigger", trigger,
-                  "--reason", reason or _text(obligation.get("reason"))
-                  or "同一认知对象出现新的现场事实，需要重新判断"]
-    return " ".join(shlex.quote(part) for part in parts)
 
 
 # ── 自动材料（结构化、确定性、限长）────────────────────────────────────────
