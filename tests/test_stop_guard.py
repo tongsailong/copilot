@@ -1010,6 +1010,125 @@ class UserPromptHookTests(StopGuardBase):
         self.assertEqual(before, {path: read_bytes(path) for path in tracked},
                          "用户回合提示不得写状态或绑定文件")
 
+    def test_closed_bound_task_does_not_fall_back_to_unbound_task(self):
+        # 本会话任务已收口、工作区另有一个未绑定任务：全量回退会把这句“继续”
+        # 写进未绑定任务的收件箱。该记录规则只适用于“没有绑定任务”的会话；
+        # 绑定关系仍在（只是任务已收口）时不做隐式跨任务记录，也省掉全量扫描。
+        other_dir = os.path.join(self.workspace, ".copilot-tasks", "t2")
+        os.makedirs(other_dir, exist_ok=True)
+        other_state = os.path.join(other_dir, "state.json")
+        G.start_state(other_state, goal="未绑定任务", contract=CONTRACT,
+                      test_policy={"required": False},
+                      workspace=self.workspace)
+        G.plan_state(other_state, PLAN)
+        state = self.state()
+        state["closure"] = {
+            "closed": True, "closed_at": G.now_iso(), "closed_by": "zcode",
+            "verdict": "pass", "final_verification_digest": "d" * 16,
+        }
+        self.save(state)
+        proc = self.run_prompt(payload={
+            "cwd": self.workspace, "session_id": SESSION,
+            "prompt": "同意方案 A，按这个继续。"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "")
+        self.assertFalse(
+            os.path.exists(os.path.join(other_dir, ".user-inputs.jsonl")),
+            "绑定到已收口任务的会话不得把输入隐式写给未绑定任务")
+
+    def test_binding_with_unreadable_state_does_not_record_to_unbound(self):
+        # 绑定任务存在但 state 读不出来：作用域扫描没有行、仍会回退全量，
+        # 但“唯一未绑定候选”不能再接收本会话的原话（否则就是跨任务误归属）。
+        other_dir = os.path.join(self.workspace, ".copilot-tasks", "t2")
+        os.makedirs(other_dir, exist_ok=True)
+        other_state = os.path.join(other_dir, "state.json")
+        G.start_state(other_state, goal="未绑定任务", contract=CONTRACT,
+                      test_policy={"required": False},
+                      workspace=self.workspace)
+        G.plan_state(other_state, PLAN)
+        with open(self.state_path, "w", encoding="utf-8") as fh:
+            fh.write("{broken")
+        proc = self.run_prompt(payload={
+            "cwd": self.workspace, "session_id": SESSION,
+            "prompt": "同意方案 A，按这个继续。"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(
+            os.path.exists(os.path.join(other_dir, ".user-inputs.jsonl")),
+            "绑定任务读取失败时不得把输入写给未绑定任务")
+
+    def test_stop_guard_off_bound_task_does_not_record_to_unbound(self):
+        # 任务级守卫关闭：作用域扫描不产出行，但绑定关系仍然成立。
+        # 归属必须在跳过之前读取，否则回退后会把原话写进未绑定任务。
+        other_dir = os.path.join(self.workspace, ".copilot-tasks", "t2")
+        os.makedirs(other_dir, exist_ok=True)
+        other_state = os.path.join(other_dir, "state.json")
+        G.start_state(other_state, goal="未绑定任务", contract=CONTRACT,
+                      test_policy={"required": False},
+                      workspace=self.workspace)
+        G.plan_state(other_state, PLAN)
+        with open(os.path.join(self.task_dir, ".stop-guard-off"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("off\n")
+        proc = self.run_prompt(payload={
+            "cwd": self.workspace, "session_id": SESSION,
+            "prompt": "同意方案 A，按这个继续。"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(
+            os.path.exists(os.path.join(other_dir, ".user-inputs.jsonl")),
+            "守卫关闭的绑定任务不得让输入落到未绑定任务")
+
+    def test_missing_state_bound_task_does_not_record_to_unbound(self):
+        # 绑定任务的 state.json 缺失：该任务不产出行，但 session.json 仍证明归属。
+        other_dir = os.path.join(self.workspace, ".copilot-tasks", "t2")
+        os.makedirs(other_dir, exist_ok=True)
+        other_state = os.path.join(other_dir, "state.json")
+        G.start_state(other_state, goal="未绑定任务", contract=CONTRACT,
+                      test_policy={"required": False},
+                      workspace=self.workspace)
+        G.plan_state(other_state, PLAN)
+        os.unlink(self.state_path)
+        proc = self.run_prompt(payload={
+            "cwd": self.workspace, "session_id": SESSION,
+            "prompt": "同意方案 A，按这个继续。"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(
+            os.path.exists(os.path.join(other_dir, ".user-inputs.jsonl")),
+            "状态缺失的绑定任务不得让输入落到未绑定任务")
+
+    def test_unbound_session_still_records_to_single_candidate(self):
+        # 对照面：本会话没有绑定任务时，唯一未绑定候选仍接收用户原话
+        # （跨会话恢复入口不能因上一条优化被削弱）。
+        os.unlink(os.path.join(self.task_dir, "session.json"))
+        proc = self.run_prompt(payload={
+            "cwd": self.workspace, "session_id": OTHER_SESSION,
+            "prompt": "同意方案 A，按这个继续。"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(
+            os.path.exists(os.path.join(self.task_dir, ".user-inputs.jsonl")),
+            "没有绑定任务的会话仍应把可处置输入记录到唯一未绑定候选")
+
+
+class RecordPromptLabelTests(unittest.TestCase):
+    def test_empty_rows_reports_no_candidate(self):
+        self.assertEqual(
+            GUARD_MODULE._record_prompt("/tmp", "s1", {"prompt": "继续"}, []),
+            "no-candidate")
+        self.assertEqual(
+            GUARD_MODULE._record_prompt("/tmp", "s1", {"prompt": "继续"}, [],
+                                        has_binding=True),
+            "bound-scan-incomplete")
+
+
+class ScopedFallbackUnitTests(unittest.TestCase):
+    def test_sufficient_only_when_all_bound_tasks_closed(self):
+        self.assertFalse(GUARD_MODULE._scoped_scan_sufficient({}))
+        self.assertFalse(GUARD_MODULE._scoped_scan_sufficient(
+            {"bound": 1, "bound_closed": 0}))
+        self.assertTrue(GUARD_MODULE._scoped_scan_sufficient(
+            {"bound": 2, "bound_closed": 2}))
+        self.assertFalse(GUARD_MODULE._scoped_scan_sufficient(
+            {"bound": 1, "bound_closed": 1, "corrupt": 1}))
+
 
 class ReviewOptPromptHookTests(StopGuardBase):
     """UserPromptSubmit：自然语言的「评审优化」必须接进 Copilot 治理入口。

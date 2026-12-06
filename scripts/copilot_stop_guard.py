@@ -522,13 +522,12 @@ def collect(root: str, *, session: str = "",
         if not os.path.isdir(task_dir):
             continue
         path = os.path.join(task_dir, "state.json")
-        if not os.path.isfile(path):
-            continue
-        if os.path.exists(os.path.join(task_dir, OFF_MARKER)):
-            continue
         # 先判归属再读 state：会话模式下，不能归属本会话的任务根本不参与判定。
         # 否则其它会话/旧任务的 state 损坏会被当成本工作区的异常，误拦所有会话；
         # 同时省掉无关任务的 state 解析与合同校验开销（Stop 每次都会跑）。
+        # 归属读取必须在“守卫关闭/状态缺失”跳过之前完成：这两类任务不产出行，
+        # 但绑定事实仍成立；若先跳过，`has_binding` 会漏掉它们，全量回退后用户
+        # 原话就可能被写到无关的未绑定任务（复核发现的残余误归属路径）。
         ids, bind_error = _recorded_sessions(task_dir)
         if bind_error:
             # 绑定文件坏了，无法证明该任务属于谁：按本会话负责处理（fail-closed），
@@ -542,6 +541,17 @@ def collect(root: str, *, session: str = "",
             binding = "unknown-session"
         else:
             binding = "foreign"
+        if not os.path.isfile(path) or os.path.exists(
+                os.path.join(task_dir, OFF_MARKER)):
+            # 守卫关闭或状态缺失：不产出候选行，也（与既有语义一致）不计入
+            # “其它会话任务”披露；但只按已证明的归属记 bound/corrupt，供调用方
+            # 判断是否允许回退到未绑定候选。
+            if (counts is not None and session
+                    and binding in ("bound", "corrupt")):
+                counts["corrupt" if binding == "corrupt" else "bound"] = \
+                    int(counts.get("corrupt" if binding == "corrupt"
+                                   else "bound") or 0) + 1
+            continue
         if session and binding not in ("bound", "corrupt"):
             if counts is not None:
                 counts["others"] = int(counts.get("others") or 0) + 1
@@ -563,6 +573,12 @@ def collect(root: str, *, session: str = "",
                               "binding": binding,
                               "detail": f"{type(exc).__name__}: {exc}"})
             continue
+        if (counts is not None and binding == "bound"
+                and (state.get("closure") or {}).get("closed")):
+            # 只统计“已确认属于本会话且已收口”的任务：用于判断无候选行时
+            # 是否还需要全量回退（见 cmd_user_prompt）。读取状态失败不计入，
+            # 因此异常任务仍走回退，不会被静默略过。
+            counts["bound_closed"] = int(counts.get("bound_closed") or 0) + 1
         if _task_disabled(state):
             continue
         try:
@@ -1606,13 +1622,15 @@ def _review_opt_nudge_text(marker: dict) -> str:
 
 
 def _record_prompt(root: str, session: str, payload: dict,
-                   rows: list[dict]) -> str:
+                   rows: list[dict], has_binding: bool = False) -> str:
     """把本回合用户原话落到候选任务的收件箱（只记录，不推断授权）。
 
     - 本会话负责的任务：记录；
     - 没有绑定任务、且工作区唯一的未闭合任务没有绑定其它会话：记录（跨会话恢复时
       用户可能直接在旧任务上回话）；
-    - 多个候选、或唯一候选属于其它会话：不记录，避免把授权写到错的 task_id。
+    - 多个候选、或唯一候选属于其它会话：不记录，避免把授权写到错的 task_id；
+    - 本会话已绑定任务、但作用域扫描没能产出任何有效行（读取失败/被禁用/
+      守卫关闭/求值异常）：不写入未绑定候选，否则用户原话会被错记到无关任务。
 
     记录是“用户说了什么”的审计事实；是否解除阻塞仍由主代理用 `input --consume`
     显式决定，钩子不解除任何阻塞。
@@ -1627,6 +1645,12 @@ def _record_prompt(root: str, session: str, payload: dict,
              if session and session in (row.get("sessions") or [])]
     if bound:
         targets = bound
+    elif has_binding:
+        # 绑定任务存在但这次扫描没产出可用行：绑定归属仍然成立，凭“唯一未绑定
+        # 候选”回退记录会污染别的任务，宁可不记录（用户原话仍留在宿主会话里）。
+        return "bound-scan-incomplete"
+    elif not rows:
+        return "no-candidate"
     elif len(rows) == 1:
         # 唯一候选若已属于别的会话，本会话的这句话不是它的输入：
         # 记录会污染别的 task_id 的待处置队列并误导 Stop 拦截。
@@ -1674,6 +1698,21 @@ def _record_prompt(root: str, session: str, payload: dict,
     return ",".join(recorded) if recorded else "not-actionable"
 
 
+def _scoped_scan_sufficient(stats: dict) -> bool:
+    """本会话作用域扫描是否足以替代全量回退（只读判定）。
+
+    仅当“本会话至少绑定一个任务、全部已收口、且没有绑定损坏”时成立：此时全量
+    回退对本会话的可见结果仍为空（逐回合提示只收本会话任务，已收口任务没有续跑
+    行），唯一差别是对“工作区唯一未绑定候选”的隐式收件箱记录；而该记录规则只
+    适用于没有绑定任务的会话。任何未收口、读取失败或损坏绑定都保持全量路径，
+    避免把恢复发现或异常吞掉。
+    """
+    bound = int(stats.get("bound") or 0)
+    return bool(bound
+                and bound == int(stats.get("bound_closed") or 0)
+                and not stats.get("corrupt"))
+
+
 def cmd_user_prompt() -> int:
     """UserPromptSubmit 钩子模式：逐回合提示未闭合任务 + 工程任务首轮召回。
 
@@ -1712,15 +1751,21 @@ def cmd_user_prompt() -> int:
         input_note = "none"
         if root:
             stats: dict = {}
+            has_binding = False
             if session:
                 # 有会话标识时只求值本会话的任务：全量求值要解析工作区里所有
                 # 任务的 state JSON（实测 78 个任务 / 8 MB ≈ 100 ms/回合），
                 # 而过滤后只需要 1 个任务（≈ 9 ms）。选中行为完全相同。
                 rows, anomalies = collect(root, session=session, include_open=True,
                                           include_pending=True, stats=stats)
-                if not rows:
+                # 绑定事实以“扫描到归属”为准：读取失败/禁用/守卫关闭的任务不再
+                # 产出行，但本会话仍然有绑定，不能借回退把用户原话写进别的任务。
+                has_binding = bool(stats.get("bound") or stats.get("corrupt"))
+                if not rows and not _scoped_scan_sufficient(stats):
                     # 没有本会话任务时退回全量视图：保留“工作区唯一未绑定候选”
                     # 的记录语义与归属判定，这类会话本来就要求值全部任务。
+                    # 绑定任务全部已收口时不再回退：逐回合可见结果相同，而全量
+                    # 扫描要重读所有任务（实测 86 个任务约 +120 ms/回合）。
                     rows, anomalies = collect(root, session="", include_open=True,
                                               include_pending=True)
                     stats = {}
@@ -1729,7 +1774,8 @@ def cmd_user_prompt() -> int:
                                           include_pending=True)
             # 先把本回合用户原话落到候选任务（只记录，不解除阻塞）：用户批准/授权
             # 必须成为可审计的任务事实，否则模型漏跑一次 unblock 就会随上下文丢失。
-            input_note = _record_prompt(root, session, payload, rows)
+            input_note = _record_prompt(root, session, payload, rows,
+                                        has_binding=has_binding)
             # 逐回合只提示本会话负责的任务，以及归属无法确认（Stop 会 fail-closed 拦截）
             # 的任务：其它会话的旧任务由 SessionStart 指针披露一次即可，不必每轮重复，
             # 否则一条无关的“你好”也会带上别处旧任务的完整阻塞原因。

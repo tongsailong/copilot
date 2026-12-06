@@ -150,7 +150,9 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(values["cases_available"], 2)
         self.assertEqual(values["cases_unavailable"], 1)
         self.assertEqual(values["success_self_reported_pass"], 1)
-        self.assertAlmostEqual(values["success_self_reported_rate"], 0.5)
+        # 不可读案例留在分母：它不能被算作成功，剔除分母会把成功率抬高。
+        self.assertAlmostEqual(values["success_self_reported_rate"], 1 / 3,
+                               places=3)
         self.assertEqual(values["efficiency_actions_failed"], 1)
         self.assertEqual(len(summary["unavailable_cases"]), 1)
 
