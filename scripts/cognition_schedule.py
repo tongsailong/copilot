@@ -1858,6 +1858,14 @@ def task_stats(state: dict) -> dict:
     rows = [item for item in obligations(state) if isinstance(item, dict)]
     calls = [item for item in state.get("cognition_calls") or []
              if isinstance(item, dict)]
+    # v9.10 更名前的 SOL 调用是只读历史：单独计数，不并入 cognition 指标，
+    # 也不进入任何分子分母，避免改写历史口径或制造“漏调”。
+    legacy_calls = [item for item in state.get("sol_calls") or []
+                    if isinstance(item, dict)]
+    legacy_by_mode: dict[str, int] = {}
+    for item in legacy_calls:
+        mode = _text(item.get("mode")).upper() or "-"
+        legacy_by_mode[mode] = legacy_by_mode.get(mode, 0) + 1
     completed = [item for item in calls if item.get("status") == "completed"]
     failed_calls = [item for item in calls if item.get("status") == "failed"]
     request_attempted = [item for item in calls
@@ -2241,6 +2249,13 @@ def task_stats(state: dict) -> dict:
         fallback["attempts"] += int(item.get("attempt_count") or 1)
     return {
         "task_id": _text(state.get("task_id")),
+        "closed": bool((state.get("closure") or {}).get("closed")),
+        # 历史 SOL 口径单独成块：只读兼容，不参与覆盖率与成功率。
+        "legacy": {
+            "calls": len(legacy_calls),
+            "by_mode": dict(sorted(legacy_by_mode.items())),
+            "note": "v9.10 更名前写入的 sol_calls：只读兼容，不并入 cognition 指标。",
+        },
         # 认知适用＝存在真实的认知价值信号（中/高复杂度），不是“任务类别非
         # 简单”：`risk=medium` 默认值不构成任何适用性。启动窗口先于调查，因此
         # 不看 `plan_admission().required`（那个判定还要求已经调查出事实）。
@@ -2537,6 +2552,22 @@ def stats(states: list[dict], *, scope: str = "") -> dict:
                 and item.get("latency_ms")], 0.95),
         },
         "tasks": details,
+        # 历史 SOL 口径跨任务汇总：与 cognition 指标分开，不进入任何比率。
+        "legacy": {
+            "calls": sum(d["legacy"]["calls"] for d in details),
+            "tasks_with_legacy": sum(1 for d in details
+                                     if d["legacy"]["calls"]),
+            "legacy_only_tasks": sum(1 for d in details
+                                     if d["legacy"]["calls"]
+                                     and not d["calls"]["total"]),
+            "by_mode": {
+                mode: sum(d["legacy"]["by_mode"].get(mode, 0) for d in details)
+                for mode in sorted({mode for d in details
+                                    for mode in d["legacy"]["by_mode"]})
+            },
+            "note": ("v9.10 更名前写入的 sol_calls 只读兼容：单列计数，"
+                     "不并入 metrics/coverage，也不改写历史记录。"),
+        },
         "by_model": by_model,
         "reuse": {"hits": sum(d["reuse"]["hits"] for d in details),
                   "by_model": [{"model_key": key, "hits": reuse_by_model[key]}

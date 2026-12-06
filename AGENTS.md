@@ -14,116 +14,20 @@ Copilot 是运行于 ZCode 内的**轻量协作治理 Skill**：负责任务承�
 归因**的模型级/传输级故障时唯一的单次兜底目标）。没有第二认知通道、没有 `--model` 切换；
 兜底只有一次、同一认知对象、不写默认模型、不切 Provider、不产生第三次尝试。
 
-当前基线 **v9.24.0**（能力评测三态独立复核、已收口会话不回退全量扫描）：两处都由本轮
-实测驱动，一处修口径、一处修归属与开销。
+当前基线 **v9.24.0**（能力评测三态独立复核、已收口会话不回退全量扫描）：
 
-- **能力评测三态**：独立复核分 `verified`/`plausible`/`failed`，`plausible` 单列，
-  不并入通过或失败；只有 `verified` 计入通过。覆盖率与自报成功率的分母都是清单全部
-  案例，状态无法识别的 recheck 单列 `success_recheck_invalid`、不计入覆盖率。原 16 例从
-  “自报 16/16”修正为 1 通过 / 14 存疑 / 1 未通过（`metrics_version 2026-12-06.1`）。
-  旧清单的 `pass`/`fail` 只读归一，不改写历史基线；口径变化后与旧基线不可比。
-- **已收口会话收件箱隔离**：UserPromptSubmit 只在“本会话没有产出任何任务行、且不满足
-  ‘绑定任务全部已收口且无损坏’”时回退全量扫描——即无绑定任务，或绑定任务读取失败/
-  被禁用/守卫关闭/求值异常；绑定任务全部收口时不再回退。修复前该场景会把用户原话写进
-  无关未绑定任务的 `.user-inputs.jsonl`（沙箱 before/after 复现，脚本与输出在任务目录），
-  修复后不写。归属在“守卫关闭/缺失状态”跳过之前读取，因此异常触发回退时
-  `has_binding` 也能阻止把原话写给未绑定候选（两场景另有 before/after 行为复现）。同一
-  `.copilot-tasks` 现场（86 个条目 / 82 个任务目录）UserPromptSubmit p50 两次独立取样
-  227.5 → 114.0 与 213.5 → 104.6 ms
-  （−113.5 / −108.8 ms，n=9 交替），其余场景在 ±11 ms 噪声内；两轮独立只读复核的
-  9 项问题全部整改并补测试。
+- **能力评测三态**：独立复核分 `verified`/`plausible`/`failed`，只有 `verified` 计入通过；
+  覆盖率与自报成功率的分母都是清单全部案例，无法识别的 recheck 记
+  `success_recheck_invalid` 且不计入覆盖率。旧清单 `pass`/`fail` 只读归一，口径变化后与
+  旧基线不可比。
+- **已收口会话收件箱隔离**：UserPromptSubmit 只在“本会话没有任务行、且不满足‘绑定任务
+  全部已收口且无损坏’”时回退全量扫描；绑定任务全部收口时不再回退，用户原话不得写进
+  未绑定任务。
+- v9.24.0 两项导入前置判断经实测无收益，已回退。
 
-上一版 **v9.23.0**（UserPromptSubmit 作用域求值、状态写入单次读取、按需主模型解析、
-死代码清理）：全部改动由实测驱动——先测量、后修改，无可测收益的改动不声称性能。
+逐版本变更、设计理由与实测数据见 `references/history.md`；本文件只保留当前基线与长期约束。
 
-- **UserPromptSubmit 作用域**：本回合只求值绑定本会话的任务，其余任务不再解析；
-  存在其它会话/未绑定任务时给一行**无计数**披露（不用目录数冒充精确未闭合数）。
-  本会话没有绑定任务时退回全量路径，未绑定候选、歧义与记账语义不变。最终复测 −88 ms
-  （−40.2%，同现场 8 MB/78 任务，n=21 交替）；副作用：注入多一行，且不再重复播报
-  其它会话任务的读取异常（已定性为诊断差异，非能力缺口，见 DECISIONS #95）。
-- **状态写入单次读取**：`save_state` 的并发校验与内容比较复用同一次盘上读取。
-- **按需主模型解析**：只有评审优化命中才解析规范主模型标识（普通任务首次调用
-  12.4 → 0.4 ms）；CLI 无收益（`build_parser` 已引用 `cognition_call`），只在钩子进程有效。
-- **调度历史摘要化**：`_history` 记调度摘要而非整段快照；样例状态体积 −6.1%。
-- **死代码清理**：6 处零引用常量/函数；不声称性能收益。
-
-上一版 **v9.22.0**（建议-验证强绑定、Finding 来源追踪、评测基线逐文件完整性）：三处都是
-把“已有的说法”变成“可复核的事实”，不新增状态机、门禁或调用通道。
-
-- **建议-验证分离**（R1）：`advice-tracking` 任务的逐条建议在处置之外另有独立 `verification`
-  结论（`pending`/`passed`/`failed`/`partial`），**采纳不等于验证通过**；ACCEPTED 默认
-  `pending`，收口时已采纳/部分采纳却仍 `pending`、`failed`、缺失或非法状态一律失败关闭；
-  `partial` 必须写明覆盖结果（`--outcome`）与未覆盖部分（`--not-done`）并留在摘要里，不能被
-  收口折叠；验证状态与证据绑定进入 `closure_verification_digest`，状态变化会使旧收口认知失效。
-  历史条目没有该字段时按 `legacy_unknown` 只读展示，不追溯改判、不重算旧摘要。
-- **Finding 来源追踪**（R2）：`copilot-finding-ledger/v1` 条目新增六类来源
-  （`user`/`zcode`/`copilot_sol`/`tool`/`external`/`unknown`）、`discovered_by`（发现者与细节）、
-  `recorded_by`（登记者）与 `fixed_by`/`fixed_by_source`（修复者），发现/登记/修复三者分离；
-  **来源只补不覆**：首次可证来源保留，后续复核只追加 `source_history`；旧条目没有来源时一律读
-  作 `unknown`，只有显式 `finding --source` 才升级，**不从历史记录推断或伪造来源**。
-- **评测基线逐文件完整性**（R3）：能力评测新增 `copilot-capability-baseline/v2`
-  （规则版本 `2026-12-04.1`），逐案例、逐文件记录相对路径、sha256、字节数与角色/范围，并绑定
-  Git commit 与 tree；校验区分 `unchanged`/`evolved`（生命周期推进）/`modified`/`missing`/`added`，
-  漂移即退出码 3。v1 聚合基线只读保留、不改写；`baseline.json` 175/4 与报告 173/6 的差异已逐项
-  归因到 `SKILL.md` 与 `references/history.md` 的修改（口径差异，不是样本缺失），无法重建的
-  历史基线如实记为不可重建，不补造。新基线可重复生成、可独立校验。
-
-上一版 **v9.21.0**（可靠性加固、真实能力评测与长期运行，三方向同批交付）：`model-inference/v1`
-增加同 `caller + request_id + 规范化摘要` 的幂等边界——重复返回 `duplicate`（回放本机 0600
-结果缓存）、同键执行中返回 `in_flight`、上一次结果不可证明返回 `unknown_outcome` 且默认不
-重发（仅显式 `allow_retry=true` 才允许一次新请求）；`caller` 白名单如实标注 `trust=declared`，
-不冒充身份认证。认知义务重开记 `reopened_at`（保留 `opened_at` 语义），`cognition-audit`
-列出状态有调用而审计日志缺失的缺口，G2 复核工作项与执行结果引用的证据。新增只读能力评测
-`scripts/capability_eval.py`（16 例冻结样本、五维指标与口径、历史基线、可重复渲染，首份报告
-在 `docs/capability-eval/`）；召回带 `freshness`/`quality`/`precedence`，项目记忆路径不存在记
-“可能过期”，历史线索不覆盖现场；`capture` 增加沉淀质量检查与 `durable_ready`；`start` 即写
-`state.next_step`。跨会话已用真实宿主新会话验证任务指针与同任务续读，原会话 `resume` 无法用
-现有宿主 API 触发，如实记为未验证。
-
-上一版 **v9.20.0**（通用模型推理 `model-inference/v1`）：新增 `copilot model infer` 通用推理
-入口，只复用本机 CPA 与已注册模型、零工具 `store=false` 单轮、默认禁止 fallback、只记录
-摘要与元数据；协议见 `references/model-inference.md`。
-
-此前基线 **v9.19.0**（视觉认知交付证据、逐条建议处置与证据收口）：视觉判断任务必须有真实
-图片，带图调用记录 `path_registered` / `payload_attached` / `received_by_model` 三态，
-payload 与登记图片不一致时拒绝发送，取图失败也登记失败事实，显式文字降级不得冒充视觉评审；
-评审优化任务的可行动建议获得稳定 ID 与四态处置（ACCEPTED 必须同时有修改与验证证据），处置与
-证据绑定纳入最终验证摘要，未处置或摘要过期时收口失败关闭。历史状态无标记时语义与摘要保持原值。
-
-此前基线 **v9.18.1**（收口后采纳提示可执行、强制义务收口 fail-closed：评审优化任务的 `require_primary_model`
-义务未由真实主模型答复、且无合法放弃/外部阻塞终态时，`closure --close` 与 `drive` PASS
-路径在收口同步之后检查缺口并失败关闭，补建义务同样阻断；评审优化任务上收口认知摘要失效
-（答复不覆盖当前最终验证）同样失败关闭，普通任务只提示；`--cognition off` 只影响本次命令且
-必须打印未执行义务与强制提示；`capture_cmd` 完整保存、超 4000 字符显式报错，证据采集超时
-可配置（`COPILOT_EVIDENCE_TIMEOUT`）；手动 `--stage` 认知自动生成材料。v9.17.0 引入评审优化强制真实 SOL 认知：用户明确的评审优化任务，无论认知等级
-（T0–T3）都强制一次由**请求的主模型**真实答复的 CONSULT。识别确定性且**只读用户原始意图**
-（`start --intent` / `intent --text|--file`），不读目标、合同、文档或模型自述：机制名
-（`评审优化`/`review-opt`/`认知能力升级` 等）先中性化，只有在“实现/修复/介绍/讨论/更新该
-机制”之外出现评审动作语义（`评审|审查|审阅|审核|检视|检查|review` + 评审对象或请求语气，
-或 `评审并优化`/`review and optimize` 这类执行性短语）才命中，`source` 取 `explicit-on` /
-`explicit-off` / `intent-executional` / `intent-request` / `none`，不用关键词计数阈值；
-`start --review-opt` 强制、`--no-review-opt` 关闭识别，普通“优化启动速度”“实现评审优化
-功能”不误判。命中的义务带
-`require_primary_model=true`：只有 `requested_model == actual_model`、`fallback_used=false`
-且已完成的调用才算满足；Astra 兜底成功也如实标记降级（`degraded`、
-`primary_model_confirmed=false`、`review_optimization_degraded`），义务结算为 `failed`
-（`source=degraded-fallback`），**兜底结论不冒充真实 SOL 评审、不核销义务**；失败同样不
-核销。复用只认同任务、同一认知对象且既有结论为真实主模型答复（`reuse_primary_ok`），兜底
-结论不复用、不跨任务共享；显式 Astra 的主模型即 Astra，其自身答复同样满足。评审优化确认
-仍是 advisory：不进入 Finding 台账、不改 G1–G3、不派生 `authorize-review`；正式 REVIEW 的
-准入与 fail-closed 契约不变，普通任务的 T0–T3 判定也不变。中途才登记意图时，下一次调度
-评估即打开义务，主代理应在下一次重大决定前补这次真实认知。v9.16.0 的现场认知
-（`context_engine.py site`）只读采集 Git 基线、改动清单、工作树内容摘要、文件型证据 sha256 复核与有限历史召回
-（`copilot-site-digest/v1`），零模型调用、零写入、不含时间戳与账本计数，同一现场逐字节相同；
-Copilot 自身产物（`state.json`、`SC*.raw.txt`、审计日志）不计入现场，凭据类文件不读；口径
-区分采集事实 / 主代理声明 / SOL 推断，推断必须写入 `assumptions`/`unverified`/`challenges`；
-`challenges` 与阶段重点只作 advisory，不是门禁、不派生工作项；手动认知默认带现场，`--site off`
-关闭。v9.15.0 的 SOL 主导 + Astra 单次兜底不变：可归因故障由 Astra 接管同一次调用并
-如实记录 `requested_model` / `actual_model` / `fallback_used` / `primary_error` /
-`attempt_count`；认证、凭据冷却、账户额度、请求构造 4xx、安全终止/用户取消、回答质量不回退
-（账户/认证/终止类结构化错误码被包进 5xx 外壳时同样按禁止类归类）；显式 Astra 不
-反向回退，退避与复用按模型隔离（兜底结论不复用；缺 `actual_model` 的旧记录按未命中）。
-v9.14.0 的默认模型回切 SOL 与 v9.13.1 的认知策略作用域分离不变）。与版本号无关、长期有效的
+与版本号无关、长期有效的
 关键约束：
 
 - **执行与续跑**：任务必须经 `start` / `drive` 进入状态机；PARTIAL 不是终点，

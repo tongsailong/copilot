@@ -62,7 +62,7 @@ python3 -B scripts/copilot_dispatch.py <子命令> --state <state.json> [参数]
 | `rerun` | 把已终结工作项重开为 pending（修复后重新验证） | `--id`、`--reason`；旧结果保留在 `rerun_history` |
 | `criterion` | 核销完成条件 | `--id C1`、`--status pending\|met\|not_met`、`--evidence`（`met` 必填，可与内联证据同时给）；内联登记新证据（同上）——一次调用完成“登记证据 + 核销”，省掉单独的 `evidence --add` |
 | `judgment` | 记录自我判断（仅审计） | `--status pass\|partial\|blocked`、`--summary`、`--evidence` |
-| `evidence` | 登记 / 归档 / 列出证据 | `--add`、`--file`、`--text`、`--capture-cmd`、`--drop --id`、`--list`、`--next-id` |
+| `evidence` | 登记 / 归档 / 列出证据 | `--add`、`--file`、`--text`、`--capture-cmd`、`--drop --id`、`--list`、`--next-id`；`--batch <file.json>` 一次登记多条（整批一次保存，任一条失败则全不写入） |
 | `report` | 登记执行报告，或接入 verify 结构化质量报告 | `--summary`（可与下一项同用）、`--verify-report <报告文件>`、`--blocked`、`--reason`；PWW 自动登记用户接受条件 |
 | `accept` | 登记用户对 PWW 的明确接受 | `--report <report_id>`（仅一份可省）、`--accept W1,R1`、`--by user`（必填）、`--quote "<用户原话>"`（必填）、`--note`；部分接受保持 pending |
 | `quality` | 查看质量结论与接受状态 | `--json` |
@@ -119,6 +119,13 @@ python3 -B scripts/copilot_dispatch.py <子命令> --state <state.json> [参数]
   省略则自动取下一个 E 编号），与 `--evidence` 同时给时按“显式 id + 新登记 id”合并。
   这是核销完成条件的默认写法：先校验工作项/条件确实存在，再登记证据，目标 id 写错时
   不会留下无主证据；采集冲突规则与 `evidence --add` 相同。
+- **批量登记**：多条证据用 `evidence --batch <file.json>` 一次写完，清单是非空 JSON
+  数组（或 `{"items": [...]}`），每项形如
+  `{"id": "E10", "file": "...", "note": "..."}` / `{"text": "..."}` /
+  `{"capture_cmd": "..."}`；`id` 省略时自动取下一个 E 编号。整批一次加载、一次保存，
+  任一条非法或与历史摘要冲突则**整批不写入**（不会留下半批证据）；`--batch` 不能与
+  `--add`/`--drop`/`--list`/`--next-id`/`--id`/`--file`/`--text`/`--capture-cmd` 混用。
+  单条 `evidence --add` 与批量登记的输出都会给出下一条可用 id，不需要单独的 `--next-id`。
 - `--file`：登记普通文件，记录绝对路径、大小与 SHA-256。
 - `--text`：登记内联文本（小片段说明），同样计算摘要。
 - `--capture-cmd "<shell 命令>"`：经 `bridge_evidence.py` 采集，输出写入

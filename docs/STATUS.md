@@ -10,10 +10,26 @@
 > 默认配置。
 
 更新：2026-12-06 CST。本文件只记录现场可核实的事实；规划与未完成事项单独标注。
-当前工作区：**v9.24.0（能力评测三态独立复核、已收口会话不回退全量扫描）本地已实现，
-未提交**：代码基线 `main` `253a7df`（v9.23.0）+ 工作树改动。本轮未 commit / push /
-PR / 合并 / Tag / Release（未授权），只做本地源码、测试、报告与运行时同步。
+当前工作区：**v9.24.0 已合并 `main` `a8327fc3`；性能专项改动在本地工作树，未提交**。
+本轮未 commit / push / PR / 合并 / Tag / Release（未授权），只做本地源码、测试、报告与
+运行时同步。
 
+- **性能专项（Python + Go 评估，2026-12-06）**：真实 30 天宿主数据（506 回合、45,279
+  次模型请求、5.71B 输入 token、254 次 compact、Bash 31,173 次合计 156,140 s）说明瓶颈
+  在模型/上下文与 Bash 墙钟，不在本地 Python。两项低风险优化：P1 生命周期命令重复落盘
+  合并（调度变化 + `next_step` 一次写盘；`update_next_step`/`defer_save`，认知执行后仍
+  重读磁盘），代表任务 `record` 实测 `save_state` 3→2 次、同进程 p50 50.4→42.2 ms、
+  墙钟 212.9→199.2 ms；P2 把重复的逐版本沿革留在 `references/history.md`，`SKILL.md`
+  90,846→80,215 B、`AGENTS.md` 35,256→24,836 B（估算 −6,194 token，截断余量回到
+  ~19.8 KB）。新增 `tests/test_next_step_single_save.py`（4 项），活动测试 1545 OK，
+  legacy 853 与 HEAD 同为 99F/47E/32S，`--check` 0/0、`--verify-baseline` 通过、运行时
+  9.24.0。Go 基准（Go 1.23.4 / Python 3.12.3，同一 9.87 MB 状态集）：状态扫描持平
+  （85–94 vs 93–104 ms）、JSON 解析 Python 67.5 ms 快于 Go typed 72.6 ms 与 map 125–135 ms、
+  哈希持平、启动 2.4 vs 17.8 ms 但只在空进程成立；`review_policy` 的 lookaround 正则无法
+  在 RE2 等价表达，结论为**不引入 Go**（依据见任务 `evidence/m3-decision.md`）。
+  口径：命令级收益已验证；任务级端到端收益未验证（`closure-scope.md`）。
+  任务 `copilot-perf-python-go-2026-12-06` 已 `closure --close` 收口 CLOSED / G1–G3 PASS
+  （verdict=pass），E 阶段真实 SOL CONSULT `SCa31fdab706113d39e7cff470`。
 - **能力评测三态**：`capability_eval` 独立复核分 `verified`/`plausible`/`failed`，
   `plausible` 单列、只有 `verified` 计入通过；16 例由“自报 16/16”修正为
   1 通过 / 14 存疑 / 1 未通过，`metrics_version 2026-12-06.1`。新清单
