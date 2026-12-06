@@ -1216,9 +1216,19 @@ def _session_start_text(rows: list[dict], anomalies: list[dict] | None = None,
         for item in row.get("actionable_inputs") or []:
             lines.append(f"  待处置用户输入 {item.get('input_id') or 'U?'}："
                          f"{item.get('quote') or ''}（先 input --consume/--dismiss）")
+        resume_printed = False
         if row["next_command"]:
-            lines.append("  下一步命令：" + row["next_command"].replace(
-                "<state>", row["state_path"]))
+            command = row["next_command"]
+            # drive 是主路径：只留一条“可直接粘贴”的完整命令，避免同一动作
+            # 在快照里出现两遍（一遍相对文件名、一遍绝对路径）。
+            if command.startswith("copilot_auto.py drive"):
+                suffix = command.split("<state>", 1)[1].strip() if "<state>" in command else ""
+                lines.append("  下一步命令（可粘贴续接命令）：" + _resume_command(row)
+                             + (" " + suffix if suffix else ""))
+                resume_printed = True
+            else:
+                lines.append("  下一步命令：" + command.replace(
+                    "<state>", row["state_path"]))
         cognition = row.get("cognition") or {}
         if cognition:
             stamp = str(cognition.get("completed_at") or "")[:16]
@@ -1235,7 +1245,8 @@ def _session_start_text(rows: list[dict], anomalies: list[dict] | None = None,
                 lines.append("  认知议程（advisory，不是工作项）："
                              f"[{entry.get('kind') or '-'}] "
                              + _shorten(entry.get("text"), 160))
-        lines.append("  可粘贴续接命令：" + _resume_command(row))
+        if not resume_printed:
+            lines.append("  可粘贴续接命令：" + _resume_command(row))
     if rows and root:
         lines.extend(_project_context(root, rows[0]))
     if len(rows) > SESSION_START_MAX_TASKS:

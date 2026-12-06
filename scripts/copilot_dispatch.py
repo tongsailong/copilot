@@ -704,7 +704,8 @@ def _cognition_schedule_step(path: str, args, *, gates_passed: bool = False,
                        execute: bool | None = None, prefer_family: str = "",
                        closure_ready: dict | None = None,
                        cache: dict | None = None,
-                       origin: str = "") -> dict:
+                       origin: str = "",
+                       defer_save: bool = False) -> dict:
     """生命周期命令的统一调度步：物化义务 → 显示 →（auto 时）有界执行 1 个。
 
     `execute=None` 时按命令类型判定（`_auto_dispatch`）：生命周期命令是调度点，
@@ -738,7 +739,8 @@ def _cognition_schedule_step(path: str, args, *, gates_passed: bool = False,
         task_policy=str(resolution["task_value"]),
         command_policy=str(resolution["override"]),
         command_source=str(resolution["source"]))
-    if synced["changes"]:
+    schedule_changed = bool(synced["changes"])
+    if schedule_changed and not defer_save:
         G.save_state(path, state)
     due = SCH.due_obligations(state)
     if prefer_family:
@@ -754,7 +756,7 @@ def _cognition_schedule_step(path: str, args, *, gates_passed: bool = False,
     # 直接复用，不再重新读一遍 state.json（大任务的状态可达数百 KB）。
     result = {"policy": policy, "advice": advice.get("action"),
               "schedule": synced["schedule"], "executed": "", "command": "",
-              "state": state,
+              "state": state, "schedule_changed": schedule_changed,
               "closure_ready": readiness.get("ready"),
               "closure_blockers": list(readiness.get("blockers") or []),
               "optional": [str(item.get("obligation_id")) for item in optional]}
@@ -776,6 +778,11 @@ def _cognition_schedule_step(path: str, args, *, gates_passed: bool = False,
     force_primary = (policy == "advise"
                      and SCH.obligation_requires_primary(target))
     if (policy == "auto" or force_primary) and execute and _auto_execution_allowed():
+        # 真的要走认知时，调度变化必须先落盘：执行链路会重新从磁盘读 state，
+        # 只在内存里改的话新的义务/窗口事实会被覆盖掉。没有执行的分支则交给
+        # 调用方与 next_step 合并成一次保存（`defer_save`）。
+        if schedule_changed and defer_save:
+            G.save_state(path, state)
         backoff = G.cognition_backoff_status(state, model=CC.model_key())
         if backoff.get("active"):
             # 上游要求等待：不发起请求、不结算义务，只留推迟痕迹。
@@ -826,22 +833,37 @@ def _print_continuation(path: str, args=None) -> int:
     的口径（有待执行工作），调用方必须继续而不是收束回合。
     """
     cache: dict = {}
+    step: dict = {}
     if args is not None:
         # 调度步放在续跑判定之前：先给出（或执行完）当前的认知窗口。是否真的
         # 付费由“有效策略 + 本命令是否为调度点”共同决定：生命周期命令（计划、
         # 回填、核销、重开、收口）按任务策略执行；纯记录命令只在显式
         # `--cognition auto` 时执行。同一个 cache 让调度步与求值共用同一条
         # 命令内已经算出的验收事实（证据摘要、质量结论），不重复扫描。
-        step = _cognition_schedule_step(path, args, cache=cache)
-    state = step.get("state") if isinstance(step, dict) and \
-        isinstance(step.get("state"), dict) else G.load_state(path)
+        # `defer_save` 把调度产生的变化留在内存里，和下面的 next_step 合并成
+        # 一次落盘；真的执行了认知时调度步自己会先落盘（见分支内注释）。
+        step = _cognition_schedule_step(path, args, cache=cache, defer_save=True)
+    state = step.get("state") if isinstance(step.get("state"), dict) \
+        else G.load_state(path)
+    # 认知真的执行或被推迟时，执行链路已重新加载并写盘（含调用记录与义务
+    # 处置）；内存快照过期，必须重读后再求值与收尾，否则会覆盖审计轨迹。
+    reloaded = bool(step.get("executed") or step.get("deferred"))
+    if reloaded:
+        state = G.load_state(path)
     owner = G.effective_owner(path)
     ev = G.evaluate(state, cache=cache, owner=owner)
     cont = ev.get("continuation") or {}
     pending = _inbox_pending(path)
-    G.persist_next_step(path, cont, phase=str(ev.get("phase") or ""),
-                        pending_inputs=[str(row.get("input_id") or "")
-                                        for row in pending])
+    inputs = [str(row.get("input_id") or "") for row in pending]
+    if reloaded:
+        G.persist_next_step(path, cont, phase=str(ev.get("phase") or ""),
+                            pending_inputs=inputs)
+    else:
+        changed = G.update_next_step(state, path, cont,
+                                     phase=str(ev.get("phase") or ""),
+                                     pending_inputs=inputs)
+        if changed or step.get("schedule_changed"):
+            G.save_state(path, state)
     if pending:
         print("未处置用户输入："
               + "、".join(str(row.get("input_id") or "") for row in pending)
@@ -1222,15 +1244,19 @@ def cmd_criterion(args) -> int:
     state = G.load_state(path)
     inline = _apply_inline_evidence(state, path, args,
                                     target=lambda s: G._criterion(s, args.id))
+    # 默认追加：补充证据不会覆盖既有引用；只有显式 --replace-evidence 才替换。
+    mode = "replace" if getattr(args, "replace_evidence", False) else "append"
     criterion = G.record_criterion_state(
         state, args.id, args.status,
         evidence_ids=_merge_ids(_evidence_ids(args.evidence),
-                                [entry["id"] for entry in inline]))
+                                [entry["id"] for entry in inline]),
+        evidence_mode=mode)
     G.save_state(path, state)
     _print_inline_entries(inline)
     print(f"{criterion['criterion_id']} → {criterion['status']}"
           + (f"；证据 {', '.join(r['id'] for r in criterion['evidence_refs'])}"
-             if criterion["evidence_refs"] else ""))
+             if criterion["evidence_refs"] else "")
+          + ("（替换引用）" if mode == "replace" else ""))
     return _print_continuation(path, args)
 
 
@@ -1465,9 +1491,79 @@ def cmd_unblock(args) -> int:
     return _print_continuation(path, args)
 
 
+def _load_evidence_batch(source: str) -> list[dict]:
+    """读取批量证据清单：非空 JSON 数组，或 {"items": [...]}。"""
+    try:
+        with open(source, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except OSError as exc:
+        raise CLIError(f"无法读取证据批次文件：{exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise CLIError(f"证据批次不是合法 JSON：{exc}") from exc
+    if isinstance(data, dict):
+        data = data.get("items")
+    if not isinstance(data, list) or not data:
+        raise CLIError("证据批次必须是非空 JSON 数组（或 {\"items\": [...]}）。")
+    for index, item in enumerate(data, 1):
+        if not isinstance(item, dict):
+            raise CLIError(f"证据批次第 {index} 条不是对象。")
+        sources = [key for key in ("file", "text", "capture_cmd")
+                   if item.get(key) not in (None, "")]
+        if len(sources) != 1:
+            raise CLIError(
+                f"证据批次第 {index} 条必须且只能提供 file/text/capture_cmd 之一。")
+    return data
+
+
+def _batch_evidence(state: dict, path: str, source: str) -> list[dict]:
+    """一次加载、一次保存地登记多条证据；任一条失败则整批不落盘。"""
+    items = _load_evidence_batch(source)
+    task_dir = os.path.dirname(os.path.abspath(path))
+    registered: list[dict] = []
+    for item in items:
+        eid = str(item.get("id") or "").strip() or G.next_evidence_id(state)
+        existed = any(str(entry.get("id") or "") == eid
+                      for entry in state.get("evidence") or [])
+        note = str(item.get("note") or "")
+        if item.get("capture_cmd"):
+            if existed:
+                raise CLIError(
+                    f"证据 {eid} 已登记或已归档；capture_cmd 会覆盖证据文件。"
+                    "请使用新的 id 采集（归档证据的文件不会删除）。")
+            entry = _capture_evidence(state, path, eid,
+                                      str(item["capture_cmd"]), note)
+        elif item.get("file"):
+            entry = G.register_evidence(
+                state, eid, kind=str(item.get("kind") or "file"),
+                file_path=str(item["file"]), note=note, task_dir=task_dir)
+        else:
+            entry = G.register_evidence(
+                state, eid, kind=str(item.get("kind") or "text"),
+                text=str(item.get("text")), note=note)
+        registered.append(entry)
+    G.save_state(path, state)
+    return registered
+
+
 def cmd_evidence(args) -> int:
     path = _state_path(args)
     state = G.load_state(path)
+    if args.batch:
+        for flag, given in (("--add", args.add), ("--drop", args.drop),
+                            ("--list", args.list), ("--next-id", args.next_id),
+                            ("--id", args.id), ("--file", args.file),
+                            ("--capture-cmd", args.capture_cmd),
+                            ("--text", args.text is not None)):
+            if given:
+                raise CLIError(f"--batch 不能与 {flag} 同时使用。")
+        registered = _batch_evidence(state, path, args.batch)
+        for entry in registered:
+            print(f"{entry['id']} 已登记：{entry['kind']} size={entry['size']} "
+                  f"sha256={entry['sha256'][:16]}… {entry.get('note') or ''}")
+        print(f"批次登记完成：{len(registered)} 条（一次保存）；"
+              f"下一条证据 id：{G.next_evidence_id(state)}")
+        _cognition_schedule_step(path, args)
+        return 0
     if args.list:
         if not state.get("evidence"):
             print("（尚无证据）")
@@ -1526,7 +1622,7 @@ def cmd_evidence(args) -> int:
         print(f"{entry['id']} 已存在且摘要一致（未新增，sha256={entry['sha256'][:16]}…{extra}）")
     else:
         print(f"{entry['id']} 已登记：{entry['kind']} size={entry['size']} "
-              f"sha256={entry['sha256'][:16]}…")
+              f"sha256={entry['sha256'][:16]}…；下一条证据 id：{G.next_evidence_id(state)}")
     # 证据登记是最密集的生命周期动作：在这里给出（或执行）当前认知窗口，
     # 但普通证据追加本身不会产生新义务（是否触发由事件判据决定）。
     _cognition_schedule_step(path, args)
@@ -3879,7 +3975,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--id", required=True)
     p.add_argument("--status", required=True, choices=G.CRITERION_STATUSES)
     p.add_argument("--evidence", action="append", default=[],
-                   help="已登记证据 id（逗号分隔或重复传入）")
+                   help="已登记证据 id（逗号分隔或重复传入；默认追加到既有引用）")
+    p.add_argument("--replace-evidence", action="store_true",
+                   help="用本次引用整体替换既有引用（默认是追加并按 id 去重）")
     _add_inline_evidence(p)
     p.set_defaults(func=cmd_criterion)
     _add_cognition_policy(p, default=REGISTRATION_POLICY)
@@ -3898,6 +3996,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--drop", action="store_true")
     p.add_argument("--list", action="store_true")
     p.add_argument("--next-id", action="store_true")
+    p.add_argument("--batch", default="",
+                   help="从 JSON 批量登记多条证据（一次加载、一次保存；"
+                        "任一条失败则整批不写入）")
     p.add_argument("--id", default="")
     p.add_argument("--file", default="")
     p.add_argument("--text", default=None)

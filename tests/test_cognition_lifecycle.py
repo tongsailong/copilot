@@ -320,7 +320,8 @@ class HandoffTests(CognitionLifecycleBase):
                                 status="accepted", note="采纳目标理解")
         G.record_cognition_acceptance(self.state_path, G.cognition_call_id(second),
                                 status="modified", note="只采纳优先级",
-                                reason="原方案范围过大")
+                                reason="原方案范围过大",
+                                delta="去掉范围过大的部分")
         G.record_cognition_acceptance(self.state_path, G.cognition_call_id(third),
                                 status="rejected", reason="与现场证据冲突")
         state = G.load_state(self.state_path)
@@ -483,18 +484,42 @@ class AcceptanceEvidenceTests(CognitionLifecycleBase):
         self.assertEqual(self.quality()["source_only"], 1)
         self.assertEqual(self.quality()["no_evidence"], 0)
 
-    def test_modified_without_delta_is_incomplete(self):
+    def test_modified_without_delta_is_rejected_before_write(self):
         self.start(kind="feature")
         call = self.record("PLAN")
-        result = self.accept(call, status="modified",
-                             decision="调整执行顺序",
-                             rationale="先做低风险项")
-        self.assertIn("modified_delta_missing", result["warnings"])
-        self.assertFalse(G.acceptance_is_complete(result["acceptance"]))
+        before = G.load_state(self.state_path)
+        with self.assertRaises(G.GovernanceError) as ctx:
+            self.accept(call, status="modified",
+                        decision="调整执行顺序",
+                        rationale="先做低风险项")
+        self.assertIn("--delta", str(ctx.exception))
+        # 失败发生在写入前：磁盘状态不变，不会留下半条采纳记录。
+        after = G.load_state(self.state_path)
+        self.assertEqual(after["cognition_calls"][0].get("acceptance"),
+                         {"status": "pending"})
+        self.assertEqual(before.get("save_seq"), after.get("save_seq"))
+        self.assertEqual(self.quality()["modified"], 0)
+
+    def test_legacy_modified_without_delta_still_shows_incomplete(self):
+        """历史记录只读：既有缺 delta 的结论不被改判，但仍按口径算不完整。"""
+        self.start(kind="feature")
+        call = self.record("PLAN")
+        state = G.load_state(self.state_path)
+        record = [item for item in state["cognition_calls"]
+                  if G.cognition_call_id(item) == G.cognition_call_id(call)][0]
+        record["acceptance"] = {
+            "schema": "copilot-cognition-acceptance/v2",
+            "status": "modified", "decision": "旧记录", "rationale": "旧记录",
+            "delta": "", "at": "2026-01-01T00:00:00+00:00",
+            "first_registered_at": "2026-01-01T00:00:00+00:00",
+            "registration_count": 1,
+        }
+        G.save_state(self.state_path, state)
         quality = self.quality()
-        self.assertEqual(quality["complete_rate"], 0.0)
         self.assertEqual(quality["modified"], 1)
         self.assertEqual(quality["modified_with_delta"], 0)
+        self.assertFalse(G.acceptance_is_complete(
+            G.load_state(self.state_path)["cognition_calls"][0]["acceptance"]))
 
     def test_archived_evidence_is_reported_but_not_linked(self):
         self.start(kind="feature")

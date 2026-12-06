@@ -167,6 +167,7 @@ class ClosureCommandHintTests(AcceptHintBase):
         backfill = F.run_cli("copilot_dispatch.py", "cognition-accept", "--state",
                              self.state_path, "--call-id", call_id,
                              "--status", "modified", "--rationale", "部分采纳",
+                             "--delta", "只采纳与现场一致的部分",
                              "--historical")
         self.assertEqual(backfill.returncode, 0, backfill.stdout + backfill.stderr)
         acceptance = [c for c in self.state()["cognition_calls"]

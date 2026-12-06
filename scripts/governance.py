@@ -181,6 +181,82 @@ def _normalize_test_policy(raw: object) -> dict:
     }
 
 
+TEST_POLICY_SECTION = "测试策略"
+
+
+def _test_policy_core(policy: dict | None) -> dict:
+    """测试策略的语义核心：只有这些字段声明“跑什么测试”。
+
+    `captured`/`source` 是登记元数据，派生标记（`require_test_result` 等）由核心
+    字段推出，它们不参与文档与 state 的一致性比较。
+    """
+    raw = policy or {}
+    return {
+        "required": bool(raw.get("required")),
+        "commands": sorted(str(item).strip() for item in raw.get("commands") or []
+                           if str(item).strip()),
+        "report": str(raw.get("report") or "").strip(),
+        "artifacts": sorted(str(item).strip() for item in raw.get("artifacts") or []
+                            if str(item).strip()),
+    }
+
+
+def test_policy_from_contract(contract: str) -> dict | None:
+    """从合同文档的 `## 测试策略` 小节读取声明的测试要求。
+
+    合同正文是任务范围的唯一人工来源，但测试门禁只能读权威 state。两者同时
+    存在时必须一致，否则“文档说必测、state 不要求”会让收口门禁失效。这里只
+    做严格解析：小节缺失返回 None（不声明测试要求），小节存在则必须是 JSON
+    对象（可带 ```json 围栏）；解析失败直接拒绝，不静默忽略文档声明。
+    """
+    body = _section_text(contract, TEST_POLICY_SECTION)
+    if not body:
+        return None
+    text = body.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    try:
+        raw = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise GovernanceError(
+            "[contract_test_policy_invalid] 合同「## " + TEST_POLICY_SECTION
+            + "」必须是合法 JSON 对象（解析失败：" + exc.msg
+            + f"，第 {exc.lineno} 行）；测试策略只以 state.contract.test_policy"
+            " 为权威，文档声明不能被静默忽略。") from exc
+    if not isinstance(raw, dict):
+        raise GovernanceError(
+            "[contract_test_policy_invalid] 合同「## " + TEST_POLICY_SECTION
+            + "」必须是 JSON 对象。")
+    payload = dict(raw)
+    payload.setdefault("source", "contract-doc")
+    return _normalize_test_policy(payload)
+
+
+def test_policy_conflicts(declared: dict, policy: dict) -> list[str]:
+    """比较文档声明与权威 state 的测试策略，返回人类可读的差异列表。"""
+    left, right = _test_policy_core(declared), _test_policy_core(policy)
+    out: list[str] = []
+    if left["required"] != right["required"]:
+        out.append(f"required：文档={left['required']} / state={right['required']}")
+    if left["commands"] != right["commands"]:
+        missing = [item for item in left["commands"] if item not in right["commands"]]
+        extra = [item for item in right["commands"] if item not in left["commands"]]
+        detail = []
+        if missing:
+            detail.append("state 缺少 " + "、".join(missing))
+        if extra:
+            detail.append("state 多出 " + "、".join(extra))
+        out.append("commands：" + "；".join(detail))
+    if left["report"] != right["report"]:
+        out.append(f"report：文档={left['report']!r} / state={right['report']!r}")
+    if left["artifacts"] != right["artifacts"]:
+        out.append("artifacts：文档与 state 不一致")
+    return out
+
+
 def _default_closure() -> dict:
     return {
         "closed": False,
@@ -541,17 +617,13 @@ def touch_session(state_path: str, *, session: str = "") -> str:
     return path
 
 
-def persist_next_step(path: str, cont: dict, *, phase: str = "",
-                      pending_inputs: list[str] | None = None) -> dict:
-    """把“下一步是什么”写进 state，跨会话/宿主续跑上限后仍可恢复。
+_NEXT_STEP_KEYS = ("phase", "action", "required", "reason", "next_command",
+                   "executable", "derivable", "pending_inputs")
 
-    只记录事实（阶段、动作、原因、命令、可执行/可派生项、领取方），不是完成
-    证明；内容未变化时不写盘，避免每条命令都增加 save_seq。
-    """
-    state = load_state(path)
-    if bool((state.get("closure") or {}).get("closed")):
-        return {}
-    payload = {
+
+def _next_step_payload(path: str, cont: dict, *, phase: str = "",
+                       pending_inputs: list[str] | None = None) -> dict:
+    return {
         "schema": "copilot-next-step/v1",
         "phase": str(phase or cont.get("phase") or ""),
         "action": str(cont.get("action") or ""),
@@ -565,11 +637,43 @@ def persist_next_step(path: str, cont: dict, *, phase: str = "",
         "session": current_session_id(),
         "at": now_iso(),
     }
+
+
+def _next_step_changed(state: dict, payload: dict) -> bool:
     old = state.get("next_step") if isinstance(state.get("next_step"), dict) else {}
-    keys = ("phase", "action", "required", "reason", "next_command",
-            "executable", "derivable", "pending_inputs")
-    if all(old.get(key) == payload.get(key) for key in keys):
-        return old
+    return not all(old.get(key) == payload.get(key) for key in _NEXT_STEP_KEYS)
+
+
+def update_next_step(state: dict, path: str, cont: dict, *, phase: str = "",
+                     pending_inputs: list[str] | None = None) -> bool:
+    """在已加载的 state 上更新 next_step，返回是否有变化；不写盘。
+
+    调用方负责在有变化时 save_state 一次，避免同一命令内重复读写。
+    """
+    if bool((state.get("closure") or {}).get("closed")):
+        return False
+    payload = _next_step_payload(path, cont, phase=phase,
+                                 pending_inputs=pending_inputs)
+    if not _next_step_changed(state, payload):
+        return False
+    state["next_step"] = payload
+    return True
+
+
+def persist_next_step(path: str, cont: dict, *, phase: str = "",
+                      pending_inputs: list[str] | None = None) -> dict:
+    """把“下一步是什么”写进 state，跨会话/宿主续跑上限后仍可恢复。
+
+    只记录事实（阶段、动作、原因、命令、可执行/可派生项、领取方），不是完成
+    证明；内容未变化时不写盘，避免每条命令都增加 save_seq。
+    """
+    state = load_state(path)
+    if bool((state.get("closure") or {}).get("closed")):
+        return {}
+    payload = _next_step_payload(path, cont, phase=phase,
+                                 pending_inputs=pending_inputs)
+    if not _next_step_changed(state, payload):
+        return state.get("next_step") or {}
     state["next_step"] = payload
     save_state(path, state)
     return payload
@@ -886,6 +990,22 @@ def start_state(path: str, goal: str, *, contract: str = "", criteria: object = 
     raw_criteria = criteria if criteria else _criteria_from_text(contract)
     items = _normalize_criteria(raw_criteria)
     policy = _normalize_test_policy(test_policy)
+    # 合同文档的「## 测试策略」与 --test-policy 是同一份声明的两个入口：两者
+    # 同时存在时必须一致；只给文档时采用文档声明，避免“文档要求必测、state 却
+    # 不要求”导致收口门禁失效（历史任务状态不受影响，本逻辑只在新建/修订时执行）。
+    declared = test_policy_from_contract(contract)
+    if declared is not None:
+        if policy.get("captured"):
+            conflicts = test_policy_conflicts(declared, policy)
+            if conflicts:
+                raise GovernanceError(
+                    "[contract_test_policy_mismatch] 合同文档「## "
+                    + TEST_POLICY_SECTION + "」与 --test-policy 不一致："
+                    + "；".join(conflicts)
+                    + "。测试策略的权威来源是 state.contract.test_policy，"
+                    "请让文档与 CLI 声明一致后重试。")
+        else:
+            policy = declared
     if risk == "high" and not policy.get("captured"):
         raise GovernanceError(
             "risk=high 必须在合同中显式声明 test_policy（required/commands/report/"
@@ -1107,8 +1227,30 @@ def amend_contract(path: str, *, contract: str = "",
         1 for item in items if str(item.get("status") or "") != "met")
     destructive = outstanding_after < outstanding_before
     previous_policy = current.get("test_policy") or _default_test_policy()
-    policy = (_normalize_test_policy(test_policy) if test_policy is not None
-              else previous_policy)
+    # 修订时同样要求文档声明与权威 state 一致：显式 --test-policy 与文档同时
+    # 给出时比较两者；只改文档时比较“文档 vs 当前 state”。放宽 required 或删除
+    # 命令仍需用户授权（由下面的 weakened 判定执行），这里只负责发现不一致。
+    declared = test_policy_from_contract(body)
+    if test_policy is not None:
+        policy = _normalize_test_policy(test_policy)
+        if declared is not None:
+            conflicts = test_policy_conflicts(declared, policy)
+            if conflicts:
+                raise GovernanceError(
+                    "[contract_test_policy_mismatch] 合同文档「## "
+                    + TEST_POLICY_SECTION + "」与 --test-policy 不一致："
+                    + "；".join(conflicts) + "。")
+    else:
+        policy = previous_policy
+        if declared is not None:
+            conflicts = test_policy_conflicts(declared, previous_policy)
+            if conflicts:
+                raise GovernanceError(
+                    "[contract_test_policy_mismatch] 合同文档「## "
+                    + TEST_POLICY_SECTION + "」与当前权威 state 不一致："
+                    + "；".join(conflicts)
+                    + "。确需变更测试策略时用 --test-policy 显式声明；放松 required "
+                    "或删除命令还须 --authorized-by user 与 --authorization-note。")
     weakened = (bool(previous_policy.get("required"))
                 and not bool(policy.get("required")))
     note_text = str(authorization_note or "").strip()
@@ -2048,8 +2190,15 @@ def _sync_criterion_work_items(state: dict, cid: str) -> list[str]:
 
 
 def record_criterion_state(state: dict, cid: str, status: str, *,
-                           evidence_ids: list[str] | None = None) -> dict:
-    """在内存状态里核销完成条件，不落盘；调用方负责与其它写入一次保存。"""
+                           evidence_ids: list[str] | None = None,
+                           evidence_mode: str = "append") -> dict:
+    """在内存状态里核销完成条件，不落盘；调用方负责与其它写入一次保存。
+
+    `evidence_mode` 是显式写入语义：默认 `append` 追加（按 id 去重，既有引用
+    不会被意外覆盖）；只有调用方明确要求 `replace` 才整体替换引用列表。
+    早期实现一律整体替换，补一条证据就会把先前引用挤掉（真实案例：
+    `parallel-adopt` 收口时补 E28 把 C4/C6 的主证据引用覆盖）。
+    """
     # 条件核销仍要求本任务已登记证据；BLOCKED 只表示外部条件未满足，
     # 不阻止记录已经完成的核销动作。收口仍会被 block 单独拒绝。
     _assert_open(state, "核销完成条件", allow_blocked=True)
@@ -2057,12 +2206,26 @@ def record_criterion_state(state: dict, cid: str, status: str, *,
     if status not in CRITERION_STATUSES:
         raise GovernanceError(
             f"criterion status={status!r} 非法；只能是 {' / '.join(CRITERION_STATUSES)}。")
+    mode = str(evidence_mode or "append").strip().lower()
+    if mode not in ("append", "replace"):
+        raise GovernanceError("证据写入语义只能是 append（追加）或 replace（替换）。")
     criterion = _criterion(state, cid)
     if isinstance(criterion.get("acceptance"), dict):
         raise GovernanceError(
             f"{cid} 是 PWW 用户接受条件：只能由用户明确表达后经 accept 命令登记；"
             "criterion 命令不得直接核销或改写该条件。")
-    refs = _validate_evidence_refs(state, evidence_ids or [])
+    incoming = _validate_evidence_refs(state, evidence_ids or [])
+    if mode == "replace":
+        refs = incoming
+    else:
+        # 追加只作用于当前有效引用，按 id 去重，顺序稳定（先旧后新）。
+        refs = [dict(item) for item in criterion.get("evidence_refs") or []
+                if isinstance(item, dict) and item.get("id")]
+        seen = {str(item.get("id")) for item in refs}
+        for item in incoming:
+            if str(item.get("id")) not in seen:
+                refs.append(item)
+                seen.add(str(item.get("id")))
     if status == "met" and not refs:
         raise GovernanceError(f"{cid} 判定 met 时必须引用至少一条已登记证据。")
     criterion["status"] = status
@@ -2079,9 +2242,11 @@ def record_criterion_state(state: dict, cid: str, status: str, *,
 
 
 def record_criterion(path: str, cid: str, status: str, *,
-                     evidence_ids: list[str] | None = None) -> dict:
+                     evidence_ids: list[str] | None = None,
+                     evidence_mode: str = "append") -> dict:
     state = load_state(path)
-    criterion = record_criterion_state(state, cid, status, evidence_ids=evidence_ids)
+    criterion = record_criterion_state(state, cid, status, evidence_ids=evidence_ids,
+                                       evidence_mode=evidence_mode)
     save_state(path, state)
     return criterion
 
@@ -5569,6 +5734,21 @@ def _acceptance_advice_ref(record: dict) -> dict:
     }
 
 
+def _first_registration_stamp(previous: dict, stamp: str) -> str:
+    """首次登记时间：只从既有已决结论或既有 `first_registered_at` 继承。
+
+    pending 复核（`_acceptance_review_entry`）只有 `at`，没有 `first_registered_at`，
+    也不构成一次登记；若在这里回退到 `previous.get("at")`，跨秒执行时会把
+    pending 的时间当成首次登记时间，产生 `first_registered_at != at` 的不稳定结果。
+    """
+    inherited = str(previous.get("first_registered_at") or "").strip()
+    if inherited:
+        return inherited
+    if str(previous.get("status") or "") in DECIDED_ACCEPTANCE_STATUSES:
+        return str(previous.get("at") or stamp)
+    return stamp
+
+
 def _acceptance_warnings(entry: dict, resolution: dict,
                          source_refs: list[str]) -> list[str]:
     codes: list[str] = []
@@ -5707,6 +5887,11 @@ def record_cognition_acceptance(path: str, call_id: str, *, status: str,
                 "只用于已收口任务的历史复核时记录未解决原因。")
         if not str(reason or "").strip():
             raise GovernanceError("历史复核保留 pending 必须写明原因（--reason）。")
+    if value == "modified" and not str(delta or "").strip():
+        # 写入前拒绝：modified 却未说明与原建议的差异，不是可事后修补的提示。
+        # 失败发生在任何状态变更之前，磁盘上不会留下不完整记录。
+        raise GovernanceError(
+            "modified 必须用 --delta 说明与原建议的差异；已在写入前拒绝，未登记。")
     record = _find_cognition_call(state, call_id)
     if str(record.get("status") or "") != "completed":
         raise GovernanceError("只能对已完成的认知调用登记采纳结论。")
@@ -5774,8 +5959,10 @@ def record_cognition_acceptance(path: str, call_id: str, *, status: str,
         "advice_ref": _acceptance_advice_ref(record),
         "decided_by": str(decided_by or "zcode")[:40],
         "at": stamp,
-        "first_registered_at": str(previous.get("first_registered_at")
-                                   or previous.get("at") or stamp),
+        # 首次登记只由**已决**结论继承。pending 只是“复核过但没有结论”，
+        # 不是一次登记：把它的 `at` 当成首次登记会让同一操作在跨秒时产生
+        # 两个不同时间戳（真实 flake：first_registered_at 与 at 差 1 秒）。
+        "first_registered_at": _first_registration_stamp(previous, stamp),
         # 只计 v2 登记次数：升级前的次数不可可靠重建，不冒充全量。
         "registration_count": int(previous.get("registration_count") or 0) + 1,
         "basis": "zcode-judgment",
@@ -8737,10 +8924,11 @@ def render_status(state: dict, evaluation: dict | None = None, *,
                      for item in agenda)
     pending_accepts = ev.get("cognition_pending_acceptance")
     if pending_accepts:
+        # 可执行的 --call-id 命令只出现在“下一步”里一次；这里只留计数指针，
+        # 避免同一条采纳提醒在一次 status 输出里重复两遍。
         lines.append(
             f"认知采纳待回填：最近 {len(pending_accepts)} 次已完成认知调用未登记"
-            "（`cognition-accept --call-id ... --status accepted|modified|rejected`；"
-            "只提示，不阻断）")
+            "（可执行命令见“下一步”；只提示，不阻断）")
     quality = quality_summary(state, cache=cache)
     if quality.get("verdict") == PWW:
         accepted = "、".join(quality.get("accepted_ids") or []) or "无"

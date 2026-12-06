@@ -152,7 +152,8 @@ class SchedulingBase(unittest.TestCase):
                                 materials_sha256="m" * 64, trigger=trigger)
 
     def accept(self, *, status: str = "accepted",
-               rationale: str = "ZCode 独立判断：结论与证据一致") -> dict:
+               rationale: str = "ZCode 独立判断：结论与证据一致",
+               delta: str = "") -> dict:
         """登记 ZCode 对最近一次收口 CONSULT 的采纳判断（可选审计记录）。
 
         采纳不是收口门禁：缺省不影响收口。但收口后状态为 CLOSED，再登记就不
@@ -165,7 +166,7 @@ class SchedulingBase(unittest.TestCase):
         self.assertTrue(calls, "没有可验收的收口 CONSULT")
         return G.record_cognition_acceptance(
             self.state_path, calls[-1]["call_id"], status=status,
-            rationale=rationale)
+            rationale=rationale, delta=delta)
 
     def advice(self, **kwargs) -> dict:
         return G.cognition_advice_summary(self.state(), **kwargs)
@@ -1495,7 +1496,8 @@ class ClosureAdmissionTests(SchedulingBase):
                 with self.cognition_channel():
                     self.step("auto")
                 self.accept(status=status,
-                            rationale="ZCode 独立判断，与验收结论无关")
+                            rationale="ZCode 独立判断，与验收结论无关",
+                            delta="按现场调整部分结论" if status == "modified" else "")
                 self.assertIsNone(
                     G.closure_acceptance_pending(self.state()))
                 self.assertEqual(CD.cmd_closure(argparse.Namespace(
