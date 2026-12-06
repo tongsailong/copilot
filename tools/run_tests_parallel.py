@@ -51,7 +51,7 @@ _FAILURES = re.compile(r"failures=(\d+)")
 _ERRORS = re.compile(r"errors=(\d+)")
 _CASE = re.compile(r"def test_")
 _SPAWN = re.compile(r"run_cli\(|subprocess\.(?:run|Popen|call|check_output|check_call)\(")
-_FAIL_CASE = re.compile(r"^(?:FAIL|ERROR): \S+ \((\S+)\)", re.M)
+_FAIL_CASE = re.compile(r"^(?:FAIL|ERROR): (\S+) \((\S+)\)", re.M)
 
 
 def discover_modules(tests_dir: str, pattern: str = "test_*.py") -> list[str]:
@@ -106,10 +106,20 @@ def worker_command(module_names: list[str], python: str | None = None) -> list[s
 
 
 def failed_case_ids(text: str) -> list[str]:
-    """从分片输出里取失败/错误的用例 id（`module.Class.test_x`），保持出现顺序。"""
+    """从分片输出里取失败/错误的用例 id（`module.Class.test_x`），保持出现顺序。
+
+    unittest 的失败头在两代 Python 上格式不同：3.11+ 括号里已是完整 id
+    （`module.Class.test_x`），3.10 只到类（`module.Class`）。统一补全成完整 id，
+    否则 3.10 上复跑清单会退化成整类重跑（且 id 与用例名对不上）。
+    """
     seen: dict[str, None] = {}
     for match in _FAIL_CASE.finditer(text):
-        seen.setdefault(match.group(1), None)
+        method, parent = match.group(1), match.group(2)
+        if method.startswith("test") and not parent.endswith("." + method):
+            case_id = parent + "." + method
+        else:
+            case_id = parent
+        seen.setdefault(case_id, None)
     return list(seen)
 
 

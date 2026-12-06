@@ -228,6 +228,26 @@ class FailureRerunTests(unittest.TestCase):
                     "FAIL: test_bad (test_real.T.test_bad)\n", "stderr": ""}]
         self.assertEqual(runner.collect_failed_ids(results), ["test_real.T.test_bad"])
 
+    def test_fail_header_formats_across_python_versions(self):
+        """3.11+ 括号内是完整 id，3.10 只到类：两种都要还原成完整用例 id。
+
+        真实回归：CI 的 Python 3.10 作业把 `FAIL: test_a (test_alpha.T)` 解析成
+        `test_alpha.T`，与期望的 `test_alpha.T.test_a` 不一致。
+        """
+        runner = load_tool("run_tests_parallel")
+        modern = "FAIL: test_a (test_alpha.T.test_a)\n"
+        legacy = "FAIL: test_a (test_alpha.T)\n"
+        errors = ("ERROR: test_b (test_alpha.T.test_b)\n"
+                  "ERROR: test_b (test_alpha.T)\n")
+        self.assertEqual(runner.failed_case_ids(modern + legacy), ["test_alpha.T.test_a"])
+        self.assertEqual(runner.failed_case_ids(errors), ["test_alpha.T.test_b"])
+        # 类级错误（如 setUpClass）保留类 id，不拼出不可运行的方法名。
+        self.assertEqual(runner.failed_case_ids("ERROR: setUpClass (test_alpha.T)\n"),
+                         ["test_alpha.T"])
+        self.assertEqual(
+            runner.failed_case_ids("ERROR: setUpClass (test_alpha.T.setUpClass)\n"),
+            ["test_alpha.T.setUpClass"])
+
     def test_case_shards_keep_modules_together(self):
         runner = load_tool("run_tests_parallel")
         ids = ["test_a.T.test_1", "test_a.T.test_2", "test_b.T.test_3"]
