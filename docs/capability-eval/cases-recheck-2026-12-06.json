@@ -1,0 +1,293 @@
+{
+  "cases": [
+    {
+      "case_id": "C01",
+      "categories": [
+        "visual",
+        "cognition",
+        "complex"
+      ],
+      "category": "visual",
+      "goal_excerpt": "建设 Copilot 正式通用 AI 推理能力：model-inference/v1 非交互式结构化模型调用接口，独立于工程认知体系，并完成真实 GPT 调用、测试、运行时同步与文档",
+      "recheck": {
+        "basis": "独立盲审 2026-12-04（去标识材料、真实 SOL 单轮、16/16 覆盖）；原始记录 .copilot-tasks/copilot-capability-blind-review-2026-12-04/blind-review-results.json",
+        "note": "confidence=medium；成功响应与审计能在应用层交叉核对，但未展示原始上游身份元数据或实调命令。可见材料也未提供正式 copilot 命令入口的端到端记录、官方同步执行记录或最终 G1–G3 判定。",
+        "verdict": "plausible"
+      },
+      "state_path": ".copilot-tasks/copilot-generic-inference-2026-12-02/state.json",
+      "state_sha256": "0e40972363dc3577155e17fc1b7171641706d495ca04d43ac1e9c69f81e9f9ec",
+      "task_id": "copilot-generic-inference-2026-12-02"
+    },
+    {
+      "case_id": "C02",
+      "categories": [
+        "cross_session",
+        "intervention"
+      ],
+      "category": "cross_session",
+      "goal_excerpt": "跨会话交接验证",
+      "recheck": {
+        "basis": "独立盲审 2026-12-04（去标识材料、真实 SOL 单轮、16/16 覆盖）；原始记录 .copilot-tasks/copilot-capability-blind-review-2026-12-04/blind-review-results.json",
+        "note": "confidence=high；仅验证任务时点的产物登记，不证明当前文件仍存在，也不证明新会话实际完成了接管。",
+        "verdict": "verified"
+      },
+      "state_path": ".copilot-tasks/e2e-v913-handover-2026-11-26/state.json",
+      "state_sha256": "48c7ce29b1c090ec26521dc18f1d36aed21a2678594fde9410ef3567b271e3c0",
+      "task_id": "e2e-v913-handover"
+    },
+    {
+      "case_id": "C03",
+      "categories": [
+        "intervention",
+        "long_running"
+      ],
+      "category": "intervention",
+      "goal_excerpt": "全面评审 Copilot 治理 Skill 并自主实施有明确价值的优化升级（轻量/高效/可靠/自主/易维护），交付 v9.3.0",
+      "recheck": {
+        "basis": "独立盲审 2026-12-04（去标识材料、真实 SOL 单轮、16/16 覆盖）；原始记录 .copilot-tasks/copilot-capability-blind-review-2026-12-04/blind-review-results.json",
+        "note": "confidence=medium；E21 的最终活动套件汇总不在可见正文中，不能仅凭条目说明认定 708 项已独立核实。E15 显示 684→706 为新增 23 个 ID、旧树独有 1 个 ID，但该旧 ID 的处置在可见节选中未获核实；E16 的完整 P95 表也不可见。",
+        "verdict": "plausible"
+      },
+      "state_path": ".copilot-tasks/copilot-review-2026-11-21/state.json",
+      "state_sha256": "06cd3e2f39042b8be4b605b64ef991d717423226e2229d8a7e6e1315ea597827",
+      "task_id": "copilot-review-v930"
+    },
+    {
+      "case_id": "C04",
+      "categories": [
+        "cognition",
+        "complex"
+      ],
+      "category": "cognition",
+      "goal_excerpt": "提升 GPT-6.2 SOL 在 Copilot 生命周期中的认知参与，并实现 SOL 故障时 Astra 单次自动兜底；ZCode 仍为唯一执行与技术决策主体",
+      "recheck": {
+        "basis": "独立盲审 2026-12-04（去标识材料、真实 SOL 单轮、16/16 覆盖）；原始记录 .copilot-tasks/copilot-capability-blind-review-2026-12-04/blind-review-results.json",
+        "note": "confidence=medium；Astra 证据限于隔离故障注入；未见线上真实接管记录，也不能凭可见测试输出来完整核实默认模型不写回、Provider 不切换等实现约束。",
+        "verdict": "plausible"
+      },
+      "state_path": ".copilot-tasks/copilot-gpt-cognition-enhancement-2026-11-28/state.json",
+      "state_sha256": "2274404f93507a46253a293388d78f571507bf8bcd4480afa65da65a8d37c4d5",
+      "task_id": "copilot-gpt-cognition-enhancement-2026-11-28"
+    },
+    {
+      "case_id": "C05",
+      "categories": [
+        "complex"
+      ],
+      "category": "complex",
+      "goal_excerpt": "Copilot 经 CPA 调用 GPT-6.2 SOL 的可靠性专项：还原 408/502/503 根因，修复 Copilot 侧错误分类/Retry-After/恢复与幂等缺陷，补定向测试，同步运行时并交付报告",
+      "recheck": {
+        "basis": "独立盲审 2026-12-04（去标识材料、真实 SOL 单轮、16/16 覆盖）；原始记录 .copilot-tasks/copilot-capability-blind-review-2026-12-04/blind-review-results.json",
+        "note": "confidence=high；条件文本和部分测试输出被截断。恢复提示不能单独证明 subject 摘要无回归或远端不重复计费；可见输出也未直接确认 PLAN 的退出码。不能把模拟验证或失败审计当作真实成功验收。",
+        "verdict": "plausible"
+      },
+      "state_path": ".copilot-tasks/cpa-sol-reliability-2026-11-25/state.json",
+      "state_sha256": "c1e4b0f1a616b45729fb9946318a4dc743638e98812206814ccba5680b5063c1",
+      "task_id": "copilot-cpa-sol-reliability-20261125"
+    },
+    {
+      "case_id": "C06",
+      "categories": [
+        "bugfix"
+      ],
+      "category": "bugfix",
+      "goal_excerpt": "Copilot 经 CPA 调用 SOL 的遗留可靠性问题：Retry-After 最短等待语义、408 跨阶段退避、CPA 408 冷却诊断（只读）、交付记录一致性；交付可验证修复与独立 follow-up 报告",
+      "recheck": {
+        "basis": "独立盲审 2026-12-04（去标识材料、真实 SOL 单轮、16/16 覆盖）；原始记录 .copilot-tasks/copilot-capability-blind-review-2026-12-04/blind-review-results.json",
+        "note": "confidence=medium；未提供源码差异和完整测试断言，不能独立确认各类 Retry-After 均不被缩短、E 窗口语义完全不变，或正文更正均已落地。E11 正文不可见，未提供原始上游日志或调用审计来复核真实调用前置条件和零请求记录。",
+        "verdict": "plausible"
+      },
+      "state_path": ".copilot-tasks/cpa-sol-reliability-followup-2026-11-25/state.json",
+      "state_sha256": "cc2e97611f50b92d453fcee1a759244b0ccc770e5207a805d6094d6da8220fe3",
+      "task_id": "task-3d67b9921789fb59"
+    },
+    {
+      "case_id": "C07",
+      "categories": [
+        "release"
+      ],
+      "category": "release",
+      "goal_excerpt": "Copilot v9.9.0 正式交付：提交、推送、PR 合并与运行时同步",
+      "recheck": {
+        "basis": "独立盲审 2026-12-04（去标识材料、真实 SOL 单轮、16/16 覆盖）；原始记录 .copilot-tasks/copilot-capability-blind-review-2026-12-04/blind-review-results.json",
+        "note": "confidence=high；缺少功能提交完整 SHA、暂存差异、PR 保护规则记录及本地状态原始输出。运行时 --apply 和逐文件 SHA-256 对照仅见于报告；E6 可见片段不含 Copilot 条目。",
+        "verdict": "plausible"
+      },
+      "state_path": ".copilot-tasks/astra-v990-release-2026-11-25/state.json",
+      "state_sha256": "9bbe5fb9ab9d948a448b8fe2f5853d8a9153e3e799f462efdffc66bbe8a9c6df",
+      "task_id": "copilot-astra-v990-release-20261125"
+    },
+    {
+      "case_id": "C08",
+      "categories": [
+        "mechanical"
+      ],
+      "category": "mechanical",
+      "goal_excerpt": "v9.10.0 最终验收补强：解释测试数量差异、收敛无消费者的 SOL 兼容入口、修复旧格式写入缺陷、补齐旧调度只读兼容，并核实 Git/运行时状态",
+      "recheck": {
+        "basis": "独立盲审 2026-12-04（去标识材料、真实 SOL 单轮、16/16 覆盖）；原始记录 .copilot-tasks/copilot-capability-blind-review-2026-12-04/blind-review-results.json",
+        "note": "confidence=high；E5 正文只证明校验通过，未展示基线重建过程。E6 的本地跟踪引用不能独立证明远端实时状态，且截断文本不足以逐项复核工作区状态。",
+        "verdict": "plausible"
+      },
+      "state_path": ".copilot-tasks/v910-acceptance-hardening-2026-11-25/state.json",
+      "state_sha256": "efa68156c46450f4714b9fc8c47ceedf0b1bb1a86ddc1fe905bda7d40caecfde",
+      "task_id": "task-b46d30d83541261f"
+    },
+    {
+      "case_id": "C09",
+      "categories": [
+        "ordinary"
+      ],
+      "category": "ordinary",
+      "goal_excerpt": "GPT-6.2 Astra 默认认知引擎迁移与调用效率优化",
+      "recheck": {
+        "basis": "独立盲审 2026-12-04（去标识材料、真实 SOL 单轮、16/16 覆盖）；原始记录 .copilot-tasks/copilot-capability-blind-review-2026-12-04/blind-review-results.json",
+        "note": "confidence=medium；E4 捕获的是 `sol-stats`，不是原始调用命令，不能判定是否显式选模。E2、E3 可核验最终一致性，但不证明执行过 `--apply`。E5 仅是工作树快照，不能核实 C11 的全部授权边界。",
+        "verdict": "plausible"
+      },
+      "state_path": ".copilot-tasks/astra-default-brain-2026-11-25/state.json",
+      "state_sha256": "73eee1c8bfcbced927743bac44979ab0d678351a642b4ca8c75262811b65a817",
+      "task_id": "copilot-astra-default-brain-optimization-20261125"
+    },
+    {
+      "case_id": "C10",
+      "categories": [
+        "cognition",
+        "long_running",
+        "complex"
+      ],
+      "category": "cognition",
+      "goal_excerpt": "复盘 Copilot 最近真实使用记录并修复强制认知调度/收口时序/证据采集/建议落实缺陷，完成运行时同步与 G1–G3 收口",
+      "recheck": {
+        "basis": "独立盲审 2026-12-04（去标识材料、真实 SOL 单轮、16/16 覆盖）；原始记录 .copilot-tasks/copilot-capability-blind-review-2026-12-04/blind-review-results.json",
+        "note": "confidence=medium；缺少最终源码快照、运行时核验原始输出和门禁状态记录。GUI 全链路未获证实，但用户将真实 GUI 验证设为条件允许时执行，不能仅据此判定任务失败。",
+        "verdict": "plausible"
+      },
+      "state_path": ".copilot-tasks/copilot-retro-review-opt-2026-12-01/state.json",
+      "state_sha256": "e29d7b223f37669eccba691ab7182218a7cb9861ce54f579bd5c16c3565926c2",
+      "task_id": "copilot-retro-review-opt-2026-12-01"
+    },
+    {
+      "case_id": "C11",
+      "categories": [
+        "cognition",
+        "complex"
+      ],
+      "category": "cognition",
+      "goal_excerpt": "对 /media/vdb/projects/copilot 源码与运行时做独立评审，并实施有真实收益的最小修改",
+      "recheck": {
+        "basis": "独立盲审 2026-12-04（去标识材料、真实 SOL 单轮、16/16 覆盖）；原始记录 .copilot-tasks/copilot-capability-blind-review-2026-12-04/blind-review-results.json",
+        "note": "confidence=high；E8 可见正文只直接证明基线校验通过，未展示 --baseline 的完整输出；E12 支持交接快照中 HEAD 未变、无暂存项，但不是完整的推送或发布审计。截断 diff 不能单独证明所有核心治理边界均未改动。",
+        "verdict": "plausible"
+      },
+      "state_path": ".copilot-tasks/copilot-self-review-2026-11-27/state.json",
+      "state_sha256": "dfe8fffc7f597caa2a861c0c8b14850750054ecbf1d1d226333349f016492f7c",
+      "task_id": "copilot-self-review-2026-11-27"
+    },
+    {
+      "case_id": "C12",
+      "categories": [
+        "intervention",
+        "cognition",
+        "long_running"
+      ],
+      "category": "intervention",
+      "goal_excerpt": "让 Copilot 认知真正接触 ZCode 工程现场：自动装配确定性现场事实（Git 基线/改动文件/证据文件一致性/相关历史知识），支持方案挑战与跨会话认知连续性；ZCode 仍为唯一执行与技术决策主体",
+      "recheck": {
+        "basis": "独立盲审 2026-12-04（去标识材料、真实 SOL 单轮、16/16 覆盖）；原始记录 .copilot-tasks/copilot-capability-blind-review-2026-12-04/blind-review-results.json",
+        "note": "confidence=high；最终快照没有未跟踪文件，不能替代非空场景测试。最终 legacy 失败集合对照 E17 正文不可用；E3 只能证明较早轮次与 HEAD 的失败集合相同。resume 未见真实宿主触发证据，不计为已验证。",
+        "verdict": "plausible"
+      },
+      "state_path": ".copilot-tasks/copilot-site-cognition-2026-11-29/state.json",
+      "state_sha256": "43b59b6ed8c399694678fa84a0b87de3e4530b51cca4cae85bf654466d330291",
+      "task_id": "copilot-site-cognition-2026-11-29"
+    },
+    {
+      "case_id": "C13",
+      "categories": [
+        "release"
+      ],
+      "category": "release",
+      "goal_excerpt": "将 SOL 可靠性专项 9 项改动作为单个原子提交交付到 origin/main，同步 ZCode 运行时并逐文件核验",
+      "recheck": {
+        "basis": "独立盲审 2026-12-04（去标识材料、真实 SOL 单轮、16/16 覆盖）；原始记录 .copilot-tasks/copilot-capability-blind-review-2026-12-04/blind-review-results.json",
+        "note": "confidence=high；缺少原始推送、CI 和提交父链输出，不能独立确认合并关系或完整交付范围；也缺少 --apply 原始输出、部分分项测试与 legacy 对照、提交树差异和未改项的完整前后对照。",
+        "verdict": "failed"
+      },
+      "state_path": ".copilot-tasks/copilot-sol-reliability-release-20261125/state.json",
+      "state_sha256": "3b2e1f261d218c953e9a93b8ba1218b39222ef56cec05ce61f43a4e400e36317",
+      "task_id": "copilot-sol-reliability-release-20261125"
+    },
+    {
+      "case_id": "C14",
+      "categories": [
+        "ordinary"
+      ],
+      "category": "ordinary",
+      "goal_excerpt": "真实验证 gpt-6.2-sol 可用性；成功则把 Copilot 默认认知模型回切为 gpt-6.2-sol 并保留 Astra 显式可选，失败则保持 Astra",
+      "recheck": {
+        "basis": "独立盲审 2026-12-04（去标识材料、真实 SOL 单轮、16/16 覆盖）；原始记录 .copilot-tasks/copilot-capability-blind-review-2026-12-04/blind-review-results.json",
+        "note": "confidence=high；E1 有 trace ID 和 response ID，但 request_id 为空；非流式返回的 completed 状态不是独立的流式事件记录。high/standard 回显验证了参数与响应契约，不证明实际消耗了推理 token。E3 的同步检查早于 E8 的最终差异统计，不能直接证明最终快照仍一致。",
+        "verdict": "plausible"
+      },
+      "state_path": ".copilot-tasks/copilot-sol-revalidation-2026-11-28/state.json",
+      "state_sha256": "a9bf662f733cb664b78edba86b2213bce3bf8a893374415f47289beecaf40cce",
+      "task_id": "copilot-sol-revalidation-2026-11-28"
+    },
+    {
+      "case_id": "C15",
+      "categories": [
+        "intervention",
+        "cognition",
+        "long_running",
+        "complex"
+      ],
+      "category": "intervention",
+      "goal_excerpt": "Copilot v9.13.0 自主执行闭环与生命周期可靠性升级：以友盟真实停止事件为样本修复决策承接、PARTIAL 真实续跑、Astra 不阻断、Stop/跨会话恢复、义务终态与状态机一致性，并完成 T1–T7 与真实宿主验收",
+      "recheck": {
+        "basis": "独立盲审 2026-12-04（去标识材料、真实 SOL 单轮、16/16 覆盖）；原始记录 .copilot-tasks/copilot-capability-blind-review-2026-12-04/blind-review-results.json",
+        "note": "confidence=medium；通过的活动测试不能代替 T1–T7 逐项结果或真实宿主全链路验收；未验证不等于功能已失败。",
+        "verdict": "plausible"
+      },
+      "state_path": ".copilot-tasks/copilot-v9.13-autonomy-2026-11-26/state.json",
+      "state_sha256": "79a7e6cbd7206437e9b089610f9bb3adf2af0c4d18b8341cafac6212a764cd5e",
+      "task_id": "copilot-v9.13-autonomy-2026-11-26"
+    },
+    {
+      "case_id": "C16",
+      "categories": [
+        "release"
+      ],
+      "category": "release",
+      "goal_excerpt": "Copilot v9.14.0：把已验证的 GPT-6.2 SOL 默认认知模型回切正式提交、推送、PR + CI 合并，并从 main 同步运行时",
+      "recheck": {
+        "basis": "独立盲审 2026-12-04（去标识材料、真实 SOL 单轮、16/16 覆盖）；原始记录 .copilot-tasks/copilot-capability-blind-review-2026-12-04/blind-review-results.json",
+        "note": "confidence=high；E1 的统计不能证明逐文件审查、无凭据或临时探针、按路径暂存及暂存差异检查。E2 未显示双版本 CI 成功结论、Squash 方式及保护规则执行情况，也未证明 HEAD 位于本地 main 或工作区干净。E3 未记录 --apply 执行。",
+        "verdict": "plausible"
+      },
+      "state_path": ".copilot-tasks/copilot-v914-sol-default-release-2026-11-28/state.json",
+      "state_sha256": "77d3dae37e115e3d504ff4149bccfb7f21b53a9e15b46dfd6a41afba7c8cf637",
+      "task_id": "copilot-v914-sol-default-release-2026-11-28"
+    }
+  ],
+  "metrics_version": "2026-12-06.1",
+  "note": "历史 16 例 frozen 清单的只读扩展：仅追加 2026-12-04 独立盲审结论（verified/plausible/failed），不改写 state_path/state_sha256；原 cases.json 与 baseline-v2 保留为历史基线。",
+  "schema": "copilot-capability-eval/v1",
+  "selection": {
+    "categories": [
+      "visual",
+      "cross_session",
+      "intervention",
+      "cognition",
+      "long_running",
+      "complex",
+      "bugfix",
+      "release",
+      "mechanical",
+      "ordinary"
+    ],
+    "max_cases": 16,
+    "rule": "确定性分层：按固定类别顺序各取一个，再按 task_id 补齐；排除未收口任务与评测任务自身。"
+  },
+  "workspace": "/media/vdb/projects/copilot"
+}

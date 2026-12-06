@@ -37,7 +37,7 @@ python3 -B scripts/capability_eval.py --select
 | 维度 | 指标 | 口径 | 说明 |
 | --- | --- | --- | --- |
 | 任务成功 | 自报收口 PASS / 成功率 | proxy | 收口结论来自 ZCode 自检，没有独立复核不能当作真实验收 |
-| | 独立复核通过 / 未通过 / 覆盖率 | measured | 只有清单显式提供 `recheck` 的案例才算实测；其余逐案标“未验证” |
+| | 独立复核通过 / 存疑 / 未通过 / 无法识别 / 覆盖率 | measured | 只有清单显式提供 `recheck` 且状态可识别的案例才算实测；`plausible` 单列，不并入通过或失败；状态为空/拼错的单列“无法识别”且不计入覆盖率；其余逐案标“未验证” |
 | 认知增益 | 有认知调用的案例、调用次数、Token、延迟 P50/P95 | measured | 只汇总台账里有 usage / latency 的调用，缺数据不猜 |
 | | 建议采纳 / 部分采纳 / 拒绝 / 暂缓 / 未处置、处置率 | measured | 来自 v9.19 起登记的逐条建议处置；未处置不得靠改口径隐藏 |
 | | 复核发现的问题数 | proxy | 来自复核调用的 `findings_count`，不代表已修复或全部有效 |
@@ -51,8 +51,12 @@ python3 -B scripts/capability_eval.py --select
 
 ## 3. 冻结判据与基线
 
-- `metrics_version`（当前 `2026-12-03.1`）标识指标口径。**改口径必须升版本**，旧基线
-  随之标记不可比。
+- `metrics_version`（当前 `2026-12-06.1`）标识指标口径。**改口径必须升版本**，旧基线
+  随之标记不可比。`2026-12-06.1` 起独立复核分三态（`verified`/`plausible`/`failed`）：
+  `plausible` 表示证据方向成立但有未覆盖部分，单列计数，不并入通过或失败；历史清单里的
+  `pass`/`fail` 仍按 `verified`/`failed` 读取，不改写旧清单。
+- 覆盖率与自报成功率的分母都是**清单全部案例**：不可读案例不剔除，也不能被算作成功。
+  提供了 `recheck` 但状态无法识别的案例单列 `success_recheck_invalid`，不进覆盖率分子。
 - `baseline.json` 记录 `case_ids`、`metrics_version`、各指标数值与逐案收口事实。
 - 比较规则：只有 `case_ids` 与 `metrics_version` **都相同**才输出数值变化；否则
   `comparable=false`，不比较，避免用不同分母制造“提升”。
@@ -120,3 +124,18 @@ python3 -B scripts/capability_eval.py --verify-baseline-v2   # 差异时退出�
 但**内容变化仍按 `modified` 失败关闭**，工作区内文件的 `missing/modified/added`
 口径不放松。历史 `175/4` 与 `173/6` 的逐文件归因见
 [`baseline-v2-notes.md`](baseline-v2-notes.md)。
+
+## 8. 三态独立复核（2026-12-06）
+
+`cases-recheck-2026-12-06.json` 在原 16 例冻结清单上补充逐案 `recheck`，评测结果见
+`report-2026-12-06.md`。要点：
+
+- 16 例全部有独立复核结论，但**只有 1 例 verified**（C02），14 例 plausible（证据自洽、
+  存在未覆盖部分），1 例 failed（C13：缺少原始推送/CI/父链输出，无法确认合并与交付范围）。
+- 因此“16/16 自报 PASS”只保留为 `proxy`；本轮如实口径是 1 通过 / 14 存疑 / 1 未通过，
+  覆盖率 1.000（16 个可识别结论 / 16 个案例；无法识别为 0）。plausible 不是通过，
+  也不能当失败。
+- 旧 `cases.json`、`baseline.json`、`baseline-v2.json` 未改写；`metrics_version` 升到
+  `2026-12-06.1` 后与旧基线不可比，不输出“提升/下降”。
+- 已知限制不变：16 例全部来自本人历史任务、全部为自报 PASS，没有终态 PARTIAL/BLOCKED
+  案例；三态覆盖的是“收口结论可复核程度”，不是真实成功率。

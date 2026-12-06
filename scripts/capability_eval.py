@@ -47,7 +47,8 @@ if HERE not in sys.path:
 import efficiency_report as ER  # noqa: E402
 
 SCHEMA = "copilot-capability-eval/v1"
-METRICS_VERSION = "2026-12-03.1"
+METRICS_VERSION = "2026-12-06.1"
+RECHECK_STATES = ("verified", "plausible", "failed")
 DEFAULT_MANIFEST = "docs/capability-eval/cases.json"
 DEFAULT_BASELINE = "docs/capability-eval/baseline.json"
 MAX_CASES_DEFAULT = 16
@@ -318,6 +319,26 @@ def write_manifest(path: str, cases: list[dict], *, workspace: str,
     return payload
 
 
+def _recheck_state(recheck: dict) -> str:
+    """独立复核三态归一：verified / plausible / failed；未提供时为 ""。
+
+    `plausible` 只表示“证据方向成立但存在未覆盖部分”，不能算通过，也不是失败。
+    历史清单里的 `pass`/`fail` 仍按同一口径读取，不需要改写旧清单。
+    """
+    data = recheck if isinstance(recheck, dict) else {}
+    state = str(data.get("state") or "").strip().lower()
+    if state in ("verified", "plausible", "failed"):
+        return state
+    verdict = str(data.get("verdict") or "").strip().lower()
+    if verdict in ("pass", "verified"):
+        return "verified"
+    if verdict == "plausible":
+        return "plausible"
+    if verdict in ("fail", "failed"):
+        return "failed"
+    return ""
+
+
 def _evidence_recheck(state: dict) -> dict:
     """只读重读文件型证据：存在性 + 摘要。历史文件缺失是事实，不是猜测。"""
     checked = ok = mismatch = missing = 0
@@ -408,6 +429,7 @@ def evaluate_case(case: dict, base: str, *, workspace: str) -> dict:
         "recheck": {
             "provided": bool(recheck),
             "verdict": str(recheck.get("verdict") or ""),
+            "state": _recheck_state(recheck),
             "basis": str(recheck.get("basis") or ""),
             "note": str(recheck.get("note") or ""),
         },
@@ -426,11 +448,16 @@ def summarize(cases: list[dict], *, metrics_version: str = METRICS_VERSION) -> d
     unavailable = [c for c in cases if not c.get("available")]
     closed_pass = [c for c in available
                    if c["closed"] and c["verdict"] == "pass"]
-    rechecked = [c for c in available if c["recheck"]["provided"]]
-    recheck_pass = [c for c in rechecked
-                    if c["recheck"]["verdict"] == "pass"]
-    recheck_fail = [c for c in rechecked
-                    if c["recheck"]["verdict"] not in ("", "pass")]
+    provided = [c for c in available if c["recheck"]["provided"]]
+    # 只有归一后落在 verified/plausible/failed 的复核才算“有复核”：空串、拼写
+    # 错误或未知状态不能进入覆盖率分子，否则覆盖率会被无法识别的结论抬高。
+    def _state(case: dict) -> str:
+        return _recheck_state(case.get("recheck") or {})
+    rechecked = [c for c in provided if _state(c) in RECHECK_STATES]
+    recheck_invalid = [c for c in provided if _state(c) not in RECHECK_STATES]
+    recheck_verified = [c for c in rechecked if _state(c) == "verified"]
+    recheck_plausible = [c for c in rechecked if _state(c) == "plausible"]
+    recheck_failed = [c for c in rechecked if _state(c) == "failed"]
     with_calls = [c for c in available if c["cognition_calls"] > 0]
     latencies = [value for c in available
                  for value in c["cognition_latencies"]]
@@ -479,17 +506,26 @@ def summarize(cases: list[dict], *, metrics_version: str = METRICS_VERSION) -> d
                 basis="proxy", denominator=len(available),
                 note="收口结论来自 ZCode 自检；没有独立复核时不能当作真实验收。"),
         _metric("success_self_reported_rate", "自报成功率",
-                len(closed_pass) / len(available) if available else None,
-                basis="proxy", unit="ratio", denominator=len(available)),
-        _metric("success_recheck_verified", "独立复核通过", len(recheck_pass),
-                denominator=len(available),
-                note="只有清单显式提供 recheck 的案例才算实测；其余标注未验证。"),
-        _metric("success_recheck_failed", "独立复核未通过", len(recheck_fail),
+                len(closed_pass) / len(cases) if cases else None,
+                basis="proxy", unit="ratio", denominator=len(cases),
+                note="分母是清单全部案例：不可读案例不能被当作成功，也不剔除。"),
+        _metric("success_recheck_verified", "独立复核通过", len(recheck_verified),
+                denominator=len(rechecked),
+                note="只有清单显式提供 recheck 且判为 verified 的案例才算通过；"
+                     "其余标注未验证或存疑。"),
+        _metric("success_recheck_plausible", "独立复核存疑",
+                len(recheck_plausible), denominator=len(rechecked),
+                note="plausible 表示证据方向成立但存在未覆盖部分，不能与 verified 合并。"),
+        _metric("success_recheck_failed", "独立复核未通过", len(recheck_failed),
                 denominator=len(rechecked)),
+        _metric("success_recheck_invalid", "复核结论无法识别",
+                len(recheck_invalid), denominator=len(provided),
+                note="提供了 recheck 但状态为空/未知的案例不计入覆盖率，单独计数待修清单。"),
         _metric("success_recheck_coverage", "独立复核覆盖率",
-                len(rechecked) / len(available) if available else None,
-                unit="ratio", denominator=len(available),
-                note="覆盖率低时，成功率只能按自报口径解读。"),
+                len(rechecked) / len(cases) if cases else None,
+                unit="ratio", denominator=len(cases),
+                note="分母是清单全部案例（不可读案例不剔除）；"
+                     "只有 verified/plausible/failed 三态计入覆盖率，只有 verified 计入通过。"),
         # 2. 认知增益
         _metric("cognition_cases_with_calls", "有认知调用的案例", len(with_calls),
                 denominator=len(available)),
@@ -596,6 +632,8 @@ def summarize(cases: list[dict], *, metrics_version: str = METRICS_VERSION) -> d
         "limitations": [
             "历史任务全部为自报 PASS，没有 PARTIAL/BLOCKED 终态案例；"
             "成功率不能据此推断真实成功率。",
+            "独立复核只有 verified 计入通过；plausible 表示证据方向成立但存在"
+            "未覆盖部分，既不算通过也不算失败。",
             "认知增益没有反事实对照；调用次数、建议处置只是代理指标，"
             "不能单独证明 Copilot 带来了多少增量。",
             "交付缺陷与目标偏差缺少客观标注；未标注一律计为未验证。",
@@ -1009,7 +1047,7 @@ def render_markdown(report: dict) -> str:
             f"| {case['case_id']} | {case['task_id']} | {case['category']} | "
             f"{case['verdict'] or 'open'} | {case['cognition_calls']} | "
             f"{case['cognition_tokens']} | {case['evidence_total']} | "
-            f"{'未验证' if not recheck['provided'] else recheck['verdict']} |")
+            f"{'未验证' if not recheck['provided'] else (recheck.get('state') or '无法识别')} |")
     baseline = report.get("baseline") or {}
     lines += ["", "## 与历史基线", ""]
     if not baseline.get("available"):

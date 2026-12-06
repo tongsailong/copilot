@@ -2840,3 +2840,39 @@
       从未参与强制判定，SessionStart 也显式排除其它会话异常；告警仍在该任务所属会话
       恢复时（无绑定 → 全量指针）与 `status` 中保留。归属无法证明（绑定文件损坏）的
       任务仍 fail-closed 提示。
+
+96. **独立复核分三态，已收口会话不再回退全量扫描（2026-12-06，v9.24.0）。**
+    - **三态复核（评测口径）**：`capability_eval` 的 `recheck` 归一为
+      `verified`/`plausible`/`failed` 并分别计数，`plausible` 不并入通过或失败，只有
+      `verified` 计入通过；覆盖率 = 三态可识别的案例 / 清单全部案例，无法识别的
+      `recheck` 单列 `success_recheck_invalid` 且不计入分子（避免拼写错误抬高覆盖率）。
+      理由是旧口径把
+      `verdict != pass` 一律记为失败、把自报 PASS 当作成功率来源，二者都会失真。
+      历史 `cases.json`/`baseline*.json` 不改写；`metrics_version` 升到 `2026-12-06.1`
+      后与旧基线不可比，结果只作新的事实记录，不输出“提升”。
+    - **已收口会话收件箱隔离（行为 + 性能）**：`copilot_stop_guard.collect` 在会话模式下
+      统计“已确认属于本会话且 `closure.closed`”的任务数；当本会话有绑定任务、全部已收口
+      且无损坏绑定时，`user-prompt` 不再回退全量扫描。修复前该场景会走“工作区唯一未绑定
+      候选”的记录路径，把本会话的用户原话写进**无关任务**的 `.user-inputs.jsonl`；该路径
+      原本只适用于“没有绑定任务的会话”，有绑定（即使已收口）时归属不可证明，按不猜处理。
+      无绑定任务、读取失败、禁用、守卫关闭与损坏绑定仍走全量回退，恢复发现与异常
+      可见性不变；此时 `has_binding` 为真，`_record_prompt` 不把用户原话写给未绑定候选
+      （否则同一误归属会换个触发条件复现）。归属读取先于“守卫关闭/缺失 state.json”的
+      跳过：这两类任务不产出行，但绑定事实仍成立；若先跳过，`has_binding` 会漏掉它们，
+      回退后仍可写入未绑定候选（第二轮复核发现的残余路径）。
+    - **证据**：沙箱对照（同构 2 任务：已收口绑定任务 + 未绑定阻塞任务）由
+      `repro-inbox-attribution.py` 在 `main@253a7df` worktree 与当前源码上重跑：before
+      写入 `t-open/.user-inputs.jsonl`、after 无写入（输出 `evidence-inbox-attribution.out`，
+      VERDICT PASS）；同一方法对 guard-off 与 missing-state 两场景复现，before 均写入、
+      after 均不写（`repro-inbox-residual.py` → `repro-inbox-residual.out`）；同一 `.copilot-tasks` 现场（86 个条目 / 82 个任务目录）
+      UserPromptSubmit p50 两次独立取样 227.5 → 114.0、213.5 → 104.6 ms
+      （−113.5 / −108.8 ms，n=9 交替），open-bound / slash / no-session / stop 在 ±11 ms
+      噪声内；`tests/test_stop_guard.py` 新增 5 个控制流用例（已收口、绑定读取失败、
+      未绑定仍记录、守卫关闭、缺失状态）与 `_scoped_scan_sufficient` 单元类。
+    - **复核与整改**：两轮独立只读复核共 9 项问题（第一轮 8 项：无法识别的复核状态抬高
+      覆盖率、绑定任务异常时残余归属路径、文档与产物不一致、基准脚本 prompt 声明、
+      空 rows 标签、测试覆盖不足等；第二轮 8 项中 7 PASS / 1 FAIL：守卫关闭与缺失状态
+      的归属计数顺序），全部修复并补测试。真实任务 A/B（最小治理闭环 start→…→closure，
+      v9.23.0 worktree 与已同步运行时各 n=3 交替，两轮）两版均 PASS，任务级耗时
+      +28.7 / +59.2 / +21.5 ms 属噪声。
+    - **否决项**：召回/评审动词两个导入前置判断实测 0–3 ms，无可测收益，回退不合并。

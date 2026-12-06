@@ -9,11 +9,51 @@
 > 仍没有 `--model` 开关。历史段落里的旧名只作事实与审计记录，不代表当前角色、模型、命令或
 > 默认配置。
 
-更新：2026-12-04 CST。本文件只记录现场可核实的事实；规划与未完成事项单独标注。
-当前工作区：**v9.23.0（Occam 专项：UserPromptSubmit 作用域、单次读取、按需主模型解析）本地已实现，
-未提交**：代码基线 `main` `718934a` + 工作树改动（含 v9.21.0/v9.22.0 与 v9.23.0）。
-本轮未 commit / push / PR / Tag / Release（当时未授权）；2026-12-05 交付任务另获授权：
-commit、push 官方 main、Copilot 运行时同步、新会话验证（不含 PR / 合并 / Release / Tag / 部署）。
+更新：2026-12-06 CST。本文件只记录现场可核实的事实；规划与未完成事项单独标注。
+当前工作区：**v9.24.0（能力评测三态独立复核、已收口会话不回退全量扫描）本地已实现，
+未提交**：代码基线 `main` `253a7df`（v9.23.0）+ 工作树改动。本轮未 commit / push /
+PR / 合并 / Tag / Release（未授权），只做本地源码、测试、报告与运行时同步。
+
+- **能力评测三态**：`capability_eval` 独立复核分 `verified`/`plausible`/`failed`，
+  `plausible` 单列、只有 `verified` 计入通过；16 例由“自报 16/16”修正为
+  1 通过 / 14 存疑 / 1 未通过，`metrics_version 2026-12-06.1`。新清单
+  `cases-recheck-2026-12-06.json`、结果 `results-2026-12-06.json` 与
+  `report-2026-12-06.md`；旧清单与 v1/v2 基线未改写，口径变化后不可比；覆盖率与
+  自报成功率的分母为清单全部案例，无法识别的 recheck 单列 `success_recheck_invalid`。
+  测试：`tests/test_v924_capability_recheck.py`（7 项）。
+- **已收口会话收件箱隔离**：UserPromptSubmit 在本会话没有任务行、且不满足“绑定任务
+  全部收口且无损坏”时回退全量扫描（无绑定任务，或绑定任务读取失败/被禁用/守卫关闭/
+  求值异常）；全部收口时不回退。修复前会把用户原话写进无关未绑定任务的
+  `.user-inputs.jsonl`（沙箱 before/after 复现：`repro-inbox-attribution.py` →
+  `evidence-inbox-attribution.out`），修复后不写。归属在“守卫关闭/状态缺失”跳过之前
+  读取，因此异常回退时 `has_binding` 也能阻止写未绑定候选（残余路径复现：
+  `repro-inbox-residual.py` → `repro-inbox-residual.out`，guard-off 与 missing-state
+  两场景 before 写入 / after 不写）。同一 `.copilot-tasks` 现场（86 个条目 / 82 个任务目录）p50 两次独立取样 227.5 → 114.0、
+  213.5 → 104.6 ms（−113.5 / −108.8 ms，n=9 交替），open-bound / slash / no-session /
+  stop 在 ±11 ms 内。测试：`test_stop_guard` 新增 5 个控制流用例（已收口、绑定读取
+  失败、未绑定仍记录、守卫关闭、缺失状态）+ 2 个单元类，共 117 项。
+- **阶段 C 验证**：运行时 `--apply` 后 `--check` 缺失 0 / 不同 0，`--baseline`
+  31 文件、`--verify-baseline` 通过，运行时 `--version` = 9.24.0；新会话只读核验注入
+  description 首句为 `Copilot v9.24.0 …`（行为级 GUI 调用未执行：会话卡在 Bash 审批，
+  未由人工放行）；真实任务 A/B（同一最小治理闭环，v9.23.0 worktree 与已同步运行时各
+  n=3 交替，三轮）两版均收口 PASS，任务级耗时 +28.7 / +59.2 / +21.5 ms 属噪声
+  （`real-task-ab.out`、`real-task-ab-final.out`）；两轮独立只读复核：第一轮 8 项问题
+  全部整改，第二轮 8 项中 7 PASS / 1 FAIL（守卫关闭与缺失状态的归属计数顺序），已修、
+  补测试并做行为级残余路径复现（详见任务 `phase-b-report.md` §7.4 与 `review2-and-remediation.md`）。
+- 测试：活动 1,541 例全部 OK（E17 修复后采集；全部文档改动完成后的最终交付树复跑
+  E23 同为 1,541 OK / exit 0）；legacy 853 例失败集合与 `main@253a7df` 逐条相同
+  （146/146 失败 ID，`VERDICT: SAME`，`legacy-vs-head.out`；全部为已退役 v5 文档契约类）。
+- **收口**：任务 `copilot-next-stage-full-upgrade-2026-12-06` 经 `closure --close` 于
+  `2026-12-06T02:17:57+08:00` 收口 **CLOSED**，G1–G3 全 PASS，verdict=`pass`，
+  完成条件 4/4 `met`，最终验证摘要 `870a97d71b7bd813`。8 次真实认知调用共 71,566 tokens，
+  全部 `requested_model=actual_model=gpt-6.2-sol`、`fallback_used=false`；8 条采纳记录。
+  PASS 为**限定范围**：工程交付与验证通过，不表示能力/性能/自主执行三维均已证明提升；
+  未证实项与限制见任务 `final-report.md` §7。证据绑定同一交付候选：源码最后修改
+  01:53:34，其后仅文档改动且早于 E17；E17/E19/E20/E22/E23 均在该树采集，之后无源码再改。
+
+上一版现场：**v9.23.0（Occam 专项：UserPromptSubmit 作用域、单次读取、按需主模型解析）**：
+代码基线 `main` `718934a` + 工作树改动（含 v9.21.0/v9.22.0 与 v9.23.0）；2026-12-05 已
+commit、push 官方 main 并合并（PR #41，`253a7df`），当时不含 Release / Tag / 部署。
 
 - **O2 UserPromptSubmit 作用域**：钩子只对本会话绑定任务求值，存在其它会话任务时注入
   一行无计数披露；本会话无绑定任务时退回全量路径。最终复测 218.3 → 130.5 ms p50
