@@ -24,6 +24,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -32,6 +33,8 @@ from datetime import datetime
 
 import governance as G
 import dot_bridge as BRIDGE
+import dot_events as EV
+import dot_registry as REG
 import dot_store as STORE
 import dot_update as UPDATE
 
@@ -143,6 +146,309 @@ def loop_for_state(state: dict) -> dict | None:
     """drive 用：任务是否显式启用了推进循环（未启用则完全保持旧行为）。"""
     root = STORE.dot_root(state.get("workspace") or "")
     return find_progress(root, str(state.get("task_id") or ""))
+
+
+# ── 自动接管配置（v9.28） ───────────────────────────────────────────────────
+# 配置存在即表示用户明确启用自动接管；没有配置时旧行为完全不变。配置只保存
+# Dot 身份与受控标签页（非凭据），不保存 Provider/模型/授权。
+CONFIG_SCHEMA = "copilot-dot-config/v1"
+
+
+def config_path(root: str | None = None) -> str:
+    return os.path.join(root or STORE.dot_root(), "config.json")
+
+
+def load_config(root: str | None = None) -> dict:
+    return STORE.load_json(config_path(root), {})
+
+
+def save_config(root: str | None, config: dict) -> str:
+    config["schema"] = CONFIG_SCHEMA
+    config["updated_at"] = STORE.now_iso()
+    STORE.ensure_dir(os.path.dirname(config_path(root)))
+    return STORE.write_json_atomic(config_path(root), config)
+
+
+def configure(root: str | None = None, *, dot_id: str = "", chat_id: str = "",
+              display_name: str = "", profile: str = "google-chrome",
+              tab_id: str = "", auto_loop: bool = True,
+              auto_send: bool = False, note: str = "") -> dict:
+    """写入/更新自动接管配置（用户显式动作；不是后台授权）。"""
+    root = root or STORE.dot_root()
+    current = load_config(root)
+    config = dict(current)
+    if dot_id:
+        config["dot_id"] = dot_id
+    if chat_id:
+        config["chat_id"] = chat_id
+    if display_name:
+        config["display_name"] = display_name
+    if profile:
+        config["profile"] = profile
+    if tab_id:
+        config["tab_id"] = str(tab_id)
+    config["auto_loop"] = bool(auto_loop)
+    config["auto_send"] = bool(auto_send)
+    config["note"] = note or current.get("note") or ""
+    config["configured_at"] = current.get("configured_at") or STORE.now_iso()
+    save_config(root, config)
+    return config
+
+
+def config_identity(root: str | None = None) -> dict:
+    config = load_config(root)
+    return {
+        "dot_id": str(config.get("dot_id") or ""),
+        "chat_id": str(config.get("chat_id") or ""),
+        "display_name": str(config.get("display_name") or ""),
+        "profile": str(config.get("profile") or "google-chrome"),
+        "tab_id": str(config.get("tab_id") or ""),
+        "auto_loop": bool(config.get("auto_loop")),
+        "auto_send": bool(config.get("auto_send")),
+        "complete": bool(config.get("dot_id") and config.get("chat_id")
+                         and config.get("tab_id")),
+    }
+
+
+def loop_enabled_for_state(state: dict) -> bool:
+    """推进循环是否对该任务生效：已初始化，或配置允许自动接管且身份齐全。"""
+    if bool((state.get("closure") or {}).get("closed")):
+        return False
+    root = STORE.dot_root(state.get("workspace") or "")
+    task_id = str(state.get("task_id") or "")
+    if task_id and find_progress(root, task_id):
+        return True
+    identity = config_identity(root)
+    return bool(identity["auto_loop"] and identity["complete"])
+
+
+def auto_identity(root: str | None = None) -> dict:
+    """配置齐全时返回可用于自动初始化的身份；否则为空。"""
+    identity = config_identity(root)
+    if not (identity["auto_loop"] and identity["complete"]):
+        return {}
+    return {"dot_id": identity["dot_id"], "chat_id": identity["chat_id"],
+            "display_name": identity["display_name"],
+            "profile": identity["profile"], "tab_id": identity["tab_id"]}
+
+
+# ── 长期责任与活动事件（C4/C5） ─────────────────────────────────────────────
+def _emit(root: str | None, loop: dict, event_type: str, *, key: str = "",
+          result: str = "", detail: str = "", evidence_refs=None) -> dict:
+    """记录一条已发生的活动事件；失败只留痕，不影响推进主流程。"""
+    task_id = str((loop or {}).get("task_id") or "")
+    if not task_id:
+        return {"created": False, "reason": "no_task_id"}
+    try:
+        return EV.append_event(
+            root, event_type, task_id=task_id,
+            responsibility_id=str((loop or {}).get("responsibility_id") or ""),
+            result=result, detail=detail, evidence_refs=evidence_refs, key=key)
+    except (STORE.DotError, OSError) as exc:
+        # 活动账本写失败不能掩盖工程进展；记录在推进台账里供恢复。
+        loop["last_event_error"] = {"at": STORE.now_iso(),
+                                    "type": event_type, "error": str(exc)}
+        return {"created": False, "reason": f"event_error: {exc}"}
+
+
+def _evidence_index(state: dict, limit: int = 20) -> list[dict]:
+    rows = []
+    for item in state.get("evidence") or []:
+        if item.get("dropped"):
+            continue
+        rows.append({"id": str(item.get("id") or ""),
+                     "kind": str(item.get("kind") or ""),
+                     "sha256": str(item.get("sha256") or ""),
+                     "path": os.path.basename(str(item.get("path") or "")),
+                     "note": _clip(str(item.get("note") or ""), 120)})
+    return rows[-limit:]
+
+
+def _open_blockers(state: dict) -> list[dict]:
+    rows = []
+    for block in state.get("blocks") or []:
+        if block.get("resolved_at"):
+            continue
+        rows.append({"block_id": str(block.get("block_id") or ""),
+                     "reason": _clip(str(block.get("reason") or ""), 200),
+                     "needs": _clip(str(block.get("needs") or ""), 200),
+                     "responsible": str(block.get("responsible") or ""),
+                     "criteria": list(block.get("criteria") or []),
+                     "work_items": list(block.get("work_items") or [])})
+    return rows
+
+
+def _next_step_for(loop: dict, snapshot: dict) -> str:
+    phase = snapshot.get("phase") or ""
+    if phase == "CLOSED":
+        return ("已完成交付并收口" if _delivery_completed(loop)
+                else "收口完成但最终交付未完成：等待交付授权或用户决定")
+    if phase == "BLOCKED":
+        info = loop.get("blocked_info") or {}
+        return "解除阻塞：" + _clip(str(info.get("reason") or ""), 160)
+    if phase == "PASS":
+        post = loop.get("post_pass") or {}
+        state_value = str(post.get("state") or "")
+        if state_value in ("REQUESTED", "PENDING"):
+            return "等待 Dot POST_PASS_REVIEW 回复"
+        if state_value in ("REVIEWED", "SKIPPED", "DELIVERY_READY"):
+            return "组织交付（Git 各步骤分别授权）"
+        return "启动 POST_PASS_REVIEW"
+    stage = str(loop.get("stage") or "")
+    action = loop.get("next_action") or {}
+    if action.get("goal"):
+        return _clip(str(action["goal"]), 200)
+    return ("等待 Dot GUIDANCE" if stage == "DOT_GUIDANCE"
+            else "按授权继续执行并在完成后回填轮次")
+
+
+def _delivery_completed(loop: dict) -> bool:
+    delivery = loop.get("delivery") or {}
+    if str(delivery.get("state") or "") == DELIVERY_PUSHED:
+        return True
+    push = delivery.get("push") or {}
+    return bool(push.get("verified") and push.get("executed"))
+
+
+def _responsibility_state(phase: str, loop: dict) -> str:
+    if phase == "CLOSED":
+        return "COMPLETED" if _delivery_completed(loop) else "WAITING"
+    return REG.TASK_PHASE_STATES.get(phase, "ACTIVE")
+
+
+def task_ref_for(root: str | None, state: dict, snapshot: dict,
+                 loop: dict) -> dict:
+    """把任务现场投影成可跨会话恢复的长期责任引用（C4 必填字段）。"""
+    contract = state.get("contract") or {}
+    unmet = [f"{row['criterion_id']}[{row['status']}] "
+             f"{_clip(row['description'], 200)}"
+             for row in snapshot.get("unmet") or []]
+    delivery = loop.get("delivery") or {}
+    current = str((loop.get("blocked_info") or {}).get("reason") or "")
+    events = EV.list_events(root, task_id=str(state.get("task_id") or ""),
+                            limit=1)
+    parent = str((loop.get("continuation_plan") or {}).get("parent_task_id") or "")
+    return {
+        "source_task_id": str(state.get("task_id") or ""),
+        "task_name": str(state.get("project") or state.get("task_id") or ""),
+        "project": str(state.get("project") or ""),
+        "version": str(state.get("version") or ""),
+        "goal": _clip(str(state.get("goal") or ""), 1200),
+        "completion_conditions": [
+            {"criterion_id": row["criterion_id"], "status": row["status"],
+             "description": _clip(row["description"], 300)}
+            for row in snapshot.get("criteria") or []],
+        "phase": snapshot.get("phase") or "",
+        "iteration_id": loop.get("iteration_id"),
+        "stage": loop.get("stage") or "",
+        "next_step": _next_step_for(loop, snapshot),
+        "roles": {"responsibility": "copilot", "execution": "zcode",
+                  "review": "dot", "final_acceptance": "chatgpt"},
+        "authorization_scope": _clip(str(contract.get("boundaries") or ""), 1000),
+        "unmet_conditions": unmet,
+        "dependencies": ([{"kind": "parent_task", "task_id": parent}]
+                         if parent else []),
+        "blockers": _open_blockers(state),
+        "current_block": current,
+        "evidence_index": _evidence_index(state),
+        "last_activity": ({"event_type": events[-1].get("event_type"),
+                           "at": events[-1].get("at")} if events else {}),
+        "final_delivery": {"state": str(delivery.get("state") or ""),
+                           "commit": bool((delivery.get("executed") or {})
+                                          .get("commit")),
+                           "push": bool((delivery.get("executed") or {})
+                                        .get("push")),
+                           "pr": str((delivery.get("authorization") or {})
+                                     .get("pr") or "")},
+        "updated_at": STORE.now_iso(),
+    }
+
+
+def sync_responsibility(root: str | None, state: dict, snapshot: dict,
+                        loop: dict) -> dict:
+    """按 Task ID 幂等 upsert 长期责任，并记录创建/更新事件。
+
+    历史 CLOSED 任务若已有终态责任，`upsert_task` 返回 `terminal` 且不改写；
+    这里只如实记账，不重开历史。
+    """
+    task_id = str(state.get("task_id") or "")
+    ref = task_ref_for(root, state, snapshot, loop)
+    target = _responsibility_state(str(snapshot.get("phase") or ""), loop)
+    close_reason = ""
+    if target == "COMPLETED":
+        close_reason = "工程 PASS + 最终交付已执行并通过远端核验"
+    elif target == "WAITING" and snapshot.get("phase") == "CLOSED":
+        close_reason = "任务已 CLOSED，最终交付尚未完成或未获授权"
+    try:
+        identity = loop.get("dot_identity") or {}
+        result = REG.upsert_task(
+            root, task_id=task_id, objective=str(state.get("goal") or task_id),
+            state=target, task_ref=ref,
+            dot_id=str(identity.get("dot_id") or ""),
+            dot_chat_id=str(identity.get("chat_id") or ""),
+            scope=[str(item) for item in
+                   (state.get("workspace"),) if item],
+            expected_deliverables=[
+                f"{row['criterion_id']}: {_clip(row['description'], 200)}"
+                for row in snapshot.get("criteria") or []],
+            evidence_refs=[row["id"] for row in ref["evidence_index"]],
+            unresolved_items=[row["criterion_id"] for row in
+                              snapshot.get("unmet") or []],
+            close_reason=close_reason, by="copilot",
+            note="v9.28 task auto-link")
+    except (STORE.DotError, OSError) as exc:
+        loop["last_responsibility_error"] = {
+            "at": STORE.now_iso(), "error": str(exc)}
+        return {"ok": False, "error": str(exc)}
+    item = result.get("responsibility") or {}
+    rid = str(item.get("responsibility_id") or "")
+    if rid and rid != str(loop.get("responsibility_id") or ""):
+        loop["responsibility_id"] = rid
+    if result.get("created"):
+        _emit(root, loop, "RESPONSIBILITY_CREATED", key=rid,
+              detail=f"长期责任建立：{rid}，任务 {task_id}，状态 {target}")
+    elif result.get("updated"):
+        _emit(root, loop, "RESPONSIBILITY_UPDATED", key=f"{rid}:{target}",
+              detail=(f"长期责任更新：{rid} → {target}；阶段 "
+                      f"{ref['phase']}；下一步 {ref['next_step']}"))
+    if result.get("terminal"):
+        loop["responsibility_terminal"] = True
+    return {"ok": True, "result": result, "responsibility_id": rid}
+
+
+def sync_bridge_events(root: str | None, loop: dict) -> None:
+    """把 Bridge 的真实状态同步成活动事件（幂等；只记已发生的事实）。
+
+    * 请求已创建 → GUIDANCE_ISSUED / POST_PASS_REVIEW_STARTED；
+    * 回复已吸收（RECEIVED/RECORDED/DISPOSED）→ HANDOFF_RECEIVED：
+      这是“Dot 实际收到并回复”的本地证据，不是“发送成功”。
+    """
+    task_id = str((loop or {}).get("task_id") or "")
+    if not task_id:
+        return
+    rows = []
+    for row in loop.get("guidance_rounds") or []:
+        rows.append((str(row.get("request_id") or ""), "GUIDANCE_ISSUED"))
+    post_id = str((loop.get("post_pass") or {}).get("request_id") or "")
+    if post_id:
+        rows.append((post_id, "POST_PASS_REVIEW_STARTED"))
+    for request_id, issued in rows:
+        if not request_id:
+            continue
+        try:
+            request = BRIDGE.load_request(root, request_id)
+        except STORE.DotError:
+            continue
+        _emit(root, loop, issued, key=request_id,
+              result=str(request.get("state") or ""),
+              detail=f"{issued}：{request.get('kind')} 请求 {request_id}")
+        if str(request.get("state") or "") in ("RECEIVED", "RECORDED", "DISPOSED"):
+            _emit(root, loop, "HANDOFF_RECEIVED", key=request_id,
+                  result=str(request.get("state") or ""),
+                  detail=(f"Dot 侧回复已吸收：{request.get('kind')} "
+                          f"{request_id}（reply sha256="
+                          f"{str((request.get('reply') or {}).get('sha256') or '')[:12]}）"),
+                  evidence_refs=["state:" + task_id])
 
 
 def _log(loop: dict, event: str, **fields) -> None:
@@ -365,6 +671,81 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
+def _handoff_context(state: dict, snapshot: dict, loop: dict) -> dict:
+    """交接上下文（C1/C8）：每次交接自带完整合同，不依赖 Dot 记忆。"""
+    contract = state.get("contract") or {}
+    git = loop.get("baseline_git") or {}
+    met = [row for row in snapshot.get("criteria") or []
+           if row.get("status") == "met"]
+    unmet = list(snapshot.get("unmet") or [])
+    must_do = [f"{row['criterion_id']} 未达 met：{_clip(row['description'], 240)}"
+               for row in unmet]
+    for item in (snapshot.get("readiness") or {}).get("blockers") or []:
+        must_do.append(f"收口门禁 {item.get('code')}："
+                       f"{_clip(str(item.get('detail') or ''), 200)}")
+    rounds = []
+    for row in (loop.get("rounds") or [])[-3:]:
+        rounds.append({"iteration": row.get("iteration"),
+                       "progressed": row.get("progressed"),
+                       "summary": _clip(str(row.get("summary") or ""), 300),
+                       "changed_files": [item.get("path") for item in
+                                         (row.get("changed_files") or [])][:10]})
+    obligations = []
+    for item in ((state.get("cognition_schedule") or {}).get("obligations")
+                 or []):
+        obligations.append({
+            "obligation_id": item.get("obligation_id"),
+            "mode": item.get("mode"), "window": item.get("window"),
+            "status": item.get("status"),
+            "require_primary_model": bool(item.get("require_primary_model")),
+        })
+    parent = str((loop.get("continuation_plan") or {}).get("parent_task_id")
+                 or "")
+    delivery = loop.get("delivery") or {}
+    authorization = delivery.get("authorization") or {}
+    return {
+        "task": {"task_id": str(state.get("task_id") or ""),
+                 "iteration_id": loop.get("iteration_id"),
+                 "phase": snapshot.get("phase") or "",
+                 "project": str(state.get("project") or ""),
+                 "version": str(state.get("version") or "")},
+        "goal": _clip(str(state.get("goal") or ""), 1500),
+        "conditions": [{"criterion_id": row["criterion_id"],
+                        "status": row["status"],
+                        "description": _clip(row["description"], 300)}
+                       for row in snapshot.get("criteria") or []],
+        "completed": [row["criterion_id"] for row in met],
+        "pending": [row["criterion_id"] for row in unmet],
+        "must_do": must_do,
+        "project_repo": {"workspace": str(state.get("workspace") or ""),
+                         "git_branch": str(git.get("branch") or ""),
+                         "git_head": str(git.get("head") or ""),
+                         "dirty": git.get("dirty"),
+                         "remotes": list(git.get("remotes") or [])},
+        "zcode_report": {"rounds": rounds,
+                         "changed_files": list(loop.get("changed_files")
+                                               or [])[-12:],
+                         "updates": list(loop.get("updates") or [])[-6:]},
+        "evidence_index": _evidence_index(state),
+        "authorization": {
+            "scope": _clip(str(contract.get("boundaries") or ""), 1200),
+            "per_action": {key: str(authorization.get(key) or "NOT_AUTHORIZED")
+                           for key in ("commit", "push", "pr", "merge",
+                                       "release", "deploy", "delete_branch")},
+            "mode_breakdown": {
+                "ANALYZE": "只读调查与判断",
+                "IMPLEMENT": "工作区内源码/测试/文档/治理元数据改动",
+                "DELIVERY": "commit/push/PR/merge/release/deploy 逐项单独授权",
+            },
+        },
+        "next_action": _next_step_for(loop, snapshot),
+        "cognition_obligations": obligations,
+        "related_tasks": [{"kind": "parent_task", "task_id": parent}]
+        if parent else [],
+        "open_questions": list(snapshot.get("gate_codes") or []),
+    }
+
+
 def build_guidance_body(loop: dict, state: dict, snapshot: dict) -> str:
     evidence_rows = []
     for item in snapshot["evidence"][-12:]:
@@ -396,6 +777,26 @@ def build_guidance_body(loop: dict, state: dict, snapshot: dict) -> str:
     fields = "\n".join(
         f"{index}. {label}" for index, (_, label) in
         enumerate(GUIDANCE_FIELDS, start=1))
+    ctx = _handoff_context(state, snapshot, loop)
+    handoff = "\n".join([
+        f"- project/version：{ctx['task']['project'] or '（未登记）'} / "
+        f"{ctx['task']['version'] or '（未登记）'}",
+        f"- workspace/git：{ctx['project_repo']['workspace']} @ "
+        f"{ctx['project_repo']['git_branch'] or '-'} "
+        f"{ctx['project_repo']['git_head'][:12] or '-'} "
+        f"(dirty={ctx['project_repo']['dirty']})",
+        f"- 已满足条件：{', '.join(ctx['completed']) or '（无）'}",
+        f"- 未完成条件：{', '.join(ctx['pending']) or '（无）'}",
+        f"- 依赖/关联任务：{json.dumps(ctx['related_tasks'], ensure_ascii=False)}",
+        f"- 认知义务：{json.dumps(ctx['cognition_obligations'], ensure_ascii=False)}",
+        f"- 执行模式与授权：ANALYZE={ctx['authorization']['mode_breakdown']['ANALYZE']}；"
+        f"IMPLEMENT={ctx['authorization']['mode_breakdown']['IMPLEMENT']}；"
+        f"DELIVERY={ctx['authorization']['mode_breakdown']['DELIVERY']}；"
+        f"逐项授权状态={json.dumps(ctx['authorization']['per_action'], ensure_ascii=False)}",
+        f"- 最近 ZCode 回报：{json.dumps(ctx['zcode_report']['rounds'], ensure_ascii=False)}",
+        f"- 变更文件（近 12）：{', '.join(ctx['zcode_report']['changed_files']) or '（无）'}",
+        f"- 下一步（Copilot 视角）：{ctx['next_action']}",
+    ])
     return f"""# GUIDANCE 请求（Copilot → Dot）
 
 请只依据下面列出的事实做判断；任何推测必须标注 `[推测]`，不得写成现场事实。
@@ -420,6 +821,8 @@ def build_guidance_body(loop: dict, state: dict, snapshot: dict) -> str:
 - authorization_scope：仅限本任务工作区内的源码/测试/文档/治理元数据；未授权
   commit、push、PR、merge、release、部署、改 Provider/凭据。你若建议这些动作，
   必须标注 `NEED_USER` 并说明需要哪一项授权。
+- handoff_context（每次交接自带任务合同，不依赖 Dot 记忆）：
+{handoff}
 - requested_output（逐项回答，不得省略；确实不适用时写“不适用：<理由>”）：
 {fields}
 
@@ -605,6 +1008,14 @@ def progress_init(root: str | None = None, *, state_path: str,
     _log(loop, "progress_init", workspace=workspace,
          baseline_dirty=loop["baseline_git"]["dirty"])
     save_progress(root, loop)
+    # 显式初始化同时登记自动接管身份（这是用户显式动作，不是后台授权）。
+    if dot_id and chat_id and str(tab_id):
+        existing = load_config(root)
+        configure(root, dot_id=dot_id, chat_id=chat_id,
+                  display_name=display_name, profile=profile,
+                  tab_id=str(tab_id), auto_loop=True,
+                  auto_send=bool(existing.get("auto_send")),
+                  note=str(existing.get("note") or ""))
     return {"created": True, "loop": loop, "path": progress_path(root, task_id)}
 
 
@@ -633,8 +1044,14 @@ def consultation_eligibility(loop: dict, snapshot: dict, *,
     if len([row for row in rounds if row.get("state") != "SKIPPED"]) >= \
             MAX_GUIDANCE_PER_FAMILY:
         return False, "family_budget_exhausted"
+    # 已因缺口关闭而被挂起的轮次不再阻塞后续咨询：回复留档即可。
+    # ZCode 先执行 Dot 建议、后登记决定是自然顺序，此时缺口已关闭，
+    # progress-guidance 只会挂起该轮，若仍按 `advice_undecided` 计数会把
+    # 推进循环永久卡死。
+    live_rounds = [row for row in rounds
+                   if str(row.get("disposition") or "") != "parked_gap_closed"]
     last = None
-    for row in rounds:
+    for row in live_rounds:
         if last is None or str(row.get("created_at") or "") > str(
                 last.get("created_at") or ""):
             last = row
@@ -758,6 +1175,47 @@ def ensure_guidance_request(root: str, loop: dict, state: dict,
             "reused": not prepared.get("created"),
             "request": request, "row": _find_round(loop, round_key),
             "reason": prepared.get("reason") or "created"}
+
+
+BLOCK_CATEGORIES = {
+    "user-decision": "缺业务决策：需要用户选择方向/取舍",
+    "authorization": "缺授权：需要用户明确授权具体动作",
+    "external-resource": "外部资源不可用：需要外部条件恢复",
+    "technical-dead-end": "技术路径不可继续：已尝试路径均失败",
+    "insufficient-evidence": "证据不足：需要补证或真机/真实环境验证",
+}
+
+
+def _classify_block(info: dict) -> str:
+    """按结构化字段把阻塞归入 C3 的五类，不靠自由文本猜测单一答案。
+
+    只做确定性关键词归类；分类结果随阻塞简报一起呈现，供用户决定，
+    不改变阻塞本身、不解除阻塞。
+    """
+    text = " ".join(str(info.get(key) or "") for key in
+                    ("reason", "resolution_condition", "recommended")
+                    ) + " " + " ".join(str(row.get("needs") or "")
+                                       for row in info.get("blocks") or [])
+    responsible = " ".join(str(row.get("responsible") or "")
+                           for row in info.get("blocks") or [])
+    lowered = text.lower()
+    if any(word in lowered for word in ("授权", "authorize", "authorization",
+                                        "approval", "permission", "审批")):
+        return "authorization"
+    if any(word in lowered for word in ("证据", "evidence", "验证", "verify",
+                                        "不可复现", "无法核实")):
+        return "insufficient-evidence"
+    if any(word in responsible.lower() for word in ("external", "外部")) or \
+            any(word in lowered for word in ("外部", "资源", "quota", "network",
+                                            "网络", "凭据", "credential",
+                                            "服务不可用", "ci ")):
+        return "external-resource"
+    if any(word in lowered for word in ("决定", "决策", "选择", "取舍", "确认",
+                                        "decision", "direction")):
+        return "user-decision"
+    if info.get("tried"):
+        return "technical-dead-end"
+    return "user-decision"
 
 
 def _blocked_info(state: dict, evaluation: dict,
@@ -888,7 +1346,17 @@ def progress_advance(root: str | None = None, *, state_path: str,
     root = root or STORE.dot_root()
     state = G.load_state(state_path)
     task_id = str(state.get("task_id") or "")
-    loop = load_progress(root, task_id)
+    loop = find_progress(root, task_id)
+    if not loop:
+        # 自动接管：配置齐全时无需用户手工 progress-init。用户没有配置时
+        # 仍保持旧行为（报错），自动接管不是隐式授权。
+        identity = auto_identity(root)
+        if not identity:
+            raise STORE.DotError(
+                "推进循环未初始化：先用 dot_control.py configure 登记 Dot 身份"
+                "（自动接管），或 progress-init 显式启用")
+        progress_init(root, state_path=state_path, **identity)
+        loop = load_progress(root, task_id)
     if os.path.abspath(str(loop.get("task_state_path") or "")) != \
             os.path.abspath(state_path):
         raise STORE.DotConflict("推进循环绑定的任务状态路径与本次不一致")
@@ -898,6 +1366,11 @@ def progress_advance(root: str | None = None, *, state_path: str,
     loop["gap_family"] = snapshot["gap_family"]
     loop["gap_id"] = gap_id_for(snapshot, loop.get("iteration_id") or 1)
     loop["materials_digest"] = snapshot["materials_digest"]
+    # C4/C5：每次求值都幂等 upsert 长期责任并同步 Bridge 回执事件。
+    sync_responsibility(root, state, snapshot, loop)
+    sync_bridge_events(root, loop)
+    # 责任 id 必须先落盘：后续 _advance_guidance/on_pass 会在锁内重新加载台账。
+    save_progress(root, loop)
 
     if phase == "CLOSED":
         loop["status"] = STATUS_CLOSED
@@ -905,18 +1378,28 @@ def progress_advance(root: str | None = None, *, state_path: str,
         loop["blocked_info"] = {}
         _log(loop, "task_closed")
         save_progress(root, loop)
-        return {"action": "closed", "phase": phase, "status": loop["status"]}
+        return {"action": "closed", "phase": phase, "status": loop["status"],
+                "responsibility_id": loop.get("responsibility_id") or ""}
     if phase == "BLOCKED":
         loop["status"] = STATUS_BLOCKED
         info = _blocked_info(state, evaluation, loop)
         action = _record_blocked(loop, info)
         loop["replan_required"] = False
         _log(loop, action, reason=info.get("reason"))
+        if action == "blocked":
+            _emit(root, loop, "BLOCKED", key=info.get("block_key") or "",
+                  result="new_block",
+                  detail=(f"阻塞分类={_classify_block(info)}；原因="
+                          f"{_clip(str(info.get('reason') or ''), 300)}；"
+                          f"需要={_clip(str(info.get('resolution_condition') or ''), 200)}"),
+                  evidence_refs=list(info.get("evidence") or []))
         save_progress(root, loop)
         payload = {"action": action, "phase": phase,
                    "status": loop["status"], "blocked_info": info,
                    "repeat": info.get("repeat"),
-                   "notification": _blocked_notification(info)}
+                   "block_category": _classify_block(info),
+                   "notification": _blocked_notification(info),
+                   "responsibility_id": loop.get("responsibility_id") or ""}
         return payload
     if loop.get("blocked_info"):
         loop["blocked_info"] = {}
@@ -1038,6 +1521,11 @@ def _advance_guidance(root: str, task_id: str, state: dict, snapshot: dict,
             save_progress(root, loop)
             raise
         request = result["request"]
+        _emit(root, loop, "GUIDANCE_ISSUED",
+              key=str(request.get("request_id") or ""),
+              result=str(request.get("state") or "PREPARED"),
+              detail=(f"GUIDANCE 请求已创建：{request.get('request_id')}；"
+                      f"缺口 {loop.get('gap_id')}；阶段 {phase}"))
         if foreground:
             request = BRIDGE.enable_foreground(root,
                                                request.get("request_id") or "")
@@ -1127,7 +1615,11 @@ def progress_guidance(root: str | None = None, *, state_path: str,
     gap_family_now = str(snapshot_now.get("gap_family") or "")
     gap_id_now = gap_id_for(snapshot_now, loop.get("iteration_id") or 1)
     row_gap_id = str(row.get("gap_id") or "")
-    gap_open = (str(snapshot_now.get("phase") or "") == "PARTIAL"
+    # 同一次咨询可以在 RUNNING（仍有可领取工作项）或 PARTIAL 阶段发生：
+    # `drive` 显式允许 RUNNING 咨询，若只认 PARTIAL，答案到达时缺口虽仍开放
+    # 也会被判成“已关闭”，决定永远无法登记。真正的关闭信号是 gap_id 变了
+    # （迭代递增）或现场摘要丢失。
+    gap_open = (str(snapshot_now.get("phase") or "") in ("PARTIAL", "RUNNING")
                 and bool(row_gap_id) and row_gap_id == gap_id_now
                 and bool(row_digest))
     if not gap_open:
@@ -1211,6 +1703,18 @@ def progress_guidance(root: str | None = None, *, state_path: str,
     _log(loop, "guidance_decision", request_id=request_id,
          decision=decision, next_action_status=row["next_action_status"])
     save_progress(root, loop)
+    _emit(root, loop, "COPILOT_REVIEW_COMPLETED", key=request_id,
+          result=decision,
+          detail=(f"GUIDANCE 处置={decision}；下一步状态="
+                  f"{row['next_action_status']}；理由="
+                  f"{_clip(row.get('rationale') or '', 200)}"))
+    if decision in ("accepted", "modified"):
+        action = row.get("next_action") or {}
+        _emit(root, loop, "ZCODE_EXECUTION_STARTED",
+              key=str(action.get("scope_digest") or request_id),
+              result="pending",
+              detail=("已生成 ZCode 续跑指令：" +
+                      _clip(str(action.get("goal") or ""), 200)))
     return {"decision": decision, "sections": sections,
             "validation": validation, "stale": stale,
             "stale_confirmed": bool(stale and confirm_stale),
@@ -1236,6 +1740,8 @@ def _build_next_action(loop: dict, state: dict, request: dict,
         if eid and eid in known and eid not in unknown and eid not in evidence_refs:
             evidence_refs.append(eid)
     action = {
+        "task_id": str(state.get("task_id") or ""),
+        "iteration_id": loop.get("iteration_id"),
         "goal": (f"推进未满足条件 {primary['criterion_id'] or '（门禁）'}："
                  f"{_clip(primary['description'], 200)}"),
         "current_evidence": evidence_refs,
@@ -1243,6 +1749,29 @@ def _build_next_action(loop: dict, state: dict, request: dict,
         "completion_conditions": [
             f"{item['criterion_id']} 达到 met，且证据可复核"
             for item in criteria[:3]] or ["收口门禁缺口消除"],
+        "unmet_conditions": [f"{item['criterion_id']}: "
+                             f"{_clip(item['description'], 200)}"
+                             for item in criteria[:8]],
+        "dependencies": [
+            f"parent_task:{str((loop.get('continuation_plan') or {}).get('parent_task_id') or '')}"
+        ] if (loop.get("continuation_plan") or {}).get("parent_task_id") else [],
+        "cognition_obligations": [
+            f"{item.get('obligation_id')}:{item.get('mode')}"
+            f"/{item.get('window')}/{item.get('status')}"
+            for item in ((state.get("cognition_schedule") or {}).get("obligations")
+                         or [])][-4:],
+        "execution_modes": {
+            "ANALYZE": "只读调查与判断",
+            "IMPLEMENT": "工作区内源码/测试/文档/治理元数据改动",
+            "DELIVERY": "commit/push/PR/merge/release/deploy 均需单独授权",
+        },
+        "background": {
+            "copilot_conclusions": _clip(str(primary.get("description") or ""),
+                                         300),
+            "advisory_sections": {key: _clip(value, 400) for key, value
+                                  in (validation.get("sections") or {}).items()},
+            "unknowns": sorted(unknown),
+        },
         "authorization_scope": _clip(
             str(contract.get("boundaries") or ""), 1000)
         or "仅限当前任务工作区内的源码/测试/文档改动",
@@ -1255,7 +1784,9 @@ def _build_next_action(loop: dict, state: dict, request: dict,
         "test_requirements": [str(item) for item in tests],
         "report_requirements": [
             "变更文件与实际 diff 摘要",
+            "构建结果",
             "定向测试命令与结果",
+            "证据索引（可复核路径/SHA）",
             "未验证项与剩余风险",
             "更新后的未满足条件与下一缺口",
         ],
@@ -1425,6 +1956,10 @@ def progress_round(root: str | None = None, *, state_path: str, summary: str,
     _log(loop, "round_recorded", round_id=round_id,
          progressed=progressed, update_id=update_id)
     save_progress(root, loop)
+    _emit(root, loop, "ZCODE_EXECUTION_REPORTED", key=round_id,
+          result=("progressed" if progressed else "no_progress"),
+          detail=(f"轮次 {record['iteration']} 回报：" + _clip(summary, 300)),
+          evidence_refs=[str(item) for item in (evidence_refs or [])])
     return {"round": record, "update_id": update_id,
             "progressed": progressed, "phase": snapshot["phase"],
             "iteration_id": loop.get("iteration_id"),
@@ -1440,27 +1975,40 @@ def _post_pass_materials(state: dict, snapshot: dict, loop: dict) -> str:
                 for row in snapshot["criteria"]]
     readiness = snapshot["readiness"]
     updates = loop.get("updates") or []
+    ctx = _handoff_context(state, snapshot, loop)
+    evidence_rows = [
+        f"{item['id']} [{item['kind'] or '-'}] sha256={item['sha256'][:12]}"
+        f" {_clip(item['note'], 80)}"
+        for item in snapshot["evidence"][-15:]]
     return f"""# POST_PASS_REVIEW 请求（Copilot → Dot）
 
 任务首次达到 PASS，请做最终独立分析。只依据下列事实；推测必须标注 `[推测]`。
+这是完整交接：任务合同随本消息自带，不依赖 Dot 的历史记忆。
 
 ## 请求字段
 
 - task_id：{loop['task_id']}
 - iteration_id：{loop.get('iteration_id')}
-- original_objective：{_clip(str(state.get('goal') or ''), 1200)}
+- project/version：{ctx['task']['project'] or '（未登记）'} / {ctx['task']['version'] or '（未登记）'}
+- original_objective：{_clip(str(state.get('goal') or ''), 1500)}
 - current_status：PASS — {_clip(snapshot['reason'], 240)}
 - completion_conditions：{'; '.join(criteria) or '（无）'}
-- final_evidence（已登记，摘要可复核）：
-{_bullet([f"{item['id']} sha256={item['sha256'][:12]} {_clip(item['note'], 80)}"
-          for item in snapshot['evidence'][-15:]])}
+- completed_conditions：{', '.join(ctx['completed']) or '（无）'}
+- pending_conditions：{', '.join(ctx['pending']) or '（无）'}
+- must_do（进入交付前必须满足）：{json.dumps(ctx['must_do'], ensure_ascii=False)}
+- project_repo：{json.dumps(ctx['project_repo'], ensure_ascii=False)}
+- zcode_report（最近轮次与变更文件）：
+{json.dumps(ctx['zcode_report'], ensure_ascii=False, indent=1)}
+- evidence_index（已登记，摘要可复核）：
+{_bullet(evidence_rows)}
 - closure_readiness：ready={readiness.get('ready')}；缺口
 {_bullet([f"{item.get('code')}: {_clip(str(item.get('detail') or ''), 140)}"
           for item in readiness.get('blockers') or []])}
 - updates：{', '.join(updates) or '（无）'}
 - known_constraints：{_clip(str((state.get('contract') or {}).get('boundaries') or ''), 1500)}
-- authorization_scope：仅分析，不得执行任何 Git/发布/部署动作；commit、push 都
-  需要用户单独授权。
+- authorization_scope（逐项）：{json.dumps(ctx['authorization']['per_action'], ensure_ascii=False)}
+  仅分析，不得执行任何 Git/发布/部署动作；commit、push、PR、merge 都需要用户单独授权。
+- next_action（Copilot 视角）：{ctx['next_action']}
 - requested_output（逐项回答，不得省略；不适用时写“不适用：<理由>”）：
   1. 目标完成度
   2. 遗漏与风险
@@ -1538,6 +2086,10 @@ def _ensure_post_pass_request(root: str, loop: dict, state: dict,
     _attach_post_pass(post, request)
     _log(loop, "post_pass_requested", request_id=post["request_id"])
     save_progress(root, loop)
+    _emit(root, loop, "POST_PASS_REVIEW_STARTED", key=post["request_id"],
+          result="requested",
+          detail=(f"PASS 后审查已启动：{post['request_id']}；"
+                  f"progress_digest={str(snapshot.get('progress_digest') or '')[:12]}"))
     return {"created": True, "reused": False, "request": request,
             "reason": "created"}
 
@@ -1789,6 +2341,10 @@ def progress_post_pass(root: str | None = None, *, state_path: str,
     _log(loop, "post_pass_reviewed", request_id=request_id,
          verdict=post["verdict"], must_fix=len(items))
     save_progress(root, loop)
+    _emit(root, loop, "COPILOT_REVIEW_COMPLETED", key=request_id,
+          result=post["verdict"],
+          detail=(f"POST_PASS_REVIEW 解析：结论={post['verdict']}；"
+                  f"必须修复={len(items)}；可选={len(post.get('optional') or [])}"))
     return {"verdict": post["verdict"], "must_fix": items,
             "optional": post["optional"], "sections": sections,
             "next_action": "progress-adjudicate" if items else "progress-delivery"}
@@ -2159,6 +2715,10 @@ def progress_delivery(root: str | None = None, *, state_path: str,
         loop["delivery"] = {}
     _log(loop, "delivery_plan_ready", plan_sha256=plan["plan_sha256"])
     save_progress(root, loop)
+    _emit(root, loop, "DELIVERY_STARTED", key=plan["plan_sha256"],
+          result="plan_ready",
+          detail=(f"交付计划已生成：commit/push 等各项均需单独授权；候选 "
+                  f"head={str((plan.get('candidate') or {}).get('git_head') or '')[:12]}"))
     return {"plan": plan, "next_action": "drive（收口）",
             "commit_executed": False, "push_executed": False}
 
@@ -2726,6 +3286,14 @@ def progress_deliver(root: str | None = None, *, state_path: str,
     _log(loop, "delivery_executed", state=state_value,
          commit=record["executed"]["commit"], push=record["executed"]["push"])
     save_progress(root, loop)
+    if state_value == DELIVERY_PUSHED:
+        _emit(root, loop, "DELIVERY_COMPLETED",
+              key=f"{record['plan_sha256']}:{str(record['push'].get('target_sha') or '')}",
+              result="pushed_verified",
+              detail=(f"推送已核验：{record['push'].get('remote')}/"
+                      f"{record['push'].get('branch')} sha="
+                      f"{str(record['push'].get('remote_sha') or '')[:12]}；"
+                      f"commit={str(record['commit'].get('sha') or '')[:12]}"))
     action = {DELIVERY_INSTRUCTIONS_ONLY: "instructions_only",
               DELIVERY_COMMITTED: "committed",
               DELIVERY_PUSHED: "pushed",
@@ -2820,6 +3388,107 @@ def progress_continuation(root: str | None = None, *, state_path: str,
 
 
 # ── 只读状态 ───────────────────────────────────────────────────────────────
+def _task_state_paths(workspace: str) -> list[str]:
+    """列出任务目录下的 state.json（只读扫描，不含 .dot）。"""
+    base = os.path.dirname(STORE.dot_root(workspace))
+    out = []
+    if not os.path.isdir(base):
+        return out
+    for name in sorted(os.listdir(base)):
+        if name.startswith("."):
+            continue
+        path = os.path.join(base, name, "state.json")
+        if os.path.isfile(path):
+            out.append(path)
+    return out
+
+
+def progress_dispatch(root: str | None = None, *, workspace: str,
+                      foreground: bool = False, limit: int = 20,
+                      task_ids=None) -> dict:
+    """Dispatcher 巡检（C7）：对启用自动接管的任务逐个求值并推进。
+
+    只做本地求值、责任同步与请求草稿；不操作浏览器、不发送消息、不调用模型。
+    需要主代理前台发送的请求单列 `needs_send`，由主代理按单次发送许可执行。
+    不新增后台服务：本命令由 `drive` 或主代理按需调用，重复执行幂等。
+    """
+    root = root or STORE.dot_root(workspace)
+    wanted = {str(item) for item in (task_ids or []) if str(item).strip()}
+    rows = []
+    for state_path in _task_state_paths(workspace)[:max(1, int(limit))]:
+        try:
+            state = G.load_state(state_path)
+        except (STORE.DotError, OSError) as exc:
+            rows.append({"state_path": state_path, "action": "error",
+                         "error": str(exc)})
+            continue
+        task_id = str(state.get("task_id") or "")
+        if wanted and task_id not in wanted:
+            continue
+        row = {"state_path": state_path, "task_id": task_id,
+               "closed": bool((state.get("closure") or {}).get("closed"))}
+        loop = find_progress(root, task_id)
+        row["loop"] = bool(loop)
+        row["responsibility_id"] = str((loop or {}).get("responsibility_id")
+                                       or "")
+        if not loop and not loop_enabled_for_state(state):
+            row.update({"action": "skipped", "reason": "loop_not_enabled",
+                        "next_step": "未启用自动接管：configure 或在需要时 "
+                                     "progress-init"})
+            rows.append(row)
+            continue
+        try:
+            result = progress_advance(root, state_path=state_path,
+                                      foreground=foreground, source="dispatch")
+        except STORE.DotNeedsUser as exc:
+            row.update({"action": "needs_user", "reason": str(exc),
+                        "next_step": str(exc)})
+            rows.append(row)
+            continue
+        except (STORE.DotError, STORE.DotConflict, OSError) as exc:
+            row.update({"action": "error", "reason": str(exc),
+                        "next_step": "检查任务现场后重试"})
+            rows.append(row)
+            continue
+        row.update({
+            "action": result.get("action"),
+            "phase": result.get("phase"),
+            "status": result.get("status"),
+            "request_id": result.get("request_id") or "",
+            "blocked_category": result.get("block_category") or "",
+            "needs_send": bool(result.get("request_id"))
+            and not bool(result.get("send_allowed")),
+            "send_allowed": bool(result.get("send_allowed")),
+        })
+        loop_now = find_progress(root, task_id) or {}
+        row["responsibility_id"] = str(loop_now.get("responsibility_id") or "")
+        row["next_step"] = _next_step_for(
+            loop_now, build_snapshot(state, G.evaluate(state)))
+        rows.append(row)
+    return {
+        "schema": "copilot-dot-dispatch/v1",
+        "workspace": workspace,
+        "checked": len(rows),
+        "advanced": [row for row in rows if row.get("action") in (
+            "request_created", "request_reused", "requested",
+            "awaiting_review", "awaiting_adjudication", "awaiting_delivery",
+            "blocked_must_fix", "blocked_unverified", "ready", "blocked",
+            "closed", "skipped")],
+        "needs_send": [{"task_id": row.get("task_id"),
+                        "request_id": row.get("request_id"),
+                        "state_path": row.get("state_path"),
+                        "command": (f"dot_control.py bridge-permit --id "
+                                    f"{row.get('request_id')} "
+                                    "--holder <session-token>")}
+                       for row in rows if row.get("needs_send")],
+        "needs_user": [{"task_id": row.get("task_id"),
+                        "reason": row.get("reason"),
+                        "state_path": row.get("state_path")}
+                       for row in rows if row.get("action") == "needs_user"],
+        "rows": rows,
+    }
+
+
 def progress_status(root: str | None = None, *, state_path: str) -> dict:
     root = root or STORE.dot_root()
     state = G.load_state(state_path)

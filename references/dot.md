@@ -1,4 +1,4 @@
-# Dot 长期协作层（v9.27.0）
+# Dot 长期协作层（v9.28.0）
 
 外部长期 Agent **Dot** 的治理运行时。Copilot 只做本地确定性治理与文件交接：
 Python 侧不联网、不启动浏览器、不调用模型；Chrome 动作由 ZCode 主 Agent 用
@@ -23,6 +23,9 @@ Python 侧不联网、不启动浏览器、不调用模型；Chrome 动作由 ZC
 ```
 registry.json                v2 责任注册表
 registry.v1.json             v1 只读迁移来源（存在时保留原字节）
+config.json                  自动接管配置（Dot 身份/受控标签页/auto_loop/auto_send）
+activity-events.jsonl        本地活动事件账本（≠ Dot 页面 Activity）
+delivery/<task_id>.json      交付步骤机台账（十二步，逐项授权）
 observations.jsonl           追加式 Activity 观察
 notifications.jsonl          通知（有界指纹去重）
 notifications-index.json     去重指纹环（≤1000）
@@ -256,3 +259,123 @@ PASS    → POST_PASS_REVIEW → 本地裁定必须修复 → progress-delivery�
   `progress-post-pass`、`progress-post-pass-skip`、`progress-adjudicate`、
   `progress-delivery`、`progress-deliver`、`progress-status`、`progress-continuation`。
   `drive` 在启用循环的任务上自动调用 advance（后台只建草稿）。
+
+## 13 自动接管、责任自动关联与活动账本（v9.28.0）
+
+> 事实分层：**本地活动事件**（`activity-events.jsonl`，本机制）≠ **Dot 页面 Activity**
+> （`observations.jsonl`，需真实读取页面）≠ **长期责任**（`registry.json`）。三类证据
+> 互不冒充；“Bridge 已发送”“Dot 已回复”“责任已建立”“工程已交付”是不同事实。
+
+### 13.1 自动接管配置
+
+- `dot_control.py configure --workspace <ws> --dot-id --chat-id --tab-id [--auto-send]`
+  写 `.dot/config.json`（`copilot-dot-config/v1`）。这是**用户显式动作**，不是后台授权；
+  配置存在 = 该工作区启用自动接管，缺失 = 旧行为（必须 `progress-init`）。
+- `progress-init` 成功后也会合并写入同一配置，后续新任务无需再手工 init。
+- `copilot_auto._progress_enabled` 改看 `loop_enabled_for_state`：已初始化 **或**
+  配置齐全且 `auto_loop=true`；已 CLOSED 任务永不自动启用。
+- `auto_send` 默认 `false`：即便自动接管，请求仍是 `PREPARED` 草稿，`send_allowed=false`，
+  必须由主代理前台确认 + 单次发送许可才发送。自动接管不改变发送前提。
+
+### 13.2 责任自动创建/更新（C4）
+
+- `dot_registry.upsert_task` 以 `task_ref.source_task_id` 为锚点：已存在则更新，不存在则
+  用确定性 id `DRT-<8hex>` 创建；同一 Task ID 只可能有一条责任。
+- 写入的 `task_ref` 含：`source_task_id`、任务名、目标、完成条件（含状态）、阶段、stage、
+  下一步、责任/执行/复核/验收角色、授权边界、未完成条件、依赖（父任务）、阻塞、
+  证据索引、最近 Activity、`updated_at`、最终交付状态。
+- 生命周期映射：RUNNING/PARTIAL→ACTIVE，PASS→UPDATE_READY，BLOCKED→WAITING，
+  CLOSED→COMPLETED（仅当 push 已执行且远端核验通过）否则 WAITING（缺授权/待决定）。
+- 终态责任（COMPLETED/CANCELLED）不改写：新增工作走 continuation task，历史 CLOSED/PASS
+  不重开。迁移不被状态机允许时如实返回原因，不强行改写。
+
+### 13.3 活动事件账本（C5）
+
+- `dot_events.append_event` 只记录**已发生**的动作；稳定键 = sha(类型, task_id, 责任,
+  key, result, detail)，重复登记返回 `duplicate_event_key`，不制造第二条“已执行”。
+- 覆盖类型：`HANDOFF_RECEIVED`、`RESPONSIBILITY_CREATED/UPDATED`、
+  `POST_PASS_REVIEW_STARTED`、`GUIDANCE_ISSUED`、`ZCODE_EXECUTION_STARTED/REPORTED`、
+  `COPILOT_REVIEW_COMPLETED`、`DELIVERY_STARTED/COMPLETED`、`BLOCKED`、
+  `USER_DECISION_RECEIVED`。
+- `HANDOFF_RECEIVED` 只在 Bridge 回复已吸收（RECEIVED/RECORDED/DISPOSED）时登记：
+  这是“Dot 实际回复”的本地证据，**不是**“消息发送成功”。
+- 每条事件落盘 `stage` 与 `external`，阶段不靠时间差推断：`handoff` / `responsibility` /
+  `review` / `engineering` / `delivery` / `block` / `decision` 是固定映射（`STAGE_BY_TYPE`），
+  传入不一致的阶段直接报错；`external` 只有 `HANDOFF_RECEIVED` 为真。
+- 语义分工：`COPILOT_REVIEW_COMPLETED` 记的是**对 Dot 答复的处置**（GUIDANCE 决定 /
+  POST_PASS 解析）；**对 ZCode 执行回报的复核**是 `progress_round` 的轮次记录本身
+  （含已验证事实、solved/unresolved、`progressed`、阶段转移），由
+  `ZCODE_EXECUTION_REPORTED` 事件携带其 `result=progressed|no_progress`。两者不合并、
+  也不互相冒充。
+- 查看：`dot_control.py activity --workspace <ws> --task-id <id> [--summary]`。
+
+### 13.4 交接上下文（C1/C8）
+
+- `build_guidance_body` / `_post_pass_materials` 每次都自带完整任务合同：
+  Task ID、iteration、目标、完成条件与已完成/未完成、必须满足项、项目/Git 现场、最近
+  ZCode 回报与变更文件、证据索引、逐项授权状态（commit/push/pr/merge/release/deploy）、
+  认知义务、依赖/关联任务、下一步。Dot 不需要依赖历史记忆。
+- `_build_next_action` 生成的 ZCode 续跑指令含 Task ID/iteration/依赖/未完成条件/
+  认知义务/执行模式（ANALYZE/IMPLEMENT/DELIVERY 分开）/背景与未知项/交付回报要求。
+
+### 13.5 Dispatcher 巡检（C7）
+
+- `dot_control.py progress-dispatch --workspace <ws> [--task-id ...] [--foreground]`：
+  只读扫描任务目录，对启用自动接管的未收口任务逐个 `progress-advance`，输出
+  `rows`、`needs_send`（需要主代理前台发送的请求）、`needs_user`。
+- 不做后台服务、不新增第二套调度：由 `drive` 或主代理按需调用，重复执行幂等；
+  关闭浏览器/Python 不发送、不操作 Chrome。
+- 跨会话恢复：责任台账 + 活动账本 + progress 台账三者都在磁盘上，新会话用
+  `progress-dispatch` / `progress-status` / `activity` 即可恢复目标、下一步与等待原因。
+- **能力边界（如实声明，不粉饰）**：本机制**没有无人值守的自动发送**。PASS/PARTIAL/
+  BLOCKED 命中自动接管时，交接请求、责任 upsert、活动事件与 POST_PASS_REVIEW 请求是
+  **自动生成**的；发送由**主代理在同一前台会话内自行执行**（`progress-advance
+  --foreground` → `bridge-permit` → 点击 → `bridge-ingest`），不需要用户复制报告或手工
+  调用 Dot，但要求会话在场：没有任何后台守护进程会在无人时发送（`auto_send` 默认
+  `false`）。四层事实必须分开：**已生成 ≠ 已发送**，**已发送 ≠ Dot 已回复**，
+  **Dot 已回复 ≠ 责任已建立**，**责任已建立 ≠ 工程已交付**。前台历史记录写的是
+  “前台会话”，不是“用户已操作”。降级路径是 `progress-dispatch` 巡检（幂等、可跨会话）
+  把待发请求排出来，由在场主代理逐条发送；平台能否在无人交互时自我唤醒，本机制不作任何
+  假设，也不冒充。
+
+### 13.6 BLOCKED 分类（C3）
+
+`_classify_block` 按结构化字段确定性归入五类：`user-decision`、`authorization`、
+`external-resource`、`technical-dead-end`、`insufficient-evidence`，随阻塞简报一起给出
+原因、证据、已试路径、推荐解法、解除条件。分类只用于呈现与决策，不自动解除阻塞、
+不扩大授权、不无限重试。
+
+### 13.7 GitHub 交付步骤机（C10–C13）
+
+`dot_delivery.py`（`delivery/` 台账，`copilot-dot-delivery-steps/v1`）固定十二步：
+
+```
+PREFLIGHT → AUTHORIZATION → COMMIT → PUSH_BRANCH → PULL_REQUEST →
+CI_VERIFY → HEAD_BINDING → MERGEABILITY → MERGE → REMOTE_VERIFY →
+CLEANUP → REPORT
+```
+
+- 每步先查授权（commit/push/pr/merge/delete_branch），再查前序顺序；缺授权停在边界，
+  返回 `NeedsUser`，不执行。
+- **Release/Deploy 单独授权**（C10）：`AUTHORIZATION` 的 `per_action` 覆盖
+  commit/push/pr/merge/delete_branch/release/deploy 七项，并单列 `post_delivery`；
+  `delivery-post --step RELEASE|DEPLOY` 是十二步之后的独立扩展，要求 `REPORT` 已 DONE、
+  候选未变、且该动作自己有用户授权。适配器没有该能力时记 `UNAVAILABLE`，
+  绝不声明“已发布/已部署”。
+- **副作用对账**（C14）：`COMMIT` 前只读核对 HEAD 是否已是计划提交（标题相同 + 计划文件
+  无待提交改动），命中记 `reconciled` 不重复提交；`PULL_REQUEST` 前按 head 分支只读查
+  同一 PR，命中复用不重复创建；`MERGE` 前只读核对 PR 是否已合并，命中记 DONE 不再合并。
+- `plan` 冻结候选（`git_head`/验收摘要/文件）；执行时可传 `acceptance`，不一致即
+  拒绝（旧证据失效）。
+- 不直推保护分支、不跳必需 CI、CI 为空视为未通过、PR Head 必须等于验收版本、
+  未确认合并不清理分支、清理只删本任务分支、失败保留证据分支。
+- 每步 `attempts` 有上限（MERGE 只有 1 次），达到上限转人工决定，不无限循环。
+- `REPORT` 生成 `copilot-dot-delivery-package/v1`：原始目标、条件逐条结果、Copilot 审查、
+  ZCode 报告、commit/push/PR/CI/merge/真实远端证据、清理结果、责任状态、Activity 时间线、
+  `not_verified`、`chatgpt_return` 能力。`chatgpt_return` 默认 `NOT_AVAILABLE`，并给出
+  可复核的渠道调查（`investigated`：配置里的渠道名未配置、Dot Activity 不是 ChatGPT 回执、
+  ZCode 会话报告只能人工转交、新增 Provider/账户未授权）；没有正式回传接口时不虚构成功，
+  也不把 Dot Activity 当 ChatGPT 已收到。
+- 命令：`delivery-plan`、`delivery-authorize`、`delivery-step`、`delivery-post`、
+  `delivery-status`、`delivery-report`。真实适配器 `GitCliAdapter` 只被显式调用时执行
+  git/gh；隔离测试用注入的测试替身。Gitee 项目不套用本协议。

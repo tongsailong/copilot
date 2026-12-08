@@ -251,13 +251,25 @@ def show(root: str | None, responsibility_id: str) -> dict:
     return _require(load(root), responsibility_id)
 
 
+def find_by_task(root: str | None = None, task_id: str = "") -> dict | None:
+    """按原始 Copilot Task ID 找责任；同一任务只应有一个长期责任。"""
+    task_id = str(task_id or "").strip()
+    if not task_id:
+        return None
+    for item in load(root).get("responsibilities", []):
+        ref = item.get("task_ref") or {}
+        if str(ref.get("source_task_id") or "") == task_id:
+            return item
+    return None
+
+
 def create(root: str | None = None, *, dot_id: str = "",
            dot_chat_id: str = "", objective: str, scope=None,
            allowed_sources=None, expected_deliverables=None, cadence=None,
            triggers=None, notification_rules=None, decision_gates=None,
            responsibility_id: str = "", state: str = "PROPOSED",
            next_review_at: str | None = None, evidence_refs=None,
-           by: str = "zcode", note: str = "") -> dict:
+           task_ref=None, by: str = "zcode", note: str = "") -> dict:
     if not str(objective or "").strip():
         raise DotError("responsibility objective 不能为空")
     if state not in RESPONSIBILITY_STATES:
@@ -267,7 +279,21 @@ def create(root: str | None = None, *, dot_id: str = "",
     root = root or dot_root()
     ensure_dir(root)
     registry = load(root, create=True)
+    if dot_id:
+        identity = registry.setdefault("dot_identity", {})
+        if not identity.get("dot_id"):
+            identity.update({"dot_id": dot_id, "chat_id": dot_chat_id,
+                             "verified_at": now_iso(),
+                             "verification": "task-auto-link"})
     scope_list = _normalize_scope(scope)
+    task_ref = dict(task_ref or {})
+    source_task_id = str(task_ref.get("source_task_id") or "").strip()
+    if source_task_id:
+        for item in registry.get("responsibilities", []):
+            if str((item.get("task_ref") or {}).get("source_task_id") or "") \
+                    == source_task_id:
+                return {"created": False, "responsibility": item,
+                        "reason": "task_already_linked"}
     if responsibility_id:
         if _find(registry, responsibility_id) is not None:
             raise DotConflict(f"责任 id 已存在：{responsibility_id}")
@@ -275,8 +301,13 @@ def create(root: str | None = None, *, dot_id: str = "",
     else:
         rid = ""
     if not rid:
+        # 以任务为锚点时用确定性 id，重复创建（崩溃重入）不产生第二条责任。
+        if source_task_id:
+            rid = id_from("DRT", source_task_id, width=8)
+            if _find(registry, rid) is not None:
+                raise DotConflict(f"责任 id 已存在：{rid}")
         # 幂等：同一 dot + 目标 + 范围且未终结时返回既有责任。
-        for item in registry.get("responsibilities", []):
+        for item in ([] if rid else registry.get("responsibilities", [])):
             if item.get("state") in TERMINAL_STATES:
                 continue
             if (item.get("dot_id") == dot_id
@@ -284,11 +315,12 @@ def create(root: str | None = None, *, dot_id: str = "",
                     and _scope_key(item.get("scope")) == _scope_key(scope_list)):
                 return {"created": False, "responsibility": item,
                         "reason": "idempotent_match"}
-        seq = int(registry.get("next_seq") or 1)
-        while _find(registry, f"DR-{seq:03d}"):
-            seq += 1
-        rid = f"DR-{seq:03d}"
-        registry["next_seq"] = seq + 1
+        if not rid:
+            seq = int(registry.get("next_seq") or 1)
+            while _find(registry, f"DR-{seq:03d}"):
+                seq += 1
+            rid = f"DR-{seq:03d}"
+            registry["next_seq"] = seq + 1
     item = {
         "responsibility_id": rid,
         "dot_id": dot_id,
@@ -313,6 +345,7 @@ def create(root: str | None = None, *, dot_id: str = "",
         "close_reason": "",
         "paused_from": "",
         "observations": [],
+        "task_ref": task_ref,
         "revision": 1,
         "created_at": now_iso(),
         "updated_at": now_iso(),
@@ -329,7 +362,8 @@ def update(root: str | None, responsibility_id: str, *,
            expected_deliverables=_UNSET, cadence=_UNSET, triggers=_UNSET,
            notification_rules=_UNSET, decision_gates=_UNSET,
            next_review_at=_UNSET, unresolved_items=_UNSET,
-           evidence_refs=_UNSET, by: str = "zcode", note: str = "") -> dict:
+           evidence_refs=_UNSET, task_ref=_UNSET,
+           by: str = "zcode", note: str = "") -> dict:
     root = root or dot_root()
     registry = load(root)
     item = _require(registry, responsibility_id)
@@ -346,6 +380,7 @@ def update(root: str | None, responsibility_id: str, *,
         "next_review_at": next_review_at,
         "unresolved_items": unresolved_items,
         "evidence_refs": evidence_refs,
+        "task_ref": task_ref,
     }
     for key, value in mapping.items():
         if value is _UNSET:
@@ -561,6 +596,99 @@ def set_next_review(root: str | None, responsibility_id: str, value: str | None,
                     *, by: str = "zcode", note: str = "") -> dict:
     return update(root, responsibility_id, next_review_at=value, by=by,
                   note=note)
+
+
+# 责任状态映射：任务阶段 → 长期责任状态。CLOSED 由调用方按“交付是否完成”决定
+# 是 COMPLETED 还是 WAITING（缺授权），不在映射里猜测。
+TASK_PHASE_STATES = {
+    "RUNNING": "ACTIVE",
+    "PARTIAL": "ACTIVE",
+    "PASS": "UPDATE_READY",
+    "BLOCKED": "WAITING",
+}
+
+_TRANSITION_OPS = {
+    "ASSIGNED": "assign",
+    "ACTIVE": "activate",
+    "WAITING": "wait",
+    "UPDATE_READY": "update_ready",
+    "UNKNOWN": "mark_unknown",
+}
+
+
+def upsert_task(root: str | None = None, *, task_id: str, objective: str,
+                state: str, task_ref=None, scope=None,
+                expected_deliverables=None, evidence_refs=None,
+                unresolved_items=None, close_reason: str = "",
+                dot_id: str = "", dot_chat_id: str = "",
+                by: str = "copilot", note: str = "") -> dict:
+    """按原始 Task ID 自动创建/更新长期责任（幂等，跨会话可恢复）。
+
+    * 同一 `source_task_id` 只对应一条责任；重复调用只更新现有记录。
+    * 终态责任（COMPLETED/CANCELLED）不改写：新增工作必须走 continuation task，
+      不得重写历史 CLOSED/PASS。
+    * 生命周期状态走既有状态机；映射不允许的迁移不强行改写，返回真实原因。
+    """
+    task_id = str(task_id or "").strip()
+    if not task_id:
+        raise DotError("责任必须绑定 source_task_id")
+    state = str(state or "ACTIVE").upper()
+    if state not in RESPONSIBILITY_STATES:
+        raise DotError(f"未知责任状态：{state}")
+    task_ref = dict(task_ref or {})
+    task_ref["source_task_id"] = task_id
+    task_ref.setdefault("updated_at", now_iso())
+    existing = find_by_task(root, task_id)
+    if existing is None:
+        created = create(
+            root, objective=objective or task_ref.get("goal") or task_id,
+            scope=scope, state=state, task_ref=task_ref,
+            expected_deliverables=expected_deliverables,
+            evidence_refs=evidence_refs, dot_id=dot_id,
+            dot_chat_id=dot_chat_id, by=by, note=note or "task auto-link")
+        return {"created": bool(created.get("created")),
+                "updated": False,
+                "responsibility": created.get("responsibility"),
+                "reason": created.get("reason") or "created",
+                "state": state}
+    if existing.get("state") in TERMINAL_STATES:
+        return {"created": False, "updated": False, "terminal": True,
+                "responsibility": existing,
+                "reason": "terminal_responsibility_not_rewritten"}
+    updated = update(
+        root, existing["responsibility_id"], objective=objective,
+        scope=scope, expected_deliverables=expected_deliverables,
+        evidence_refs=evidence_refs, unresolved_items=unresolved_items,
+        task_ref=task_ref, by=by, note=note)
+    current = str(existing.get("state") or "UNKNOWN")
+    transitioned = False
+    reason = ""
+    if current != state:
+        try:
+            if state == "COMPLETED":
+                transition(root, existing["responsibility_id"], "complete",
+                           by=by, note=note,
+                           close_reason=close_reason or "task closed")
+            elif state == "CANCELLED":
+                transition(root, existing["responsibility_id"], "cancel",
+                           by=by, note=note,
+                           close_reason=close_reason or "task cancelled")
+            elif state in _TRANSITION_OPS:
+                transition(root, existing["responsibility_id"],
+                           _TRANSITION_OPS[state], by=by, note=note)
+            else:
+                raise DotConflict(f"没有到 {state} 的生命周期操作")
+            transitioned = True
+        except DotConflict as exc:
+            reason = str(exc)
+    return {"created": False,
+            "updated": bool(updated.get("updated")) or transitioned,
+            "terminal": False,
+            "transitioned": transitioned,
+            "transition_error": reason,
+            "responsibility": show(root, existing["responsibility_id"]),
+            "reason": "updated" if (updated.get("updated") or transitioned)
+                      else (reason or "no_change")}
 
 
 def status(root: str | None = None) -> dict:

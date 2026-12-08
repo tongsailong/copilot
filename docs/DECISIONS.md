@@ -3001,3 +3001,33 @@
       回归保持既有基线（853 项 99F/47E/32S，与基线计数逐项一致，legacy 不 import
       dot_progress——**无新增失败，不等于回归通过**）。真实 gpt-6.2-sol REVIEW 四轮（均
       `actual_model=gpt-6.2-sol`、`fallback=null`），真实仓库 commit/push/PR 未授权、未执行。
+
+98. **Dot 目标推进与自动交付闭环（2026-12-08，v9.28.0）。**
+    - **根因是“没有自动入口”，不是“通知写得不清楚”**：旧链路 PASS 只走普通收口、
+      `state.json` 里没有 `dot_loop`，责任注册表 v2 从未被初始化，也没有本地活动账本。
+      因此修复点放在入口（配置驱动的自动初始化）与责任锚点（以 Task ID upsert），
+      而不是再加一条消息模板。
+    - **责任台账归 Copilot，不归 Dot**：`dot_registry` 的持久记录是 Copilot 的治理数据；
+      Dot 的 Activity 只是过程证据。文档与实现都不把它描述成 Dot 原生能力，避免把
+      “Dot 说自己在跟进”当成责任已建立。
+    - **交接必须自带完整合同**：GUIDANCE 与 POST_PASS_REVIEW 正文包含 Task ID、目标、
+      完成条件、已做/未做、项目/仓库、证据索引、逐动作授权、依赖、认知义务与下一步。
+      理由是历史失败模式为“只发一句 PASS”，接收方无法据此推进，也不可审计。
+    - **活动账本只记录已发生事实**：`copilot-dot-activity-event/v1` 用稳定 event_key +
+      文件锁幂等追加；`HANDOFF_RECEIVED` 是唯一表示“外部已确认”的类型，`SENT` 不等于
+      收到，Dot 自述不等于上下文已更新（沿用 v9.25.0 的 SENT/RECEIVED/ACKNOWLEDGED/
+      CONTEXT_UPDATED 分层）。
+    - **Dispatcher 用现有本地文件巡检，不新增后台服务**：`progress-dispatch` 只读本地状态
+      并返回 `advanced`/`needs_send`/`needs_user`，进程重启或新会话可直接再跑。理由是
+      宿主没有常驻调度器，新增守护进程会与现有单次发送许可、写租约冲突。
+    - **GitHub 交付按十二步逐动作授权**：`scripts/dot_delivery.py` 把 PREFLIGHT…REPORT
+      拆成独立步骤，每步先查授权再查顺序；未授权只停在该步并返回缺失动作，不 `--force`、
+      不直推保护分支、不跳过 required CI；CI 失败不提供 `--force` 绕过；HEAD 与已验收
+      提交不符时在合并前失败；cleanup 只删本任务临时分支且要求合并已核验。
+    - **交付包如实声明回传能力**：`chatgpt_return` 默认 `NOT_AVAILABLE`，并显式标注
+      “Dot Activity 不是 ChatGPT 收件”。没有真实回传通道时不伪造成功，也不把文件落盘
+      当作对话已送达。
+    - **验证**：`tests/test_dot_v928.py` 21 项；全量 `tests` **1832 OK**；legacy 853 项
+      99F/47E/32S，失败 ID 集合 sha256 与 `HEAD` 纯净树逐字节一致（legacy 不 import
+      新模块，**无新增失败，不等于回归通过**）；运行时同步缺失 0 / 不同 0。真实
+      commit/push/PR/合并未授权、未执行；真实 Dot 往返与真实 SOL 评审在收口阶段单独取证。

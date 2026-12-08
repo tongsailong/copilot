@@ -15,7 +15,9 @@ import os
 import sys
 
 import dot_bridge as BRIDGE
+import dot_delivery as DELIVERY
 import dot_dispatch as DISPATCH
+import dot_events as EVENTS
 import dot_observer as OBS
 import dot_progress as PROGRESS
 import dot_registry as REG
@@ -530,6 +532,87 @@ def cmd_progress_status(args):
     return PROGRESS.progress_status(args.root, state_path=args.state)
 
 
+# ── v9.28：自动接管配置、活动账本、Dispatcher 与交付步骤机 ──────────────────
+def cmd_configure(args):
+    root = STORE.dot_root(args.workspace)
+    return PROGRESS.configure(
+        root, dot_id=args.dot_id or "", chat_id=args.chat_id or "",
+        display_name=args.display_name or "", profile=args.profile,
+        tab_id=args.tab_id or "",
+        auto_loop=not bool(args.no_auto_loop),
+        auto_send=bool(args.auto_send), note=args.note or "")
+
+
+def cmd_config_show(args):
+    root = STORE.dot_root(args.workspace)
+    return {"config": PROGRESS.load_config(root),
+            "identity": PROGRESS.config_identity(root)}
+
+
+def cmd_activity(args):
+    root = STORE.dot_root(args.workspace)
+    if args.summary:
+        return EVENTS.summary(root, task_id=args.task_id)
+    return {"events": EVENTS.list_events(
+        root, task_id=args.task_id or "",
+        responsibility_id=args.responsibility_id or "",
+        event_type=args.event_type or "", limit=args.limit)}
+
+
+def cmd_progress_dispatch(args):
+    return PROGRESS.progress_dispatch(
+        args.root, workspace=args.workspace, foreground=bool(args.foreground),
+        limit=args.limit, task_ids=args.task_id or [])
+
+
+def _acceptance(args) -> dict:
+    return {
+        "verification_digest": args.verification_digest or "",
+        "git_head": args.head or "",
+        "git_branch": args.branch or "",
+        "files_digest": args.files_digest or "",
+    } if any((args.verification_digest, args.head, args.branch,
+              args.files_digest)) else {}
+
+
+def cmd_delivery_plan(args):
+    return DELIVERY.plan(
+        args.root, task_id=args.task_id, workspace=args.workspace,
+        repo=args.repo, target_branch=args.target_branch,
+        feature_branch=args.feature_branch, remote=args.remote,
+        files=args.file or [], candidate=_acceptance(args),
+        host=args.host)
+
+
+def cmd_delivery_authorize(args):
+    return DELIVERY.authorize(args.root, task_id=args.task_id,
+                              action=args.action, by=args.by, note=args.note)
+
+
+def cmd_delivery_step(args):
+    return DELIVERY.execute(
+        args.root, task_id=args.task_id, step=args.step,
+        adapter=DELIVERY.GitCliAdapter(), acceptance=_acceptance(args) or None,
+        pr_number=args.pr, merge_method=args.merge_method,
+        workspace=args.workspace or "")
+
+
+def cmd_delivery_status(args):
+    return DELIVERY.status(args.root, task_id=args.task_id)
+
+
+def cmd_delivery_post(args):
+    return DELIVERY.execute_post_delivery(
+        args.root, task_id=args.task_id, step=args.step,
+        adapter=DELIVERY.GitCliAdapter(), acceptance=_acceptance(args) or None,
+        reason=args.reason or "")
+
+
+def cmd_delivery_report(args):
+    package = DELIVERY.build_package(args.root, task_id=args.task_id)
+    return {"package": package, "report": DELIVERY.render_report(package)}
+
+
 # ── parser ──────────────────────────────────────────────────────────────────
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -847,7 +930,7 @@ def build_parser() -> argparse.ArgumentParser:
             "求值并推进：PARTIAL→GUIDANCE 草稿；PASS→POST_PASS_REVIEW")
     p.add_argument("--state", required=True)
     p.add_argument("--foreground", action="store_true",
-                   help="用户在场：把草稿标记为可发送（仍不发送）")
+                   help="前台会话：把草稿标记为可发送（仍不发送）")
     p.add_argument("--source", default="manual", choices=("manual", "drive"))
     p.add_argument("--note", default="")
 
@@ -882,7 +965,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--request-id", required=True)
 
     p = add("progress-post-pass-foreground", cmd_progress_post_pass_foreground,
-            "用户在场：开启 POST_PASS 草稿的前台发送")
+            "前台会话：开启 POST_PASS 草稿的前台发送")
     p.add_argument("--state", required=True)
 
     p = add("progress-post-pass-skip", cmd_progress_post_pass_skip,
@@ -938,6 +1021,92 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--authorization-scope", default="")
     p.add_argument("--new-task-id", default="")
     p.add_argument("--create", action="store_true")
+
+    p = add("configure", cmd_configure,
+            "登记 Dot 身份与自动接管（用户显式动作；不发送消息）")
+    p.add_argument("--workspace", required=True)
+    p.add_argument("--dot-id", default="")
+    p.add_argument("--chat-id", default="")
+    p.add_argument("--display-name", default="")
+    p.add_argument("--profile", default="google-chrome")
+    p.add_argument("--tab-id", default="")
+    p.add_argument("--no-auto-loop", action="store_true")
+    p.add_argument("--auto-send", action="store_true",
+                   help="显式允许后台发送（默认关闭：只生成草稿）")
+    p.add_argument("--note", default="")
+
+    p = add("config-show", cmd_config_show, "查看自动接管配置")
+    p.add_argument("--workspace", required=True)
+
+    p = add("activity", cmd_activity,
+            "查看本地活动账本（不是 Dot 页面 Activity）")
+    p.add_argument("--workspace", required=True)
+    p.add_argument("--task-id", default="")
+    p.add_argument("--responsibility-id", default="")
+    p.add_argument("--event-type", default="", choices=("",) +
+                   EVENTS.ACTIVITY_TYPES)
+    p.add_argument("--limit", type=int, default=200)
+    p.add_argument("--summary", action="store_true")
+
+    p = add("progress-dispatch", cmd_progress_dispatch,
+            "Dispatcher 巡检：对启用自动接管的任务求值推进（不发送）")
+    p.add_argument("--workspace", required=True)
+    p.add_argument("--task-id", action="append")
+    p.add_argument("--foreground", action="store_true")
+    p.add_argument("--limit", type=int, default=20)
+
+    p = add("delivery-plan", cmd_delivery_plan,
+            "冻结 GitHub 交付候选与十二步清单（不执行 Git）")
+    p.add_argument("--task-id", required=True)
+    p.add_argument("--workspace", required=True)
+    p.add_argument("--repo", required=True)
+    p.add_argument("--target-branch", required=True)
+    p.add_argument("--feature-branch", required=True)
+    p.add_argument("--remote", default="origin")
+    p.add_argument("--host", default="github")
+    p.add_argument("--file", action="append")
+    p.add_argument("--verification-digest", default="")
+    p.add_argument("--head", default="")
+    p.add_argument("--branch", default="")
+    p.add_argument("--files-digest", default="")
+
+    p = add("delivery-authorize", cmd_delivery_authorize,
+            "逐项登记用户授权（commit/push/pr/merge/delete_branch/release/deploy）")
+    p.add_argument("--task-id", required=True)
+    p.add_argument("--action", required=True,
+                   choices=DELIVERY.AUTHORIZATION_ACTIONS)
+    p.add_argument("--by", required=True)
+    p.add_argument("--note", required=True)
+
+    p = add("delivery-step", cmd_delivery_step,
+            "执行一个交付步骤（未授权停在边界，不绕过）")
+    p.add_argument("--task-id", required=True)
+    p.add_argument("--step", required=True, choices=DELIVERY.STEPS)
+    p.add_argument("--workspace", default="")
+    p.add_argument("--pr", default=0)
+    p.add_argument("--merge-method", default="squash",
+                   choices=("squash", "merge", "rebase"))
+    p.add_argument("--verification-digest", default="")
+    p.add_argument("--head", default="")
+    p.add_argument("--branch", default="")
+    p.add_argument("--files-digest", default="")
+
+    p = add("delivery-status", cmd_delivery_status, "查看交付步骤状态")
+    p.add_argument("--task-id", required=True)
+
+    p = add("delivery-post", cmd_delivery_post,
+            "十二步之后的 Release/Deploy 扩展（逐项授权，未授权即停）")
+    p.add_argument("--task-id", required=True)
+    p.add_argument("--step", required=True, choices=DELIVERY.EXTENSION_STEPS)
+    p.add_argument("--reason", default="")
+    p.add_argument("--verification-digest", default="")
+    p.add_argument("--head", default="")
+    p.add_argument("--branch", default="")
+    p.add_argument("--files-digest", default="")
+
+    p = add("delivery-report", cmd_delivery_report,
+            "生成最终交付报告与交付包（含 ChatGPT 回传能力实测结论）")
+    p.add_argument("--task-id", required=True)
 
     add("status", cmd_status, "汇总本地状态")
     add("doctor", cmd_doctor, "只读自检")

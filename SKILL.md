@@ -1,6 +1,6 @@
 ---
 name: copilot
-description: "Copilot v9.27.0 轻量协作治理：任务承接、合同与完成条件、状态与证据登记、用户输入落地（`input --consume`）、PARTIAL 强制续跑、认知咨询与 G1–G3 收口。用于多步骤工程任务、跨会话续跑、需要证据与审计绑定、用户明确要求独立复核（REVIEW）或评审优化的场景；单步小改与纯问答不进入。只做治理，不实施工程、不替代技术决策；ZCode 原生 Agent 才是执行与技术决策主体。用户批准/授权/解除阻塞必须落到原任务，钩子只记录不推断授权。PARTIAL 不是终点：仍有授权内可执行工作就继续；阻塞按工作项成立，单项缺授权不冻结整个任务。认知默认 gpt-6.2-sol（Astra 可显式选择且是唯一单次兜底；high、零工具单轮），为 advisory：按 T0–T3 与用户原始意图决定窗口，评审优化任务强制一次真实主模型 CONSULT（兜底不算、未兑现则收口失败关闭）；命令行 --cognition 只影响当次调用，任务级策略由 start/cognition-policy 持久化。REVIEW 仅在用户明确要求时执行。不新增第二套规则系统，不修改 Provider、模型路由与凭据。G4 已退役。另含模型推理幂等与未知结果边界、只读能力评测入口、召回过期/冲突标记与沉淀质量检查、建议-验证分离与逐条验证失败关闭、Finding 来源追踪（不推断历史来源）、评测基线逐文件校验、能力评测三态独立复核。另含外部长期 Agent Dot 的 Activity 观察、责任治理、Chrome Bridge 单次发送与 UPDATE 反馈；PARTIAL 经 GUIDANCE 循环持续推进，PASS 自动进入 POST_PASS_REVIEW 并生成绑定最终候选的 Git 交付指令，commit/push 按分别校验的授权执行（未授权只给指令、分支保护拒绝即停、不建 PR）；BLOCKED 同一阻塞只提醒一次。"
+description: "Copilot v9.28.0 轻量协作治理：任务承接、合同与完成条件、状态与证据登记、用户输入落地（`input --consume`）、PARTIAL 强制续跑、认知咨询与 G1–G3 收口。用于多步骤工程任务、跨会话续跑、需要证据与审计绑定、用户明确要求独立复核（REVIEW）或评审优化的场景；单步小改与纯问答不进入。只做治理，不实施工程、不替代技术决策；ZCode 原生 Agent 才是执行与技术决策主体。用户批准/授权/解除阻塞必须落到原任务，钩子只记录不推断授权。PARTIAL 不是终点：仍有授权内可执行工作就继续；阻塞按工作项成立，单项缺授权不冻结整个任务。认知默认 gpt-6.2-sol（Astra 可显式选择且是唯一单次兜底；high、零工具单轮），为 advisory：按 T0–T3 与用户原始意图决定窗口，评审优化任务强制一次真实主模型 CONSULT（兜底不算、未兑现则收口失败关闭）；命令行 --cognition 只影响当次调用，任务级策略由 start/cognition-policy 持久化。REVIEW 仅在用户明确要求时执行。不新增第二套规则系统，不修改 Provider、模型路由与凭据。G4 已退役。另含模型推理幂等与未知结果边界、只读能力评测入口、召回过期/冲突标记与沉淀质量检查、建议-验证分离与逐条验证失败关闭、Finding 来源追踪（不推断历史来源）、评测基线逐文件校验、能力评测三态独立复核。另含外部长期 Agent Dot 的 Activity 观察、责任治理、Chrome Bridge 单次发送与 UPDATE 反馈；PARTIAL 经 GUIDANCE 循环持续推进，PASS 自动进入 POST_PASS_REVIEW 并生成绑定最终候选的 Git 交付指令，commit/push 按分别校验的授权执行（未授权只给指令、分支保护拒绝即停、不建 PR）；BLOCKED 同一阻塞只提醒一次。v9.28 起 configure 启用自动接管：PASS/PARTIAL/BLOCKED 自动交接且每次自带完整合同，责任按 Task ID 自动 upsert，本地活动账本与 progress-dispatch 巡检可跨会话恢复，GitHub 交付按十二步逐项授权（未授权即停、不直推保护分支）。"
 when_to_use: >
   需要把多步骤工程任务纳入可追踪治理时：合同/完成条件需要固定、证据与审计需要绑定、
   长任务需要 PARTIAL 持续推进与上下文恢复、存在真实认知价值信号（架构取舍、多方案
@@ -8,7 +8,7 @@ when_to_use: >
   或只读查看历史调用与台账。简单、单步、低风险任务直接由 ZCode 原生完成，不进入本 Skill。
 ---
 
-# copilot：轻量协作治理（v9.27.0）
+# copilot：轻量协作治理（v9.28.0）
 
 Copilot 是运行在 ZCode 内的**协作治理层**，不是决策模型，也不是执行体。它负责把任务变成可
 追踪的合同、状态、证据与收口条件，并在任务没有真正完成时继续推进。
@@ -864,12 +864,18 @@ python3 -B scripts/efficiency_report.py --workspace <ws> [--workspace <ws2>] \
 集中修复 → 定向验证 → 收口**。认知不是收口前提：主代理判断材料是否具备、意见是否有增量价值。
 目标 1–2 轮收敛是性能目标，不是硬上限；不得为减少轮次而漏报或降低标准。
 
-## Dot 长期协作（v9.27.0）
+## Dot 长期协作（v9.28.0）
 
 外部长期 Agent Dot 的治理入口是 `scripts/dot_control.py`（本地确定性脚本：不联网、
 不启动浏览器、不调用模型）。协议细节见 `references/dot.md`，架构与取舍见
 `docs/DOT-COLLABORATION.md`。
 
+- **自动接管（v9.28）**：`dot_control.py configure --workspace … --dot-id … --chat-id …
+  --tab-id …` 一次登记 Dot 身份后，`drive` 遇到 PASS/PARTIAL/BLOCKED 自动创建责任、
+  写入活动账本并生成交接请求，无需手工 `progress-init`；每条交接自带完整任务合同
+  （Task ID、目标、完成条件、授权边界、证据索引、已做/未做、下一步），不再只发一句话
+  或摘要链接。职责边界：责任台账是 **Copilot** 的持久记录（不是 Dot 原生能力），
+  Dot Activity 只作过程证据。
 - **文件交接**：Python 只写信封；Chrome 动作（读 Activity、发送、长回复落盘）由 ZCode
   主 Agent 用 `mcp__huashu-chrome__*` 在指定 `profile` + `tabId` 执行，再写回结果信封
   `dot_control.py bridge-ingest`。
@@ -880,9 +886,9 @@ python3 -B scripts/efficiency_report.py --workspace <ws> [--workspace <ws2>] \
 - **验证边界**：单测/CLI 并发用真实子进程；真实 GUI 验收（Activity 读取、短消息、
   长回复、锁冲突、身份错配、人工接管）不可由 mock 替代，须留证据。
 
-### Dot 驱动持续推进与 PASS 收口（v9.27.0）
+### Dot 驱动持续推进与 PASS 收口（v9.28.0）
 
-启用推进循环的任务（`dot_control.py progress-init`）在 `drive` 中自动串接：
+启用推进循环的任务（`configure` 自动接管，或显式 `progress-init`）在 `drive` 中自动串接：
 
 ```
 PARTIAL → DOT_GUIDANCE（GUIDANCE 草稿，foreground=false）
@@ -991,8 +997,10 @@ PASS    → POST_PASS_REVIEW（Dot 目标完成度/遗漏/必须修复/Git 建�
 
 ## 版本
 
-当前 **v9.27.0**（Dot 驱动持续推进：Activity 观察、责任治理、GUIDANCE 循环、POST_PASS_REVIEW、
-Git 交付指令与按分别授权执行、BLOCKED 单次提醒、UPDATE 反馈、调度与 Chrome Bridge）。逐版本变更、设计理由与
+当前 **v9.28.0**（Dot 目标推进与自动交付闭环：`configure` 自动接管、责任按 Task ID 自动
+upsert、本地活动账本、完整合同交接、`progress-dispatch` 巡检与跨会话恢复、BLOCKED 五类
+归因、GitHub 十二步逐项授权交付与交付包；延续 GUIDANCE 循环、POST_PASS_REVIEW、
+BLOCKED 单次提醒、UPDATE 反馈与 Chrome Bridge）。逐版本变更、设计理由与
 实测数据见 `references/history.md`；本文件只保留当前规则，不复述历史。
 
 - **能力评测三态**：独立复核分 `verified`/`plausible`/`failed`，`plausible` 单列，只有
