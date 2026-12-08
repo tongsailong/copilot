@@ -912,5 +912,42 @@ class DeliveryReconcileBindingTests(DeliveryHelpers, Base):
         self.assertEqual(status["extensions"]["DEPLOY"], "UNAVAILABLE")
 
 
+class DeliveryRemoteNameTests(Base):
+    """REMOTE_VERIFY 会把 ledger['remote'] 写成核对结果（dict）；CLEANUP 仍须定位远端名。"""
+
+    def _adapter(self, calls):
+        def runner(workspace, argv):
+            calls.append(list(argv))
+            return 0, "", ""
+        return D.GitCliAdapter(runner=runner)
+
+    def test_cleanup_uses_remote_name_after_remote_verify(self):
+        ledger = {"workspace": self.ws, "remote_name": "origin",
+                  "remote": {"verified": True, "target_head": "x"},
+                  "feature_branch": "feat/x"}
+        calls = []
+        result = self._adapter(calls).cleanup(ledger)
+        push = [c for c in calls if c[:2] == ["git", "push"]]
+        self.assertTrue(push, calls)
+        self.assertEqual(push[0][2], "origin")
+        self.assertIn("--delete", push[0])
+        self.assertEqual(result["branches"][0]["state"], "ABSENT")
+
+    def test_cleanup_falls_back_to_legacy_remote_string(self):
+        ledger = {"workspace": self.ws, "remote": "upstream",
+                  "feature_branch": "feat/x"}
+        calls = []
+        self._adapter(calls).cleanup(ledger)
+        push = [c for c in calls if c[:2] == ["git", "push"]]
+        self.assertTrue(push, calls)
+        self.assertEqual(push[0][2], "upstream")
+
+    def test_plan_freezes_remote_name(self):
+        result = D.plan(self.root, task_id=TASK_ID, workspace=self.ws,
+                        repo="o/r", target_branch="main",
+                        feature_branch="feat/x", remote="upstream")
+        self.assertEqual(result["ledger"]["remote_name"], "upstream")
+
+
 if __name__ == "__main__":
     unittest.main()

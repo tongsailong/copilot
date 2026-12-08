@@ -105,6 +105,9 @@ def plan(root: str | None = None, *, task_id: str, workspace: str,
         "workspace": os.path.realpath(workspace),
         "repo": repo,
         "remote": remote,
+        # 远端名与远端状态分开存：REMOTE_VERIFY 会把核对结果写进 remote，
+        # 之后 CLEANUP 仍需要远端名来删分支。
+        "remote_name": remote,
         "target_branch": target_branch,
         "feature_branch": feature_branch,
         "files": [str(item) for item in (files or [])],
@@ -130,6 +133,18 @@ def _ledger(root: str | None, task_id: str) -> dict:
     if not ledger:
         raise STORE.DotError(f"任务 {task_id} 还没有交付计划")
     return ledger
+
+
+def _remote_name(ledger: dict) -> str:
+    """取远端名。REMOTE_VERIFY 会把核对结果写回 ledger["remote"]，所以优先
+    用计划时冻结的 remote_name；老账本没有该字段时才回退到 remote 字符串。"""
+    name = ledger.get("remote_name")
+    if isinstance(name, str) and name:
+        return name
+    legacy = ledger.get("remote")
+    if isinstance(legacy, str) and legacy:
+        return legacy
+    return "origin"
 
 
 def authorize(root: str | None = None, *, task_id: str, action: str,
@@ -810,7 +825,7 @@ class GitCliAdapter:
     def push(self, ledger: dict) -> dict:
         workspace = ledger["workspace"]
         code, out, err = self._git(
-            workspace, "push", "--set-upstream", ledger["remote"],
+            workspace, "push", "--set-upstream", _remote_name(ledger),
             f"refs/heads/{ledger['feature_branch']}:"
             f"refs/heads/{ledger['feature_branch']}")
         if code != 0:
@@ -820,7 +835,7 @@ class GitCliAdapter:
             return {"ok": False, "blocked_by": "branch_protection" if blocked
                     else "push_failed", "reason": (err or out).strip()[:400]}
         code, remote_sha, _ = self._git(
-            workspace, "ls-remote", "--heads", ledger["remote"],
+            workspace, "ls-remote", "--heads", _remote_name(ledger),
             ledger["feature_branch"])
         sha = remote_sha.split()[0] if remote_sha.split() else ""
         return {"ok": True, "remote_sha": sha,
@@ -951,14 +966,16 @@ class GitCliAdapter:
     def remote_state(self, ledger: dict) -> dict:
         workspace = ledger["workspace"]
         code, out, _ = self._git(workspace, "ls-remote", "--heads",
-                                 ledger["remote"], ledger["target_branch"])
+                                 _remote_name(ledger), ledger["target_branch"])
         sha = out.split()[0] if out.split() else ""
         return {"ok": bool(sha), "target_head": sha}
 
     def cleanup(self, ledger: dict) -> dict:
         workspace = ledger["workspace"]
         rows = []
-        remote = ledger["remote"]
+        # REMOTE_VERIFY 之后 ledger["remote"] 是核对结果（dict），必须用
+        # remote_name 才能定位远端；老账本没有该字段时回退到 remote 字符串。
+        remote = _remote_name(ledger)
         code, out, _ = self._git(workspace, "branch", "--list",
                                  ledger["feature_branch"])
         if code == 0 and out.strip():
