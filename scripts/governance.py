@@ -1223,8 +1223,19 @@ def amend_contract(path: str, *, contract: str = "",
     removed = [c for key, c in old.items() if key not in new_descriptions]
     outstanding_before = sum(
         1 for c in base_before if str(c.get("status") or "") != "met")
+
+    def _status_after_merge(item: dict) -> str:
+        # 同描述条件沿用旧核销状态（与下面合并循环同一口径）。
+        previous = old.get(str(item.get("description") or ""))
+        if previous and str(previous.get("status") or "") == "met":
+            return "met"
+        return str(item.get("status") or "pending")
+
+    # 必须按合并核销状态后的口径计数：_normalize_criteria 把所有条件都置为
+    # pending，直接用 items 的 status 会把已核销条件也算成待核销，既写出错误
+    # 的 outstanding 记录，也会让“删掉未核销条件”不被判成净减少而绕过授权。
     outstanding_after = sum(
-        1 for item in items if str(item.get("status") or "") != "met")
+        1 for item in items if _status_after_merge(item) != "met")
     destructive = outstanding_after < outstanding_before
     previous_policy = current.get("test_policy") or _default_test_policy()
     # 修订时同样要求文档声明与权威 state 一致：显式 --test-policy 与文档同时
@@ -1277,7 +1288,7 @@ def amend_contract(path: str, *, contract: str = "",
     for item in items:
         item.pop("_initial_refs", None)
         previous = old.get(item["description"])
-        if previous and str(previous.get("status") or "") == "met":
+        if _status_after_merge(item) == "met":
             item["status"] = "met"
             item["evidence_refs"] = previous.get("evidence_refs") or []
             item["updated_at"] = previous.get("updated_at")
@@ -4213,7 +4224,7 @@ def _resolve_evidence_path(raw: str, state: dict, task_dir: str = "") -> dict:
 def register_evidence(state: dict, eid: str, *, kind: str = "",
                       text: str | None = None, file_path: str | None = None,
                       note: str = "", capture_cmd: str = "",
-                      task_dir: str = "") -> dict:
+                      task_dir: str = "", review_artifact: bool = False) -> dict:
     # 证据是既成事实；登记不解除阻塞，也不跳过 G2 的文件重读校验。
     _assert_open(state, "登记证据", allow_blocked=True)
     eid = (eid or "").strip()
@@ -4250,6 +4261,11 @@ def register_evidence(state: dict, eid: str, *, kind: str = "",
         if str(entry.get("sha256") or "") != digest:
             raise GovernanceError(
                 f"证据 {eid} 已登记且摘要不同：历史证据不得被静默替换；请使用新 id。")
+        if review_artifact and not entry.get("review_artifact"):
+            # 审查自身的请求/回复属自指产物：补标记不改变证据身份（摘要不变），
+            # 只让它退出材料绑定，避免“登记审查证据 → 审查立刻失效”的死循环。
+            entry["review_artifact"] = True
+            _history(state, "evidence_marked_review_artifact", {"id": eid})
         return entry
     name_collisions: list[str] = []
     basename = os.path.basename(path_meta["path"]) if path_meta["path"] else ""
@@ -4283,6 +4299,10 @@ def register_evidence(state: dict, eid: str, *, kind: str = "",
         "dropped": False,
         "dropped_reason": "",
     }
+    if review_artifact:
+        # POST_PASS_REVIEW 自己的请求/回复记录：是审查产物，不是工作进展。
+        # 参与材料绑定会让“登记审查证据”直接作废刚完成的审查。
+        entry["review_artifact"] = True
     if name_collisions:
         # 同名不是身份：只记录事实，不按文件名合并/覆盖任何证据。
         entry["name_collision_with"] = name_collisions
@@ -4358,7 +4378,8 @@ def progress_digest(state: dict) -> str:
                              sorted(r.get("id") for r in c.get("evidence_refs") or [])]
                             for c in (state.get("contract") or {}).get("criteria") or []]),
         "evidence": sorted([[e.get("id"), e.get("sha256")]
-                            for e in state.get("evidence") or []]),
+                            for e in state.get("evidence") or []
+                            if not e.get("review_artifact")]),
         "closure": [bool((state.get("closure") or {}).get("closed")),
                     ((state.get("closure") or {}).get("gate") or {}).get("passed")],
     }))

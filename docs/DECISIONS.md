@@ -1405,6 +1405,61 @@
   `advice_failed_items` 含 `outcome`）；`tests/test_v919_advice_ledger.py` 26 OK（新增残缺 failed
   仍为缺口的回归）；E78 的“19 条未验证阻断收口”保护未降低。
 
+### 持续推进与 PASS 收口（v9.26.0，2026-12-07）
+
+- **单一事实源**：推进循环不复制任务阶段、完成条件与证据，统一从 `state.json` 与
+  `governance.evaluate` 读取；`progress/<task_id>.json` 只记录轮次、建议、下一步任务与
+  交付计划。理由：两套状态必然漂移，且收口门禁只能信任治理状态。
+- **幂等优先于去重表**：`round_key = sha256(task_id, gap_id, materials_digest, stage)`
+  是业务身份，请求 id 与 bridge `dedupe_key` 都派生自它；终态请求同样占用去重键。
+  `materials_digest` 参与身份是真实 Dot 复核提出的补正：迭代未递增但证据现场已变化的
+  合法新轮次不能被旧键静默抑制；认领后崩溃沿用已写入行的键，身份稳定性不受影响。
+  理由：崩溃窗口里“请求已建、loop 未记账”只能靠业务键对账，随机 id 会重复付费外发。
+- **建议必须本地校验**：Dot 的 10 章节缺一即拒绝；采纳/修改要证据 id 或现场说明；Dot
+  给出的命令永不执行，授权动作只标注。理由：Dot 是外部不可信输入，不能成为执行或授权来源。
+- **PASS 不是终点**：首次 PASS 自动进入 `POST_PASS_REVIEW`；必须修复项未裁定或 confirmed
+  时 `drive` 返回 `EXIT_EXECUTE`；交付计划生成后才允许 G1–G3 收口。理由：工程 PASS 只
+  证明合同条件满足，不证明目标完整、无遗漏或可安全交付。
+- **Git 只生成指令**：`commit/push` 在计划中恒为 `NOT_AUTHORIZED` 且 `executed=false`；
+  分支清理只处理本任务创建且已证明合并的分支。理由：用户授权边界不因计划生成而扩大。
+- **审查与材料绑定**：`POST_PASS_REVIEW` 回复只对创建请求时的 `materials_digest` 负责。
+  材料变化后 `drive` 作废旧请求绑定（清 `request_id`、`must_fix`、`optional`、
+  `delivery_plan`）并新建请求，`progress-post-pass` 拒绝把旧回复解析到新材料。理由：
+  真实复核出现“只标过期但保留 `request_id`”，下一步只能反复解析旧回复，既走不出过期
+  状态，也可能让旧结论覆盖新证据；作废绑定是唯一既 fail-closed 又能继续的路径。
+- **证据要冻结点**：活文件（`progress/<task>.json`、`bridge/requests/*.json`）随推进
+  变化，直接登记会在下一轮触发 `evidence_tampered`（G2 失败关闭）。要引用这类现场时
+  先复制到任务 `evidence/` 再登记；内容变化后重登新 id 并重新核销条件，不改写旧引用。
+- **审查产物不参与材料绑定**：`POST_PASS_REVIEW` 自己的请求/回复记录标记为
+  `review_artifact`，照常受 G2 校验并留档，但不进入 `materials_digest` /
+  `progress_digest`，也不出现在下一次请求的材料清单。理由：审查证据是自指产物，若参与
+  绑定，“登记这次审查的证据”会立刻把同一次审查判成材料过期，交付计划永远无法生成；
+  真实复盘已复现该死循环（登记 E31–E33 后 `progress-delivery` 冲突）。排除只针对显式
+  标记的审查记录，普通证据仍会让旧审查失效。
+
+### Dot 长期协作（v9.25.0，2026-12-07）
+
+- **定位**：Dot 是外部长期 Agent，不是第二个执行者。Copilot 负责责任、观察、调度决策与
+  证据；ZCode 主 Agent 负责 Chrome 操作与工程执行；SOL 仍是唯一正式评审。Dot 输出一律
+  不可信（只标注 `inbound_flags`，不执行命令、不改授权、不代替用户决策）。
+- **文件交接而非内嵌浏览器**：`dot_control.py` 不联网、不启动浏览器、不调用模型；请求/
+  结果信封经 `bridge/` 落盘，主 Agent 在显式 `profile` + `tabId` 上执行。理由：现有
+  Copilot 运行时没有浏览器，强耦合会把治理层变成浏览器插件，且无法在无 GUI 环境测试。
+- **单次发送许可与不重发**：`bridge-permit` 在点击前消耗，并发下恰好一个赢家；失败不复位；
+  `PAUSED` 不能回 `PREPARED`；`SEND_UNKNOWN` 只做只读对账且 `resent=False`。`intent_hash`
+  只包含规范化正文（不含随机 marker/request_id），否则换 ID 即可绕过去重。
+- **写租约人工接管**：键 `profile + tabId`，flock 只保护短临界区；`write_in_flight` 心跳
+  新鲜一律冲突；心跳过期也要显式 `break_stale_write`，且心跳新鲜度按租约自身 TTL 计算，
+  不接受调用方用更短 TTL 把别人的活动写判成过期。残留风险如实声明：浏览器不认租约，
+  接管前须人工核实旧执行者已停止。
+- **三层状态分离**：`observed_status`（界面） / `mirrored_status`（证据一致镜像） /
+  `dot_state`（Dot 明确自述，默认 UNKNOWN 且必须带 reference）禁止互相写回；候选匹配
+  不推进责任，只有唯一精确候选才写观察层。
+- **验证口径**：单测与 CLI 并发使用真实子进程；真实 GUI 验收不可由 mock 替代；断连与
+  SEND_UNKNOWN 只用本地故障注入，绝不产生重复业务消息。
+- **未采纳**：后台自动发送（AUTO 只出建议，后台授权需责任 + 身份 + 载荷 SHA + 到期）、
+  把 Dot 当正式评审、用 Dot 自述充当上下文更新证据。
+
 ## 建议（未采纳）
 
 > 以下为 v5 时期记录，保留原文；其中涉及 `call_gpt.py`、SOL 预算或远程 REVIEW 的建议

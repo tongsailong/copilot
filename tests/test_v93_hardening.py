@@ -114,6 +114,27 @@ class ContractAmendmentGuardTests(Base):
         result = G.amend_contract(self.state_path, contract="## 完成条件\n- 兼容旧接口\n")
         self.assertEqual([c["criterion_id"] for c in result["criteria"]], ["C1"])
 
+    def test_removing_sole_unmet_criterion_is_destructive_with_met_kept(self):
+        self.start()
+        eid = self.evidence()
+        G.record_criterion(self.state_path, "C1", "met", evidence_ids=[eid])
+        # C1 已核销、C2 未核销：删掉 C2 后待核销 1 → 0，必须按破坏性处理。
+        # 若按合并核销状态之前的 items 计数（全 pending），会算成 1 → 1 而放行。
+        with self.assertRaisesRegex(G.GovernanceError, "破坏性修订"):
+            G.amend_contract(self.state_path,
+                             contract="## 完成条件\n- 产出可复核的结果文件\n")
+        self.assertEqual(len(self.state()["contract"]["criteria"]), 2)
+        G.amend_contract(self.state_path,
+                         contract="## 完成条件\n- 产出可复核的结果文件\n",
+                         authorized_by="user",
+                         authorization_note="用户要求删除“兼容旧接口”条件")
+        state = self.state()
+        entry = state["contract"]["history"][-1]
+        self.assertTrue(entry["destructive"])
+        self.assertEqual((entry["outstanding_before"],
+                          entry["outstanding_after"]), (1, 0))
+        self.assertEqual(state["contract"]["criteria"][0]["status"], "met")
+
     def test_cli_requires_authorization_note_for_destructive_amend(self):
         self.start()
         path = os.path.join(self.dir, "contract-single.md")
