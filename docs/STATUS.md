@@ -10,12 +10,14 @@
 > 默认配置。
 
 更新：2026-12-08 CST。本文件只记录现场可核实的事实；规划与未完成事项单独标注。
-当前工作区：**`main` = `origin/main` = `bc2dac0`（v9.28.0，PR #46 Squash 合并；
-`15d2e5a` 是其父提交 v9.27.0）**。v9.28.0 的 commit / push 临时分支 / PR / CI 核验 / merge
-均已由用户 U1 授权并执行，Release / Deploy 未授权且未执行；本地 `main` 已 fast-forward 到
-远端。交付十二步的 CLEANUP 首次执行暴露缺陷：`REMOTE_VERIFY` 把 `ledger["remote"]` 覆盖成
-核对结果 dict 后，CLEANUP 仍拿它当远端名（`subprocess` 收到 dict 报 TypeError）；修复为
-计划时冻结 `remote_name` 并在 push/cleanup 使用，附 3 项回归测试。
+当前工作区：**`main` = `origin/main` = `ac5dc82`（v9.28.0 交付与 CLEANUP 修复；`bc2dac0`
+是 PR #46 Squash 合并的 v9.28.0 主体，`15d2e5a` 是 v9.27.0）**。v9.28.0 的 commit / push
+临时分支 / PR / CI 核验 / merge / 远端核验 / 分支清理均已由用户 U1 授权并执行（PR #46 →
+`bc2dac0`，修复 PR #47 → `ac5dc82`；两条临时分支本地与远端均已删除），Release / Deploy
+未授权且未执行；本地 `main` 已 fast-forward 到远端。交付十二步的 CLEANUP 首次执行暴露缺陷：
+`REMOTE_VERIFY` 把 `ledger["remote"]` 覆盖成核对结果 dict 后，CLEANUP 仍拿它当远端名
+（`subprocess` 收到 dict 报 TypeError）；修复为计划时冻结 `remote_name` 并在 push/cleanup
+使用，附 3 项回归测试，修复后 CLEANUP 实测删除本地与远端临时分支。
 
 ## v9.28.0 Dot 目标推进与自动交付闭环（2026-12-08）
 
@@ -72,15 +74,22 @@
   DRT-fdce2be2 / DRT-7f6b5b5a，取证文本见 `/var/tmp/v928-evidence/live-integration-v928.log`。
   真实往返暴露并修复两个推进缺陷：RUNNING 阶段决定无法登记、已挂起轮次阻塞后续咨询
   （各带回归测试）。
-- **未执行**：真实 commit/push/PR/合并/Release/Deploy（本任务未授权）；真实 GitHub 12 步
-  协议未对真实仓库执行；无无人值守后台发送（`auto_send=false`，发送需前台单次许可）；
-  ChatGPT 回传无程序化通道（`NOT_AVAILABLE` + `investigated` 渠道调查）。
-- **评审与收口现状（2026-12-08 19:45）**：三轮真实 `gpt-6.2-sol` 零工具评审（身份 tri-source：
+- **真实交付（U1 授权，2026-12-08）**：十二步全部 DONE —— Commit `a18e249` → 推送
+  `feat/v9.28.0-dot-goal-driver`（远端 sha 一致）→ PR [#46](https://github.com/tongsailong/copilot/pull/46)
+  → 必需 CI「Python 3.10」「Python 3.12」通过 → CI_VERIFY / HEAD_BINDING / MERGEABILITY →
+  Squash 合并 `bc2dac0` → REMOTE_VERIFY `target_head` 与 Merge Commit 一致 → CLEANUP 删除
+  本地与远端临时分支（CLEANUP 缺陷修复走 PR [#47](https://github.com/tongsailong/copilot/pull/47)
+  → `ac5dc82`）。Release / Deploy 未授权且未执行（`delivery-post` 停在 `NOT_AUTHORIZED`）。
+- **未执行 / 未验证**：无无人值守后台发送（`auto_send=false`，发送需前台单次许可）；ChatGPT
+  回传无程序化通道（`NOT_AVAILABLE` + `investigated` 渠道调查，Dot Activity 不是 ChatGPT 回执）；
+  这些是已披露平台边界，不冒充完成。
+- **评审与收口现状（2026-12-08 20:20）**：三轮真实 `gpt-6.2-sol` 零工具评审（身份 tri-source：
   E5/E20，CPA `usage_events` 同 `request_id` 同 token、无兜底）。第三轮 `verdict=partial`
-  （E22，针对最终代码）。F1–F19 中 17 条按台账 fixed→verified→closed，F1/F10 保留 open 并
-  写入反证；F20–F29 中 7 条 closed，F20/F24/F26 保留 open（分别属平台边界、意见归属错配、
-  需真实交付授权）。G2 按 fail-closed 拒绝收口，任务进入任务级 BLOCKED
-  （`Bb6007c99952e8643`，卡 C1/C7/C13），等待用户裁决验收口径或授权真实交付。
+  （E22，针对最终代码）。findings 终态 25 closed + 4 dropped：F1/F10/F20 按用户裁决「接受会话内
+  自动口径」结案（平台边界，非代码缺陷）、F24 以证据映射反证后结案（三进程测试服务 C4–C7，
+  非 C14）、F26 按用户第 5 条要求保持 `NOT_AVAILABLE`/`NOT VERIFIED` 结案。七条可行动建议逐条
+  处置为 accepted + 验证 passed（E4/E7/E23）。G1–G3 全部 PASS，任务 `CLOSED`（`verdict=pass`，
+  `iteration=I0`）。
 
 ## v9.27.0 交付按分别授权执行、BLOCKED 单次提醒与迟到回复复核（2026-12-08）
 
