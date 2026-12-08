@@ -10,9 +10,12 @@
 > 默认配置。
 
 更新：2026-12-08 CST。本文件只记录现场可核实的事实；规划与未完成事项单独标注。
-当前工作区：**远端 `main` 为 `15d2e5a`（v9.27.0，PR #45）；v9.28.0 在本地工作树，未提交**。
-本轮未 commit / push / PR / 合并 / Tag / Release（未授权），只做本地源码、测试、报告与
-运行时同步；为满足基线校验，仅 `git add` 了两个新增分发脚本（未提交）。
+当前工作区：**`main` = `origin/main` = `bc2dac0`（v9.28.0，PR #46 Squash 合并；
+`15d2e5a` 是其父提交 v9.27.0）**。v9.28.0 的 commit / push 临时分支 / PR / CI 核验 / merge
+均已由用户 U1 授权并执行，Release / Deploy 未授权且未执行；本地 `main` 已 fast-forward 到
+远端。交付十二步的 CLEANUP 首次执行暴露缺陷：`REMOTE_VERIFY` 把 `ledger["remote"]` 覆盖成
+核对结果 dict 后，CLEANUP 仍拿它当远端名（`subprocess` 收到 dict 报 TypeError）；修复为
+计划时冻结 `remote_name` 并在 push/cleanup 使用，附 3 项回归测试。
 
 ## v9.28.0 Dot 目标推进与自动交付闭环（2026-12-08）
 
@@ -44,11 +47,12 @@
   deploy 七项并单列 `post_delivery`；`delivery-post --step RELEASE|DEPLOY` 是十二步之后的
   独立扩展（需 `REPORT` DONE + 单独授权，适配器无能力时记 `UNAVAILABLE`，不声明已发布/
   已部署）。COMMIT 前只读核对 HEAD 是否已是计划提交、PULL_REQUEST 前按 head 分支查同一
-  PR，命中记 `reconciled`，不重复提交/建 PR。
+  PR，命中记 `reconciled`，不重复提交/建 PR。CLEANUP 用计划冻结的 `remote_name` 定位远端
+  （`REMOTE_VERIFY` 会把 `remote` 写成状态 dict），核验合并后才删本任务分支。
 - **事件阶段语义**：每条活动事件落盘 `stage`（handoff/responsibility/review/engineering/
   delivery/block/decision 固定映射，传错即报错）与 `external`（仅 `HANDOFF_RECEIVED`），
   阶段不靠时间差推断。
-- **测试**：`tests/test_dot_v928.py` **46 项**（自动接管、PASS 自动 POST_PASS、重复 PASS
+- **测试**：`tests/test_dot_v928.py` **49 项**（自动接管、PASS 自动 POST_PASS、重复 PASS
   不重复建请求、PARTIAL 责任 ACTIVE+task_ref、事件去重/非法类型拒绝/阶段语义、BLOCKED 分类、
   dispatch 推进/跳过/幂等、未发送请求跨进程巡检恢复、十二步成功路径+交付包、未授权即停、
   授权须 user+note、步骤顺序、HEAD 不符拒绝、CI 失败不绕过、cleanup 须已核验合并、
@@ -56,9 +60,9 @@
   Commit/PR 对账与绑定拒绝、逐动作授权、Release/Deploy 单独授权与 UNAVAILABLE、
   extensions 状态汇总、五类阻塞各一例、Registry/Activity 写失败收敛、线程与**跨进程**并发
   唯一请求、回传渠道调查）；`tests/test_dot_progress.py` 新增 2 项（RUNNING 阶段决定可登记、
-  已挂起轮次不阻塞后续咨询）。全量 `tests` **1859 OK**；legacy `853` 项 99F/47E/32S，
-  失败/错误/跳过 ID 集合 sha256 `5a8a7f59…` 与 `main@15d2e5a` 纯净树逐字节一致
-  （legacy 不 import 新模块，**无新增失败，不等于回归通过**）。
+  已挂起轮次不阻塞后续咨询）。全量 `tests` **1862 OK**（修复提交后实测 162.6 s）；legacy
+  `853` 项 99F/47E/32S，失败/错误/跳过 ID 集合 sha256 `5a8a7f59…` 与 `main@15d2e5a`
+  纯净树逐字节一致（legacy 不 import 新模块，**无新增失败，不等于回归通过**）。
 - **运行时同步**：`sync_runtime.py --baseline/--verify-baseline/--apply/--check` 全部通过，
   分发 42 个文件，运行时缺失 0 / 不同 0。
 - **真实运行入口 → Dot 回执取证**（隔离工作区 `/var/tmp/v928-live/ws`，真实 Chrome）：
