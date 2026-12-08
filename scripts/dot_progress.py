@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
 from datetime import datetime
 
@@ -46,6 +47,25 @@ STATUSES = (STATUS_CONTINUATION, STATUS_POST_PASS, STATUS_BLOCKED,
 
 STAGES = ("DOT_GUIDANCE", "NEXT_ACTION_PLAN", "ZCODE_EXECUTION",
           "EVIDENCE_VERIFICATION", "DOT_UPDATE")
+
+# 交付执行状态（工程状态仍只由 governance 记录；本层只记录交付动作）。
+# 未授权/未执行时不得写成“已推送”；分支保护拒绝不得绕过或改走 PR。
+DELIVERY_SCHEMA = "copilot-dot-delivery-exec/v1"
+DELIVERY_INSTRUCTIONS_ONLY = "INSTRUCTIONS_ONLY"
+DELIVERY_COMMITTED = "COMMITTED"
+DELIVERY_PUSHED = "PUSHED"
+DELIVERY_PUSH_UNVERIFIED = "PUSH_UNVERIFIED"
+DELIVERY_PUSH_BLOCKED = "PUSH_BLOCKED"
+DELIVERY_COMMIT_BLOCKED = "COMMIT_BLOCKED"
+DELIVERY_STALE = "STALE"
+DELIVERY_PUSH_ATTEMPTED = "PUSH_ATTEMPTED"
+
+# 远端拒绝直推的常见措辞：只用于把失败分类为“分支保护/服务端拒绝”，
+# 不据此尝试任何绕过（不 --force、不改走 PR）。
+_PROTECTION_HINTS = (
+    "protected", "ruleset", "gh006", "required status", "required check",
+    "pull request", "pre-receive hook declined",
+)
 
 GUIDANCE_FIELDS = (
     ("status_judgment", "当前状态判断"),
@@ -223,6 +243,29 @@ def _excluded_path(path: str) -> str:
     if re.search(r"\.(log|tmp|swp|pyc|class|o|a)$", base):
         return "构建/临时产物"
     return ""
+
+
+def _file_content_sha(workspace: str, path: str) -> str:
+    """候选文件内容摘要：文件不存在按删除处理（提交删除也是候选的一部分）。"""
+    absolute = path if os.path.isabs(path) else os.path.join(workspace, path)
+    if os.path.isfile(absolute):
+        return STORE.sha256_file(absolute)
+    return "deleted"
+
+
+def _file_git_identity(workspace: str, path: str) -> dict:
+    """候选文件的 Git 身份（blob + 模式），供提交树逐项核对。
+
+    计划生成时冻结；执行提交时按冻结值核对，避免“检查后两端一起变化”仍通过。
+    """
+    absolute = path if os.path.isabs(path) else os.path.join(workspace, path)
+    if not os.path.isfile(absolute):
+        return {"blob": "deleted", "mode": ""}
+    ok, blob = _try_git(workspace, "hash-object", "--", path)
+    if not ok or not blob:
+        return {"blob": "", "mode": ""}
+    mode = "100755" if os.access(absolute, os.X_OK) else "100644"
+    return {"blob": blob.splitlines()[0].strip(), "mode": mode}
 
 
 # ── 缺口快照 ────────────────────────────────────────────────────────────────
@@ -717,15 +760,20 @@ def ensure_guidance_request(root: str, loop: dict, state: dict,
             "reason": prepared.get("reason") or "created"}
 
 
-def _blocked_info(state: dict, evaluation: dict) -> dict:
-    blocks = G.unresolved_blocks(state) if hasattr(G, "unresolved_blocks") else []
+def _blocked_info(state: dict, evaluation: dict,
+                  loop: dict | None = None) -> dict:
     rows = []
-    for block in blocks if isinstance(blocks, list) else []:
+    for block in state.get("blocks") or []:
+        if block.get("resolved_at"):
+            continue
         rows.append({
             "block_id": str(block.get("block_id") or ""),
             "reason": str(block.get("reason") or ""),
             "needs": str(block.get("needs") or ""),
             "responsible": str(block.get("responsible") or ""),
+            "scope": str(block.get("scope") or ""),
+            "work_items": list(block.get("work_items") or []),
+            "criteria": list(block.get("criteria") or []),
             "evidence": list(block.get("evidence_ids") or []),
         })
     if not rows:
@@ -741,11 +789,97 @@ def _blocked_info(state: dict, evaluation: dict) -> dict:
             row["needs"] = "解除外部阻塞后重新 drive"
         if not row["responsible"]:
             row["responsible"] = "user-or-external"
-    return {"since": STORE.now_iso(), "blocks": rows,
+        # 单阻塞稳定身份：只用结构化字段（谁、哪里、哪些工作项/条件），
+        # 不把 reason/needs 的措辞放进通知身份——同一阻塞改写表述不算新阻塞。
+        row["key"] = _sha({"block_id": row["block_id"],
+                           "scope": row.get("scope") or "",
+                           "work_items": sorted(str(item) for item in
+                                                (row.get("work_items") or [])),
+                           "criteria": sorted(str(item) for item in
+                                              (row.get("criteria") or []))})
+    tried = []
+    for row in (loop or {}).get("rounds") or []:
+        if row.get("progressed") is False:
+            tried.append(f"第 {row.get('iteration')} 轮无进展："
+                         f"{_clip(str(row.get('summary') or ''), 140)}")
+    for row in (loop or {}).get("guidance_rounds") or []:
+        if row.get("decision") == "rejected":
+            tried.append(f"已拒绝建议 {row.get('request_id')}："
+                         f"{_clip(str(row.get('rationale') or ''), 140)}")
+    # 整组摘要只作兼容字段：同样只用结构化身份，措辞变化不改变判定。
+    block_key = _sha({"phase": "BLOCKED",
+                      "blocks": [{"block_id": row["block_id"],
+                                  "scope": row.get("scope") or "",
+                                  "work_items": sorted(
+                                      str(item) for item in
+                                      (row.get("work_items") or [])),
+                                  "criteria": sorted(
+                                      str(item) for item in
+                                      (row.get("criteria") or []))}
+                                 for row in rows]})
+    return {"since": STORE.now_iso(), "blocks": rows, "block_key": block_key,
             "reason": rows[0]["reason"] if rows else "",
             "evidence": rows[0]["evidence"] if rows else [],
             "responsible": rows[0]["responsible"] if rows else "",
+            "tried": tried[-8:],
+            "recommended": rows[0]["needs"] if rows else "",
             "resolution_condition": rows[0]["needs"] if rows else ""}
+
+
+def _record_blocked(loop: dict, info: dict) -> str:
+    """按单个阻塞的稳定身份去重：只有新出现的阻塞才通知。
+
+    整组摘要（`block_key`）只作兼容字段；真正的通知事实按每个阻塞自己的 key 记账，
+    因此一个阻塞退出/加入不会让未变化的其他阻塞被重复提醒，展示顺序也不影响判定。
+    """
+    previous = loop.get("blocked_info") or {}
+    prev_map = dict(previous.get("block_notifications") or {})
+    now = STORE.now_iso()
+    keys = []
+    new_keys = []
+    for row in info.get("blocks") or []:
+        key = str(row.get("key") or "")
+        if not key:
+            continue
+        keys.append(key)
+        if key in prev_map:
+            continue
+        new_keys.append(key)
+        prev_map[key] = {"first_notified_at": now, "notified_at": now,
+                         "notification_count": 1}
+    info["block_notifications"] = {key: prev_map[key] for key in keys}
+    info["block_keys"] = keys
+    if not new_keys:
+        info["first_notified_at"] = previous.get("first_notified_at") or now
+        info["notified_at"] = previous.get("notified_at") or now
+        info["notification_count"] = len(keys)
+        info["repeat"] = True
+        loop["blocked_info"] = info
+        return "blocked_unchanged"
+    info["first_notified_at"] = previous.get("first_notified_at") or now
+    info["notified_at"] = now
+    info["notification_count"] = len(keys)
+    info["repeat"] = False
+    loop["blocked_info"] = info
+    return "blocked"
+
+
+def _blocked_notification(info: dict) -> dict:
+    """一条可决策的简报：阻塞点/证据/已试路径/推荐解法/需要的决定或资源。"""
+    return {
+        "block": info.get("reason") or "",
+        "block_id": (info.get("blocks") or [{}])[0].get("block_id") or "",
+        "blocks": [{"block_id": row.get("block_id") or "",
+                    "reason": row.get("reason") or "",
+                    "needs": row.get("needs") or ""}
+                   for row in info.get("blocks") or []],
+        "evidence": list(info.get("evidence") or []),
+        "tried": list(info.get("tried") or []),
+        "recommended": info.get("recommended") or "",
+        "needs": info.get("resolution_condition") or "",
+        "repeat": bool(info.get("repeat")),
+        "first_notified_at": info.get("first_notified_at") or "",
+    }
 
 
 def progress_advance(root: str | None = None, *, state_path: str,
@@ -768,17 +902,26 @@ def progress_advance(root: str | None = None, *, state_path: str,
     if phase == "CLOSED":
         loop["status"] = STATUS_CLOSED
         loop["stage"] = "DOT_UPDATE"
+        loop["blocked_info"] = {}
         _log(loop, "task_closed")
         save_progress(root, loop)
         return {"action": "closed", "phase": phase, "status": loop["status"]}
     if phase == "BLOCKED":
         loop["status"] = STATUS_BLOCKED
-        loop["blocked_info"] = _blocked_info(state, evaluation)
+        info = _blocked_info(state, evaluation, loop)
+        action = _record_blocked(loop, info)
         loop["replan_required"] = False
-        _log(loop, "blocked", reason=loop["blocked_info"].get("reason"))
+        _log(loop, action, reason=info.get("reason"))
         save_progress(root, loop)
-        return {"action": "blocked", "phase": phase, "status": loop["status"],
-                "blocked_info": loop["blocked_info"]}
+        payload = {"action": action, "phase": phase,
+                   "status": loop["status"], "blocked_info": info,
+                   "repeat": info.get("repeat"),
+                   "notification": _blocked_notification(info)}
+        return payload
+    if loop.get("blocked_info"):
+        loop["blocked_info"] = {}
+        _log(loop, "blocked_cleared")
+        save_progress(root, loop)
     if phase == "PASS":
         return on_pass(root, state_path=state_path, state=state,
                        snapshot=snapshot)
@@ -952,7 +1095,8 @@ def _validate_advice(text: str, sections: dict, loop: dict,
 
 def progress_guidance(root: str | None = None, *, state_path: str,
                       request_id: str, decision: str, rationale: str,
-                      evidence_refs=None, field_note: str = "") -> dict:
+                      evidence_refs=None, field_note: str = "",
+                      confirm_stale: bool = False) -> dict:
     root = root or STORE.dot_root()
     state = G.load_state(state_path)
     loop = load_progress(root, str(state.get("task_id") or ""))
@@ -971,6 +1115,44 @@ def progress_guidance(root: str | None = None, *, state_path: str,
     text = _load_reply_text(request)
     sections = parse_sections(text, GUIDANCE_FIELDS)
     validation = _validate_advice(text, sections, loop, state)
+    # 迟到回复：材料现场已变化时必须先确认仍适用，不自动套用到新现场、不重启
+    # 已解决事项。
+    snapshot_now = build_snapshot(state)
+    digest_now = str(snapshot_now.get("materials_digest") or "")
+    row_digest = str(row.get("materials_digest") or "")
+    stale = bool(row_digest) and row_digest != digest_now
+    # 缺口是否仍开放：必须同一缺口实例（gap_id）仍开放。已解决、已换缺口或
+    # 无法证明同一实例时，迟到回复只留档，不重新派发、不重启已解决事项
+    # （不论是否 --confirm-stale）。
+    gap_family_now = str(snapshot_now.get("gap_family") or "")
+    gap_id_now = gap_id_for(snapshot_now, loop.get("iteration_id") or 1)
+    row_gap_id = str(row.get("gap_id") or "")
+    gap_open = (str(snapshot_now.get("phase") or "") == "PARTIAL"
+                and bool(row_gap_id) and row_gap_id == gap_id_now
+                and bool(row_digest))
+    if not gap_open:
+        row["disposition"] = "parked_gap_closed"
+        row["parked_at"] = STORE.now_iso()
+        row["gap_state_now"] = {"phase": snapshot_now.get("phase") or "",
+                                "gap_family": gap_family_now,
+                                "gap_id": gap_id_now}
+        row["stale_applicability"] = {"stale": stale or not row_digest,
+                                      "materials_digest_at_request": row_digest,
+                                      "materials_digest_now": digest_now,
+                                      "confirmed": False}
+        _log(loop, "guidance_parked", request_id=request_id,
+             phase=snapshot_now.get("phase") or "")
+        save_progress(root, loop)
+        return {"decision": "", "parked": True,
+                "reason": "原缺口已关闭/已更换或无法证明同一缺口实例："
+                          "回复只留档，不重新派发",
+                "stale": stale or not row_digest, "stale_confirmed": False,
+                "sections": sections, "validation": validation,
+                "next_action": {}, "next_action_status": "parked"}
+    if stale and not confirm_stale:
+        raise STORE.DotNeedsUser(
+            "该回复基于旧材料（materials_digest 已变化）：先确认它仍适用于当前现场，"
+            "再用 --confirm-stale 连同理由登记，不重启已解决事项。")
     decision = str(decision or "").strip().lower()
     if decision not in ("accepted", "modified", "rejected"):
         raise STORE.DotError("decision 只能是 accepted/modified/rejected")
@@ -988,12 +1170,26 @@ def progress_guidance(root: str | None = None, *, state_path: str,
             "采纳/修改必须给出可复核依据：现有证据 id，或至少 20 字的现场核查说明")
     if row.get("decision") and row.get("decision") != decision:
         raise STORE.DotConflict("该轮建议已有不同的处置记录")
+    if row.get("decision") == decision and row.get("next_action_status") in (
+            "pending", "abandoned", "completed"):
+        # 同一请求重复登记同一决定：幂等返回，不复活已完成/已放弃的动作。
+        # 需要新动作时必须来自新的本地判断或新的实质材料，而不是重放旧决定。
+        return {"decision": decision, "sections": sections,
+                "validation": validation, "stale": stale,
+                "stale_confirmed": bool(stale and confirm_stale),
+                "next_action": row.get("next_action") or {},
+                "next_action_status": row["next_action_status"],
+                "idempotent": True}
     row["decision"] = decision
     row["rationale"] = str(rationale).strip()[:1000]
     row["field_note"] = str(field_note).strip()[:1000]
     row["evidence_refs"] = refs
     row["advice_sha256"] = str((request.get("reply") or {}).get("sha256") or "")
     row["advice_validation"] = validation
+    row["stale_applicability"] = (
+        {"stale": True, "materials_digest_at_request": row_digest,
+         "materials_digest_now": digest_now, "confirmed": True}
+        if stale else {"stale": False})
     if decision in ("accepted", "modified"):
         row["next_action"] = _build_next_action(loop, state, request,
                                                 validation, row)
@@ -1016,7 +1212,8 @@ def progress_guidance(root: str | None = None, *, state_path: str,
          decision=decision, next_action_status=row["next_action_status"])
     save_progress(root, loop)
     return {"decision": decision, "sections": sections,
-            "validation": validation,
+            "validation": validation, "stale": stale,
+            "stale_confirmed": bool(stale and confirm_stale),
             "next_action": row.get("next_action") or {},
             "next_action_status": row["next_action_status"]}
 
@@ -1030,8 +1227,13 @@ def _build_next_action(loop: dict, state: dict, request: dict,
     primary = criteria[0] if criteria else {
         "criterion_id": "", "description": "收口门禁缺口"}
     evidence_refs = list(row.get("evidence_refs") or [])
+    # 只有本地登记且未被标记为“Dot 引用但不存在”的证据才能进入 current_evidence；
+    # Dot 的引用只作为不可信线索呈现，不能混入证据/执行字段。
+    known = {str(item.get("id") or "") for item in state.get("evidence") or []
+             if not item.get("dropped")}
+    unknown = set(validation.get("unknown_evidence") or [])
     for eid in validation.get("evidence_referenced") or []:
-        if eid and eid not in evidence_refs:
+        if eid and eid in known and eid not in unknown and eid not in evidence_refs:
             evidence_refs.append(eid)
     action = {
         "goal": (f"推进未满足条件 {primary['criterion_id'] or '（门禁）'}："
@@ -1062,6 +1264,7 @@ def _build_next_action(loop: dict, state: dict, request: dict,
             "advice_sha256": (request.get("reply") or {}).get("sha256") or "",
             "decision": row.get("decision"),
             "untrusted": True,
+            "untrusted_evidence": sorted(unknown),
         },
         "verification_basis": ("evidence" if row.get("evidence_refs")
                                else "field-inspection"),
@@ -1215,7 +1418,8 @@ def progress_round(root: str | None = None, *, state_path: str, summary: str,
         loop["stage"] = "DOT_UPDATE"
     elif snapshot["phase"] == "BLOCKED":
         loop["status"] = STATUS_BLOCKED
-        loop["blocked_info"] = _blocked_info(state, evaluation)
+        blocked_info = _blocked_info(state, evaluation, loop)
+        _record_blocked(loop, blocked_info)
     elif snapshot["phase"] == "CLOSED":
         loop["status"] = STATUS_CLOSED
     _log(loop, "round_recorded", round_id=round_id,
@@ -1283,11 +1487,21 @@ def _ensure_post_pass_request(root: str, loop: dict, state: dict,
     if request_id:
         try:
             request = BRIDGE.load_request(root, request_id)
-            _attach_post_pass(post, request)
-            save_progress(root, loop)
-            return {"created": False, "reused": True, "request": request,
-                    "reason": "post_pass_request_exists"}
         except STORE.DotError:
+            post["request_id"] = ""
+        else:
+            if str(request.get("dedupe_key") or "") == plan_key:
+                _attach_post_pass(post, request)
+                save_progress(root, loop)
+                return {"created": False, "reused": True, "request": request,
+                        "reason": "post_pass_request_exists"}
+            # 旧请求绑定的是旧材料：只留档，不复用、不解析旧回复。
+            superseded = list(post.get("superseded_requests") or [])
+            superseded.append({
+                "request_id": request_id, "at": STORE.now_iso(),
+                "dedupe_key": str(request.get("dedupe_key") or ""),
+                "reason": "请求绑定的材料摘要与当前不一致"})
+            post["superseded_requests"] = superseded[-10:]
             post["request_id"] = ""
     for request in _bridge_requests_by_key(root, plan_key):
         post["request_id"] = request.get("request_id") or ""
@@ -1347,6 +1561,26 @@ def on_pass(root: str | None, *, state_path: str, state: dict | None = None,
     loop = load_progress(root, str(state.get("task_id") or ""))
     loop["status"] = STATUS_POST_PASS
     post = loop.setdefault("post_pass", {})
+    # 任何已有请求都必须绑定当前最终验收摘要：摘要变化后旧请求只留档，
+    # 不解析旧回复、不复用旧请求（REQUESTED/WAITING 也一样），否则会卡在
+    # “解析旧回复→仍过期”的循环里。
+    if (post.get("state") in ("REQUESTED", "REVIEWED", "DELIVERY_READY")
+            and str(post.get("progress_digest") or "") != snapshot["progress_digest"]):
+        old_id = str(post.get("request_id") or "")
+        superseded = list(post.get("superseded_requests") or [])
+        if old_id:
+            superseded.append({
+                "request_id": old_id, "at": STORE.now_iso(),
+                "reason": "最终验收摘要变化：旧请求只留档，不解析旧回复"})
+        post.update({
+            "state": "REQUESTED", "stale_reason": "最终验收摘要已变化",
+            "request_id": "", "send_allowed": False, "reply_sha256": "",
+            "verdict": "", "must_fix": [], "optional": [], "sections": {},
+            "git_advice": "", "delivery_plan": {},
+            "superseded_requests": superseded[-10:],
+        })
+        _log(loop, "post_pass_stale", superseded=old_id)
+        save_progress(root, loop)
     if not (loop.get("dot_identity") or {}).get("dot_id"):
         loop["status"] = STATUS_CONTINUATION
         save_progress(root, loop)
@@ -1510,9 +1744,15 @@ def progress_post_pass(root: str | None = None, *, state_path: str,
     current = build_snapshot(state)
     requested = str(post.get("materials_digest") or "")
     if requested and requested != current["materials_digest"]:
+        # 清掉旧绑定：旧回复作废后必须重新发起，而不是反复解析同一旧请求。
+        post["request_id"] = ""
+        post["delivery_plan"] = {}
+        post["state"] = "REQUESTED"
+        loop["post_pass"] = post
+        save_progress(root, loop)
         raise STORE.DotConflict(
             "材料已变化：该回复对应旧材料摘要，必须重新发起 POST_PASS_REVIEW"
-            "（drive 会作废旧请求并生成新请求）")
+            "（旧请求绑定已清除，drive 会生成新请求）")
     text = _load_reply_text(request)
     sections = parse_sections(text, POST_PASS_FIELDS)
     must_fix = _extract_items(sections["must_fix"])
@@ -1652,8 +1892,13 @@ def progress_post_pass_skip(root: str | None = None, *, state_path: str,
     if len(reason) < 10:
         raise STORE.DotError("跳过 POST_PASS_REVIEW 必须记录至少 10 字理由")
     post = loop.setdefault("post_pass", {})
+    snapshot = build_snapshot(state)
     post.update({"state": "SKIPPED", "skip_reason": reason,
-                 "skipped_at": STORE.now_iso()})
+                 "skipped_at": STORE.now_iso(),
+                 # 即使跳过审查，也要冻结当时的候选摘要：交付计划必须证明
+                 # 它覆盖的正是这一版证据/条件。
+                 "progress_digest": snapshot["progress_digest"],
+                 "materials_digest": snapshot["materials_digest"]})
     _log(loop, "post_pass_skipped", reason=reason)
     save_progress(root, loop)
     return {"skipped": True, "reason": reason,
@@ -1757,7 +2002,22 @@ def _delivery_plan(root: str, state_path: str, loop: dict,
         branches.append(_branch_safety(workspace, branch, target,
                                        current.get("branch") or ""))
     remote = (current.get("remotes") or [""])[0]
+    remote_urls = (_remote_urls(workspace, remote) if remote
+                   else {"push": "", "ambiguous": False})
     commit_files = [row["path"] for row in rows["task_confirmed"]]
+    # 候选绑定：交付指令只对生成时的候选有效。摘要取“最终验证摘要”
+    # （closure_verification_digest），它不随工程收口翻转而变化，但会随条件证据、
+    # 测试报告、工作项结果变化——正好是“候选实质变化”的判据。
+    candidate = {
+        "verification_digest": str(readiness.get("digest") or ""),
+        "git_head": current.get("head") or "",
+        "git_branch": current.get("branch") or "",
+        "files_digest": _sha({path: _file_content_sha(workspace, path)
+                              for path in commit_files}),
+        # 冻结 Git 身份（blob + 模式）：执行提交时逐项核对，防止“检查后两端一起变化”。
+        "file_identities": {path: _file_git_identity(workspace, path)
+                            for path in commit_files},
+    }
     title = "feat(copilot): Dot-driven continuation and post-pass review"
     body_lines = [
         "- PARTIAL 通过 GUIDANCE 循环持续推进；round_key 幂等，崩溃重入不重复外发",
@@ -1773,39 +2033,61 @@ def _delivery_plan(root: str, state_path: str, loop: dict,
         "verification": {"phase": evaluation.get("phase"),
                          "digest": readiness.get("digest"),
                          "ready": readiness.get("ready")},
+        "candidate": candidate,
         "authorization": {
             "commit": "NOT_AUTHORIZED (只生成指令)",
             "push": "NOT_AUTHORIZED (只生成指令)",
+            "pr": "NOT_AUTHORIZED (不自行创建 PR)",
+            "merge": "NOT_AUTHORIZED",
+            "release": "NOT_AUTHORIZED",
+            "deploy": "NOT_AUTHORIZED",
+            "delete_branch": "NOT_AUTHORIZED (只列出安全判定)",
             "executed": False,
         },
         "files": rows,
         "commit": {
             "files": commit_files,
             "excluded_files": [row["path"] for row in rows["excluded"]],
+            "not_committed": {
+                "unconfirmed_new": [row["path"] for row in rows["unconfirmed_new"]],
+                "unattributed": [row["path"] for row in rows["unattributed"]],
+                "mixed": [row["path"] for row in rows["mixed"]],
+                "excluded": [row["path"] for row in rows["excluded"]],
+            },
             "title": title,
             "body": body_lines,
-            "stage_commands": [f"git add -- {path}" for path in commit_files],
+            "stage_commands": [f"git add -- {shlex.quote(path)}"
+                               for path in commit_files],
             "pre_commit_checks": [
                 "git diff --cached --name-only",
                 "git diff --cached --stat",
+                "逐路径核对暂存 blob/模式等于计划冻结的 file_identities",
+                "暂存区必须为空（不得叠加任务外预暂存内容）",
                 "python3 -B -m unittest discover -s tests -p 'test_*.py'",
                 "python3 -B -m unittest discover -s legacy/tests -p 'test_*.py'",
                 "python3 scripts-sync/sync_runtime.py --check",
+                "提交后核对父提交、实际变更路径集合与提交树条目（失败不得推送）",
             ],
             "note": "未归属/混合/新出现文件必须先核实并显式记录，禁止 git add .",
         },
         "push": {
             "remote": remote,
+            "url": remote_urls.get("push") or "",
+            "ambiguous": bool(remote_urls.get("ambiguous")),
             "branch": current.get("branch") or "",
             "upstream": current.get("upstream") or "",
-            "commands": ([f"git push {remote} {current.get('branch')}"]
+            "commands": ([f"git push --no-follow-tags --recurse-submodules=no "
+                          f"{remote} <已验收提交SHA>:refs/heads/"
+                          f"{current.get('branch')}"]
                          if remote and current.get("branch") else []),
             "consistency_checks": ([
                 f"git ls-remote {remote} refs/heads/{current.get('branch')}",
                 "git rev-parse HEAD",
                 "git status --porcelain",
             ] if remote else ["远端未知：先确认 remote 与目标分支"]),
-            "note": "push 需用户明确授权仓库/分支/提交范围；以上不执行",
+            "note": ("push 需用户明确授权仓库/分支/提交范围；以上不执行。"
+                     "分支保护拒绝推送时停止该步骤：不 --force、不改走 PR、"
+                     "不自行创建 PR；只有用户确认保护已变化后才重试一次。"),
         },
         "branch_cleanup": {
             "target": target,
@@ -1859,17 +2141,607 @@ def progress_delivery(root: str | None = None, *, state_path: str,
             + "；不得据此收口，补证后重新裁定")
     snapshot = build_snapshot(state)
     recorded = str(post.get("progress_digest") or "")
-    if recorded and recorded != snapshot["progress_digest"]:
+    if not recorded:
+        raise STORE.DotConflict(
+            "缺少审查时记录的进度摘要：不能证明该交付计划覆盖的正是被审查的候选，"
+            "请重新 POST_PASS_REVIEW")
+    if recorded != snapshot["progress_digest"]:
         raise STORE.DotConflict("证据/条件已变化：旧审查不再覆盖当前交付物")
     workspace = workspace or str(state.get("workspace") or os.getcwd())
     plan = _delivery_plan(root, state_path, loop, workspace)
     post["delivery_plan"] = plan
     post["state"] = "DELIVERY_READY"
     post["delivery_ready_at"] = STORE.now_iso()
+    # 重新生成同一候选的计划不得抹掉既有交付事实（含推送待核验/保护拒绝）；
+    # 只有候选实质变化才作废旧执行记录。
+    existing = loop.get("delivery") or {}
+    if (existing.get("candidate") or {}) != (plan.get("candidate") or {}):
+        loop["delivery"] = {}
     _log(loop, "delivery_plan_ready", plan_sha256=plan["plan_sha256"])
     save_progress(root, loop)
     return {"plan": plan, "next_action": "drive（收口）",
             "commit_executed": False, "push_executed": False}
+
+
+# ── 交付执行（分别校验 commit / push 授权） ─────────────────────────────────
+def _run_git(workspace: str, *args: str,
+             timeout: int = 60) -> tuple[int, str, str]:
+    proc = subprocess.run(["git", "-C", workspace, *args], capture_output=True,
+                          text=True, timeout=timeout)
+    return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+
+def _staged_names(workspace: str) -> list[str]:
+    ok, out = _try_git(workspace, "diff", "--cached", "--name-only", "-z",
+                       strip=False)
+    if not ok:
+        # 读取失败不能当成“空暂存区”：否则会在未知索引状态上叠加提交。
+        raise STORE.DotConflict("无法读取暂存区（git diff --cached 失败），拒绝执行")
+    return [item for item in out.split("\0") if item]
+
+
+def _commit_error(message: str, sha: str = "") -> "STORE.DotConflict":
+    exc = STORE.DotConflict(message)
+    exc.commit_sha = sha
+    return exc
+
+
+def _index_identity(workspace: str, path: str) -> dict:
+    """读取暂存区条目的 blob 与模式（`git ls-files -s`）。"""
+    ok, out = _try_git(workspace, "ls-files", "-s", "--", path)
+    line = out.strip()
+    if not ok or not line:
+        return {}
+    parts = line.split()
+    if len(parts) < 2:
+        return {}
+    return {"blob": parts[1], "mode": parts[0]}
+
+
+def _verify_commit(workspace: str, sha: str, *, base_head: str,
+                   files: list[str], identities: dict) -> tuple[bool, str]:
+    """核对某个提交是否等于冻结候选：父提交、路径集合、逐路径 blob+模式。
+
+    提交后与推送前都用同一套判据：只有“已产生且通过核验”的提交才能复用或推送。
+    """
+    if not sha:
+        return False, "没有提交 SHA"
+    parent_now = ""
+    ok, parent_out = _try_git(workspace, "rev-parse", f"{sha}^")
+    if ok and parent_out:
+        parent_now = parent_out.splitlines()[0].strip()
+    if base_head and parent_now != base_head:
+        return False, "提交的父提交不是计划冻结的候选基线"
+    ok, changed = _try_git(workspace, "diff-tree", "--no-commit-id",
+                           "--name-only", "-r", "-z", sha, strip=False)
+    committed = sorted(item for item in changed.split("\0") if item)
+    if not ok or committed != sorted(files):
+        return False, ("提交实际变更路径与交付指令不一致："
+                       + "、".join(committed)[:400])
+    for path in files:
+        expected = identities.get(path) or {}
+        blob_expected = str(expected.get("blob") or "")
+        mode_expected = str(expected.get("mode") or "")
+        if not blob_expected:
+            return False, f"缺少冻结身份，无法核验：{path}"
+        ok, blob_now = _try_git(workspace, "rev-parse", f"{sha}:{path}")
+        blob_now = blob_now.splitlines()[0].strip() if ok and blob_now else ""
+        if blob_expected == "deleted":
+            if blob_now:
+                return False, f"候选为删除但提交仍包含该文件：{path}"
+            continue
+        if blob_now != blob_expected:
+            return False, f"提交内容与冻结候选不一致：{path}"
+        ok_tree, tree_line = _try_git(workspace, "ls-tree", sha, "--", path)
+        parts = tree_line.split()
+        if not ok_tree or len(parts) < 3 or parts[0] != mode_expected or \
+                parts[2] != blob_expected:
+            return False, f"提交树条目（模式/对象）与冻结候选不一致：{path}"
+    return True, ""
+
+
+def _execute_commit(workspace: str, files: list[str], title: str, body: str,
+                    *, base_head: str = "",
+                    identities: dict | None = None) -> dict:
+    """只按明确路径暂存并提交，并核对提交树等于计划冻结的候选身份。
+
+    - 暂存区必须先为空：任何预暂存内容（含本任务路径）都不在其上叠加提交。
+    - 父提交必须等于计划冻结的基线 HEAD（不是执行当时的 HEAD）。
+    - 提交**前**核对暂存 blob/模式等于冻结身份（防止“检查后、提交前”再变化）。
+    - 提交后按冻结身份逐路径核对提交树；核对失败如实返回已产生的提交
+      （`commit_sha`），不假装没有副作用。
+    """
+    identities = identities or {}
+    already = _staged_names(workspace)
+    if already:
+        raise STORE.DotConflict(
+            "暂存区已有内容，拒绝在其上叠加提交（先隔离/清理）："
+            + "、".join(sorted(already))[:400])
+    head_before = _git(workspace, "rev-parse", "HEAD").strip()
+    if base_head and head_before != base_head:
+        raise STORE.DotConflict(
+            "当前 HEAD 与计划冻结的候选基线不一致，拒绝提交")
+    for path in files:
+        rc, out, err = _run_git(workspace, "add", "--", path)
+        if rc != 0:
+            raise STORE.DotConflict(
+                f"暂存失败（路径可能已变化）：{path}：{(err or out).strip()[:200]}")
+    staged = _staged_names(workspace)
+    if set(staged) != set(files):
+        raise STORE.DotConflict(
+            "暂存内容与交付指令不一致，拒绝提交；staged="
+            + "、".join(sorted(staged))[:400])
+    if identities:
+        for path in files:
+            expected = identities.get(path) or {}
+            now = _index_identity(workspace, path)
+            if not expected.get("blob") or not now:
+                raise STORE.DotConflict(
+                    f"无法核对暂存身份，拒绝提交：{path}")
+            if expected.get("blob") != now.get("blob") or \
+                    expected.get("mode") != now.get("mode"):
+                raise STORE.DotConflict(
+                    f"暂存内容/模式与冻结候选不一致，拒绝提交：{path}")
+    rc, out, err = _run_git(workspace, "commit", "-m", title, "-m", body,
+                            timeout=120)
+    if rc != 0:
+        raise STORE.DotConflict("提交失败：" + (err or out).strip()[:400])
+    sha = _git(workspace, "rev-parse", "HEAD").strip()
+    ok, reason = _verify_commit(workspace, sha, base_head=base_head or head_before,
+                                files=files, identities=identities
+                                or {path: _file_git_identity(workspace, path)
+                                    for path in files})
+    if not ok:
+        raise _commit_error(reason + "：拒绝作为交付候选", sha)
+    return {"sha": sha, "files": staged, "verified": True}
+
+
+def _remote_branch_sha(workspace: str, repo: str,
+                       branch: str) -> tuple[str, str]:
+    """读取远端分支 SHA；成功返回 (sha, "")，失败返回 ("", 错误)。"""
+    try:
+        rc, out, err = _run_git(workspace, "ls-remote", repo,
+                                f"refs/heads/{branch}", timeout=60)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return "", str(exc)[:300]
+    if rc != 0:
+        return "", (err or out).strip()[:300]
+    wanted = f"refs/heads/{branch}"
+    matches = [line.split() for line in out.splitlines() if line.split()]
+    matches = [parts for parts in matches
+               if len(parts) >= 2 and parts[1] == wanted]
+    if len(matches) != 1:
+        return "", f"远端返回的 {wanted} 记录不是唯一精确匹配"
+    return matches[0][0], ""
+
+
+def _remote_urls(workspace: str, repo: str) -> dict:
+    """解析 remote 的 fetch/push URL（含全部配置项）。
+
+    同一个 remote 可以配置多个 push URL：只比较单个 URL 不能证明“只写一个端点”。
+    这里要求 fetch 与 push 各自唯一且相等，`ambiguous=True` 时调用方必须拒绝推送。
+    """
+    ok_fetch, fetch_raw = _try_git(workspace, "remote", "get-url", "--all", repo)
+    ok_push, push_raw = _try_git(workspace, "remote", "get-url", "--push",
+                                 "--all", repo)
+    fetch_all = [line.strip() for line in fetch_raw.splitlines() if line.strip()] \
+        if ok_fetch else []
+    push_all = [line.strip() for line in push_raw.splitlines() if line.strip()] \
+        if ok_push else []
+    fetch = fetch_all[0] if len(fetch_all) == 1 else ""
+    push = push_all[0] if len(push_all) == 1 else ""
+    return {"fetch": fetch, "push": push,
+            "fetch_all": fetch_all, "push_all": push_all,
+            "ambiguous": (len(fetch_all) != 1 or len(push_all) != 1
+                          or fetch != push)}
+
+
+def _execute_push(workspace: str, repo: str, branch: str,
+                  target_sha: str) -> dict:
+    """把**已验收提交**推到精确 ref 并核验远端就是这枚提交。
+
+    - 不用 `branch:branch`（可变的 HEAD 引用），避免推出去的不是评审过的提交。
+    - push 命令自身超时/被中断属于“结果不明”：不重推，只标记待核验。
+    - 保护拒绝只记录，不 --force、不改走 PR。
+    """
+    if not target_sha:
+        return {"executed": False, "blocked_by": "missing_commit",
+                "error": "没有可推送的已验收提交", "remote_verify": "failed"}
+    try:
+        # 显式禁用跟随标签与子模块递归：只推送这枚已验收提交到指定 ref，不夹带
+        # 计划外的 tag/子模块写入（避免配置或 push 语义把额外对象写进远端）。
+        rc, out, err = _run_git(workspace, "push", "--no-follow-tags",
+                                "--recurse-submodules=no", repo,
+                                f"{target_sha}:refs/heads/{branch}", timeout=180)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return {"executed": True, "remote_sha": "", "remote_verify": "unverified",
+                "verify_error": f"push 结果不明（{str(exc)[:120]}）：只对账不重推"}
+    if rc != 0:
+        text = (err or out or "").lower()
+        blocked = any(hint in text for hint in _PROTECTION_HINTS)
+        return {"executed": False,
+                "blocked_by": "branch_protection" if blocked else "push_rejected",
+                "error": (err or out).strip()[:400], "remote_verify": "failed"}
+    remote_sha, error = _remote_branch_sha(workspace, repo, branch)
+    if not remote_sha:
+        return {"executed": True, "remote_sha": "",
+                "remote_verify": "unverified", "verify_error": error}
+    if remote_sha != target_sha:
+        # 远端分支指向别的提交：只记录分歧，不重推（重推等用户决策）。
+        return {"executed": True, "remote_sha": remote_sha,
+                "verified": False, "remote_verify": "mismatch",
+                "target_sha": target_sha,
+                "verify_error": "远端分支 SHA 与已验收提交不一致：记录分歧，不自动重推"}
+    return {"executed": True, "remote_sha": remote_sha,
+            "verified": True, "remote_verify": "verified",
+            "target_sha": target_sha}
+
+
+def progress_deliver(root: str | None = None, *, state_path: str,
+                     commit: bool = False, push: bool = False,
+                     authorized_by: str = "", authorization_note: str = "",
+                     repo: str = "", branch: str = "", scope: str = "",
+                     message: str = "", workspace: str = "",
+                     confirm_protection_change: bool = False) -> dict:
+    """按授权执行交付：commit / push 分别校验；未授权只返回指令。
+
+    工程 PASS 与交付是两件事：本函数只写 `progress/<task>.json` 的交付记录，
+    从不改写 `state.json`，也不因未授权交付回退 PASS。
+
+    边界：
+    - commit 只提交计划冻结的 `task_confirmed` 文件，父提交/路径集合/blob/模式必须
+      与计划冻结身份一致；核对失败如实记录已产生的提交，不假装没有副作用。
+    - push 只推**已验收提交**到精确 `refs/heads/<branch>`，并用同一 remote 核验远端
+      就是这枚提交；不接受可变 `branch:branch`，不接受 fetch/push URL 不一致的 remote。
+    - push 结果不明（超时/中断或核验失败）只对账、不重推；分支保护拒绝保持停止，除
+      非用户显式确认保护已变化。
+    """
+    root = root or STORE.dot_root()
+    state = G.load_state(state_path)
+    loop = load_progress(root, str(state.get("task_id") or ""))
+    post = loop.get("post_pass") or {}
+    plan = post.get("delivery_plan") or {}
+    if post.get("state") != "DELIVERY_READY" or not plan:
+        raise STORE.DotConflict("交付计划尚未生成：先 progress-delivery")
+    workspace = workspace or str(state.get("workspace") or os.getcwd())
+    # 交付只作用于本任务的工作区：调用方不能用 --workspace 把副作用挪到别的仓库。
+    expected_ws = str(state.get("workspace") or plan.get("workspace") or "")
+    if expected_ws and os.path.realpath(workspace) != os.path.realpath(expected_ws):
+        raise STORE.DotError(
+            "交付执行工作区与任务工作区不一致，拒绝执行："
+            f"{os.path.realpath(workspace)} != {os.path.realpath(expected_ws)}")
+    snapshot = build_snapshot(state)
+    readiness = snapshot["readiness"]
+    candidate = plan.get("candidate") or {}
+    prior = loop.get("delivery") or {}
+    prior_commit = prior.get("commit") or {}
+    prior_push = prior.get("push") or {}
+    files = [str(row["path"]) for row in
+             (plan.get("files") or {}).get("task_confirmed") or []]
+    identities = candidate.get("file_identities") or {}
+    current = git_snapshot(workspace)
+    # “已产生提交”不等于“已验收提交”：只有核验通过的提交才能被复用或推送。
+    commit_ok = bool(prior_commit.get("executed")
+                     and prior_commit.get("verification") == "verified")
+    if (commit or push) and prior_commit.get("executed") and not commit_ok:
+        raise STORE.DotError(
+            "上次提交已产生但未通过核验（路径/父提交/对象身份不符）："
+            "不得复用作交付候选，也不得推送；请人工核对后重新生成交付计划")
+
+    stale = []
+    if str(candidate.get("verification_digest") or "") != str(
+            readiness.get("digest") or ""):
+        stale.append("最终验证摘要变化")
+    if str(candidate.get("files_digest") or "") != _sha(
+            {path: _file_content_sha(workspace, path) for path in files}):
+        stale.append("交付文件内容变化")
+    if identities and identities != {
+            path: _file_git_identity(workspace, path) for path in files}:
+        stale.append("交付文件 Git 身份变化")
+    if str(candidate.get("git_branch") or "") != str(current.get("branch") or ""):
+        stale.append("当前分支与候选不一致")
+    allowed_heads = {str(candidate.get("git_head") or "")}
+    if commit_ok:
+        allowed_heads.add(str(prior_commit.get("sha") or ""))
+    if str(current.get("head") or "") not in allowed_heads:
+        stale.append("HEAD 已变化（候选之外的新提交）")
+
+    if stale:
+        record = {
+            "schema": DELIVERY_SCHEMA, "state": DELIVERY_STALE,
+            "plan_sha256": plan.get("plan_sha256") or "",
+            "candidate": candidate,
+            "engineering": {
+                "phase": snapshot["phase"],
+                "ready": bool(readiness.get("ready")),
+                "verification_digest": readiness.get("digest"),
+                "closed": bool((state.get("closure") or {}).get("closed")),
+            },
+            "reason": "、".join(stale),
+            "at": STORE.now_iso(),
+            # 失效只说明“旧指令不再适用”，不抹掉既往交付事实（含待核验/保护拒绝）。
+            "commit": (dict(prior_commit) if prior_commit else
+                       {"requested": bool(commit), "executed": False}),
+            "push": (dict(prior_push) if prior_push else
+                     {"requested": bool(push), "executed": False}),
+            "executed": {"commit": bool(prior_commit.get("executed")),
+                         "push": bool(prior_push.get("executed"))},
+        }
+        loop["delivery"] = record
+        _log(loop, "delivery_stale", reason=record["reason"])
+        save_progress(root, loop)
+        raise STORE.DotConflict(
+            record["reason"] + "：旧交付指令失效，请重新 progress-delivery")
+
+    authorized_by = str(authorized_by or "").strip()
+    authorization_note = str(authorization_note or "").strip()
+    repo = str(repo or "").strip()
+    branch = str(branch or "").strip()
+    scope = str(scope or "").strip()
+    if commit or push:
+        if authorized_by.lower() != "user":
+            raise STORE.DotError(
+                "执行交付必须有 --authorized-by user（显式用户授权）")
+        if len(authorization_note) < 8:
+            raise STORE.DotError(
+                "必须记录至少 8 字的授权说明（--authorization-note）")
+    if push:
+        if not repo or not branch or not scope:
+            raise STORE.DotError(
+                "push 授权必须同时给出 --repo、--branch、--scope（仓库/分支/范围）")
+        if scope.lower() in ("*", "all"):
+            raise STORE.DotError("不接受笼统 scope（* / all）：必须写明仓库/分支/范围")
+        plan_branch = str(candidate.get("git_branch") or "")
+        if branch != plan_branch or branch != str(current.get("branch") or ""):
+            raise STORE.DotError(
+                "push 分支与已验收候选/当前分支不一致，拒绝猜测目标分支")
+        if branch not in scope:
+            raise STORE.DotError(
+                f"--scope 必须写明实际推送范围并包含分支名 {branch}，"
+                "不接受笼统授权")
+        plan_remote = str((plan.get("push") or {}).get("remote") or "")
+        if plan_remote and repo != plan_remote:
+            raise STORE.DotError(
+                f"push 目标仓库 {repo} 与交付计划 {plan_remote} 不一致")
+        urls = _remote_urls(workspace, repo)
+        if urls.get("ambiguous"):
+            raise STORE.DotError(
+                "该 remote 的 fetch/push URL 不是唯一且相同：无法证明只写一个端点，"
+                f"拒绝推送（fetch={urls.get('fetch_all')}，push={urls.get('push_all')}）")
+        if not urls.get("push"):
+            raise STORE.DotError(f"无法解析 remote {repo} 的推送 URL，拒绝推送")
+        plan_url = str((plan.get("push") or {}).get("url") or "")
+        if plan_url and urls["push"] != plan_url:
+            raise STORE.DotError("push URL 与交付计划记录不一致，拒绝推送")
+        if not commit and not commit_ok:
+            raise STORE.DotError(
+                "仅有 push 授权不足以推送：请先授权 commit，或已有通过核验的本地提交")
+
+    same_candidate = (prior.get("candidate") or {}) == candidate
+    # 上一次 push 的“保护拒绝/待对账”只能继承给同一目标（remote+branch）：
+    # 否则针对仓库 A 的 PUSH_UNVERIFIED/保护拒绝会静默抑制或改写对仓库 B 的同 SHA
+    # 推送（reconcile 会去查 B 的远端，从不真正推送），属跨目标错误继承。
+    same_push_target = (str(prior_push.get("remote") or "") == repo
+                        and str(prior_push.get("branch") or "") == branch)
+    protection_blocked = (prior_push.get("blocked_by") == "branch_protection"
+                          and same_candidate and same_push_target)
+    replay_commit = bool(
+        commit and commit_ok
+        and str(current.get("head") or "") == str(prior_commit.get("sha") or ""))
+    target_sha = (str(prior_commit.get("sha") or "") if (replay_commit or
+                                                        (not commit and commit_ok))
+                  else "")
+    # 同一目标（remote+branch）已有过 push 记录且 SHA 相同：一律重查远端再定论，
+    # 不直接复用历史 verified —— 远端分支可能已被他人改动，复用旧核验会把“历史核验”
+    # 报成“当前核验”（假 PUSHED）。
+    # 例外：用户在保护拒绝后显式确认变化（confirm_protection_change 且针对同一保护拒绝）
+    # 属明确的一次重试意图，必须真正发起推送，不能被对账分支吞掉。
+    reconcile_only = (same_push_target
+                      and bool(prior_push.get("attempted")
+                               or prior_push.get("executed"))
+                      and str(prior_push.get("remote_verify") or "")
+                      not in ("blocked",)
+                      and str(prior_push.get("target_sha") or "") == target_sha
+                      and not (confirm_protection_change and protection_blocked))
+    commit_rec = (dict(prior_commit) | {"requested": True,
+                                        "carried_forward": True}
+                  if replay_commit else
+                  {"requested": True, "executed": False, "sha": "",
+                   "files": files, "at": ""} if commit else
+                  (dict(prior_commit) | {"requested": False,
+                                         "carried_forward": True}
+                   if prior_commit else
+                   {"requested": False, "executed": False, "sha": "",
+                    "files": [], "at": ""}))
+    push_rec = ({"requested": True, "executed": False, "attempted": False,
+                 "remote": repo, "branch": branch, "scope": scope,
+                 "remote_sha": "", "target_sha": "", "verified": False,
+                 "blocked_by": "", "remote_verify": "", "at": ""} if push else
+                (dict(prior_push) | {"requested": False,
+                                     "carried_forward": True}
+                 if prior_push else
+                 {"requested": False, "executed": False, "attempted": False,
+                  "remote_verify": ""}))
+    state_value = DELIVERY_INSTRUCTIONS_ONLY
+
+    def build_record(value: str, reason: str = "") -> dict:
+        engineering = {
+            "phase": snapshot["phase"],
+            "ready": bool(readiness.get("ready")),
+            "verification_digest": readiness.get("digest"),
+            "closed": bool((state.get("closure") or {}).get("closed")),
+        }
+        authorization = {
+            "source": "caller-declared",
+            "declaration": ("由主代理根据用户指令声明，属调用方自述，"
+                            "不是凭据、签名或密码学证明"),
+            "commit": ({"requested": True, "authorized_by": authorized_by,
+                        "note": authorization_note, "path_scope": files,
+                        "workspace": os.path.realpath(workspace),
+                        "branch": str(candidate.get("git_branch") or ""),
+                        "base_head": str(candidate.get("git_head") or ""),
+                        "at": STORE.now_iso()} if commit else
+                       {"requested": False, "state": "NOT_AUTHORIZED"}),
+            "push": ({"requested": True, "authorized_by": authorized_by,
+                      "note": authorization_note, "repo": repo,
+                      "url": str((plan.get("push") or {}).get("url") or ""),
+                      "branch": branch, "ref": f"refs/heads/{branch}",
+                      "scope": scope, "at": STORE.now_iso()} if push else
+                     {"requested": False, "state": "NOT_AUTHORIZED"}),
+            "pr": "NOT_AUTHORIZED", "merge": "NOT_AUTHORIZED",
+            "release": "NOT_AUTHORIZED", "deploy": "NOT_AUTHORIZED",
+            "delete_branch": "NOT_AUTHORIZED",
+        }
+        record = {
+            "schema": DELIVERY_SCHEMA,
+            "state": value,
+            "plan_sha256": plan.get("plan_sha256") or "",
+            "candidate": candidate,
+            "engineering": engineering,
+            "authorization": authorization,
+            "reason": reason,
+            "commit": dict(commit_rec),
+            "push": dict(push_rec),
+            "executed": {"commit": bool(commit_rec.get("executed")),
+                         "push": bool(push_rec.get("executed"))},
+            "at": STORE.now_iso(),
+        }
+        history = list(prior.get("history") or [])[-20:]
+        history.append({"at": record["at"], "state": value,
+                        "commit": record["executed"]["commit"],
+                        "push": record["executed"]["push"],
+                        "blocked_by": push_rec.get("blocked_by") or ""})
+        record["history"] = history
+        return record
+
+    if protection_blocked and push and not confirm_protection_change:
+        # 保护拒绝是停止条件，不自动重试；只有用户确认限制变化后才再尝试。
+        # 停止标记必须留在记录里，否则下一次普通重入会丢失“已被拒绝”这件事。
+        push_rec.update({"requested": True, "executed": False,
+                         "attempted": bool(prior_push.get("attempted")),
+                         "target_sha": str(prior_push.get("target_sha") or ""),
+                         "blocked_by": "branch_protection",
+                         "remote_verify": "blocked", "at": STORE.now_iso()})
+        record = build_record(
+            DELIVERY_PUSH_BLOCKED,
+            "上次推送已被分支保护拒绝：需用户确认保护已变化后才能重试")
+        loop["delivery"] = record
+        _log(loop, "delivery_protection_sticky")
+        save_progress(root, loop)
+        return {"action": "push_blocked", "delivery": record,
+                "commit_executed": record["executed"]["commit"],
+                "push_executed": False,
+                "next_action": "stop_branch_protection"}
+
+    if commit and not replay_commit:
+        title = str(message or "").strip() or str(
+            (plan.get("commit") or {}).get("title") or "").strip()
+        body = "\n".join(str(item) for item in
+                         (plan.get("commit") or {}).get("body") or [])
+        try:
+            result = _execute_commit(
+                workspace, files, title, body,
+                base_head=str(candidate.get("git_head") or ""),
+                identities=identities)
+        except STORE.DotConflict as exc:
+            sha = str(getattr(exc, "commit_sha", "") or "")
+            if sha:
+                commit_rec.update({"executed": True, "sha": sha,
+                                   "verification": "failed",
+                                   "error": str(exc)[:400],
+                                   "at": STORE.now_iso()})
+                record = build_record(DELIVERY_COMMIT_BLOCKED, str(exc)[:400])
+                loop["delivery"] = record
+                _log(loop, "delivery_commit_unverified", sha=sha)
+                save_progress(root, loop)
+            raise
+        commit_rec.update({"executed": True, "sha": result["sha"],
+                           "files": result["files"], "verification": "verified",
+                           "at": STORE.now_iso()})
+        state_value = DELIVERY_COMMITTED
+    elif replay_commit:
+        # 同一候选重入：HEAD 就是上次的提交，复用它而不是再提交一次。
+        state_value = DELIVERY_COMMITTED
+
+    if push and (not protection_blocked or confirm_protection_change):
+        head_now = _git(workspace, "rev-parse", "HEAD").strip()
+        target_sha = str(commit_rec.get("sha") or "") if (
+            commit_rec.get("executed")
+            and commit_rec.get("verification") == "verified") else ""
+        if not target_sha and commit_ok:
+            target_sha = str(prior_commit.get("sha") or "")
+        if not target_sha or head_now != target_sha:
+            raise STORE.DotError(
+                "HEAD 必须等于已验收提交才能推送：不推候选基线之外的 HEAD")
+        # 推送前再核对一次：目标提交必须仍然等于冻结候选（父提交/路径/对象身份）。
+        verified_ok, verify_reason = _verify_commit(
+            workspace, target_sha,
+            base_head=str(candidate.get("git_head") or ""),
+            files=files, identities=identities)
+        if not verified_ok:
+            raise STORE.DotError(
+                "待推送提交与冻结候选不一致，拒绝推送：" + verify_reason)
+        push_rec.update({"target_sha": target_sha, "attempted": True})
+        if reconcile_only:
+            remote_sha, error = _remote_branch_sha(workspace, repo, branch)
+            if not remote_sha:
+                verify = "unverified"
+            elif remote_sha == target_sha:
+                verify = "verified"
+            else:
+                verify = "mismatch"
+            push_rec.update({
+                "executed": bool(prior_push.get("executed")),
+                "remote_sha": remote_sha, "remote_verify": verify,
+                "verified": verify == "verified",
+                "reconciled": True, "repush": False,
+                "at": STORE.now_iso()})
+            if error:
+                push_rec["verify_error"] = error
+            elif verify == "mismatch":
+                push_rec["verify_error"] = (
+                    "远端分支 SHA 与已验收提交不一致：记录分歧，不自动重推")
+            state_value = (DELIVERY_PUSHED
+                           if push_rec["remote_verify"] == "verified"
+                           else DELIVERY_PUSH_UNVERIFIED)
+        else:
+            # 先记录推送意图，再执行副作用：进程被中断后重入只能对账。
+            intent = build_record(DELIVERY_PUSH_ATTEMPTED)
+            loop["delivery"] = intent
+            _log(loop, "delivery_push_intent", target_sha=target_sha)
+            save_progress(root, loop)
+            result = _execute_push(workspace, repo, branch, target_sha)
+            push_rec.update(result)
+            push_rec["at"] = STORE.now_iso()
+            if result.get("executed"):
+                state_value = (DELIVERY_PUSHED
+                               if result.get("remote_verify") == "verified"
+                               and result.get("verified")
+                               else DELIVERY_PUSH_UNVERIFIED)
+            else:
+                state_value = DELIVERY_PUSH_BLOCKED
+
+    record = build_record(state_value)
+    loop["delivery"] = record
+    _log(loop, "delivery_executed", state=state_value,
+         commit=record["executed"]["commit"], push=record["executed"]["push"])
+    save_progress(root, loop)
+    action = {DELIVERY_INSTRUCTIONS_ONLY: "instructions_only",
+              DELIVERY_COMMITTED: "committed",
+              DELIVERY_PUSHED: "pushed",
+              DELIVERY_PUSH_UNVERIFIED: "push_unverified",
+              DELIVERY_PUSH_BLOCKED: "push_blocked"}[state_value]
+    next_action = ""
+    if state_value == DELIVERY_PUSH_UNVERIFIED:
+        next_action = "pending_remote_verification"
+    elif state_value == DELIVERY_PUSH_BLOCKED:
+        next_action = ("stop_branch_protection"
+                       if push_rec.get("blocked_by") == "branch_protection"
+                       else "stop_push_rejected")
+    return {"action": action, "delivery": record,
+            "commit_executed": record["executed"]["commit"],
+            "push_executed": record["executed"]["push"],
+            "next_action": next_action}
 
 
 # ── 历史任务与 continuation（C8：旧任务只读） ──────────────────────────────
@@ -1966,6 +2838,7 @@ def progress_status(root: str | None = None, *, state_path: str) -> dict:
         "post_pass": {key: (loop.get("post_pass") or {}).get(key)
                       for key in ("state", "request_id", "verdict")},
         "blocked_info": loop.get("blocked_info") or {},
+        "delivery": loop.get("delivery") or {},
         "updates": loop.get("updates") or [],
         "created_branches": loop.get("created_branches") or [],
         "changed_files": loop.get("changed_files") or [],

@@ -1,6 +1,6 @@
 # Dot Agent Collaboration：实现架构与协议（v1，2026-12-07）
 
-本文是 Copilot v9.26.0 起 Dot 长期协作能力的**实现级权威文档**：架构、数据模型、状态机、
+本文是 Copilot v9.27.0 起 Dot 长期协作能力的**实现级权威文档**：架构、数据模型、状态机、
 文件交接协议、调度策略、安全边界、失败恢复与测试口径。阶段性调查与方案草稿仍保留在
 `docs/proposals/dot-collaboration/`（未跟踪，只读基线），本文不复述其调查过程，只固化
 已经进入实现的规则。命令用法见 `references/dot.md`；当前证据与未验证项见 `docs/STATUS.md`。
@@ -431,7 +431,7 @@ Dot 建议只作补充输入，`cognition-accept` 之外不进入正式决策链
 - 任务可通过 `responsibility_id` 关联责任；任务收口不自动结束责任，结束责任不关闭任务。
 - 认知仍只有 CONSULT/PLAN/REVIEW；Dot 不进入 `cognition_calls`，不冒充 SOL。
 - 不新增状态机字段（`pending_call/quota/round_seq/budget` 等），不新增 Provider/模型。
-- 版本升级为 v9.26.0；既有 CLI、状态文件与运行时同步流程保持兼容。
+- 版本升级为 v9.27.0（v9.26.0 起建立推进循环，v9.27.0 增加分别授权的交付执行、BLOCKED 单次提醒与迟到回复复核）；既有 CLI、状态文件与运行时同步流程保持兼容。
 
 ## 14 测试口径
 
@@ -509,11 +509,11 @@ Dot 建议只作补充输入，`cognition-accept` 之外不进入正式决策链
 该能力，因此实现为**显式、有限期、载荷绑定**的授权记录，而不是默认例外；其严格程度高于
 原设计，但不违反用户规则。该分歧在最终评审材料中如实披露。
 
-## 18 持续推进与 PASS 收口（v9.26.0）
+## 18 持续推进与 PASS 收口（v9.27.0）
 
 实现模块 `scripts/dot_progress.py`（+ `dot_control.py` 子命令与 `copilot_auto.drive` 集成）。
 目标是把“PARTIAL 咨询 → ZCode 执行 → 证据回填 → UPDATE → 重新求值”和“PASS → 独立审查 →
-Git 交付计划”做成可恢复、可审计、不可绕过授权边界的确定性状态机。
+Git 交付指令 → 按分别授权执行”做成可恢复、可审计、不可绕过授权边界的确定性状态机。
 
 ### 18.1 状态与数据
 
@@ -560,11 +560,46 @@ Git 交付计划”做成可恢复、可审计、不可绕过授权边界的确�
   已存在、混合、未归属与新文件；排除 `.copilot-tasks`、秘密、数据库、构建产物；暂存
   命令逐路径。Git 现场用 `status --porcelain=v1 -z` 原样解析（首行可能以空格开头，
   不得 strip 掉状态位）。
+- 计划绑定最终候选 `{verification_digest, git_head, git_branch, files_digest,
+  file_identities}`（后者为冻结的 blob+模式）；候选内容、最终验证摘要、分支或 HEAD 实质
+  变化后旧指令失效（`STALE`），必须重新生成，不复用；重新生成同一候选的计划不清除既有
+  交付事实（含待核验/保护拒绝）。
+- `progress-deliver` 执行交付时**分别**校验 commit 与 push 授权：两者都要求
+  `--authorized-by user` 且记录 ≥8 字授权说明（记录标注 `source=caller-declared`，是主
+  代理依据用户指令的声明，不是凭据或密码学证明）；commit 只按 `task_confirmed` 明确路径
+  逐条 `git add --`，暂存区必须先为空（预暂存内容一律拒绝，读取失败也拒绝），父提交必须
+  等于计划冻结的 HEAD，提交后核对变更路径集合与逐路径 blob/模式，核对失败如实记录已产生
+  的提交（绝不 `git add .`）；push 还要求 `--repo/--branch/--scope`（不得为 `*`/`all`），
+  `--scope` 须包含实际分支名、分支与已验收候选一致、HEAD 等于已验收提交、已有可推送提交，
+  remote 的 fetch/push URL 必须一致且与计划一致；只把**已验收提交 SHA** 推到精确
+  `refs/heads/<branch>`。未授权只返回指令；仅 commit 只做本地提交；分支保护拒绝 →
+  `PUSH_BLOCKED` 并保持停止（用户确认保护变化后才重试一次，不 `--force`、不建 PR）；
+  push 先落盘意图再执行，命令超时/中断或核验失败 → `PUSH_UNVERIFIED`，重入只对账不重推
+  （同候选已核验也不重推；远端分支指向别的提交记 `remote_verify=mismatch`，同样只记录
+  分歧、不自动重推）；同一候选重入且 HEAD 就是上次提交时复用该提交、不重复提交；commit
+  授权记录绑定工作区真实路径、候选分支与冻结基线 HEAD。
+- 交付记录写 `progress/<task_id>.json` 的 `delivery`（schema
+  `copilot-dot-delivery-exec/v1`），不改写 `state.json`、不回退工程 PASS，也不把
+  “生成指令”写成“已推送”；`pr/merge/release/deploy/delete_branch` 始终 `NOT_AUTHORIZED`。
 - 分支清理只检查 `created_branches`，要求非当前分支、非目标分支、已被目标分支包含、
   且 `target..branch` 无未合并提交、不在其他 worktree；任一未知即保留。
-- `commit`/`push` 恒为 `NOT_AUTHORIZED`，`executed=false`；未授权时不执行任何 Git 写。
 - 历史 CLOSED 任务只读；`progress-continuation` 生成新任务计划并可选择创建新 state，
   父任务字节不变，继承证据必须存在。
+
+### 18.4.1 BLOCKED 与迟到回复
+
+- 只有缺授权/业务决策/资源/真实外部限制且无安全替代才判定对应事项 BLOCKED；局部阻塞
+  冻结该项，不冻结其余已授权工作。
+- 通知事实按**单个阻塞**的稳定 key（block_id + 归一化 reason/needs + scope +
+  work_items）记账，整组摘要只作兼容字段：一个阻塞退出/加入不会让其余阻塞被重复提醒，
+  展示顺序不影响判定；只有新出现的阻塞才升级，重入返回 `blocked_unchanged`。首个记录
+  `notified_at`/`first_notified_at`；解除时清空记录，同一阻塞再出现算新提醒。
+- 通知内容固定为可决策简报：阻塞点、证据、已试路径、推荐解法、需要的决定或资源。
+- GUIDANCE 回复绑定请求时的 `materials_digest` 与 `gap_id`；材料已变化时
+  `progress-guidance` 拒绝直接套用（`DotNeedsUser`），必须 `--confirm-stale` 连同理由
+  登记“仍适用于当前现场”，不重启已解决事项；必须同一缺口实例仍开放——相位不是 PARTIAL、
+  `gap_id` 变化或缺少旧身份时只留档（`parked_gap_closed`），不派发；同一请求重复登记
+  同一决定幂等返回，不复活已完成动作。
 
 ### 18.5 已知限制
 

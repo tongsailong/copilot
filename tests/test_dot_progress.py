@@ -257,6 +257,126 @@ class GuidanceTests(Base):
         self.assertEqual(result["action"], "skipped")
         self.assertEqual(result["reason"], "no_new_material")
 
+    def test_late_reply_requires_applicability_confirmation(self):
+        """迟到回复基于旧材料：先确认仍适用，不能自动套到新现场。"""
+        self.make_state(with_loop=True)
+        request = self.draft_request()
+        self.deliver_reply(request["request_id"], self.guidance_text())
+        state = G.load_state(self.state_path)
+        G.register_evidence(state, "E2", text="等待期间又完成一项核查")
+        G.save_state(self.state_path, state)
+        with self.assertRaises(S.DotNeedsUser):
+            P.progress_guidance(self.root, state_path=self.state_path,
+                                request_id=request["request_id"],
+                                decision="accepted",
+                                rationale="该路线与当前证据一致",
+                                evidence_refs=["E2"])
+        confirmed = P.progress_guidance(
+            self.root, state_path=self.state_path,
+            request_id=request["request_id"], decision="accepted",
+            rationale="现场核查后确认仍适用于当前材料，不重启已解决事项",
+            evidence_refs=["E2"], confirm_stale=True)
+        self.assertTrue(confirmed["stale"])
+        self.assertTrue(confirmed["stale_confirmed"])
+        row = next(item for item in self.loop()["guidance_rounds"]
+                   if item.get("request_id") == request["request_id"])
+        self.assertTrue(row["stale_applicability"]["stale"])
+        self.assertTrue(row["stale_applicability"]["confirmed"])
+
+    def test_late_reply_for_closed_gap_is_parked(self):
+        """原缺口已关闭/已换缺口：迟到回复只留档，不重新派发。"""
+        self.make_state(with_loop=True)
+        request = self.draft_request()
+        self.deliver_reply(request["request_id"], self.guidance_text())
+        state = G.load_state(self.state_path)
+        for cid in ("C1", "C2"):
+            G.record_criterion_state(state, cid, "met", evidence_ids=["E1"])
+        G.save_state(self.state_path, state)
+        result = P.progress_guidance(
+            self.root, state_path=self.state_path,
+            request_id=request["request_id"], decision="accepted",
+            rationale="现场核查后确认该建议已不适用于当前缺口",
+            evidence_refs=["E1"], confirm_stale=True)
+        self.assertTrue(result["parked"])
+        self.assertEqual(result["next_action_status"], "parked")
+        row = next(item for item in self.loop()["guidance_rounds"]
+                   if item.get("request_id") == request["request_id"])
+        self.assertEqual(row["disposition"], "parked_gap_closed")
+        self.assertFalse(row.get("next_action"))
+
+    def test_repeat_same_decision_is_idempotent(self):
+        """同一请求重复登记同一决定：幂等返回，不复活已完成的动作。"""
+        self.make_state(with_loop=True)
+        request = self.draft_request()
+        self.deliver_reply(request["request_id"], self.guidance_text())
+        first = P.progress_guidance(
+            self.root, state_path=self.state_path,
+            request_id=request["request_id"], decision="accepted",
+            rationale="现场核查后确认该路线与当前证据一致",
+            evidence_refs=["E1"])
+        self.assertFalse(first.get("idempotent"))
+        loop_before = self.loop()
+        action_sha = P._sha(first["next_action"])
+        second = P.progress_guidance(
+            self.root, state_path=self.state_path,
+            request_id=request["request_id"], decision="accepted",
+            rationale="现场再次核对后确认同一结论，无需重启已解决事项",
+            evidence_refs=["E1"])
+        self.assertTrue(second.get("idempotent"))
+        self.assertEqual(second["next_action_status"], "pending")
+        self.assertEqual(P._sha(second["next_action"]), action_sha)
+        loop_after = self.loop()
+        self.assertEqual(loop_after["no_progress_rounds"],
+                         loop_before["no_progress_rounds"])
+
+    def test_repeat_after_action_completed_stays_idempotent(self):
+        """动作已完成后再重放同一决定：保持 completed，不复活为 pending。"""
+        self.make_state(with_loop=True)
+        request = self.draft_request()
+        self.deliver_reply(request["request_id"], self.guidance_text())
+        P.progress_guidance(
+            self.root, state_path=self.state_path,
+            request_id=request["request_id"], decision="accepted",
+            rationale="现场核查后确认该路线与当前证据一致",
+            evidence_refs=["E1"])
+        loop = self.loop()
+        for row in loop["guidance_rounds"]:
+            if row.get("request_id") == request["request_id"]:
+                row["next_action_status"] = "completed"
+        P.save_progress(self.root, loop)
+        again = P.progress_guidance(
+            self.root, state_path=self.state_path,
+            request_id=request["request_id"], decision="accepted",
+            rationale="现场再次核对后确认动作已完成，不重启已解决事项",
+            evidence_refs=["E1"])
+        self.assertTrue(again.get("idempotent"))
+        self.assertEqual(again["next_action_status"], "completed")
+        row = next(item for item in self.loop()["guidance_rounds"]
+                   if item.get("request_id") == request["request_id"])
+        self.assertEqual(row["next_action_status"], "completed")
+
+    def test_unknown_dot_evidence_is_not_promoted(self):
+        """Dot 回复引用未登记证据：只能作不可信线索，不进入执行动作的证据字段。"""
+        self.make_state(with_loop=True)
+        request = self.draft_request()
+        lines = []
+        for index, (_, label) in enumerate(P.GUIDANCE_FIELDS):
+            lines.append(f"## {label}")
+            lines.append(f"第 {index + 1} 节：参照 E9 的结论推进，"
+                         "其余依据 E1 的现场证据执行。")
+        lines.append(f"[COPILOT-GUIDANCE-END:{TASK_ID}:1]")
+        self.deliver_reply(request["request_id"], "\n\n".join(lines) + "\n")
+        result = P.progress_guidance(
+            self.root, state_path=self.state_path,
+            request_id=request["request_id"], decision="accepted",
+            rationale="现场核查后确认仅 E1 可复核，E9 不存在",
+            evidence_refs=["E1"])
+        action = result["next_action"]
+        self.assertNotIn("E9", action["current_evidence"])
+        self.assertIn("E1", action["current_evidence"])
+        self.assertEqual(action["advisory"]["untrusted_evidence"], ["E9"])
+        self.assertIn("E9", result["validation"]["unknown_evidence"])
+
     def test_sections_parser_requires_complete_nonempty_sections(self):
         with self.assertRaises(S.DotError):
             P.parse_sections("## 当前状态判断\n\n只有一节", P.GUIDANCE_FIELDS)
@@ -390,6 +510,65 @@ class BlockedTests(Base):
         self.assertIn(resumed["action"], ("request_created", "request_reused"))
         self.assertEqual(self.loop()["status"], "CONTINUATION")
 
+    def test_same_block_notifies_once_and_clears_on_recovery(self):
+        self.make_state(with_loop=True)
+        G.add_block(self.state_path, "需要用户授权外部资源",
+                    "用户提供授权或资源", force=True)
+        first = P.progress_advance(self.root, state_path=self.state_path)
+        self.assertEqual(first["action"], "blocked")
+        self.assertFalse(first["repeat"])
+        self.assertEqual(first["notification"]["block"],
+                         "需要用户授权外部资源")
+        self.assertEqual(first["notification"]["needs"], "用户提供授权或资源")
+        notified_at = self.loop()["blocked_info"]["notified_at"]
+        again = P.progress_advance(self.root, state_path=self.state_path)
+        self.assertEqual(again["action"], "blocked_unchanged")
+        self.assertTrue(again["repeat"])
+        info = self.loop()["blocked_info"]
+        self.assertEqual(info["notification_count"], 1)
+        self.assertEqual(info["notified_at"], notified_at)
+        G.resolve_block(self.state_path, "用户已补齐授权", by="zcode")
+        resumed = P.progress_advance(self.root, state_path=self.state_path)
+        self.assertIn(resumed["action"], ("request_created", "request_reused"))
+        self.assertEqual(self.loop()["blocked_info"], {})
+        # 解除后再出现同一阻塞，属于新的打扰点。
+        G.add_block(self.state_path, "需要用户授权外部资源",
+                    "用户提供授权或资源", force=True)
+        third = P.progress_advance(self.root, state_path=self.state_path)
+        self.assertEqual(third["action"], "blocked")
+        self.assertFalse(third["repeat"])
+
+    def test_substantial_block_change_notifies_again(self):
+        self.make_state(with_loop=True)
+        G.add_block(self.state_path, "需要用户授权外部资源",
+                    "用户提供授权或资源", force=True)
+        P.progress_advance(self.root, state_path=self.state_path)
+        G.add_block(self.state_path, "需要用户决定业务口径",
+                    "用户给出业务决定", force=True)
+        changed = P.progress_advance(self.root, state_path=self.state_path)
+        self.assertEqual(changed["action"], "blocked")
+        self.assertFalse(changed["repeat"])
+        self.assertEqual(
+            len(self.loop()["blocked_info"]["blocks"]), 2)
+
+    def test_block_reason_rewording_does_not_renotify(self):
+        """同一阻塞改写措辞（reason/needs）不算新阻塞：不重复打扰用户。"""
+        self.make_state(with_loop=True)
+        G.add_block(self.state_path, "需要用户授权外部资源",
+                    "用户提供授权或资源", force=True)
+        first = P.progress_advance(self.root, state_path=self.state_path)
+        self.assertEqual(first["action"], "blocked")
+        state = G.load_state(self.state_path)
+        block = state["blocks"][0]
+        block["reason"] = "需要用户授权外部资源（表述调整）"
+        block["needs"] = "用户提供授权或等效资源"
+        G.save_state(self.state_path, state)
+        again = P.progress_advance(self.root, state_path=self.state_path)
+        self.assertEqual(again["action"], "blocked_unchanged")
+        self.assertTrue(again["repeat"])
+        info = self.loop()["blocked_info"]
+        self.assertEqual(info["notification_count"], 1)
+
 
 class PostPassTests(Base):
     def _reviewed(self, must_fix="- 无", optional="- 无"):
@@ -414,6 +593,24 @@ class PostPassTests(Base):
         self.assertEqual(second["request_id"], first["request_id"])
         self.assertEqual(len(B.list_requests(self.root)), 1)
         self.assertEqual(self.loop()["status"], "POST_PASS_REVIEW")
+
+    def test_pass_supersedes_unanswered_request_when_materials_change(self):
+        """请求还停在 REQUESTED 时材料就变化：旧请求留档，不解析其回复。"""
+        self.make_state(met=True)
+        self.init_loop()
+        first = P.progress_advance(self.root, state_path=self.state_path)
+        self.assertEqual(first["action"], "request_created")
+        state = G.load_state(self.state_path)
+        G.register_evidence(state, "E2", text="材料变化：新增证据")
+        G.save_state(self.state_path, state)
+        result = P.on_pass(self.root, state_path=self.state_path)
+        self.assertEqual(result["action"], "request_created")
+        self.assertNotEqual(result["request_id"], first["request_id"])
+        post = self.loop()["post_pass"]
+        superseded = [row["request_id"] for row in post["superseded_requests"]]
+        self.assertIn(first["request_id"], superseded)
+        self.assertEqual(post["state"], "REQUESTED")
+        self.assertEqual(len(B.list_requests(self.root)), 2)
 
     def test_stale_review_creates_new_request_and_drops_old_binding(self):
         """材料变化后旧审查失效：必须换新请求，不能把旧回复重新解析到新材料。"""
@@ -585,6 +782,590 @@ class PostPassTests(Base):
         self.assertFalse(delivered["commit_executed"])
         self.assertFalse(delivered["push_executed"])
         self.assertEqual(self.loop()["post_pass"]["state"], "DELIVERY_READY")
+
+
+class DeliveryExecutionTests(Base):
+    """隔离测试仓验证未授权 / 仅 commit / commit+push 三路径与保护拒绝。"""
+
+    def _ready(self, files=("feature.py",)):
+        self.make_state(met=True)
+        self.init_loop()
+        for name in files:
+            with open(os.path.join(self.ws, name), "w",
+                      encoding="utf-8") as fh:
+                fh.write("x = 1\n")
+        first = P.progress_advance(self.root, state_path=self.state_path)
+        request = B.load_request(self.root, first["request_id"])
+        self.deliver_reply(request["request_id"], self.post_pass_text())
+        P.progress_post_pass(self.root, state_path=self.state_path,
+                             request_id=request["request_id"])
+        P.progress_round(self.root, state_path=self.state_path,
+                         summary="记录本任务新增的交付文件",
+                         changed_files=list(files), build_update=False)
+        return P.progress_delivery(self.root, state_path=self.state_path)["plan"]
+
+    def add_remote(self, name="origin"):
+        bare = tempfile.TemporaryDirectory()
+        self.addCleanup(bare.cleanup)
+        subprocess.run(["git", "init", "--bare", "-b", "main", bare.name],
+                       check=True, capture_output=True)
+        self.git("remote", "add", name, bare.name)
+        self.git("push", "-u", name, "main")
+        return bare.name
+
+    def _push_args(self):
+        return {"repo": "origin", "branch": "main",
+                "scope": "main 分支：本任务 feature.py"}
+
+    def test_no_authorization_returns_instructions_only(self):
+        plan = self._ready()
+        head = self.git("rev-parse", "HEAD").strip()
+        save_seq = G.load_state(self.state_path)["save_seq"]
+        result = P.progress_deliver(self.root, state_path=self.state_path)
+        self.assertEqual(result["action"], "instructions_only")
+        self.assertFalse(result["commit_executed"])
+        self.assertFalse(result["push_executed"])
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), head)
+        self.assertEqual(G.load_state(self.state_path)["save_seq"], save_seq)
+        delivery = self.loop()["delivery"]
+        self.assertEqual(delivery["state"], "INSTRUCTIONS_ONLY")
+        self.assertEqual(delivery["commit"]["requested"], False)
+        self.assertEqual(delivery["push"]["requested"], False)
+        self.assertEqual(delivery["authorization"]["push"],
+                         {"requested": False, "state": "NOT_AUTHORIZED"})
+        self.assertEqual(delivery["authorization"]["pr"], "NOT_AUTHORIZED")
+        self.assertEqual(delivery["candidate"], plan["candidate"])
+
+    def test_delivery_push_command_inherits_safety_flags(self):
+        """生成的 DELIVERY 推送命令必须与执行器一致带上禁夹带 flag（F8）。"""
+        self._ready()
+        self.add_remote("origin")
+        plan = P.progress_delivery(self.root, state_path=self.state_path)["plan"]
+        cmds = plan["push"]["commands"]
+        self.assertTrue(cmds)
+        self.assertIn("--no-follow-tags", cmds[0])
+        self.assertIn("--recurse-submodules=no", cmds[0])
+
+    def test_commit_requires_explicit_user_authorization(self):
+        self._ready()
+        with self.assertRaises(S.DotError):
+            P.progress_deliver(self.root, state_path=self.state_path,
+                               commit=True, authorized_by="zcode",
+                               authorization_note="代理自行决定提交本任务文件")
+        with self.assertRaises(S.DotError):
+            P.progress_deliver(self.root, state_path=self.state_path,
+                               commit=True, authorized_by="user",
+                               authorization_note="太短")
+
+    def test_commit_only_does_not_push(self):
+        self._ready()
+        remote = self.add_remote()
+        head = self.git("rev-parse", "HEAD").strip()
+        result = P.progress_deliver(
+            self.root, state_path=self.state_path, commit=True,
+            authorized_by="user",
+            authorization_note="用户授权本地提交本任务文件")
+        self.assertEqual(result["action"], "committed")
+        self.assertTrue(result["commit_executed"])
+        self.assertFalse(result["push_executed"])
+        new_head = self.git("rev-parse", "HEAD").strip()
+        self.assertNotEqual(new_head, head)
+        files = set(self.git("show", "--name-only", "--pretty=format:",
+                             "HEAD").split())
+        self.assertEqual(files, {"feature.py"})
+        remote_log = subprocess.run(
+            ["git", "-C", remote, "log", "--oneline", "main"],
+            capture_output=True, text=True, timeout=30).stdout
+        self.assertNotIn(new_head[:12], remote_log)
+
+    def test_commit_and_push_verifies_remote(self):
+        self._ready()
+        remote = self.add_remote()
+        result = P.progress_deliver(
+            self.root, state_path=self.state_path, commit=True, push=True,
+            authorized_by="user",
+            authorization_note="用户授权提交并推送 main", **self._push_args())
+        self.assertEqual(result["action"], "pushed")
+        head = self.git("rev-parse", "HEAD").strip()
+        self.assertEqual(result["delivery"]["push"]["remote_sha"], head)
+        self.assertTrue(result["delivery"]["push"]["verified"])
+        remote_head = subprocess.run(
+            ["git", "-C", remote, "rev-parse", "main"],
+            capture_output=True, text=True, timeout=30).stdout.strip()
+        self.assertEqual(remote_head, head)
+        self.assertEqual(result["delivery"]["state"], "PUSHED")
+
+    def test_push_blocked_by_branch_protection_stops_without_bypass(self):
+        self._ready()
+        remote = self.add_remote()
+        hook = os.path.join(remote, "hooks", "pre-receive")
+        with open(hook, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho 'protected branch: refusing direct push'"
+                     " >&2\nexit 1\n")
+        os.chmod(hook, 0o755)
+        remote_before = subprocess.run(
+            ["git", "-C", remote, "rev-parse", "main"],
+            capture_output=True, text=True, timeout=30).stdout.strip()
+        result = P.progress_deliver(
+            self.root, state_path=self.state_path, commit=True, push=True,
+            authorized_by="user",
+            authorization_note="用户授权提交并推送 main", **self._push_args())
+        self.assertEqual(result["action"], "push_blocked")
+        delivery = result["delivery"]
+        self.assertEqual(delivery["state"], "PUSH_BLOCKED")
+        self.assertTrue(delivery["executed"]["commit"])
+        self.assertFalse(delivery["executed"]["push"])
+        self.assertEqual(delivery["push"]["blocked_by"], "branch_protection")
+        self.assertIn("protected", delivery["push"]["error"])
+        self.assertEqual(result["next_action"], "stop_branch_protection")
+        self.assertEqual(delivery["authorization"]["pr"], "NOT_AUTHORIZED")
+        remote_after = subprocess.run(
+            ["git", "-C", remote, "rev-parse", "main"],
+            capture_output=True, text=True, timeout=30).stdout.strip()
+        self.assertEqual(remote_after, remote_before)
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(),
+                         delivery["commit"]["sha"])
+
+    def test_protection_rejection_is_sticky_until_user_confirms_change(self):
+        self._ready()
+        remote = self.add_remote()
+        hook = os.path.join(remote, "hooks", "pre-receive")
+        with open(hook, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho 'protected branch' >&2\nexit 1\n")
+        os.chmod(hook, 0o755)
+        first = P.progress_deliver(
+            self.root, state_path=self.state_path, commit=True, push=True,
+            authorized_by="user",
+            authorization_note="用户授权提交并推送 main", **self._push_args())
+        self.assertEqual(first["action"], "push_blocked")
+        original = P._run_git
+        pushes = []
+
+        def counted(workspace, *args, **kwargs):
+            if args and args[0] == "push":
+                pushes.append(args)
+            return original(workspace, *args, **kwargs)
+
+        P._run_git = counted
+        try:
+            second = P.progress_deliver(
+                self.root, state_path=self.state_path, push=True,
+                authorized_by="user",
+                authorization_note="用户再次要求推送 main",
+                **self._push_args())
+        finally:
+            P._run_git = original
+        self.assertEqual(second["action"], "push_blocked")
+        self.assertEqual(second["next_action"], "stop_branch_protection")
+        self.assertEqual(pushes, [])  # 未确认保护变化前不再尝试
+        # 用户确认保护已变化后才真正重试一次。
+        third = P.progress_deliver(
+            self.root, state_path=self.state_path, push=True,
+            authorized_by="user",
+            authorization_note="用户确认分支保护已调整，授权重试推送",
+            confirm_protection_change=True, **self._push_args())
+        self.assertEqual(third["action"], "push_blocked")
+
+    def test_protection_direct_confirm_after_first_rejection_retries(self):
+        """分支保护首次拒绝后，用户直接确认变化必须真正发起一次重试，不能被对账分支吞掉。"""
+        self._ready()
+        remote = self.add_remote("origin")
+        hook = os.path.join(remote, "hooks", "pre-receive")
+        with open(hook, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho 'protected branch' >&2\nexit 1\n")
+        os.chmod(hook, 0o755)
+        first = P.progress_deliver(
+            self.root, state_path=self.state_path, commit=True, push=True,
+            authorized_by="user",
+            authorization_note="用户授权提交并推送 main", **self._push_args())
+        self.assertEqual(first["action"], "push_blocked")
+        original = P._run_git
+        pushes = []
+
+        def counted(workspace, *args, **kwargs):
+            if args and args[0] == "push":
+                pushes.append(args)
+            return original(workspace, *args, **kwargs)
+
+        P._run_git = counted
+        try:
+            # 直接确认（不先做未确认重入）：必须真的重试一次推送。
+            confirmed = P.progress_deliver(
+                self.root, state_path=self.state_path, push=True,
+                authorized_by="user",
+                authorization_note="用户确认分支保护已调整，授权重试推送",
+                confirm_protection_change=True, **self._push_args())
+        finally:
+            P._run_git = original
+        self.assertEqual(len(pushes), 1)  # 真正发起了一次重试（非仅对账）
+        self.assertEqual(confirmed["action"], "push_blocked")  # 仍被拒绝
+
+    def test_push_refuses_head_not_equal_accepted_commit(self):
+        self._ready()
+        self.add_remote()
+        P.progress_deliver(
+            self.root, state_path=self.state_path, commit=True,
+            authorized_by="user",
+            authorization_note="用户授权本地提交本任务文件")
+        # 回到候选基线：HEAD 不再等于已验收提交，不允许拿基线去推送。
+        self.git("reset", "--hard", "HEAD^")
+        with self.assertRaises(S.DotError):
+            P.progress_deliver(
+                self.root, state_path=self.state_path, push=True,
+                authorized_by="user",
+                authorization_note="用户授权推送 main", **self._push_args())
+
+    def test_candidate_change_invalidates_old_instructions(self):
+        self._ready()
+        with open(os.path.join(self.ws, "feature.py"), "a",
+                  encoding="utf-8") as fh:
+            fh.write("# changed after plan\n")
+        head = self.git("rev-parse", "HEAD").strip()
+        with self.assertRaises(S.DotConflict):
+            P.progress_deliver(self.root, state_path=self.state_path,
+                               commit=True, authorized_by="user",
+                               authorization_note="用户授权本地提交本任务文件")
+        delivery = self.loop()["delivery"]
+        self.assertEqual(delivery["state"], "STALE")
+        self.assertIn("交付文件内容变化", delivery["reason"])
+        self.assertFalse(delivery["executed"]["commit"])
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), head)
+        # 旧指令不能被拿来执行
+        with self.assertRaises(S.DotConflict):
+            P.progress_deliver(self.root, state_path=self.state_path)
+
+    def test_foreign_staged_change_blocks_commit(self):
+        self._ready()
+        with open(os.path.join(self.ws, "README.md"), "a",
+                  encoding="utf-8") as fh:
+            fh.write("other author work\n")
+        self.git("add", "--", "README.md")
+        head = self.git("rev-parse", "HEAD").strip()
+        with self.assertRaises(S.DotConflict):
+            P.progress_deliver(self.root, state_path=self.state_path,
+                               commit=True, authorized_by="user",
+                               authorization_note="用户授权本地提交本任务文件")
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), head)
+
+    def test_push_alone_refused_without_prior_commit(self):
+        self._ready()
+        self.add_remote()
+        with self.assertRaises(S.DotError):
+            P.progress_deliver(
+                self.root, state_path=self.state_path, push=True,
+                authorized_by="user",
+                authorization_note="用户授权推送 main", **self._push_args())
+
+    def test_push_requires_repo_branch_scope(self):
+        self._ready()
+        self.add_remote()
+        with self.assertRaises(S.DotError):
+            P.progress_deliver(
+                self.root, state_path=self.state_path, commit=True, push=True,
+                authorized_by="user",
+                authorization_note="用户授权提交并推送",
+                repo="origin", branch="main")
+
+    def test_push_only_after_accepted_local_commit(self):
+        self._ready()
+        remote = self.add_remote()
+        first = P.progress_deliver(
+            self.root, state_path=self.state_path, commit=True,
+            authorized_by="user",
+            authorization_note="用户授权本地提交本任务文件")
+        self.assertEqual(first["action"], "committed")
+        second = P.progress_deliver(
+            self.root, state_path=self.state_path, push=True,
+            authorized_by="user",
+            authorization_note="用户授权推送 main", **self._push_args())
+        self.assertEqual(second["action"], "pushed")
+        head = self.git("rev-parse", "HEAD").strip()
+        remote_head = subprocess.run(
+            ["git", "-C", remote, "rev-parse", "main"],
+            capture_output=True, text=True, timeout=30).stdout.strip()
+        self.assertEqual(remote_head, head)
+        self.assertEqual(len(second["delivery"]["history"]), 2)
+
+    def test_push_timeout_is_unverified_then_reconciles_without_repush(self):
+        self._ready()
+        self.add_remote()
+        P.progress_deliver(
+            self.root, state_path=self.state_path, commit=True,
+            authorized_by="user",
+            authorization_note="用户授权本地提交本任务文件")
+        original = P._run_git
+        pushes = []
+
+        def flaky(workspace, *args, **kwargs):
+            if args and args[0] == "push":
+                pushes.append(args)
+                raise subprocess.TimeoutExpired(cmd="git push", timeout=180)
+            return original(workspace, *args, **kwargs)
+
+        P._run_git = flaky
+        try:
+            first = P.progress_deliver(
+                self.root, state_path=self.state_path, push=True,
+                authorized_by="user",
+                authorization_note="用户授权推送 main", **self._push_args())
+        finally:
+            P._run_git = original
+        self.assertEqual(first["action"], "push_unverified")
+        self.assertEqual(first["next_action"], "pending_remote_verification")
+        push = first["delivery"]["push"]
+        self.assertEqual(push["remote_verify"], "unverified")
+        self.assertEqual(push["remote_sha"], "")
+        # 结果不明后重入：只对账、不重推。
+        second = P.progress_deliver(
+            self.root, state_path=self.state_path, push=True,
+            authorized_by="user",
+            authorization_note="用户授权推送 main", **self._push_args())
+        self.assertEqual(len(pushes), 1)
+        self.assertTrue(second["delivery"]["push"]["reconciled"])
+        self.assertFalse(second["delivery"]["push"]["repush"])
+        self.assertIn(second["action"], ("pushed", "push_unverified"))
+
+    def test_push_unverified_on_one_remote_does_not_suppress_other_remote(self):
+        """跨目标继承缺陷：仓库 A 的 PUSH_UNVERIFIED 不得抑制/冒充对仓库 B 的同 SHA 推送。"""
+        self._ready()               # 计划生成时无 remote，plan.push.remote 为空
+        self.add_remote("origin")   # 基线已推到 origin
+        mirror = self.add_remote("mirror")  # 基线已推到 mirror（尚无本次提交）
+        P.progress_deliver(
+            self.root, state_path=self.state_path, commit=True,
+            authorized_by="user",
+            authorization_note="用户授权本地提交本任务文件")
+        sha = self.git("rev-parse", "HEAD").strip()
+        original = P._run_git
+        real_push_targets = []
+
+        def flaky(workspace, *args, **kwargs):
+            if args and args[0] == "push":
+                real_push_targets.append(args)
+                raise subprocess.TimeoutExpired(cmd="git push", timeout=180)
+            return original(workspace, *args, **kwargs)
+
+        P._run_git = flaky
+        try:
+            first = P.progress_deliver(
+                self.root, state_path=self.state_path, push=True,
+                authorized_by="user",
+                authorization_note="用户授权推送 origin main",
+                repo="origin", branch="main",
+                scope="main 分支：本任务 feature.py")
+        finally:
+            P._run_git = original
+        self.assertEqual(first["action"], "push_unverified")
+        self.assertEqual(first["delivery"]["push"]["remote"], "origin")
+        # 同一提交改推另一个 remote：必须真正推送，而不是把 origin 的待核验/历史核验
+        # 继承成 mirror 的结果。
+        second = P.progress_deliver(
+            self.root, state_path=self.state_path, push=True,
+            authorized_by="user",
+            authorization_note="用户授权推送 mirror main",
+            repo="mirror", branch="main",
+            scope="main 分支：本任务 feature.py")
+        self.assertTrue(second["push_executed"])
+        self.assertEqual(second["action"], "pushed")
+        self.assertEqual(second["delivery"]["push"]["remote"], "mirror")
+        # mirror 裸库确实收到了这枚提交（不是靠继承 origin 的核验冒充）。
+        mirror_head = subprocess.run(
+            ["git", "-C", mirror, "rev-parse", "main"],
+            capture_output=True, text=True, timeout=30).stdout.strip()
+        self.assertEqual(mirror_head, sha)
+
+    def test_same_target_reverifies_remote_instead_of_trusting_history(self):
+        """同一目标已验证后，远端若被改动，重入必须重查远端报 mismatch，而不是假 PUSHED。"""
+        self._ready()
+        origin = self.add_remote("origin")
+        base = self.git("rev-parse", "HEAD").strip()
+        P.progress_deliver(
+            self.root, state_path=self.state_path, commit=True, push=True,
+            authorized_by="user",
+            authorization_note="用户授权提交并推送 main", **self._push_args())
+        sha = self.git("rev-parse", "HEAD").strip()
+        self.assertNotEqual(sha, base)
+        # 模拟远端分支被他人回退：origin/main 不再指向已推送提交。
+        subprocess.run(
+            ["git", "-C", origin, "update-ref", "refs/heads/main", base],
+            check=True, capture_output=True)
+        res = P.progress_deliver(
+            self.root, state_path=self.state_path, push=True,
+            authorized_by="user",
+            authorization_note="用户授权再次推送 main", **self._push_args())
+        self.assertEqual(res["action"], "push_unverified")
+        self.assertEqual(res["delivery"]["push"]["remote_verify"], "mismatch")
+        self.assertFalse(res["delivery"]["push"]["repush"])
+
+    def test_remote_divergence_is_recorded_and_never_repushed(self):
+        self._ready()
+        self.add_remote()
+        P.progress_deliver(
+            self.root, state_path=self.state_path, commit=True,
+            authorized_by="user",
+            authorization_note="用户授权本地提交本任务文件")
+        target = self.git("rev-parse", "HEAD").strip()
+        original_remote = P._remote_branch_sha
+        original_run = P._run_git
+        pushes = []
+
+        def diverged(workspace, repo, branch):
+            return "f" * 40, ""
+
+        def counting(workspace, *args, **kwargs):
+            if args and args[0] == "push":
+                pushes.append(args)
+            return original_run(workspace, *args, **kwargs)
+
+        P._remote_branch_sha = diverged
+        P._run_git = counting
+        try:
+            first = P.progress_deliver(
+                self.root, state_path=self.state_path, push=True,
+                authorized_by="user",
+                authorization_note="用户授权推送 main", **self._push_args())
+            second = P.progress_deliver(
+                self.root, state_path=self.state_path, push=True,
+                authorized_by="user",
+                authorization_note="用户授权推送 main", **self._push_args())
+        finally:
+            P._remote_branch_sha = original_remote
+            P._run_git = original_run
+        self.assertEqual(first["action"], "push_unverified")
+        self.assertEqual(first["delivery"]["push"]["remote_verify"], "mismatch")
+        self.assertFalse(first["delivery"]["push"]["verified"])
+        # 远端分歧只记录，不重推；重入仍是对账。
+        self.assertEqual(len(pushes), 1)
+        self.assertEqual(second["delivery"]["push"]["remote_verify"], "mismatch")
+        self.assertTrue(second["delivery"]["push"]["reconciled"])
+        self.assertFalse(second["delivery"]["push"]["repush"])
+        self.assertEqual(second["delivery"]["push"]["target_sha"], target)
+
+    def test_replay_commit_does_not_duplicate_commit(self):
+        self._ready()
+        first = P.progress_deliver(
+            self.root, state_path=self.state_path, commit=True,
+            authorized_by="user",
+            authorization_note="用户授权本地提交本任务文件")
+        self.assertEqual(first["action"], "committed")
+        head = self.git("rev-parse", "HEAD").strip()
+        second = P.progress_deliver(
+            self.root, state_path=self.state_path, commit=True,
+            authorized_by="user",
+            authorization_note="用户授权本地提交本任务文件")
+        self.assertEqual(second["action"], "committed")
+        commit = second["delivery"]["commit"]
+        self.assertTrue(commit["carried_forward"])
+        self.assertEqual(commit["sha"], head)
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), head)
+        count = int(self.git("rev-list", "--count", "HEAD").strip())
+        self.assertEqual(count, 2)  # 基线 + 本次提交，没有重复提交
+
+    def test_commit_authorization_binds_workspace_branch_and_base(self):
+        plan = self._ready()
+        result = P.progress_deliver(
+            self.root, state_path=self.state_path, commit=True,
+            authorized_by="user",
+            authorization_note="用户授权本地提交本任务文件")
+        entry = result["delivery"]["authorization"]
+        self.assertEqual(entry["source"], "caller-declared")
+        auth = entry["commit"]
+        self.assertEqual(auth["workspace"], os.path.realpath(self.ws))
+        self.assertEqual(auth["branch"], "main")
+        self.assertEqual(auth["base_head"], plan["candidate"]["git_head"])
+        self.assertEqual(auth["path_scope"], ["feature.py"])
+        self.assertEqual(entry["push"],
+                         {"requested": False, "state": "NOT_AUTHORIZED"})
+
+    def test_delivery_rejects_workspace_override(self):
+        """交付执行只作用于任务工作区：--workspace 指向别处必须拒绝。"""
+        self._ready()
+        other = tempfile.TemporaryDirectory()
+        self.addCleanup(other.cleanup)
+        subprocess.run(["git", "init", "-b", "main", other.name],
+                       check=True, capture_output=True)
+        head = self.git("rev-parse", "HEAD").strip()
+        with self.assertRaises(S.DotError):
+            P.progress_deliver(
+                self.root, state_path=self.state_path, commit=True,
+                authorized_by="user",
+                authorization_note="用户授权本地提交本任务文件",
+                workspace=other.name)
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), head)
+
+    def test_commit_refuses_preexisting_index_entry(self):
+        self._ready(files=("feature.py", "feature2.py"))
+        self.git("add", "--", "feature2.py")
+        head = self.git("rev-parse", "HEAD").strip()
+        with self.assertRaises(S.DotConflict):
+            P.progress_deliver(
+                self.root, state_path=self.state_path, commit=True,
+                authorized_by="user",
+                authorization_note="用户授权本地提交本任务文件")
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), head)
+
+    def test_push_scope_must_name_branch(self):
+        self._ready()
+        self.add_remote()
+        with self.assertRaises(S.DotError):
+            P.progress_deliver(
+                self.root, state_path=self.state_path, commit=True, push=True,
+                authorized_by="user",
+                authorization_note="用户授权提交并推送",
+                repo="origin", branch="main", scope="本任务文件")
+
+    def test_failed_commit_is_not_reused_or_pushed(self):
+        """提交已产生但核验失败：不得当作候选复用，也不得推送。"""
+        self._ready()
+        original = P._verify_commit
+        P._verify_commit = lambda *a, **k: (False, "模拟提交树与冻结候选不一致")
+        try:
+            with self.assertRaises(S.DotConflict) as ctx:
+                P.progress_deliver(
+                    self.root, state_path=self.state_path, commit=True,
+                    authorized_by="user",
+                    authorization_note="用户授权本地提交本任务文件")
+        finally:
+            P._verify_commit = original
+        self.assertTrue(getattr(ctx.exception, "commit_sha", ""))
+        head = self.git("rev-parse", "HEAD").strip()
+        delivery = self.loop()["delivery"]
+        self.assertEqual(delivery["state"], "COMMIT_BLOCKED")
+        self.assertTrue(delivery["commit"]["executed"])
+        self.assertEqual(delivery["commit"]["verification"], "failed")
+        with self.assertRaises(S.DotError) as guarded:
+            P.progress_deliver(
+                self.root, state_path=self.state_path, commit=True, push=True,
+                authorized_by="user",
+                authorization_note="用户授权提交并推送", **self._push_args())
+        self.assertIn("未通过核验", str(guarded.exception))
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), head)
+
+    def test_push_refuses_remote_with_multiple_endpoints(self):
+        """同一 remote 配置多个 push URL：无法证明只写一个端点，拒绝推送。"""
+        self._ready()
+        bare = self.add_remote()
+        extra = tempfile.TemporaryDirectory()
+        self.addCleanup(extra.cleanup)
+        subprocess.run(["git", "init", "--bare", "-b", "main", extra.name],
+                       check=True, capture_output=True)
+        self.git("remote", "set-url", "--add", "--push", "origin", extra.name)
+        before = subprocess.run(["git", "-C", bare, "rev-parse",
+                                 "refs/heads/main"],
+                                capture_output=True, text=True).stdout.strip()
+        P.progress_deliver(
+            self.root, state_path=self.state_path, commit=True,
+            authorized_by="user",
+            authorization_note="用户授权本地提交本任务文件")
+        with self.assertRaises(S.DotError) as ctx:
+            P.progress_deliver(
+                self.root, state_path=self.state_path, push=True,
+                authorized_by="user",
+                authorization_note="用户授权推送 main", **self._push_args())
+        self.assertIn("唯一且相同", str(ctx.exception))
+        after = subprocess.run(["git", "-C", bare, "rev-parse",
+                                "refs/heads/main"],
+                               capture_output=True, text=True).stdout.strip()
+        self.assertEqual(before, after)
 
 
 class DriveTests(Base):

@@ -1,6 +1,6 @@
 ---
 name: copilot
-description: "Copilot v9.26.0 轻量协作治理：任务承接、合同与完成条件、状态与证据登记、用户输入落地（`input --consume`）、PARTIAL 强制续跑、认知咨询与 G1–G3 收口。用于多步骤工程任务、跨会话续跑、需要证据与审计绑定、用户明确要求独立复核（REVIEW）或评审优化的场景；单步小改与纯问答不进入。只做治理，不实施工程、不替代技术决策；ZCode 原生 Agent 才是执行与技术决策主体。用户批准/授权/解除阻塞必须落到原任务，钩子只记录不推断授权。PARTIAL 不是终点：仍有授权内可执行工作就继续；阻塞按工作项成立，单项缺授权不冻结整个任务。认知默认 gpt-6.2-sol（Astra 可显式选择且是唯一单次兜底；high、零工具单轮），为 advisory：按 T0–T3 与用户原始意图决定窗口，评审优化任务强制一次真实主模型 CONSULT（兜底不算、未兑现则收口失败关闭）；命令行 --cognition 只影响当次调用，任务级策略由 start/cognition-policy 持久化。REVIEW 仅在用户明确要求时执行。不新增第二套规则系统，不修改 Provider、模型路由与凭据。G4 已退役。另含模型推理幂等与未知结果边界、只读能力评测入口、召回过期/冲突标记与沉淀质量检查、建议-验证分离与逐条验证失败关闭、Finding 来源追踪（不推断历史来源）、评测基线逐文件校验、能力评测三态独立复核。另含外部长期 Agent Dot 的 Activity 观察、责任治理、Chrome Bridge 单次发送与 UPDATE 反馈；PARTIAL 经 GUIDANCE 循环持续推进，PASS 自动进入 POST_PASS_REVIEW，Git 交付只生成指令。"
+description: "Copilot v9.27.0 轻量协作治理：任务承接、合同与完成条件、状态与证据登记、用户输入落地（`input --consume`）、PARTIAL 强制续跑、认知咨询与 G1–G3 收口。用于多步骤工程任务、跨会话续跑、需要证据与审计绑定、用户明确要求独立复核（REVIEW）或评审优化的场景；单步小改与纯问答不进入。只做治理，不实施工程、不替代技术决策；ZCode 原生 Agent 才是执行与技术决策主体。用户批准/授权/解除阻塞必须落到原任务，钩子只记录不推断授权。PARTIAL 不是终点：仍有授权内可执行工作就继续；阻塞按工作项成立，单项缺授权不冻结整个任务。认知默认 gpt-6.2-sol（Astra 可显式选择且是唯一单次兜底；high、零工具单轮），为 advisory：按 T0–T3 与用户原始意图决定窗口，评审优化任务强制一次真实主模型 CONSULT（兜底不算、未兑现则收口失败关闭）；命令行 --cognition 只影响当次调用，任务级策略由 start/cognition-policy 持久化。REVIEW 仅在用户明确要求时执行。不新增第二套规则系统，不修改 Provider、模型路由与凭据。G4 已退役。另含模型推理幂等与未知结果边界、只读能力评测入口、召回过期/冲突标记与沉淀质量检查、建议-验证分离与逐条验证失败关闭、Finding 来源追踪（不推断历史来源）、评测基线逐文件校验、能力评测三态独立复核。另含外部长期 Agent Dot 的 Activity 观察、责任治理、Chrome Bridge 单次发送与 UPDATE 反馈；PARTIAL 经 GUIDANCE 循环持续推进，PASS 自动进入 POST_PASS_REVIEW 并生成绑定最终候选的 Git 交付指令，commit/push 按分别校验的授权执行（未授权只给指令、分支保护拒绝即停、不建 PR）；BLOCKED 同一阻塞只提醒一次。"
 when_to_use: >
   需要把多步骤工程任务纳入可追踪治理时：合同/完成条件需要固定、证据与审计需要绑定、
   长任务需要 PARTIAL 持续推进与上下文恢复、存在真实认知价值信号（架构取舍、多方案
@@ -8,7 +8,7 @@ when_to_use: >
   或只读查看历史调用与台账。简单、单步、低风险任务直接由 ZCode 原生完成，不进入本 Skill。
 ---
 
-# copilot：轻量协作治理（v9.26.0）
+# copilot：轻量协作治理（v9.27.0）
 
 Copilot 是运行在 ZCode 内的**协作治理层**，不是决策模型，也不是执行体。它负责把任务变成可
 追踪的合同、状态、证据与收口条件，并在任务没有真正完成时继续推进。
@@ -864,7 +864,7 @@ python3 -B scripts/efficiency_report.py --workspace <ws> [--workspace <ws2>] \
 集中修复 → 定向验证 → 收口**。认知不是收口前提：主代理判断材料是否具备、意见是否有增量价值。
 目标 1–2 轮收敛是性能目标，不是硬上限；不得为减少轮次而漏报或降低标准。
 
-## Dot 长期协作（v9.26.0）
+## Dot 长期协作（v9.27.0）
 
 外部长期 Agent Dot 的治理入口是 `scripts/dot_control.py`（本地确定性脚本：不联网、
 不启动浏览器、不调用模型）。协议细节见 `references/dot.md`，架构与取舍见
@@ -880,7 +880,7 @@ python3 -B scripts/efficiency_report.py --workspace <ws> [--workspace <ws2>] \
 - **验证边界**：单测/CLI 并发用真实子进程；真实 GUI 验收（Activity 读取、短消息、
   长回复、锁冲突、身份错配、人工接管）不可由 mock 替代，须留证据。
 
-### Dot 驱动持续推进与 PASS 收口（v9.26.0）
+### Dot 驱动持续推进与 PASS 收口（v9.27.0）
 
 启用推进循环的任务（`dot_control.py progress-init`）在 `drive` 中自动串接：
 
@@ -892,7 +892,8 @@ PARTIAL → DOT_GUIDANCE（GUIDANCE 草稿，foreground=false）
 PASS    → POST_PASS_REVIEW（Dot 目标完成度/遗漏/必须修复/Git 建议）
         → 本地逐条裁定（confirmed → 回到状态机；out_of_scope → continuation 候选；
           unverified → 补证后重裁；discharged → 核实后不成立；可选优化 accepted/declined）
-        → progress-delivery（Git 交付计划，commit/push = NOT_AUTHORIZED，不执行）
+        → progress-delivery（Git 交付指令，绑定最终候选；commit/push = NOT_AUTHORIZED）
+        → progress-deliver（按分别校验的 commit/push 授权执行；未授权只留指令）
         → G1–G3 收口
 ```
 
@@ -907,11 +908,24 @@ PASS    → POST_PASS_REVIEW（Dot 目标完成度/遗漏/必须修复/Git 建�
   不执行 Dot 给出的命令，不因 Dot 意见替代 SOL。
 - **无进展升级**：连续 2 轮无进展 → `REPLAN_REQUIRED`（`DotNeedsUser`），不得用重复咨询
   维持 ACTIVE；真实外部阻塞才 `BLOCKED`，记录原因/证据/责任方/解除条件，解除后自动恢复。
+  同一 `block_key` 的阻塞只提醒一次（`blocked_unchanged`），实质变化（新增/改因/改所需
+  条件）才再次打扰；解除时清空记录，将来同一阻塞视为新的打扰点。
+- **迟到回复须复核适用性**：GUIDANCE 回复基于请求时的 `materials_digest`；现场材料已变化
+  时 `progress-guidance` 拒绝直接套用（`DotNeedsUser`），必须用 `--confirm-stale` 连同理由
+  登记“仍适用于当前现场”，不重启已解决事项；原缺口已关闭或已换缺口时只留档
+  （`parked_gap_closed`），不派发。
 - **后台边界**：后台 GENERATE 只写 `PREPARED` 且 `send_allowed=false`；发送必须显式
   `bridge-permit` + 前台确认，许可点击前消耗、失败不复位；`SEND_UNKNOWN` 只对账。
 - **PASS 后不自动收口**：审查、必须修复裁定与交付计划未完成前 `drive` 返回
   `EXIT_EXECUTE`；confirmed 必须修复项阻止收口并要求回到状态机，unverified 未补证同样
   阻止交付。历史 CLOSED 任务只读，能力延续另建 continuation task 并继承证据。
+- **Git 交付与工程状态分离**：`progress-delivery` 只生成绑定最终候选
+  （`verification_digest`/`git_head`/`git_branch`/`files_digest`）的指令；
+  `progress-deliver` 分别校验 commit 与 push 授权及仓库/分支/范围（授权记录标注
+  `caller-declared`，不是凭据），只按 `task_confirmed` 明确路径暂存且要求暂存区先为空，
+  提交后再核对父提交、变更路径与 blob 身份，未授权只返回指令，分支保护拒绝即停（不
+  `--force`、不建 PR），push 结果不明/远端核验超时记 `PUSH_UNVERIFIED` 且只对账不重推。
+  交付记录只写推进循环台账，不改写 `state.json`，也不回退工程 PASS。
 - **审查产物不参与材料绑定**：`POST_PASS_REVIEW` 自己的请求/回复用
   `evidence --add --review-artifact` 登记，照常受 G2 校验并留档，但不进入
   `materials_digest`/`progress_digest`。否则“登记这次审查的证据”会把同一次审查判成
@@ -977,8 +991,8 @@ PASS    → POST_PASS_REVIEW（Dot 目标完成度/遗漏/必须修复/Git 建�
 
 ## 版本
 
-当前 **v9.26.0**（Dot 驱动持续推进：Activity 观察、责任治理、GUIDANCE 循环、POST_PASS_REVIEW、
-Git 交付建议、UPDATE 反馈、调度与 Chrome Bridge）。逐版本变更、设计理由与
+当前 **v9.27.0**（Dot 驱动持续推进：Activity 观察、责任治理、GUIDANCE 循环、POST_PASS_REVIEW、
+Git 交付指令与按分别授权执行、BLOCKED 单次提醒、UPDATE 反馈、调度与 Chrome Bridge）。逐版本变更、设计理由与
 实测数据见 `references/history.md`；本文件只保留当前规则，不复述历史。
 
 - **能力评测三态**：独立复核分 `verified`/`plausible`/`failed`，`plausible` 单列，只有
