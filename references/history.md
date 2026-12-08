@@ -24,6 +24,34 @@
 
 <!-- v9.5.0–v9.7.1 条目于 2026-11-24 从 SKILL.md 版本段迁入，正文未改写；SKILL.md 只保留当前版本与跨版本不变量。 -->
 
+## v9.28.0（2026-12-08）Dot 目标推进与自动交付闭环
+
+把 Dot 从“被动收消息”升级为“长期责任主体”：不再依赖手工 `progress-init` 或用户复制
+粘贴，PASS/PARTIAL/BLOCKED 自动交接、责任按 Task ID 落本地台账、活动有账本、跨会话可
+巡检恢复，GitHub 交付按十二步逐项授权。
+
+- **根因**：v9.27.0 及以前的推进循环必须显式 `progress-init`；`dot_registry` v2 从未被
+  初始化，没有 task→责任映射；没有本地活动账本；legacy 闭包不写 `dot_loop`，因此 PASS
+  只是普通收口，不产生任何 Dot 交接。
+- **自动接管**：`dot_progress.configure/config_identity/loop_enabled_for_state` 与 `drive`
+  内的自动初始化（`find_progress` 缺失 → `auto_identity`；无配置明确拒绝）。
+- **责任 upsert**：`dot_registry.upsert_task` 以原 Task ID 为锚；`RUNNING/PARTIAL→ACTIVE`、
+  `PASS→UPDATE_READY`、`BLOCKED→WAITING`、`CLOSED→COMPLETED`；终态不改写，重复调用幂等。
+- **活动账本**：`scripts/dot_events.py`（`copilot-dot-activity-event/v1`，12 类事件，稳定
+  event_key + 文件锁 + 幂等）；只记录真实发生的事件，`HANDOFF_RECEIVED` 是唯一的“外部
+  已确认”类型。
+- **完整合同交接**：GUIDANCE 与 POST_PASS_REVIEW 正文携带 Task ID、目标、完成条件、
+  已做/未做、项目/仓库、证据索引、逐动作授权、依赖、认知义务、下一步与报告要求。
+- **Dispatcher**：`progress-dispatch` 巡检启用任务，返回 `advanced`/`needs_send`/
+  `needs_user`；状态只在本地文件，进程重启与新会话可直接再跑。
+- **BLOCKED 归因**：`user-decision`/`authorization`/`external-resource`/
+  `technical-dead-end`/`insufficient-evidence` 五类，确定性分类。
+- **GitHub 十二步交付**：`scripts/dot_delivery.py` 逐动作授权、候选绑定、
+  `MAX_ATTEMPTS` 上限、CI/HEAD/Mergeability 校验、只清理本任务临时分支、交付包与
+  `chatgpt_return`（默认 `NOT_AVAILABLE`，Dot Activity 不被当作 ChatGPT 收件）。
+- **证据**：`tests/test_dot_v928.py` 21 项；全量 `tests` 1832 OK；legacy 853 项
+  99F/47E/32S，失败 ID 集合与 `HEAD` 纯净树一致；运行时同步 0/0。
+
 ## v9.27.0（2026-12-08）Dot 交付按分别授权执行、BLOCKED 单次提醒与迟到回复复核
 
 在 v9.26.0 推进循环之上，补齐“PASS 后指令可执行但必须按授权边界执行”和“只在

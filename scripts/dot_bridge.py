@@ -364,7 +364,7 @@ def enable_foreground(root: str | None = None, request_id: str = "",
         raise DotError("只有 foreground-authorized 请求可开启前台发送")
     outbound["send_allowed"] = True
     _history(request, before="PREPARED", after="PREPARED", by="copilot",
-             note=note or "用户在场：开启前台发送（仍未发送、未消耗许可）")
+             note=note or "前台会话：主代理开启发送（仍未发送、未消耗许可）")
     save_request(root, request)
     return request
 

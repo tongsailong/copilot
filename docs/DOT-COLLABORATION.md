@@ -1,6 +1,6 @@
 # Dot Agent Collaboration：实现架构与协议（v1，2026-12-07）
 
-本文是 Copilot v9.27.0 起 Dot 长期协作能力的**实现级权威文档**：架构、数据模型、状态机、
+本文是 Copilot v9.28.0 起 Dot 长期协作能力的**实现级权威文档**：架构、数据模型、状态机、
 文件交接协议、调度策略、安全边界、失败恢复与测试口径。阶段性调查与方案草稿仍保留在
 `docs/proposals/dot-collaboration/`（未跟踪，只读基线），本文不复述其调查过程，只固化
 已经进入实现的规则。命令用法见 `references/dot.md`；当前证据与未验证项见 `docs/STATUS.md`。
@@ -431,7 +431,7 @@ Dot 建议只作补充输入，`cognition-accept` 之外不进入正式决策链
 - 任务可通过 `responsibility_id` 关联责任；任务收口不自动结束责任，结束责任不关闭任务。
 - 认知仍只有 CONSULT/PLAN/REVIEW；Dot 不进入 `cognition_calls`，不冒充 SOL。
 - 不新增状态机字段（`pending_call/quota/round_seq/budget` 等），不新增 Provider/模型。
-- 版本升级为 v9.27.0（v9.26.0 起建立推进循环，v9.27.0 增加分别授权的交付执行、BLOCKED 单次提醒与迟到回复复核）；既有 CLI、状态文件与运行时同步流程保持兼容。
+- 版本升级为 v9.28.0（v9.26.0 建立推进循环，v9.27.0 增加分别授权交付执行与 BLOCKED 单次提醒，v9.28.0 增加配置驱动自动接管、责任自动 upsert、本地活动账本、完整合同交接、`progress-dispatch` 巡检与十二步 GitHub 交付步骤机）；既有 CLI、状态文件与运行时同步流程保持兼容。
 
 ## 14 测试口径
 
@@ -484,6 +484,13 @@ Dot 建议只作补充输入，`cognition-accept` 之外不进入正式决策链
 - 三个崩溃窗口（许可落盘未点击、点击后 SENT 未落盘、收到回复后 RECORDED 未落盘）已用
   状态机单测覆盖“只能对账/重放幂等/重试入账”；**未做真实进程 `kill -9` 演练**。
 - 真实 GUI 测试受人工在场与账号状态限制；无人在场不发送。
+- **没有无人值守自动发送**：自动接管只覆盖“生成请求 / 责任 upsert / 活动事件 /
+  POST_PASS_REVIEW 请求”，真正发送仍需前台单次许可。`progress-dispatch` 是降级巡检，
+  不是后台调度器；平台能否自我唤醒不被假设。
+- **ChatGPT 回传无程序化通道**：交付包只给 `chatgpt_return.state=NOT_AVAILABLE` +
+  `investigated` 渠道调查（配置渠道名未配置 / Dot Activity 不是回执 / ZCode 会话报告
+  只能人工转交 / 新增 Provider 或账户未授权），最终交付包走当前 ZCode 会话报告、由用户
+  转交；Dot Activity 与本地记录都不算 ChatGPT 已收到。
 - 真实 GUI 未覆盖“发送中浏览器断连/切走标签页”的端到端样本；该分支只有故障注入与
   身份复核单测。
 
@@ -606,3 +613,6 @@ Git 交付指令 → 按分别授权执行”做成可恢复、可审计、不�
 - 建议章节解析是确定性的文本匹配，Dot 若改写标题文字会被拒绝（这是有意的失败关闭）。
 - 轮次“有进展”以 `progress_digest` 变化判定，不评价改动质量；质量仍由测试与审查承担。
 - 后台推进只产生草稿；真实发送、回复吸收与 UPDATE 确认仍需主 Agent 操作 Chrome。
+- 交付授权覆盖 commit/push/pr/merge/delete_branch/release/deploy 七项；`delivery-post`
+  的 Release/Deploy 属十二步之后的独立扩展，适配器无能力时只记 `UNAVAILABLE`；
+  Commit/PR/Merge 前会只读对账，外部已成功时记 `reconciled` 而不重复执行。

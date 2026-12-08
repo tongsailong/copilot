@@ -304,6 +304,54 @@ class GuidanceTests(Base):
         self.assertEqual(row["disposition"], "parked_gap_closed")
         self.assertFalse(row.get("next_action"))
 
+    def test_guidance_decision_recordable_while_running(self):
+        """RUNNING（仍有可领取工作项）下发出的咨询，回复后必须能登记决定。
+
+        真实 `drive` 会先派生 AUTO 工作项，任务因此处于 RUNNING；若只认
+        PARTIAL，回复到达时会被判成“缺口已关闭”，决定永远无法登记。
+        """
+        self.make_state(with_loop=True)
+        G.plan_state(self.state_path, {
+            "summary": "推进实现",
+            "actions": [{"id": "A1", "title": "实现 C1",
+                         "goal": "完成 C1 的实现",
+                         "expected_evidence": "E1"}]})
+        self.assertEqual(
+            G.evaluate(G.load_state(self.state_path))["phase"], "RUNNING")
+        created = P.progress_advance(self.root, state_path=self.state_path,
+                                     source="drive")
+        self.assertEqual(created["action"], "request_created")
+        request = B.load_request(self.root, created["request_id"])
+        self.deliver_reply(request["request_id"], self.guidance_text())
+        result = P.progress_guidance(
+            self.root, state_path=self.state_path,
+            request_id=request["request_id"], decision="accepted",
+            rationale="现场核查后确认该路线与当前证据一致",
+            evidence_refs=["E1"])
+        self.assertFalse(result.get("parked"), result)
+        self.assertEqual(result["decision"], "accepted")
+
+    def test_parked_round_does_not_deadlock_next_consultation(self):
+        """缺口关闭后被挂起的轮次不得再以 advice_undecided 卡死推进循环。"""
+        self.make_state(with_loop=True)
+        request = self.draft_request()
+        self.deliver_reply(request["request_id"], self.guidance_text())
+        # 先让推进循环同步 Bridge 状态（真实流程由 advance 完成）。
+        P.progress_advance(self.root, state_path=self.state_path, source="drive")
+        loop = self.loop()
+        loop["iteration_id"] = int(loop.get("iteration_id") or 1) + 1
+        P.save_progress(self.root, loop)
+        parked = P.progress_guidance(
+            self.root, state_path=self.state_path,
+            request_id=request["request_id"], decision="accepted",
+            rationale="现场核查后确认该建议已不适用于当前缺口",
+            evidence_refs=["E1"])
+        self.assertTrue(parked["parked"])
+        snapshot = P.build_snapshot(G.load_state(self.state_path))
+        ok, reason = P.consultation_eligibility(self.loop(), snapshot,
+                                                allow_running=True)
+        self.assertTrue(ok, reason)
+
     def test_repeat_same_decision_is_idempotent(self):
         """同一请求重复登记同一决定：幂等返回，不复活已完成的动作。"""
         self.make_state(with_loop=True)

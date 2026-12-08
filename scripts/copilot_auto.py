@@ -255,10 +255,11 @@ def _drive_cognition_step(path: str, args, *, gates_passed: bool = False,
 
 
 def _progress_enabled(state: dict) -> bool:
+    """推进循环是否生效：显式初始化，或配置启用自动接管（v9.28）。"""
     if PROGRESS is None:
         return False
     try:
-        return PROGRESS.loop_for_state(state) is not None
+        return bool(PROGRESS.loop_enabled_for_state(state))
     except Exception:  # noqa: BLE001 - 推进循环损坏不应阻断常规 drive
         return False
 
@@ -299,7 +300,7 @@ def _print_progress_result(result: dict) -> None:
         if result.get("send_allowed"):
             print(f"  下一步（前台）：{result.get('command')}")
         elif kind != "POST_PASS_REVIEW":
-            print("  当前为后台草稿（send_allowed=false）；用户在场时运行："
+            print("  当前为后台草稿（send_allowed=false）；前台会话中运行："
                   f"dot_control.py progress-advance --state <state> --foreground")
         elif result.get("command"):
             print(f"  下一步：{result.get('command')}")

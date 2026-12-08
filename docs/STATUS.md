@@ -10,9 +10,73 @@
 > 默认配置。
 
 更新：2026-12-08 CST。本文件只记录现场可核实的事实；规划与未完成事项单独标注。
-当前工作区：**v9.26.0 已合并 `main` `030abae`（PR #44）；v9.27.0 在本地工作树，未提交**。
+当前工作区：**远端 `main` 为 `15d2e5a`（v9.27.0，PR #45）；v9.28.0 在本地工作树，未提交**。
 本轮未 commit / push / PR / 合并 / Tag / Release（未授权），只做本地源码、测试、报告与
-运行时同步。
+运行时同步；为满足基线校验，仅 `git add` 了两个新增分发脚本（未提交）。
+
+## v9.28.0 Dot 目标推进与自动交付闭环（2026-12-08）
+
+- **根因（现场证据）**：v9.27.0 及以前 Dot 推进循环必须手工 `progress-init`；`dot_registry`
+  v2 从未被初始化、没有 task→责任映射、没有本地活动账本；legacy 闭包路径不写 `dot_loop`，
+  所以 PASS 只是普通收口，不产生 Dot 交接（证据任务 `collab-unified-upgrade-2026-12-08`、
+  `c3-postpass-isolated-2026-12-08` 的 `state.json` 均无 `dot_loop`）。
+- **新增模块**：`scripts/dot_events.py`（本地活动账本 `activity-events.jsonl`，12 类事件，
+  稳定 event_key + 文件锁 + 幂等追加），`scripts/dot_delivery.py`（GitHub 十二步交付步骤机：
+  PREFLIGHT/AUTHORIZATION/COMMIT/PUSH_BRANCH/PULL_REQUEST/CI_VERIFY/HEAD_BINDING/
+  MERGEABILITY/MERGE/REMOTE_VERIFY/CLEANUP/REPORT，逐动作授权、候选绑定、失败计数上限、
+  交付包与 `chatgpt_return` 能力声明）。
+- **自动接管**：`dot_progress.configure/config_identity/loop_enabled_for_state`；
+  `drive` 在启用任务上 `find_progress` 缺失即用 `auto_identity` 自动初始化（无配置则明确
+  拒绝），PASS/PARTIAL/BLOCKED 自动交接并写入责任与活动，不再依赖手工 `progress-init`。
+- **责任自动 upsert**：`dot_registry.upsert_task` + `dot_progress.task_ref_for` 以原
+  Task ID 为锚，`RUNNING/PARTIAL→ACTIVE`、`PASS→UPDATE_READY`、`BLOCKED→WAITING`、
+  `CLOSED→COMPLETED`；终态责任不被覆盖，重复调用幂等（`task_already_linked`）。
+- **完整合同交接**：GUIDANCE / POST_PASS_REVIEW 正文携带 Task ID、目标、完成条件、
+  已做/未做、项目与仓库、证据索引、逐动作授权、依赖、认知义务、下一步与 ZCode 报告要求
+  （`_handoff_context` / `_post_pass_materials`）。
+- **Dispatcher**：`dot_control.py progress-dispatch` 巡检启用的任务，输出 `advanced` /
+  `needs_send`（附 `bridge-permit` 命令）/ `needs_user`，跳过已收口任务；状态全部在本地
+  文件里，进程重启或新会话可直接再跑（跨会话恢复）。
+- **BLOCKED 五类归因**：`user-decision` / `authorization` / `external-resource` /
+  `technical-dead-end` / `insufficient-evidence`（确定性关键词分类），事件与返回值都带
+  `block_category`。
+- **交付扩展与对账**：`AUTHORIZATION` 覆盖 commit/push/pr/merge/delete_branch/release/
+  deploy 七项并单列 `post_delivery`；`delivery-post --step RELEASE|DEPLOY` 是十二步之后的
+  独立扩展（需 `REPORT` DONE + 单独授权，适配器无能力时记 `UNAVAILABLE`，不声明已发布/
+  已部署）。COMMIT 前只读核对 HEAD 是否已是计划提交、PULL_REQUEST 前按 head 分支查同一
+  PR，命中记 `reconciled`，不重复提交/建 PR。
+- **事件阶段语义**：每条活动事件落盘 `stage`（handoff/responsibility/review/engineering/
+  delivery/block/decision 固定映射，传错即报错）与 `external`（仅 `HANDOFF_RECEIVED`），
+  阶段不靠时间差推断。
+- **测试**：`tests/test_dot_v928.py` **46 项**（自动接管、PASS 自动 POST_PASS、重复 PASS
+  不重复建请求、PARTIAL 责任 ACTIVE+task_ref、事件去重/非法类型拒绝/阶段语义、BLOCKED 分类、
+  dispatch 推进/跳过/幂等、未发送请求跨进程巡检恢复、十二步成功路径+交付包、未授权即停、
+  授权须 user+note、步骤顺序、HEAD 不符拒绝、CI 失败不绕过、cleanup 须已核验合并、
+  候选变化使旧证据失效、合并尝试上限、报告列出未验证项、外部已合并只对账不重合并、
+  Commit/PR 对账与绑定拒绝、逐动作授权、Release/Deploy 单独授权与 UNAVAILABLE、
+  extensions 状态汇总、五类阻塞各一例、Registry/Activity 写失败收敛、线程与**跨进程**并发
+  唯一请求、回传渠道调查）；`tests/test_dot_progress.py` 新增 2 项（RUNNING 阶段决定可登记、
+  已挂起轮次不阻塞后续咨询）。全量 `tests` **1859 OK**；legacy `853` 项 99F/47E/32S，
+  失败/错误/跳过 ID 集合 sha256 `5a8a7f59…` 与 `main@15d2e5a` 纯净树逐字节一致
+  （legacy 不 import 新模块，**无新增失败，不等于回归通过**）。
+- **运行时同步**：`sync_runtime.py --baseline/--verify-baseline/--apply/--check` 全部通过，
+  分发 42 个文件，运行时缺失 0 / 不同 0。
+- **真实运行入口 → Dot 回执取证**（隔离工作区 `/var/tmp/v928-live/ws`，真实 Chrome）：
+  PASS 链 `DPP60C9B8C2B12A54C2`（POST_PASS_REVIEW，回复 sha `adb99d9a…`/486 字符）、
+  PARTIAL 轮 1 `DRQ2A8D99BAFD173291`（`577899ba…`/964）、轮 2 `DRQ50A8D9F66FCFE732`
+  （`5e9d1cf9…`/1039），全部 PREPARED→SENT→RECEIVED，活动账本 19 条、同一责任
+  DRT-fdce2be2 / DRT-7f6b5b5a，取证文本见 `/var/tmp/v928-evidence/live-integration-v928.log`。
+  真实往返暴露并修复两个推进缺陷：RUNNING 阶段决定无法登记、已挂起轮次阻塞后续咨询
+  （各带回归测试）。
+- **未执行**：真实 commit/push/PR/合并/Release/Deploy（本任务未授权）；真实 GitHub 12 步
+  协议未对真实仓库执行；无无人值守后台发送（`auto_send=false`，发送需前台单次许可）；
+  ChatGPT 回传无程序化通道（`NOT_AVAILABLE` + `investigated` 渠道调查）。
+- **评审与收口现状（2026-12-08 19:45）**：三轮真实 `gpt-6.2-sol` 零工具评审（身份 tri-source：
+  E5/E20，CPA `usage_events` 同 `request_id` 同 token、无兜底）。第三轮 `verdict=partial`
+  （E22，针对最终代码）。F1–F19 中 17 条按台账 fixed→verified→closed，F1/F10 保留 open 并
+  写入反证；F20–F29 中 7 条 closed，F20/F24/F26 保留 open（分别属平台边界、意见归属错配、
+  需真实交付授权）。G2 按 fail-closed 拒绝收口，任务进入任务级 BLOCKED
+  （`Bb6007c99952e8643`，卡 C1/C7/C13），等待用户裁决验收口径或授权真实交付。
 
 ## v9.27.0 交付按分别授权执行、BLOCKED 单次提醒与迟到回复复核（2026-12-08）
 
