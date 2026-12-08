@@ -2931,3 +2931,73 @@
       v9.23.0 worktree 与已同步运行时各 n=3 交替，两轮）两版均 PASS，任务级耗时
       +28.7 / +59.2 / +21.5 ms 属噪声。
     - **否决项**：召回/评审动词两个导入前置判断实测 0–3 ms，无可测收益，回退不合并。
+
+97. **交付执行分别授权、BLOCKED 单次提醒、迟到回复复核（2026-12-08，v9.27.0）。**
+    - **交付与工程分离**：`progress-deliver` 只写推进循环台账 `delivery`
+      （schema `copilot-dot-delivery-exec/v1`），不改写 `state.json`、不回退工程 PASS。
+      理由是“工程已 PASS”与“交付已执行”是两类事实；把未授权交付写成失败会回退工程结论，
+      把生成指令写成已推送则是造假。`pr/merge/release/deploy/delete_branch` 各自独立授权，
+      恒为 `NOT_AUTHORIZED`。
+    - **commit 与 push 分别校验**：两者都要求 `--authorized-by user` + ≥8 字授权说明；
+      仅 commit 只做本地提交；push 额外要求 `--repo/--branch/--scope` 且分支与已验收候选
+      一致、已有可推送的已验收提交——只有 push 授权不等于允许新建提交或推送任意 HEAD。
+      commit 只按 `task_confirmed` 逐路径 `git add --`，暂存区混入任务外改动即拒绝，
+      暂存集合必须与指令一致（禁止 `git add .`）。
+    - **候选绑定用 `closure_verification_digest`**：`progress_digest`/`materials_digest`
+      含 `closure.closed`，收口后会变化，若用它绑定会让“收口后执行交付”永远判 `STALE`。
+      最终验证摘要不随收口翻转，但会随条件证据/测试报告/工作项结果变化，正好覆盖“候选
+      实质变化”。另记录 `git_head`/`git_branch`/`files_digest`；提交后的 `prior_commit.sha`
+      作为合法 HEAD 之一，允许先 commit 后 push 两段执行。
+    - **保护拒绝与未知结果**：分支保护拒绝 → `PUSH_BLOCKED` 并停止该步骤，不 `--force`、
+      不建 PR；推送命令成功但 `ls-remote` 核验超时 → `PUSH_UNVERIFIED`，不重推、不声称
+      已确认（与 `SEND_UNKNOWN` 同一“未知结果只对账”原则）。
+    - **BLOCKED 单次提醒**：`block_key` 由未解除阻塞集合的 id/reason/needs 摘要派生；
+      同一键重入返回 `blocked_unchanged`、计数不变；新增阻塞或原因/所需条件变化才再次
+      打扰；解除时清空记录。通知固定为可决策简报（阻塞点/证据/已试路径/推荐/所需决定）。
+    - **迟到回复**：GUIDANCE 回复绑定请求时的 `materials_digest`；材料变化后拒绝直接处置，
+      须 `--confirm-stale` 连同理由登记“仍适用于当前现场”，避免把旧建议套到新现场或重启
+      已解决事项；原缺口已关闭或已换缺口（相位不再 PARTIAL 或缺口族变化）时只留档
+      （`parked_gap_closed`），不派发。
+    - **评审后加固（SOL F1–F6，2026-12-08）**：独立评审指出“动作开关不等于可信授权、路径
+      集合不等于提交内容、待核验未覆盖 push 自身结果不明、缺口开放未被检查”。相应加固：
+      授权记录标注 `source=caller-declared`（主代理依据用户指令声明，不是凭据）；push 的
+      `--scope` 必须包含实际分支名且不得为 `*`/`all`；commit 前要求暂存区为空（预暂存内容
+      一律拒绝，读取失败也拒绝），父提交必须等于计划冻结基线，提交后核对实际变更路径集合
+      与逐路径 blob/模式（冻结 `file_identities`），失败如实记录已产生的提交；
+      push 只推**已验收提交 SHA** 到精确 `refs/heads/<branch>`（不用可变 `branch:branch`），
+      HEAD 必须等于该提交，remote 的 fetch/push URL 必须一致且与计划一致；push 先落盘意图
+      再执行，命令超时/中断同样记 `PUSH_UNVERIFIED`，重入只 `ls-remote` 对账不重推；
+      分支保护拒绝保持停止，用户显式确认保护变化后才重试一次；`block_key` 通知事实改为按
+      单个阻塞的稳定 key 记账（`block_notifications`），整组摘要只作兼容；迟到回复要求同一
+      `gap_id` 仍开放且请求时摘要存在，否则只留档；同一请求重复登记同一决定幂等返回。
+    - **第二轮评审后加固（SOL F7–F14，2026-12-08）**：远端读到与已验收提交不同的 SHA 记
+      `remote_verify=mismatch`（不再写 `verified`），重入只对账、永不自动重推；同一候选重入且
+      HEAD 就是上次提交时复用该提交，不重复提交；commit 授权记录绑定工作区真实路径、候选
+      分支与冻结基线 HEAD。远端分歧与重复提交这两个缺口是第二轮评审按“待核验状态可被误判为
+      已核验”指出的，属于真实缺陷而非措辞问题。
+    - **工作区身份守卫（2026-12-08 统一升级）**：`progress-deliver` 在解析工作区后与任务
+      工作区（`state.workspace` / 计划 `workspace`）做 `realpath` 比对，不一致即拒绝——调用方
+      不能用 `--workspace` 把 commit/push 副作用挪到别的仓库。这是对 F1「workspace 可由调用方
+      覆盖、未与计划仓库身份比较」中可机器判定部分的收口；`caller-declared` 授权模型本身仍是
+      机制既定设计（主代理据用户指令声明，不是凭据），未改为密码学证明。
+    - **push 交付安全加固（2026-12-08，逐条回应独立评审）**：
+      1. 跨目标继承：`same_push_target=(prior_push.remote==repo and branch==branch)`；
+         `reconcile_only`/`protection_blocked` 必须同目标才继承，避免把仓库 A 的
+         `PUSH_UNVERIFIED`/保护拒绝抑制或冒充对仓库 B 的同 SHA 推送。
+      2. 同目标重核验：同一目标已 `verified` 后重入不再信任旧标记，`reconcile_only` 不再排除
+         `verified`，统一重查远端 SHA；远端被改动报 `mismatch` 而非假 `PUSHED`，并移除旧
+         `elif prior_push.verified → PUSHED` 信任分支。
+      3. 保护拒绝恢复：`confirm_protection_change` 且针对同一保护拒绝时绕过对账、真正重试一次
+         （此前直接确认会被 `reconcile_only` 吞掉、静默不重试）。
+      4. 禁夹带：`git push --no-follow-tags --recurse-submodules=no`，执行器与生成的可复制
+         DELIVERY 命令一致，只推已验收提交到精确 ref。
+      仍按设计保留（未改）：`caller-declared` 授权模型；真实仓禁写在操作层保证；交付台账单槽
+      `delivery`；commit 侧副作用记账与响应「本次/历史」口径；required CI 归人工核验。
+    - **证据（本地）**：`tests/test_dot_progress.py` 含 `DeliveryExecutionTests` **25 项**，
+      用隔离 bare 仓库与 `pre-receive` 钩子实测未授权/仅 commit/commit+push/保护拒绝及粘滞/
+      保护直接确认重试/候选失效/预暂存拒绝/仅 push 拒绝/缺 scope/scope 不含分支/先 commit 后
+      push/推送超时后只对账/远端分歧不重推/重入不重复提交/HEAD 不等于已验收提交拒绝/工作区
+      覆盖拒绝/跨目标不继承/同目标重核验/推送指令带 flag；全量 `tests` **1811 项通过**，legacy
+      回归保持既有基线（853 项 99F/47E/32S，与基线计数逐项一致，legacy 不 import
+      dot_progress——**无新增失败，不等于回归通过**）。真实 gpt-6.2-sol REVIEW 四轮（均
+      `actual_model=gpt-6.2-sol`、`fallback=null`），真实仓库 commit/push/PR 未授权、未执行。

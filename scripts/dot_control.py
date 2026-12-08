@@ -454,7 +454,8 @@ def cmd_progress_guidance(args):
     return PROGRESS.progress_guidance(
         args.root, state_path=args.state, request_id=args.request_id,
         decision=args.decision, rationale=args.rationale,
-        evidence_refs=args.evidence_ref or [], field_note=args.field_note or "")
+        evidence_refs=args.evidence_ref or [], field_note=args.field_note or "",
+        confirm_stale=bool(getattr(args, "confirm_stale", False)))
 
 
 def cmd_progress_round(args):
@@ -494,6 +495,18 @@ def cmd_progress_adjudicate(args):
 def cmd_progress_delivery(args):
     return PROGRESS.progress_delivery(
         args.root, state_path=args.state, workspace=args.workspace or "")
+
+
+def cmd_progress_deliver(args):
+    return PROGRESS.progress_deliver(
+        args.root, state_path=args.state, commit=bool(args.commit),
+        push=bool(args.push), authorized_by=args.authorized_by or "",
+        authorization_note=args.authorization_note or "",
+        repo=args.repo or "", branch=args.branch or "",
+        scope=args.scope or "", message=args.message or "",
+        workspace=args.workspace or "",
+        confirm_protection_change=bool(
+            getattr(args, "confirm_protection_change", False)))
 
 
 def cmd_progress_continuation(args):
@@ -847,6 +860,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--rationale", required=True)
     p.add_argument("--evidence-ref", action="append")
     p.add_argument("--field-note", default="")
+    p.add_argument("--confirm-stale", action="store_true",
+                   help="确认迟到回复仍适用于当前材料（materials_digest 已变化）")
 
     p = add("progress-round", cmd_progress_round,
             "记录一轮 ZCode 结果、证据与 UPDATE（不写任务状态）")
@@ -893,6 +908,21 @@ def build_parser() -> argparse.ArgumentParser:
             "生成 Git 交付建议（commit/push 只生成指令，不执行）")
     p.add_argument("--state", required=True)
     p.add_argument("--workspace", default="")
+
+    p = add("progress-deliver", cmd_progress_deliver,
+            "按分别校验的 commit/push 授权执行交付（未授权只返回指令）")
+    p.add_argument("--state", required=True)
+    p.add_argument("--commit", action="store_true")
+    p.add_argument("--push", action="store_true")
+    p.add_argument("--authorized-by", default="")
+    p.add_argument("--authorization-note", default="")
+    p.add_argument("--repo", default="")
+    p.add_argument("--branch", default="")
+    p.add_argument("--scope", default="")
+    p.add_argument("--message", default="")
+    p.add_argument("--workspace", default="")
+    p.add_argument("--confirm-protection-change", action="store_true",
+                   help="用户确认分支保护已变化后才重试上次被保护的推送")
 
     p = add("progress-status", cmd_progress_status, "查看推进循环状态")
     p.add_argument("--state", required=True)

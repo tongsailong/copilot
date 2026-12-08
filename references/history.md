@@ -24,6 +24,52 @@
 
 <!-- v9.5.0–v9.7.1 条目于 2026-11-24 从 SKILL.md 版本段迁入，正文未改写；SKILL.md 只保留当前版本与跨版本不变量。 -->
 
+## v9.27.0（2026-12-08）Dot 交付按分别授权执行、BLOCKED 单次提醒与迟到回复复核
+
+在 v9.26.0 推进循环之上，补齐“PASS 后指令可执行但必须按授权边界执行”和“只在
+真正需要用户时打扰一次”两条闭环。
+
+- **交付执行**（`progress-deliver`，schema `copilot-dot-delivery-exec/v1`）：commit 与
+  push **分别**校验授权，两者都要求 `--authorized-by user` 与 ≥8 字授权说明；commit
+  只按交付计划的 `task_confirmed` 明确路径逐条 `git add -- <path>`，暂存区出现任务外
+  改动即拒绝（绝不 `git add .`），暂存集合必须与指令完全一致；push 还要求
+  `--repo/--branch/--scope`、分支与已验收候选一致、已有可推送的已验收提交，目标仓库
+  与计划不一致时拒绝猜测。
+- **候选绑定**：计划记录 `{verification_digest, git_head, git_branch, files_digest}`；
+  `verification_digest` 取 `closure_verification_digest`（不随工程收口翻转），因此
+  收口后仍可执行交付。候选文件内容、最终验证摘要、分支或 HEAD 实质变化 → `STALE`，
+  旧指令失效必须重新生成。
+- **保护与未知结果**：分支保护拒绝推送 → `PUSH_BLOCKED`，停止该交付步骤，不 `--force`、
+  不改走 PR；推送命令成功但远端 `ls-remote` 核验超时 → `PUSH_UNVERIFIED`（待核验，
+  不重推、不谎称已确认）。交付记录只写推进循环台账，不改写 `state.json`、不回退工程 PASS；
+  `pr/merge/release/deploy/delete_branch` 恒为 `NOT_AUTHORIZED`。
+- **BLOCKED 单次提醒**：`block_key` 由未解除阻塞集合（id/reason/needs）摘要派生；首次
+  记录 `notified_at`/`first_notified_at` 并给出可决策简报（阻塞点/证据/已试路径/推荐解法/
+  所需决定），重入返回 `blocked_unchanged` 且不增计数；新增阻塞或原因变化才再次打扰；
+  解除时清空记录。
+- **迟到回复复核**：GUIDANCE 回复绑定请求时的 `materials_digest`；材料已变化时
+  `progress-guidance` 拒绝直接套用（`DotNeedsUser`），必须 `--confirm-stale` 连同理由
+  登记仍适用，不重启已解决事项；原缺口已关闭或已换缺口时只留档
+  （`parked_gap_closed`），不派发。
+- **独立评审后加固（SOL 两轮 REVIEW）**：第一轮 F1–F6 后加固：授权记录标注
+  `source=caller-declared`；push 的 `--scope` 必须含实际分支名；commit 前要求暂存区为空，
+  提交后核对父提交、变更路径集合与逐路径 blob 身份；push 超时/中断记 `PUSH_UNVERIFIED`，
+  重入只对账不重推；迟到回复先查缺口是否仍开放。第二轮 F1–F8 后再加固：push 只推
+  **已验收提交 SHA** 到精确 ref（不用可变 `branch:branch`），HEAD 必须等于该提交，
+  remote fetch/push URL 必须一致；commit 按计划冻结的 `file_identities`（blob+模式）核对，
+  失败如实记录已产生提交；push 先落盘意图，分支保护拒绝保持停止至用户确认保护变化；
+  重新生成同一候选的计划不清除交付事实；BLOCKED 通知事实按单阻塞稳定 key 记账；
+  迟到回复要求同一 `gap_id` 仍开放，同一决定重复登记幂等返回；远端分支 SHA 与已验收提交
+  不一致记 `remote_verify=mismatch`，只记录分歧不重推；同一候选重入时复用已有提交。
+- **drive 输出**：PASS 交付计划就绪后打印候选绑定与交付执行状态（未执行/已提交/已推送/
+  待核验/保护拒绝）；`blocked_unverified` 与 `blocked_must_fix` 一样以 `EXIT_EXECUTE`
+  阻止收口。
+- **测试**：`tests/test_dot_progress.py` 58 项通过，其中 `DeliveryExecutionTests` 18 项
+  （未授权/仅 commit/commit+push/保护拒绝及粘滞/候选失效/暂存区他改动/仅 push 拒绝/缺
+  scope/scope 不含分支/先 commit 后 push/推送超时后只对账/远端分歧不重推/重入不重复提交/
+  HEAD 不等于已验收提交拒绝，使用隔离 bare 仓库与 pre-receive 钩子），以及 BLOCKED 单次
+  提醒 2 项、迟到回复适用性/已关闭缺口/同决定幂等 3 项。
+
 ## v9.20.0（2026-12-02）通用模型推理 model-inference/v1
 
 - **新增独立能力面**：`copilot model infer` 接收 stdin/文件的版本化 JSON 请求，返回

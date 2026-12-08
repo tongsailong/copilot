@@ -303,8 +303,78 @@ def _print_progress_result(result: dict) -> None:
                   f"dot_control.py progress-advance --state <state> --foreground")
         elif result.get("command"):
             print(f"  下一步：{result.get('command')}")
+    elif action in ("blocked", "blocked_unchanged"):
+        notification = result.get("notification") or {}
+        if action == "blocked_unchanged":
+            print("推进循环：同一阻塞没有实质变化，不重复通知用户。")
+            if notification.get("block"):
+                print(f"  阻塞点：{notification.get('block')}")
+            if notification.get("needs"):
+                print(f"  需要：{notification.get('needs')}")
+        else:
+            print("推进循环：该项需要用户处理（只暂停受影响事项，其余已授权工作继续）。")
+            print(f"  阻塞点：{notification.get('block') or '（未记录）'}")
+            if notification.get("evidence"):
+                print("  证据：" + "、".join(notification["evidence"]))
+            if notification.get("tried"):
+                for line in notification["tried"]:
+                    print(f"  已尝试：{line}")
+            if notification.get("recommended"):
+                print(f"  推荐：{notification.get('recommended')}")
+            if notification.get("needs"):
+                print(f"  需要的决定/资源：{notification.get('needs')}")
+        print("  解除后从原任务续跑（input --consume / unblock），不另开任务。")
     elif action == "skipped":
         print(f"推进循环：本轮不需要咨询 Dot（{result.get('reason')}）")
+
+
+def _print_delivery_status(path: str, state: dict) -> None:
+    """工程 PASS 与交付分别陈述：未授权的交付只标记为“未执行”。"""
+    if PROGRESS is None:
+        return
+    try:
+        loop = PROGRESS.load_progress(_progress_root(state),
+                                      str(state.get("task_id") or ""))
+    except Exception:  # noqa: BLE001 - 只读展示失败不影响收口
+        return
+    post = loop.get("post_pass") or {}
+    plan = post.get("delivery_plan") or {}
+    if not plan:
+        return
+    delivery = loop.get("delivery") or {}
+    candidate = plan.get("candidate") or {}
+    print("Git 交付状态（工程 PASS 与交付是两件事）：")
+    print(f"  候选绑定：verification_digest="
+          f"{str(candidate.get('verification_digest') or '')[:16]} "
+          f"HEAD={str(candidate.get('git_head') or '')[:12]} "
+          f"branch={candidate.get('git_branch') or '-'}")
+    files = ((plan.get("commit") or {}).get("files")) or []
+    print("  只暂存：" + ("、".join(files) if files else "（无）"))
+    if not delivery:
+        print("  执行状态：未执行（未获 commit/push 授权，只保留指令）。")
+        print(f"  已授权后执行：dot_control.py progress-deliver --state {path} "
+              "--commit [--push --repo <r> --branch <b> --scope <s>] "
+              "--authorized-by user --authorization-note '<授权依据>'")
+        return
+    commit = delivery.get("commit") or {}
+    push = delivery.get("push") or {}
+    print(f"  执行状态：{delivery.get('state')}")
+    if commit.get("executed"):
+        print(f"  本地提交：{str(commit.get('sha') or '')[:12]}（未推送不等于已交付）")
+    else:
+        print("  本地提交：未执行")
+    if push.get("executed"):
+        print(f"  推送：{push.get('remote')}/{push.get('branch')} "
+              f"远端 SHA={str(push.get('remote_sha') or '')[:12]} "
+              f"核验={push.get('remote_verify')}")
+    else:
+        print("  推送：未执行" + (f"（{push.get('blocked_by')}）"
+                                   if push.get("blocked_by") else ""))
+    if delivery.get("state") == "PUSH_BLOCKED":
+        if push.get("blocked_by") == "branch_protection":
+            print("  分支保护拒绝推送：停止该交付步骤，不绕过保护、不自行创建 PR。")
+        else:
+            print("  推送被拒绝（非保护类）：停止该交付步骤，不 --force、不改走 PR。")
 
 
 def drive(args) -> int:
@@ -428,20 +498,31 @@ def drive(args) -> int:
                          "next_command": gate.get("command") or ""},
                         phase=phase)
                     return EXIT_EXECUTE
-                if action == "blocked_must_fix":
-                    print("POST_PASS_REVIEW 发现本地已确认的必须修复项："
-                          "任务不能带着该缺口收口。")
-                    for item in gate.get("must_fix") or []:
-                        print(f"- {item.get('item_id')} {item.get('text')}")
-                    print("先回到唯一状态机修复并重新求值："
-                          f"{gate.get('command')}")
+                if action in ("blocked_must_fix", "blocked_unverified"):
+                    if action == "blocked_unverified":
+                        print("POST_PASS_REVIEW 的必须修复项本地无法核实："
+                              "补证后重新裁定，不得据此收口。")
+                        if gate.get("items"):
+                            print("  待补证：" + "、".join(gate["items"]))
+                        print(f"  下一步：{gate.get('command')}")
+                    else:
+                        print("POST_PASS_REVIEW 发现本地已确认的必须修复项："
+                              "任务不能带着该缺口收口。")
+                        for item in gate.get("must_fix") or []:
+                            print(f"- {item.get('item_id')} {item.get('text')}")
+                        print("先回到唯一状态机修复并重新求值："
+                              f"{gate.get('command')}")
                     G.persist_next_step(
                         path,
                         {"required": True, "action": "execute",
-                         "reason": "存在已确认的必须修复项",
+                         "reason": ("存在无法核实的必须修复项"
+                                    if action == "blocked_unverified"
+                                    else "存在已确认的必须修复项"),
                          "next_command": gate.get("command") or ""},
                         phase=phase)
                     return EXIT_EXECUTE
+                if action == "ready":
+                    _print_delivery_status(path, state)
                 if action == "error":
                     print("推进循环本地出错：为不绕过门禁，暂不自动收口。")
                     return EXIT_EXECUTE

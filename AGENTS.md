@@ -14,7 +14,7 @@ Copilot 是运行于 ZCode 内的**轻量协作治理 Skill**：负责任务承�
 归因**的模型级/传输级故障时唯一的单次兜底目标）。没有第二认知通道、没有 `--model` 切换；
 兜底只有一次、同一认知对象、不写默认模型、不切 Provider、不产生第三次尝试。
 
-当前基线 **v9.26.0**（Dot 驱动持续推进与 PASS 收口）：
+当前基线 **v9.27.0**（Dot 交付按分别授权执行与单次打扰）：
 
 - **Dot 协作边界**：`scripts/dot_control.py` 只做本地治理与文件交接（不联网、不启动
   浏览器、不调用模型）；Chrome 动作由主 Agent 在显式 `profile` + `tabId` 执行；Dot 输出
@@ -22,19 +22,22 @@ Copilot 是运行于 ZCode 内的**轻量协作治理 Skill**：负责任务承�
 - **推进循环**：启用循环的任务在 `drive` 中 PARTIAL → GUIDANCE 草稿 → 本地独立校验 →
   ZCode 下一步任务 → `progress-round` 回填 → 重新求值；`round_key`/`dedupe_key` 幂等
   （含 `materials_digest`，材料变化不算重复），同一缺口不重复咨询；连续 2 轮无进展
-  进入 `REPLAN_REQUIRED`；真实阻塞才 BLOCKED。
-- **PASS 后处理**：PASS 自动进入 `POST_PASS_REVIEW`，全部必须修复裁定与交付计划完成前
-  不得收口；必须修复逐条裁定 `confirmed|out_of_scope|unverified|discharged`
-  （confirmed 回到状态机，unverified 补证后重裁，discharged 需证据或现场说明）；
-  Git 交付计划把 commit/push 标为 `NOT_AUTHORIZED` 且不执行；历史 CLOSED 任务只读，
-  能力延续另建 continuation task。审查自身的请求/回复以 `review_artifact` 登记：仍是
-  有效证据，但不参与 `materials_digest`/`progress_digest`（否则登记审查证据会作废它
-  自己的审查）。
+  进入 `REPLAN_REQUIRED`；真实阻塞才 BLOCKED。同一 `block_key` 只提醒一次
+  （`blocked_unchanged`），解除后清空；材料变化后的迟到回复需 `--confirm-stale` 才处置。
+- **PASS 后交付**：PASS 自动进入 `POST_PASS_REVIEW`；必须修复逐条裁定后才生成
+  `progress-delivery` 指令（绑定 `verification_digest`/`git_head`/`git_branch`/
+  `files_digest`，候选变化即 `STALE`）。`progress-deliver` 分别校验 commit 与 push
+  授权及仓库/分支/范围：仅 commit 只本地提交；未授权只返回指令；分支保护拒绝即停
+  （不 `--force`、不建 PR）；远端核验超时记 `PUSH_UNVERIFIED`。交付记录只写推进循环
+  台账，不改写 `state.json`、不回退工程 PASS；历史 CLOSED 任务只读，能力延续另建
+  continuation task。审查自身的请求/回复以 `review_artifact` 登记：仍是有效证据，
+  但不参与 `materials_digest`/`progress_digest`。
 - **不变量**：单次发送许可点击前消耗且失败不复位；`SEND_UNKNOWN` 只对账永不重发；
   `PAUSED` 不可回 `PREPARED`；写租约心跳过期须显式 `break_stale_write` 人工接管；
   `CONTEXT_UPDATED` 必须有独立原生变化，Dot 自述只能到 `ACKNOWLEDGED`。
-- **历史基线**：v9.25.0 Dot 长期协作（Activity/责任/Bridge/UPDATE）；v9.24.0 能力评测
-  三态独立复核、已收口会话不回退全量扫描。逐版本细节见 `references/history.md`。
+- **历史基线**：v9.26.0 Dot 驱动持续推进与 PASS 收口；v9.25.0 Dot 长期协作
+  （Activity/责任/Bridge/UPDATE）；v9.24.0 能力评测三态独立复核、已收口会话不回退
+  全量扫描。逐版本细节见 `references/history.md`。
 
 逐版本变更、设计理由与实测数据见 `references/history.md`；本文件只保留当前基线与长期约束。
 

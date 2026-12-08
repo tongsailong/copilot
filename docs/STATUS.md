@@ -9,10 +9,68 @@
 > 仍没有 `--model` 开关。历史段落里的旧名只作事实与审计记录，不代表当前角色、模型、命令或
 > 默认配置。
 
-更新：2026-12-07 CST。本文件只记录现场可核实的事实；规划与未完成事项单独标注。
-当前工作区：**v9.24.0 已合并 `main` `a8327fc3`；v9.25.0 与 v9.26.0 均在本地工作树，
-未提交**。本轮未 commit / push / PR / 合并 / Tag / Release（未授权），只做本地源码、
-测试、报告与运行时同步。
+更新：2026-12-08 CST。本文件只记录现场可核实的事实；规划与未完成事项单独标注。
+当前工作区：**v9.26.0 已合并 `main` `030abae`（PR #44）；v9.27.0 在本地工作树，未提交**。
+本轮未 commit / push / PR / 合并 / Tag / Release（未授权），只做本地源码、测试、报告与
+运行时同步。
+
+## v9.27.0 交付按分别授权执行、BLOCKED 单次提醒与迟到回复复核（2026-12-08）
+
+- **新增能力**：`progress-deliver`（`scripts/dot_progress.py` + `dot_control.py` 子命令）：
+  commit/push 分别校验授权与仓库/分支/范围；只按 `task_confirmed` 逐路径暂存；候选绑定
+  `{verification_digest, git_head, git_branch, files_digest}`，实质变化 → `STALE`；
+  分支保护拒绝 → `PUSH_BLOCKED`（不绕过、不建 PR）；远端核验超时 → `PUSH_UNVERIFIED`；
+  交付记录只写推进循环台账，不改写 `state.json`。
+- **BLOCKED 单次提醒**：`block_key`（block_id + 归一化 reason/needs + scope + work_items）
+  幂等，重入 `blocked_unchanged` 不重复打扰；解除后清空。
+- **迟到回复**：`progress-guidance` 在 `materials_digest` 变化时拒绝直接处置，需
+  `--confirm-stale`；原缺口已关闭或已换缺口时只留档（`parked_gap_closed`），不派发。
+- **SOL 评审后加固（F1–F6，第一轮）**：授权记录标注 `source=caller-declared`；push 的
+  `--scope` 必须包含实际分支名；commit 前要求暂存区为空，提交后核对父提交、实际变更路径
+  集合与逐路径 blob 身份；push 命令自身超时/中断同样记 `PUSH_UNVERIFIED`，重入只
+  `ls-remote` 对账、不重推（同候选已核验也不重推）。
+- **SOL 第二轮评审后加固（F7–F14）**：push 只推**已验收提交 SHA** 到精确
+  `refs/heads/<branch>`（不用可变 `branch:branch`），HEAD 必须等于该提交；remote
+  fetch/push URL 必须一致且与计划记录一致，核验端点即写入端点；commit 按计划冻结的
+  `file_identities`（blob+模式）核对，事后核对失败如实记录已产生提交（`COMMIT_BLOCKED`）；
+  push 先落盘意图再执行；分支保护拒绝保持停止至用户显式 `--confirm-protection-change`；
+  重新生成同一候选的计划不清除既有交付事实；BLOCKED 通知事实按**单个阻塞**稳定 key 记账
+  （整组摘要只作兼容字段）；迟到回复要求同一 `gap_id` 仍开放，否则留档
+  `parked_gap_closed`，同一决定重复登记幂等返回；远端分支 SHA 与已验收提交不一致记
+  `remote_verify=mismatch`，只记录分歧、永不自动重推；同一候选重入且 HEAD 就是上次提交
+  时复用该提交、不重复提交。
+- **drive**：PASS 交付计划就绪后打印候选绑定与交付状态；`blocked_unverified` 也以
+  `EXIT_EXECUTE` 阻止收口。
+- **交付安全加固（2026-12-08 统一升级，逐条回应独立评审）**：
+  1. 工作区身份守卫：`progress-deliver` 与任务工作区做 `realpath` 比对，`--workspace`
+     指向别处即拒绝（`test_delivery_rejects_workspace_override`）。
+  2. push 跨目标继承修复：新增 `same_push_target`（remote+branch 一致），
+     `reconcile_only`/`protection_blocked` 必须同目标才继承，避免把仓库 A 的待核验/历史
+     核验继承成仓库 B 的结果（`test_push_unverified_on_one_remote_does_not_suppress_other_remote`）。
+  3. 同目标重核验：同一目标已 `verified` 后重入不再信任旧标记，统一重查远端 SHA，远端被
+     改动报 `mismatch` 而非假 `PUSHED`，并移除旧 `elif verified → PUSHED` 信任分支
+     （`test_same_target_reverifies_remote_instead_of_trusting_history`）。
+  4. 保护拒绝后直接确认可重试：`confirm_protection_change` 针对同一保护拒绝时绕过对账、
+     真正重试一次（此前会被 `reconcile_only` 吞掉）
+     （`test_protection_direct_confirm_after_first_rejection_retries`）。
+  5. 推送/指令均禁夹带：`git push --no-follow-tags --recurse-submodules=no`，执行器与生成的
+     可复制 DELIVERY 命令一致（`test_delivery_push_command_inherits_safety_flags`）。
+- **测试（本地）**：`tests/test_dot_progress.py` 含 `DeliveryExecutionTests` **25 项**
+  （隔离 bare 仓库 + pre-receive 保护钩子）覆盖未授权/仅 commit/commit+push/保护拒绝及
+  粘滞/保护直接确认重试/候选失效/暂存区他改动/仅 push 拒绝/缺 scope/scope 不含分支/两段
+  执行/推送超时后只对账/远端分歧不重推/重入不重复提交/预暂存拒绝/HEAD 不等于已验收提交
+  拒绝/工作区覆盖拒绝/跨目标不继承/同目标重核验/推送指令带 flag；BLOCKED 单次提醒 2 项、
+  迟到回复适用性/已关闭缺口/同决定幂等 3 项。全量 `tests` **1811 项通过**；legacy `853`
+  项 99F/47E/32S，与基线计数逐项一致（legacy 不 import dot_progress，**无新增失败，
+  不等于回归通过**）。
+- **独立评审**：真实 `gpt-6.2-sol` 零工具 REVIEW **四轮**（四轮均
+  `actual_model=gpt-6.2-sol`、`fallback=null`、`effort=high`、`mode=REVIEW`，call_id 分别
+  `SCd752809e61…`、`SCb0870a4935…`、`SC6723375fe6e…`、`SCd28383bc81…`）。第一轮指出
+  push 跨目标继承，第二轮指出同目标历史核验被当本次，第三轮指出保护直接确认不重试与
+  push 夹带 tag/子模块，第四轮指出生成命令未带 flag。上述 5 项加固逐条回应后代码冻结；
+  四轮结论均为 advisory `partial`，剩余为已评估的按设计边界/报告口径（见交付报告第 9 节）。
+- **未执行**：真实仓库 commit/push/PR/合并/发布/部署/删分支（本任务未授权）；真实 Dot
+  往返与真实 SOL 评审在收口阶段单独取证并标注。
 
 ## v9.26.0 Dot 驱动持续推进与 PASS 收口（2026-12-07）
 

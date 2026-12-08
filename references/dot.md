@@ -1,4 +1,4 @@
-# Dot 长期协作层（v9.26.0）
+# Dot 长期协作层（v9.27.0）
 
 外部长期 Agent **Dot** 的治理运行时。Copilot 只做本地确定性治理与文件交接：
 Python 侧不联网、不启动浏览器、不调用模型；Chrome 动作由 ZCode 主 Agent 用
@@ -177,7 +177,7 @@ PREPARED → SENT → WAITING → RECEIVED → RECORDED → DISPOSED
   渲染后文本的 SHA 当成投递内容 SHA；准备文本的 SHA 仍是权威摘要。
 - 同一浏览器标签页是真串行资源；多任务只能排队，不能并行写。
 
-## 12 推进循环（progress，v9.26.0）
+## 12 推进循环（progress，v9.27.0）
 
 `scripts/dot_progress.py` 把 Dot 接进任务生命周期。它只读写本地治理元数据与信封，
 不联网、不操作浏览器、不调用模型；Chrome 动作仍由主 Agent 执行。
@@ -185,18 +185,24 @@ PREPARED → SENT → WAITING → RECEIVED → RECORDED → DISPOSED
 ```
 PARTIAL → GUIDANCE 草稿 → 独立校验建议 → 本地下一步任务 → ZCode 执行
         → progress-round（结果+证据+UPDATE）→ 重新求值 → 下一轮
-PASS    → POST_PASS_REVIEW → 本地裁定必须修复 → Git 交付计划 → G1–G3 收口
+PASS    → POST_PASS_REVIEW → 本地裁定必须修复 → progress-delivery（绑定候选的交付指令）
+        → progress-deliver（按分别授权执行 commit/push）→ G1–G3 收口
 ```
 
 - **单一事实来源**：任务阶段、条件与证据始终来自 `governance.evaluate` / `state.json`；
   `progress/<task_id>.json` 只记录轮次、建议、下一步任务与交付计划。`progress-round`
   不写任务状态，条件核销仍走 `copilot_dispatch.py criterion`。
-- **幂等与并发**：`round_key` 由 task_id + gap_id + stage 派生，请求 id 由 round_key
-  派生，`dedupe_key` 覆盖终态请求；认领与建请求在同一 `flock` 临界区内完成。崩溃后
-  重入按 `round_key` / bridge `dedupe_key` 对账，不重复外发。
+- **幂等与并发**：`round_key` 由 task_id + gap_id + 材料摘要 + stage 派生，请求 id 由
+  round_key 派生，`dedupe_key` 覆盖终态请求；认领与建请求在同一 `flock` 临界区内完成。
+  崩溃后重入按 `round_key` / bridge `dedupe_key` 对账，不重复外发。
 - **咨询闸门**：CLOSED/BLOCKED/PASS、无可行动缺口、已有活跃请求、同缺口族达 3 次、
   建议未处置、行动未完成、材料摘要未变，都不新建请求；连续 2 轮无进展进入
   `REPLAN_REQUIRED`，由用户决定换路径。
+- **迟到回复**：回复只对请求时的材料负责。现场材料摘要已变化时，`progress-guidance`
+  拒绝直接处置（`DotNeedsUser`），必须先用 `--confirm-stale` 连同理由登记“仍适用于当前
+  现场”，不自动套用到新现场、不重启已解决事项。处置前另查缺口是否仍开放：原缺口已关闭
+  或已换缺口时（相位不再是 PARTIAL 或缺口族已变），回复只留档
+  （`disposition=parked_gap_closed`），不派发、不重启已解决事项，无论是否 `--confirm-stale`。
 - **独立校验**：GUIDANCE 10 章节（状态判断/根因/为何未解决/优先级/实施建议/修改范围/
   验收/风险回退/是否需用户决策/更简单方案）必须完整；`accepted|modified` 必须给出
   证据 id 或 ≥20 字现场核查说明；建议中的授权动作只标注、不执行；生成的任务包含
@@ -205,13 +211,38 @@ PASS    → POST_PASS_REVIEW → 本地裁定必须修复 → Git 交付计划 �
   建议；必须修复逐条裁定 `confirmed|out_of_scope|unverified|discharged`，confirmed
   阻止收口并要求回到状态机，unverified 未补证同样阻止交付，discharged 记录“核实后
   不成立”并需证据或 ≥20 字现场说明；可选优化用 `accepted|declined` 处置（不门禁）。
-  无必须修复时生成 Git 交付计划（任务确认文件、不提交清单、暂存命令逐路径、push 目标
-  与远端核验、分支清理安全判定）。`commit/push` 恒为 `NOT_AUTHORIZED` 且
-  `executed=false`。
-- **审查与材料绑定**：回复只对创建请求时的材料负责。证据/条件变化后旧审查立即失效，
-  `drive` 作废旧请求绑定（清 `request_id`、`must_fix`、`delivery_plan`）并生成新请求，
-  `progress-post-pass` 拒绝把旧回复重新解析到新证据；不存在“解析旧回复即可让过期审查
-  重新生效”的路径。唯一例外是标记为 `review_artifact` 的审查自身记录（见下条）。
+- **交付指令绑定候选**：`progress-delivery` 生成任务确认文件、不提交清单、逐路径暂存
+  命令、push 目标与远端核验、分支清理安全判定，并记录候选
+  `{verification_digest, git_head, git_branch, files_digest, file_identities}`。
+  `file_identities` 是计划时冻结的逐路径 blob+模式，执行提交时按冻结值核对，避免“检查后
+  两端一起变化”。候选文件内容、最终验证摘要、分支或 HEAD 实质变化后旧指令失效
+  （`STALE`），必须重新生成；`commit/push` 初始恒为 `NOT_AUTHORIZED` 且 `executed=false`。
+- **交付执行分别授权**：`progress-deliver` 当且仅当 `--authorized-by user` 且记录
+  ≥8 字授权说明时才执行，且 commit 与 push 各自独立校验：commit 只按
+  `task_confirmed` 明确路径 `git add -- <path>`，暂存区必须先为空（任何预暂存内容、含本
+  任务路径都拒绝，读取失败也拒绝），父提交必须等于计划冻结的候选 HEAD，提交后核对实际
+  变更路径集合与逐路径 blob/模式，核对失败如实记录已产生的提交（`COMMIT_BLOCKED`）；
+  push 必须同时给出 `--repo/--branch/--scope`，`--scope` 不得是 `*`/`all` 且必须包含
+  实际分支名，只把**已验收提交 SHA** 推到精确 `refs/heads/<branch>`（不用可变
+  `branch:branch`），HEAD 必须等于该提交，remote 的 fetch/push URL 必须一致且与计划记录
+  一致。授权记录写明 `source: caller-declared`（主代理依据用户指令声明，不是凭据或密码学
+  证明）。未授权只返回指令；分支保护拒绝推送 → `PUSH_BLOCKED` 并保持停止（`--force`/
+  建 PR 均不做，除非用户显式确认保护已变化才重试一次）；push 先落盘意图再执行，命令自身
+  超时/中断或推送成功但远端核验失败 → `PUSH_UNVERIFIED`，重入时只 `ls-remote` 对账、
+  不重推（同候选已核验推送也不重推；远端分支指向别的提交记 `remote_verify=mismatch`，
+  同样只记录分歧、不自动重推）；同一候选重入且 HEAD 就是上次提交时复用该提交、不重复提交；
+  commit 授权记录绑定工作区真实路径、候选分支与冻结基线 HEAD。重新生成同一候选的计划不清除
+  既有交付事实。交付记录只写推进循环台账（`copilot-dot-delivery-exec/v1`），不改写
+  `state.json`、不回退工程 PASS，也不把“生成指令”写成“已推送”。
+- **BLOCKED 单次提醒**：阻塞记录原因/证据/已试路径/推荐解法/所需决定；通知事实按**单个
+  阻塞**的稳定 key（block_id + 归一化 reason/needs + scope + work_items）记账，整组摘要
+  只作兼容字段——一个阻塞退出/加入不会让其余阻塞被重复提醒，展示顺序不影响判定；只有
+  新出现的阻塞才打扰，重入返回 `blocked_unchanged`；解除时清空记录。只有缺授权/业务决策/
+  资源/真实外部限制且无安全替代才 BLOCKED，局部阻塞不冻结其余已授权工作。
+- **审查与材料绑定**：证据/条件变化后旧审查立即失效，`drive` 作废旧请求绑定（清
+  `request_id`、`must_fix`、`delivery_plan`）并生成新请求，`progress-post-pass` 拒绝把
+  旧回复重新解析到新证据；不存在“解析旧回复即可让过期审查重新生效”的路径。唯一例外是
+  标记为 `review_artifact` 的审查自身记录（见下条）。
 - **证据要用冻结副本**：`progress/<task_id>.json`、`bridge/requests/*.json` 等治理元数据
   会随每轮推进变化，直接把活文件登记为证据会在下一次推进后触发 `evidence_tampered`
   （G2 失败关闭）。要引用这类现场，先复制到任务 `evidence/` 目录再登记文件证据，或
@@ -223,5 +254,5 @@ PASS    → POST_PASS_REVIEW → 本地裁定必须修复 → Git 交付计划 �
   不这样做的话，登记审查证据本身就会把刚完成的审查判成“材料已变化”，交付计划永远生成不了。
 - **命令**：`progress-init`、`progress-advance`、`progress-guidance`、`progress-round`、
   `progress-post-pass`、`progress-post-pass-skip`、`progress-adjudicate`、
-  `progress-delivery`、`progress-status`、`progress-continuation`。`drive` 在启用循环
-  的任务上自动调用 advance（后台只建草稿）。
+  `progress-delivery`、`progress-deliver`、`progress-status`、`progress-continuation`。
+  `drive` 在启用循环的任务上自动调用 advance（后台只建草稿）。
