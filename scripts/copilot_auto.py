@@ -34,6 +34,13 @@ if HERE not in sys.path:
 import governance as G  # noqa: E402
 import native_bridge as NB  # noqa: E402
 
+try:  # 推进循环是可选的：模块缺失时完全保持旧行为
+    import dot_progress as PROGRESS  # noqa: E402
+    import dot_store as DOT_STORE  # noqa: E402
+except Exception:  # noqa: BLE001
+    PROGRESS = None
+    DOT_STORE = None
+
 EXIT_DONE = 0
 EXIT_EXECUTE = 10
 EXIT_WAIT = 11
@@ -247,6 +254,59 @@ def _drive_cognition_step(path: str, args, *, gates_passed: bool = False,
         return {"executed": "", "error": str(exc)}
 
 
+def _progress_enabled(state: dict) -> bool:
+    if PROGRESS is None:
+        return False
+    try:
+        return PROGRESS.loop_for_state(state) is not None
+    except Exception:  # noqa: BLE001 - 推进循环损坏不应阻断常规 drive
+        return False
+
+
+def _progress_root(state: dict) -> str:
+    return DOT_STORE.dot_root(state.get("workspace") or "")
+
+
+def _progress_advance(path: str, state: dict, *, source: str = "drive") -> dict:
+    if not _progress_enabled(state):
+        return {}
+    try:
+        return PROGRESS.progress_advance(
+            _progress_root(state), state_path=path, source=source)
+    except (G.GovernanceError, ValueError, OSError) as exc:
+        print(f"推进循环：本地错误（不阻断主流程）：{exc}")
+        return {"action": "error", "error": str(exc)}
+    except Exception as exc:  # noqa: BLE001 - DotError/NeedsUser/Conflict
+        print(f"推进循环：{exc}")
+        return {"action": "needs_user", "error": str(exc)}
+
+
+def _print_progress_result(result: dict) -> None:
+    if not result:
+        return
+    action = result.get("action")
+    kind = str(result.get("kind") or "GUIDANCE")
+    if action in ("request_created", "request_reused", "post_pass_requested",
+                  "requested"):
+        if kind == "POST_PASS_REVIEW" or action == "post_pass_requested":
+            print(f"推进循环：POST_PASS_REVIEW {action} "
+                  f"request_id={result.get('request_id')}")
+        else:
+            print(f"推进循环：GUIDANCE {action} "
+                  f"request_id={result.get('request_id')} "
+                  f"（gap {str(result.get('gap_id') or '')[:12]}，"
+                  f"iteration {result.get('iteration_id')}）")
+        if result.get("send_allowed"):
+            print(f"  下一步（前台）：{result.get('command')}")
+        elif kind != "POST_PASS_REVIEW":
+            print("  当前为后台草稿（send_allowed=false）；用户在场时运行："
+                  f"dot_control.py progress-advance --state <state> --foreground")
+        elif result.get("command"):
+            print(f"  下一步：{result.get('command')}")
+    elif action == "skipped":
+        print(f"推进循环：本轮不需要咨询 Dot（{result.get('reason')}）")
+
+
 def drive(args) -> int:
     path = _state_path(args)
     # 领取方必须是任务归属会话（子代理回落到父会话）：否则子代理领取的工作项
@@ -279,9 +339,16 @@ def drive(args) -> int:
             print("  说明：认知只是 advisory；不影响阶段、门禁与收口判定。")
         if phase == "CLOSED":
             print(G.render_status(state, evaluation, cache=cache))
+            if _progress_enabled(state):
+                try:
+                    PROGRESS.mark_closed(_progress_root(state), state_path=path)
+                except Exception:  # noqa: BLE001 - 只读标记失败不影响收口
+                    pass
             return EXIT_DONE
         if phase == "BLOCKED":
             print(G.render_status(state, evaluation, cache=cache))
+            if _progress_enabled(state):
+                _print_progress_result(_progress_advance(path, state))
             # 用户可能刚好在这一回合补齐了授权：先把未处置的用户输入指出来，
             # 让主代理用原话解除对应阻塞，而不是在“等用户”里结束回合。
             pending_inputs = _pending_inputs(path)
@@ -330,6 +397,54 @@ def drive(args) -> int:
                                     evaluation.get("continuation") or {},
                                     phase=phase)
                 return EXIT_EXECUTE
+            # PASS 后处理（仅启用了推进循环的任务）：首次 PASS 必须自动进入
+            # POST_PASS_REVIEW；审查/裁定/交付计划未完成前不得自动收口。
+            if _progress_enabled(state):
+                gate = _progress_advance(path, state)
+                action = gate.get("action") or ""
+                if action in ("request_created", "request_reused", "requested"):
+                    _print_progress_result(gate)
+                    print("任务首次达到 PASS：已进入 POST_PASS_REVIEW。"
+                          "先按上述请求获取 Dot 的独立分析，审查完成（或登记跳过）"
+                          "并生成 Git 交付计划后再 drive 收口。")
+                    G.persist_next_step(
+                        path,
+                        {"required": True, "action": "execute",
+                         "reason": "PASS 后审查/交付计划尚未完成",
+                         "next_command": gate.get("command") or ""},
+                        phase=phase)
+                    return EXIT_EXECUTE
+                if action in ("awaiting_review", "awaiting_adjudication",
+                              "awaiting_delivery", "needs_user"):
+                    print(f"PASS 后处理未完成（{action}）：")
+                    if gate.get("command"):
+                        print(f"  下一步：{gate.get('command')}")
+                    if gate.get("items"):
+                        print("  待裁定的必须修复项：" + "、".join(gate["items"]))
+                    G.persist_next_step(
+                        path,
+                        {"required": True, "action": "execute",
+                         "reason": f"PASS 后处理未完成：{action}",
+                         "next_command": gate.get("command") or ""},
+                        phase=phase)
+                    return EXIT_EXECUTE
+                if action == "blocked_must_fix":
+                    print("POST_PASS_REVIEW 发现本地已确认的必须修复项："
+                          "任务不能带着该缺口收口。")
+                    for item in gate.get("must_fix") or []:
+                        print(f"- {item.get('item_id')} {item.get('text')}")
+                    print("先回到唯一状态机修复并重新求值："
+                          f"{gate.get('command')}")
+                    G.persist_next_step(
+                        path,
+                        {"required": True, "action": "execute",
+                         "reason": "存在已确认的必须修复项",
+                         "next_command": gate.get("command") or ""},
+                        phase=phase)
+                    return EXIT_EXECUTE
+                if action == "error":
+                    print("推进循环本地出错：为不绕过门禁，暂不自动收口。")
+                    return EXIT_EXECUTE
             # 这里必须消费调度，否则收口 CONSULT 在 drive 路径上永远不可达。
             step = _drive_cognition_step(path, args, gates_passed=True,
                                          prefer_family="E",
@@ -382,6 +497,11 @@ def drive(args) -> int:
                 return EXIT_EXECUTE
             print(f"G1–G3 通过，任务已收口：verdict={closure.get('verdict')} "
                   f"iteration={closure['iteration_id']} by={closure['closed_by']}")
+            if _progress_enabled(state):
+                try:
+                    PROGRESS.mark_closed(_progress_root(state), state_path=path)
+                except Exception:  # noqa: BLE001 - 只读标记失败不影响收口
+                    pass
             quality = closure.get("quality") or {}
             if quality.get("verdict") == "pass_with_warnings":
                 print("质量结论："
@@ -484,6 +604,10 @@ def drive(args) -> int:
         if after == before and not any(a["origin"] == "partial-next"
                                        for a in created):
             print("警告：本次派生没有改变进展摘要；下一轮若重复，将记录替代方案要求。")
+        # PARTIAL 不停摆：派生工作项之后，为启用了推进循环的任务生成/复用
+        # GUIDANCE 草稿（只创建信封，不发送）。幂等键保证同一缺口不重复外发。
+        if _progress_enabled(state):
+            _print_progress_result(_progress_advance(path, state))
     state = G.load_state(path)
     final_eval = G.evaluate(state, cache=cache, owner=owner)
     G.persist_next_step(path, final_eval.get("continuation") or {},

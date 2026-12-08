@@ -56,7 +56,7 @@ import model_inference as MI  # noqa: E402
 # `agent_policy` 只服务 `agent-policy` 子命令，且不参与 `build_parser` 的默认值，
 # 因此在命令内部按需导入（其余三个模块被 argparse 默认值引用，顶层导入无法省）。
 
-__version__ = "9.24.0"
+__version__ = "9.26.0"
 
 
 class CLIError(Exception):
@@ -1535,11 +1535,13 @@ def _batch_evidence(state: dict, path: str, source: str) -> list[dict]:
         elif item.get("file"):
             entry = G.register_evidence(
                 state, eid, kind=str(item.get("kind") or "file"),
-                file_path=str(item["file"]), note=note, task_dir=task_dir)
+                file_path=str(item["file"]), note=note, task_dir=task_dir,
+                review_artifact=bool(item.get("review_artifact")))
         else:
             entry = G.register_evidence(
                 state, eid, kind=str(item.get("kind") or "text"),
-                text=str(item.get("text")), note=note)
+                text=str(item.get("text")), note=note,
+                review_artifact=bool(item.get("review_artifact")))
         registered.append(entry)
     G.save_state(path, state)
     return registered
@@ -1605,10 +1607,12 @@ def cmd_evidence(args) -> int:
         entry = G.register_evidence(
             state, eid, kind=args.kind or "file",
             file_path=args.file, note=args.note or "",
-            task_dir=os.path.dirname(os.path.abspath(path)))
+            task_dir=os.path.dirname(os.path.abspath(path)),
+            review_artifact=bool(getattr(args, "review_artifact", False)))
     elif args.text is not None:
         entry = G.register_evidence(state, eid, kind=args.kind or "text",
-                                    text=args.text, note=args.note or "")
+                                    text=args.text, note=args.note or "",
+                                    review_artifact=bool(getattr(args, "review_artifact", False)))
     else:
         raise CLIError("--add 需要 --file、--text 或 --capture-cmd 之一。")
     G.save_state(path, state)
@@ -4005,6 +4009,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--capture-cmd", default="",
                    help="经 bridge_evidence 采集命令输出（脱敏/截断/清单）")
     p.add_argument("--kind", default="")
+    p.add_argument("--review-artifact", action="store_true",
+                   help="标记为 POST_PASS_REVIEW 自身的请求/回复记录：仍是有效证据，"
+                        "但不参与材料绑定（否则登记审查证据会作废它自己的审查）")
     p.add_argument("--note", default="")
     p.add_argument("--reason", default="")
     p.set_defaults(func=cmd_evidence)

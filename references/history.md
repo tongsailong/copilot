@@ -50,6 +50,58 @@
   摘要必须与记录时一致才允许重锚定；先用新证据改动交付物再逐条处置建议，仍失败关闭。
 - 协议文档与最小示例：`references/model-inference.md`；实现：`scripts/model_inference.py`。
 
+## v9.26.0（2026-12-07）Dot 驱动持续推进与 PASS 收口
+
+在 v9.25.0 Dot 长期协作层之上，把 Dot 接入任务生命周期的“缺口 → 建议 → 执行 → 证据 →
+再求值”闭环，并把首次 PASS 后的独立审查与 Git 交付建议纳入治理。
+
+- **推进循环**（`scripts/dot_progress.py`）：PARTIAL 自动生成 GUIDANCE 草稿（11 个请求字段、
+  10 个回复章节 + 结束标记），本地独立校验后才形成有范围的 ZCode 下一步任务；
+  `progress-round` 把结果、证据与 7 类事实转成 UPDATE，重算缺口后进入下一轮。
+- **幂等与恢复**：`round_key = sha256(task_id, gap_id, materials_digest, stage)`，请求 id
+  与 bridge `dedupe_key` 都由它派生；认领与建请求在同一 flock 内完成，崩溃后按业务键
+  对账，终态请求也占用去重键。`materials_digest` 由真实 Dot 复核提出补正：迭代未递增
+  但材料现场变化的新轮次不能被旧键静默抑制。咨询价值由确定性闸门判断：阶段、可行动
+  缺口、活跃请求、同缺口族 3 次上限、建议未处置、材料未变都不重复咨询；连续 2 轮无
+  进展进入 `REPLAN_REQUIRED`。
+- **PASS 后处理**：首次 PASS 自动进入 `POST_PASS_REVIEW`（目标完成度/遗漏风险/必须修复/
+  可选优化/Git 建议）；必须修复逐条
+  `confirmed|out_of_scope|unverified|discharged`，confirmed 阻止收口并要求回到状态机，
+  unverified 补证后重裁，discharged 表示核实后不成立（需证据或 ≥20 字现场说明），可选
+  优化用 `accepted|declined` 记录处置；`progress-delivery` 生成文件归属分类、逐路径
+  暂存、push 目标与远端核验、分支安全清理计划，`commit/push` 恒为 `NOT_AUTHORIZED`
+  且不执行。
+- **真实 GUI 复核驱动的三处修复**：UPDATE 正文未指示结束标记（桥按标记校验，合规回复
+  被拒）；章节解析用子串查找会把正文句子里的章节名当标题，导致章节错位与条目乱码
+  （改为行锚定标题 + 结束标记剥离 + 兼容“**小节名：**正文”单行写法）；Git 现场解析对
+  `status --porcelain -z` 整体 strip，未暂存修改的首行路径被截断（`AGENTS.md` →
+  `GENTS.md`），改为原样解析。
+- **边界**：后台只写 `send_allowed=false` 的草稿；Dot 输出不可信，不执行命令、不改授权、
+  不替代 SOL；历史 CLOSED 任务只读，能力延续另建 continuation task。
+- **测试**：`tests/test_dot_progress.py` 33 项（字段/幂等/并发/回复校验/轮次/BLOCKED/
+  PASS 审查/四态裁定/可选优化/交付计划/分支清理/历史只读/Git 现场/drive 集成），全量
+  1,774 项通过；legacy 99F/47E/32 skip 与基线一致。
+
+## v9.25.0（2026-12-07）Dot 长期协作层
+
+把外部长期 Agent Dot 接入治理，但保持 Copilot 的既有边界：认知仍由 SOL 完成，Dot 不能
+替代正式评审；Python 侧不碰浏览器与网络，Chrome 动作经文件交接由主 Agent 执行。
+
+- **六项能力**：Activity 自动观察（12 字段、候选匹配、变化分类、五级通知、断点幂等）、
+  长期责任管理（九态 + `observed`/`mirrored`/`dot_state` 三层分离）、进展自动同步
+  （追加式观察 + 有界去重）、工程结果反馈（七类验证事实 + 四级投递）、按任务调度
+  （OFF/EXPLICIT/AUTO、九字段记录、正式评审拒绝）、Chrome Bridge（单次发送许可、
+  SEND_UNKNOWN 只对账、长回复完整性校验、租约人工接管）。
+- **关键不变量**：许可点击前消耗且失败不复位；`PAUSED` 不可回 `PREPARED`；`SEND_UNKNOWN`
+  永不重发；`intent_hash` 只用规范化正文（不含随机 marker）防换 ID 绕过去重；心跳新鲜度按
+  租约自身 TTL 判断，过期写租约必须显式 `break_stale_write`；`CONTEXT_UPDATED` 必须有
+  独立原生变化，Dot 自述只能到 `ACKNOWLEDGED`。
+- **测试**：`tests/test_dot_{store,registry,observer,bridge,dispatch,update,control}.py`
+  共 113 项，CLI 并发用真实子进程抢同一请求/租约（许可恰好一个赢家），断连与
+  SEND_UNKNOWN 用本地故障注入，不发业务消息。真实 GUI 验收独立执行并留证。
+- **否决/限制**：不引入第二套模型通道；不做后台自动发送（AUTO 只出建议，后台授权
+  需责任 + 身份 + 载荷 SHA + 到期）；浏览器不识别本地租约，接管前仍须人工核实旧执行者。
+
 ## v9.24.0（2026-12-06）能力评测三态独立复核、已收口会话收件箱隔离
 
 两项都来自本轮“真实能力 + 性能”专项的实测：一项修评测口径，一项修用户输入归属兼每回合开销。

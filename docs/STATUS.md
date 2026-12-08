@@ -9,10 +9,79 @@
 > 仍没有 `--model` 开关。历史段落里的旧名只作事实与审计记录，不代表当前角色、模型、命令或
 > 默认配置。
 
-更新：2026-12-06 CST。本文件只记录现场可核实的事实；规划与未完成事项单独标注。
-当前工作区：**v9.24.0 已合并 `main` `a8327fc3`；性能专项改动在本地工作树，未提交**。
-本轮未 commit / push / PR / 合并 / Tag / Release（未授权），只做本地源码、测试、报告与
-运行时同步。
+更新：2026-12-07 CST。本文件只记录现场可核实的事实；规划与未完成事项单独标注。
+当前工作区：**v9.24.0 已合并 `main` `a8327fc3`；v9.25.0 与 v9.26.0 均在本地工作树，
+未提交**。本轮未 commit / push / PR / 合并 / Tag / Release（未授权），只做本地源码、
+测试、报告与运行时同步。
+
+## v9.26.0 Dot 驱动持续推进与 PASS 收口（2026-12-07）
+
+- **新增模块**：`scripts/dot_progress.py`（推进循环：GUIDANCE/POST_PASS_REVIEW/Git 交付
+  计划/历史 continuation），`dot_control.py` 增加 10 个 `progress-*` 子命令，
+  `copilot_auto.drive` 在启用循环的任务上自动接入（PARTIAL 建草稿，PASS 建审查草稿）。
+- **测试**：`tests/test_dot_progress.py` 34 项通过（字段完整性、幂等/并发/跨账本恢复、
+  回复校验、轮次/无进展、BLOCKED、PASS 审查、四态必须修复裁定与可选优化处置、材料变化
+  后旧审查作废并换新请求、交付计划、分支清理、历史只读、Git 现场解析、drive 集成）；
+  仓库全量单元测试 OK（最终候选版本，证据 E25/E26）；legacy 历史回归 99F/47E/32 skip，
+  与既有基线一致。
+- **真实 GUI 往返（Chrome + 真实 Dot，非模拟）**：GUIDANCE 实际发送 + 可归因回复
+  （E1–E3）；`POST_PASS_REVIEW` 首次 PASS 自动建草稿（`action=request_created`、
+  `send_allowed=false`、bridge 中单请求）→ 真实回复 → 本地解析 1 条必须修复 + 1 条
+  可选优化 → `discharged` 裁定 + 可选 `accepted` → Git 交付计划（commit/push
+  `NOT_AUTHORIZED`、`executed=false`）；UPDATE 真实往返中 r1 因缺结束标记被拒、r2 带
+  标记被接受，`ACKNOWLEDGED` 成立而 `CONTEXT_UPDATED` 因无独立原生变化被拒绝。
+- **第二轮真实 GUI（材料变化后换发）**：登记冻结副本 E22 后材料摘要变化，`drive` 记
+  `post_pass_stale` 并作废旧请求，换发 `DPPB0E3FC56569A97AF`（正文 2660 字符、
+  sha256 `299cb3b8…`，单次许可点击前消耗）；真实发送→回复 1146 字符、5 章节 + 结束标记，
+  页面 3 次读取 51.3 s 窗口 sha 恒为 `e84e2bdc…` 且与落盘文件逐字节一致；解析
+  `verdict=complete`、必须修复段为“无”，按 `out_of_scope` 裁定（Dot 自述合同外），
+  可选建议（补一次真实 GUI 换发验证）按 `accepted` 处置——本轮确实完成了该窄路径。
+  证据 E31/E32/E33（均标记 `review_artifact`）。
+- **本轮真实复核暴露并修复的缺陷**：UPDATE 正文未要求结束标记（桥按标记校验）；
+  `round_key` 忽略材料现场导致材料变化的新轮次被抑制；章节解析用子串查找把正文中的
+  章节名当标题、交付计划的 Git 现场解析 strip 掉未暂存状态位截断首个路径；把活文件
+  （`progress/<task>.json`）登记为证据导致下一轮推进后 `evidence_tampered`（G2 失败
+  关闭）——改为冻结副本，并在 `references/dot.md` 写明该口径；材料变化后旧审查只被
+  标记过期却仍绑定旧 `request_id`，`drive` 会反复要求“解析旧回复”形成死循环——修
+  `on_pass` 作废旧绑定（清 `request_id`/`must_fix`/`optional`/`delivery_plan`）并新建
+  请求，`progress-post-pass` 增加材料摘要校验，拒绝把旧回复重新解析到新材料；登记审查
+  自身证据（E31–E33）会让 `progress-delivery` 报“旧审查不再覆盖当前交付物”（审查证据
+  是自指产物），新增 `review_artifact` 标记：证据照常受 G2 校验并留档，但不进入
+  `materials_digest`/`progress_digest`，标记后材料摘要恢复到请求时的 `7a35fe4d…`，
+  交付计划正常生成（`plan_sha256=b644905d…`）。
+- **未提交**：本轮未 commit / push / PR / 合并 / Tag / Release / 部署，只生成 Git 交付计划。
+  工作树同时含有 v9.25.0 未提交改动，交付计划把其中非本任务轮次登记的路径如实标为
+  `unattributed`（“任务开始前已存在”），提交范围须由用户逐路径决定。
+- **未验证**：legacy 运行链路中“首次 PASS 自动派发并回收 Dot 复核”的端到端轨迹（本任务
+  用真实运行 + 定向测试分别证明转换与请求创建/复用，未在 legacy 全链路复核失败可见性）；
+  C5 的 BLOCKED 恢复由治理真实路径注入验证，未发生自然的外部阻塞。
+
+## v9.25.0 Dot 长期协作（2026-12-07）
+
+- **新增模块**（源码，未提交）：`scripts/dot_store.py`（存储/摘要/敏感扫描/租约/队列）、
+  `dot_registry.py`（九态责任 + 三层状态）、`dot_observer.py`（Activity 12 字段观察）、
+  `dot_bridge.py`（请求状态机/单次许可/对账/长回复校验）、`dot_dispatch.py`（OFF/EXPLICIT/
+  AUTO）、`dot_update.py`（七类事实 + 四级投递）、`dot_control.py`（CLI）。
+- **测试**：`tests/test_dot_*.py` 共 123 项通过（含真实子进程租约并发、三个崩溃窗口
+  “许可落盘未点击 / 点击后 SENT 未落盘 / 回复后 RECORDED 未落盘”、AUTO/后台授权不可发送、
+  长回复拒绝路径与渲染差异）；仓库全量 1,740 OK（exit 0）。
+- **数据位置**：`<workspace>/.copilot-tasks/.dot/`（Git 忽略）；v1 注册表只读迁移，
+  原字节保留（`registry.v1.json`）。
+- **真实 GUI（Chrome + 真实 Dot，非 Mock）**：Activity 读取/身份错配拒绝、短消息往返
+  （101 字符逐字符一致）、长回复 3,509 字符 8 章节、UPDATE 往返
+  `UP-20261207-4b09e218` 推进到 `ACKNOWLEDGED`（Dot 明确 CONTEXT_UPDATED 缺独立证据）。
+  SENT 证据按“点击前内容一致 / 发送行存在（渲染差异 17 字符）/ 可归因回复”三层记录。
+- **legacy 基线对照**：在 `git worktree`（`dea163e` 干净 HEAD）与当前工作区各跑 853 项，
+  失败/错误集合逐条相同（146/146 唯一 ID），**无新增 legacy 失败**；既有 99F/47E 为 v5
+  历史契约测试。
+- **最终 SOL 评审**：真实 `gpt-6.2-sol`（`actual=requested`、`fallback_used=false`、
+  `primary_model_confirmed=true`、零工具、`effort=high`）结论 `partial`，8 条 finding。
+  已整改并可复核：F1 过期写租约接管现在同时要求 `break_stale_write` 与
+  `old_executor_confirmed_stopped`；F3 三个崩溃窗口有单测；F4 AUTO/后台授权不可发送有
+  单测与 CLI 链证据；F6 单责任 `DR-100` 本地 CLI 全链路；F7 legacy 用 HEAD worktree
+  做失败集对照。F2 两次调用身份已登记（`cognition-identity-final-20261207.json`）；
+  F5 三层证据口径与未做真实断连样本的限制已写入 `docs/DOT-COLLABORATION.md` §14/§16；
+  F8 以 E29 为当前文档证据，E1/E2 只作历史保留。
 
 - **性能专项（Python + Go 评估，2026-12-06）**：真实 30 天宿主数据（506 回合、45,279
   次模型请求、5.71B 输入 token、254 次 compact、Bash 31,173 次合计 156,140 s）说明瓶颈

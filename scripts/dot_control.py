@@ -1,0 +1,942 @@
+#!/usr/bin/env python3
+"""Dot 协作层命令行入口。
+
+只做本地治理与文件交接：不访问浏览器、不联网、不调用模型。浏览器动作由
+ZCode 主 Agent 按请求信封执行，再把结果信封交回 ingest。
+
+退出码：0 成功；2 参数/业务错误；3 需要人工处理；4 并发/幂等冲突。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+import dot_bridge as BRIDGE
+import dot_dispatch as DISPATCH
+import dot_observer as OBS
+import dot_progress as PROGRESS
+import dot_registry as REG
+import dot_store as STORE
+import dot_update as UPDATE
+
+
+def _emit(payload) -> None:
+    print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=False))
+
+
+def _split(value):
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        return [item for item in value]
+    return [part.strip() for part in str(value).split(",") if part.strip()]
+
+
+def _load_text(args, *, message: str = "", message_file: str = "") -> str:
+    text = getattr(args, message, "") or ""
+    path = getattr(args, message_file, "") or ""
+    if path:
+        with open(path, "r", encoding="utf-8") as handle:
+            text = handle.read()
+    return text
+
+
+def _parse_facts(args) -> list[dict]:
+    facts = []
+    for raw in args.fact or []:
+        parts = str(raw).split("|")
+        if len(parts) < 3:
+            raise STORE.DotError(
+                "--fact 格式必须是 kind|statement|evidence1,evidence2")
+        kind = parts[0].strip()
+        evidence = [item.strip() for item in parts[-1].split(",")
+                    if item.strip()]
+        statement = "|".join(parts[1:-1]).strip()
+        facts.append({"kind": kind, "statement": statement,
+                      "evidence_refs": evidence})
+    if args.facts_file:
+        with open(args.facts_file, "r", encoding="utf-8") as handle:
+            loaded = json.load(handle)
+        if not isinstance(loaded, list):
+            raise STORE.DotError("--facts-file 必须是 JSON 数组")
+        facts.extend(loaded)
+    return facts
+
+
+# ── registry ────────────────────────────────────────────────────────────────
+def cmd_registry_init(args):
+    return REG.import_legacy(args.root)
+
+
+def cmd_registry_create(args):
+    cadence = None
+    if args.cadence_mode:
+        cadence = {"mode": args.cadence_mode}
+        if args.interval_s:
+            cadence["interval_s"] = int(args.interval_s)
+    return REG.create(
+        args.root, dot_id=args.dot_id or "", dot_chat_id=args.chat_id or "",
+        objective=args.objective, scope=args.scope,
+        allowed_sources=args.allowed_source,
+        expected_deliverables=args.deliverable,
+        cadence=cadence, triggers=args.trigger,
+        decision_gates=args.decision_gate,
+        responsibility_id=args.id or "", state=args.state,
+        next_review_at=args.next_review_at, evidence_refs=args.evidence_ref,
+        by=args.by, note=args.note)
+
+
+def cmd_registry_list(args):
+    return {
+        "responsibilities": REG.list_responsibilities(
+            args.root, state=args.state,
+            include_terminal=not args.active_only),
+    }
+
+
+def cmd_registry_show(args):
+    return REG.show(args.root, args.id)
+
+
+def cmd_registry_update(args):
+    kwargs = {"by": args.by, "note": args.note}
+    for key, value in (
+            ("objective", args.objective), ("scope", _split(args.scope)),
+            ("allowed_sources", args.allowed_source),
+            ("expected_deliverables", args.deliverable),
+            ("triggers", args.trigger),
+            ("decision_gates", args.decision_gate),
+            ("unresolved_items", args.unresolved_item),
+            ("evidence_refs", args.evidence_ref)):
+        if value is not None:
+            kwargs[key] = value
+    if args.next_review_at is not None:
+        value = None if args.next_review_at.lower() in ("", "none", "clear") \
+            else args.next_review_at
+        kwargs["next_review_at"] = value
+    if args.cadence_mode:
+        cadence = {"mode": args.cadence_mode}
+        if args.interval_s:
+            cadence["interval_s"] = int(args.interval_s)
+        kwargs["cadence"] = cadence
+    return REG.update(args.root, args.id, **kwargs)
+
+
+def cmd_registry_transition(args):
+    return REG.transition(
+        args.root, args.id, args.op, by=args.by, note=args.note,
+        close_reason=args.close_reason or "",
+        next_review_at=args.next_review_at)
+
+
+def cmd_registry_reconcile(args):
+    return REG.reconcile(args.root)
+
+
+def cmd_registry_status(args):
+    return REG.status(args.root)
+
+
+# ── observer ────────────────────────────────────────────────────────────────
+def cmd_observe_due(args):
+    return OBS.due(args.root)
+
+
+def cmd_observe_request(args):
+    return OBS.make_activity_request(
+        args.root, dot_id=args.dot_id, chat_id=args.chat_id,
+        display_name=args.display_name or "", profile=args.profile,
+        tab_id=args.tab_id, responsibility_ids=args.responsibility,
+        reason=args.reason, priority=args.priority,
+        explicit_refresh=args.explicit_refresh)
+
+
+def cmd_observe_ingest(args):
+    return OBS.ingest_result(args.root, args.result_file)
+
+
+def cmd_observe_list(args):
+    return {"observations": OBS.list_observations(
+        args.root, dot_id=args.dot_id or "", limit=args.limit)}
+
+
+def cmd_observe_notifications(args):
+    return {"notifications": OBS.list_notifications(
+        args.root, level=args.level or "", limit=args.limit)}
+
+
+def cmd_observe_checkpoint(args):
+    return OBS.checkpoint(args.root)
+
+
+# ── bridge ──────────────────────────────────────────────────────────────────
+def cmd_bridge_prepare(args):
+    message = _load_text(args, message="message", message_file="message_file")
+    policy = args.policy or ("background-draft-only" if args.background
+                             else "foreground-authorized")
+    return BRIDGE.prepare(
+        args.root, kind=args.kind, dot_id=args.dot_id, chat_id=args.chat_id,
+        display_name=args.display_name or "", profile=args.profile,
+        tab_id=args.tab_id, message=message,
+        responsibility_id=args.responsibility or "",
+        task_id=args.task_id or "", policy=policy,
+        foreground=not args.background, priority=args.priority,
+        timeout_s=args.timeout, stability_window_s=args.stability_window,
+        min_reads=args.min_reads, min_reply_chars=args.min_reply_chars,
+        request_id=args.request_id or "", update_id=args.update_id or "",
+        refs=args.ref or [], sections=args.section or [],
+        end_marker=args.end_marker or "",
+        dedupe_key=getattr(args, "dedupe_key", "") or "")
+
+
+def cmd_bridge_authorize(args):
+    return BRIDGE.reevaluate_send_authorization(args.root, args.id)
+
+
+def cmd_bridge_show(args):
+    return BRIDGE.show(args.root, args.id)
+
+
+def cmd_bridge_list(args):
+    return {"requests": BRIDGE.list_requests(
+        args.root, state=args.state or "", limit=args.limit)}
+
+
+def cmd_bridge_permit(args):
+    return BRIDGE.consume_permit(args.root, args.id, args.holder)
+
+
+def cmd_bridge_clear_write(args):
+    return BRIDGE.clear_write(args.root, args.id, args.holder, args.note)
+
+
+def cmd_bridge_ingest(args):
+    if args.result_json:
+        try:
+            result = json.loads(args.result_json)
+        except json.JSONDecodeError as exc:
+            raise STORE.DotError(f"--result-json 不是合法 JSON：{exc}") from exc
+        return BRIDGE.ingest_result(args.root, result=result)
+    if not args.result_file:
+        raise STORE.DotError("bridge-ingest 需要 --result-file 或 --result-json")
+    return BRIDGE.ingest_result(args.root, result_path=args.result_file)
+
+
+def cmd_bridge_reconcile(args):
+    return BRIDGE.reconcile(
+        args.root, request_id=args.id, verdict=args.verdict,
+        evidence_path=args.evidence or "",
+        message_sha256=args.message_sha256 or "",
+        unique=args.unique, submitted=args.submitted, note=args.note or "")
+
+
+def cmd_bridge_record(args):
+    return BRIDGE.record(
+        args.root, request_id=args.id, disposition=args.disposition,
+        note=args.note or "", next_review_at=args.next_review_at or "")
+
+
+def cmd_bridge_dispose(args):
+    return BRIDGE.dispose(
+        args.root, request_id=args.id, disposition=args.disposition,
+        note=args.note or "")
+
+
+def cmd_bridge_pause(args):
+    return BRIDGE.pause(args.root, request_id=args.id, note=args.note or "")
+
+
+def cmd_bridge_resume(args):
+    return BRIDGE.resume(args.root, request_id=args.id, note=args.note or "")
+
+
+# ── dispatch ────────────────────────────────────────────────────────────────
+def cmd_dispatch_decide(args):
+    return DISPATCH.decide(
+        args.root, task_id=args.task_id, task_kind=args.task_kind or "",
+        risk=args.risk, complexity=args.complexity or "",
+        purpose=args.purpose, text=_load_text(args, message="text",
+                                             message_file="text_file"),
+        foreground=not args.background, explicit_request=args.explicit,
+        responsibility_id=args.responsibility or "",
+        context_refs=args.context_ref or [], mode=args.mode or "")
+
+
+def cmd_dispatch_mode(args):
+    return DISPATCH.set_mode(args.root, args.mode, by=args.by,
+                             reason=args.note or "")
+
+
+def cmd_dispatch_records(args):
+    return {"records": DISPATCH.list_records(args.root, limit=args.limit)}
+
+
+def cmd_dispatch_authorize(args):
+    return DISPATCH.authorize_background(
+        args.root, responsibility_id=args.responsibility, dot_id=args.dot_id,
+        chat_id=args.chat_id, payload_sha256=args.payload_sha256,
+        expires_at=args.expires_at, by=args.by, note=args.note or "")
+
+
+def cmd_dispatch_revoke(args):
+    return DISPATCH.revoke_background(
+        args.root, args.id, by=args.by, reason=args.note or "")
+
+
+def cmd_dispatch_check(args):
+    return DISPATCH.check_background_authorization(
+        args.root, responsibility_id=args.responsibility, dot_id=args.dot_id,
+        chat_id=args.chat_id, payload_sha256=args.payload_sha256)
+
+
+# ── update ──────────────────────────────────────────────────────────────────
+def cmd_update_build(args):
+    return UPDATE.build(
+        args.root, task_id=args.task_id, project=args.project,
+        version=args.version, responsibility_id=args.responsibility or "",
+        dot_id=args.dot_id, dot_chat_id=args.chat_id,
+        objective=args.objective or "", facts=_parse_facts(args),
+        solved_items=args.solved, unresolved_items=args.unresolved,
+        user_decisions=args.user_decision,
+        follow_up_metrics=args.follow_up, evidence_refs=args.evidence_ref,
+        task_state_path=args.task_state or "", update_id=args.id or "")
+
+
+def cmd_update_show(args):
+    return UPDATE.show(args.root, args.id)
+
+
+def cmd_update_list(args):
+    return {"updates": UPDATE.list_updates(args.root, limit=args.limit)}
+
+
+def cmd_update_delivery(args):
+    observation = None
+    if args.observation_reference or args.observation_description:
+        observation = {
+            "reference": args.observation_reference or "",
+            "description": args.observation_description or "",
+        }
+    return UPDATE.set_delivery(
+        args.root, update_id=args.id, state=args.state,
+        request_id=args.request_id or "", evidence=args.evidence or "",
+        note=args.note or "", quoted_facts=args.quoted_fact or [],
+        independent_observation=observation, by=args.by)
+
+
+def cmd_update_sync(args):
+    return UPDATE.sync_from_bridge(args.root, update_id=args.id)
+
+
+# ── lease / queue ───────────────────────────────────────────────────────────
+def cmd_lease_status(args):
+    return STORE.lease_status(args.root, args.profile, args.tab_id)
+
+
+def cmd_lease_acquire(args):
+    return STORE.acquire_lease(
+        args.root, args.profile, args.tab_id, args.holder, args.purpose,
+        ttl_s=args.ttl, write=args.write,
+        break_stale_write=args.break_stale_write,
+        old_executor_confirmed_stopped=args.old_executor_confirmed_stopped)
+
+
+def cmd_lease_heartbeat(args):
+    return STORE.heartbeat_lease(
+        args.root, args.profile, args.tab_id, args.holder, ttl_s=args.ttl,
+        write_in_flight=(True if args.write else None))
+
+
+def cmd_lease_release(args):
+    return STORE.release_lease(args.root, args.profile, args.tab_id,
+                               args.holder)
+
+
+def cmd_queue_add(args):
+    return STORE.queue_add(
+        args.root, kind=args.kind, ref=args.ref, priority=args.priority,
+        profile=args.profile or "", tab_id=args.tab_id or "",
+        not_before=args.not_before, note=args.note or "")
+
+
+def cmd_queue_next(args):
+    return STORE.queue_next(args.root, profile=args.profile or "",
+                            tab_id=args.tab_id or "")
+
+
+def cmd_queue_update(args):
+    return STORE.queue_update(args.root, args.id, args.status,
+                              note=args.note or "")
+
+
+def cmd_queue_list(args):
+    queue = STORE.load_json(STORE.queue_path(args.root), {"items": []})
+    return queue
+
+
+# ── status / doctor ─────────────────────────────────────────────────────────
+def cmd_status(args):
+    root = args.root
+    bridge_rows = BRIDGE.list_requests(root, limit=1000)
+    bridge_counts: dict[str, int] = {}
+    for item in bridge_rows:
+        state = item.get("state") or "UNKNOWN"
+        bridge_counts[state] = bridge_counts.get(state, 0) + 1
+    update_rows = UPDATE.list_updates(root, limit=1000)
+    update_counts: dict[str, int] = {}
+    for item in update_rows:
+        state = item.get("delivery_state") or "UNKNOWN"
+        update_counts[state] = update_counts.get(state, 0) + 1
+    return {
+        "root": root,
+        "registry": REG.status(root),
+        "activity": OBS.due(root),
+        "bridge": {"counts": bridge_counts, "total": len(bridge_rows)},
+        "dispatch": {"mode": DISPATCH.load_policy(root).get("mode")},
+        "updates": {"counts": update_counts, "total": len(update_rows)},
+        "queue": STORE.queue_next(root, profile="", tab_id=""),
+    }
+
+
+def cmd_doctor(args):
+    root = args.root
+    checks = []
+
+    def check(name: str, ok: bool, detail: str):
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    check("fcntl", STORE.fcntl is not None,
+          "浏览器操作租约可用" if STORE.fcntl is not None
+          else "缺少 fcntl，浏览器写操作必须失败关闭")
+    check("root", os.path.isdir(root), root)
+    legacy = STORE.load_json(REG.legacy_path(root), None)
+    v2 = STORE.load_json(REG.registry_path(root), None)
+    check("legacy-v1", legacy is None or legacy.get("schema") == REG.LEGACY_SCHEMA,
+          "无 v1 或 schema 正确")
+    check("registry-v2", v2 is None or v2.get("schema") == REG.SCHEMA,
+          "无 v2 或 schema 正确")
+    in_flight = [item.get("request_id") for item in BRIDGE.list_requests(root)
+                 if item.get("write_in_flight")]
+    check("write_in_flight", not in_flight,
+          "无未结束的在途写" if not in_flight
+          else f"仍有在途写：{in_flight}")
+    pending = (STORE.queue_next(root, profile="", tab_id="") or {}).get("pending")
+    check("queue", True, f"pending={pending}（待执行队列项属正常状态）")
+    return {
+        "root": root,
+        "checks": checks,
+        "ok": all(item["ok"] for item in checks),
+        "note": "doctor 只读；不修改注册表、请求或队列",
+    }
+
+
+# ── progress：Dot 驱动的持续推进循环 ───────────────────────────────────────
+def cmd_progress_init(args):
+    return PROGRESS.progress_init(
+        args.root, state_path=args.state,
+        responsibility_id=args.responsibility or "",
+        dot_id=args.dot_id or "", chat_id=args.chat_id or "",
+        display_name=args.display_name or "", profile=args.profile,
+        tab_id=args.tab_id or "",
+        created_branches=args.created_branch or [])
+
+
+def cmd_progress_advance(args):
+    return PROGRESS.progress_advance(
+        args.root, state_path=args.state, foreground=args.foreground,
+        source=args.source, note=args.note or "")
+
+
+def cmd_progress_guidance(args):
+    return PROGRESS.progress_guidance(
+        args.root, state_path=args.state, request_id=args.request_id,
+        decision=args.decision, rationale=args.rationale,
+        evidence_refs=args.evidence_ref or [], field_note=args.field_note or "")
+
+
+def cmd_progress_round(args):
+    return PROGRESS.progress_round(
+        args.root, state_path=args.state, summary=args.summary,
+        facts=args.fact or [], solved=args.solved or [],
+        unresolved=args.unresolved or [],
+        user_decisions=args.user_decision or [],
+        follow_up=args.follow_up or [], evidence_refs=args.evidence_ref or [],
+        changed_files=args.changed_file or [],
+        build_update=not args.no_update)
+
+
+def cmd_progress_post_pass(args):
+    return PROGRESS.progress_post_pass(
+        args.root, state_path=args.state, request_id=args.request_id)
+
+
+def cmd_progress_post_pass_foreground(args):
+    return PROGRESS.progress_post_pass_skip_foreground(
+        args.root, state_path=args.state)
+
+
+def cmd_progress_post_pass_skip(args):
+    return PROGRESS.progress_post_pass_skip(
+        args.root, state_path=args.state, reason=args.reason)
+
+
+def cmd_progress_adjudicate(args):
+    return PROGRESS.progress_adjudicate(
+        args.root, state_path=args.state, item_id=args.item,
+        verdict=args.verdict, rationale=args.rationale,
+        evidence_refs=args.evidence_ref or [], criterion_id=args.criterion or "",
+        field_note=args.field_note or "")
+
+
+def cmd_progress_delivery(args):
+    return PROGRESS.progress_delivery(
+        args.root, state_path=args.state, workspace=args.workspace or "")
+
+
+def cmd_progress_continuation(args):
+    conditions = []
+    for raw in args.new_condition or []:
+        parts = str(raw).split("|", 1)
+        if len(parts) == 2 and parts[0].strip():
+            conditions.append({"criterion_id": parts[0].strip(),
+                               "description": parts[1].strip()})
+        else:
+            conditions.append({"criterion_id": "", "description": str(raw)})
+    return PROGRESS.progress_continuation(
+        args.root, state_path=args.state, objective=args.objective or "",
+        unverified=args.unverified or [], new_conditions=conditions,
+        inherited_evidence=args.inherited_evidence or [],
+        authorization_scope=args.authorization_scope or "",
+        new_task_id=args.new_task_id or "", create=args.create)
+
+
+def cmd_progress_status(args):
+    return PROGRESS.progress_status(args.root, state_path=args.state)
+
+
+# ── parser ──────────────────────────────────────────────────────────────────
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Copilot Dot 协作层 CLI（本地治理，不操作浏览器）")
+    parser.add_argument("--root", default=None,
+                        help="工作区根目录（默认自动发现）")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def add(name, func, help_text):
+        item = sub.add_parser(name, help=help_text)
+        item.set_defaults(func=func)
+        return item
+
+    p = add("registry-init", cmd_registry_init, "只读迁移 v1 注册表到 v2")
+    p = add("registry-create", cmd_registry_create, "新建长期责任")
+    p.add_argument("--objective", required=True)
+    p.add_argument("--dot-id", default="")
+    p.add_argument("--chat-id", default="")
+    p.add_argument("--scope")
+    p.add_argument("--allowed-source", action="append")
+    p.add_argument("--deliverable", action="append")
+    p.add_argument("--trigger", action="append")
+    p.add_argument("--decision-gate", action="append")
+    p.add_argument("--cadence-mode", choices=("manual", "hourly", "daily"))
+    p.add_argument("--interval-s", type=int)
+    p.add_argument("--id", default="")
+    p.add_argument("--state", default="PROPOSED",
+                   choices=REG.RESPONSIBILITY_STATES)
+    p.add_argument("--next-review-at")
+    p.add_argument("--evidence-ref", action="append")
+    p.add_argument("--by", default="zcode")
+    p.add_argument("--note", default="")
+
+    p = add("registry-list", cmd_registry_list, "列出责任")
+    p.add_argument("--state", default="")
+    p.add_argument("--active-only", action="store_true")
+
+    p = add("registry-show", cmd_registry_show, "查看责任")
+    p.add_argument("--id", required=True)
+
+    p = add("registry-update", cmd_registry_update, "更新责任定义")
+    p.add_argument("--id", required=True)
+    p.add_argument("--objective")
+    p.add_argument("--scope")
+    p.add_argument("--allowed-source", action="append")
+    p.add_argument("--deliverable", action="append")
+    p.add_argument("--trigger", action="append")
+    p.add_argument("--decision-gate", action="append")
+    p.add_argument("--unresolved-item", action="append")
+    p.add_argument("--evidence-ref", action="append")
+    p.add_argument("--cadence-mode", choices=("manual", "hourly", "daily"))
+    p.add_argument("--interval-s", type=int)
+    p.add_argument("--next-review-at")
+    p.add_argument("--by", default="zcode")
+    p.add_argument("--note", default="")
+
+    p = add("registry-transition", cmd_registry_transition, "责任生命周期操作")
+    p.add_argument("--id", required=True)
+    p.add_argument("--op", required=True,
+                   choices=("assign", "activate", "wait", "update_ready",
+                            "pause", "resume", "complete", "cancel",
+                            "mark_unknown"))
+    p.add_argument("--close-reason", default="")
+    p.add_argument("--next-review-at")
+    p.add_argument("--by", default="zcode")
+    p.add_argument("--note", default="")
+
+    add("registry-reconcile", cmd_registry_reconcile, "只读比较三层状态")
+    add("registry-status", cmd_registry_status, "注册表统计")
+
+    add("observe-due", cmd_observe_due, "查看到期 Activity")
+    p = add("observe-request", cmd_observe_request, "生成只读 Activity 请求")
+    p.add_argument("--dot-id", required=True)
+    p.add_argument("--chat-id", required=True)
+    p.add_argument("--display-name", default="")
+    p.add_argument("--profile", default="google-chrome")
+    p.add_argument("--tab-id", required=True)
+    p.add_argument("--responsibility", action="append")
+    p.add_argument("--reason", default="due")
+    p.add_argument("--priority", default="activity",
+                   choices=STORE.QUEUE_PRIORITIES)
+    p.add_argument("--explicit-refresh", action="store_true")
+
+    p = add("observe-ingest", cmd_observe_ingest, "吸收 Activity 结果文件")
+    p.add_argument("--result-file", required=True)
+    p = add("observe-list", cmd_observe_list, "列出观察")
+    p.add_argument("--dot-id", default="")
+    p.add_argument("--limit", type=int, default=100)
+    p = add("observe-notifications", cmd_observe_notifications, "列出通知")
+    p.add_argument("--level", default="")
+    p.add_argument("--limit", type=int, default=100)
+    add("observe-checkpoint", cmd_observe_checkpoint, "查看同步断点")
+
+    p = add("bridge-prepare", cmd_bridge_prepare, "创建不可变请求信封")
+    p.add_argument("--kind", required=True, choices=BRIDGE.REQUEST_KINDS)
+    p.add_argument("--dot-id", required=True)
+    p.add_argument("--chat-id", required=True)
+    p.add_argument("--display-name", default="")
+    p.add_argument("--profile", default="google-chrome")
+    p.add_argument("--tab-id", required=True)
+    p.add_argument("--message", default="")
+    p.add_argument("--message-file", default="")
+    p.add_argument("--responsibility", default="")
+    p.add_argument("--task-id", default="")
+    p.add_argument("--update-id", default="")
+    p.add_argument("--policy", default="",
+                   choices=("", "foreground-authorized", "background-draft-only",
+                            "background-authorized"))
+    p.add_argument("--background", action="store_true",
+                   help="无前台授权；只生成草稿")
+    p.add_argument("--priority", default="decision",
+                   choices=STORE.QUEUE_PRIORITIES)
+    p.add_argument("--timeout", type=float, default=180)
+    p.add_argument("--stability-window", type=float, default=30)
+    p.add_argument("--min-reads", type=int, default=3)
+    p.add_argument("--min-reply-chars", type=int, default=0)
+    p.add_argument("--section", action="append",
+                   help="回复必须包含的章节标题（可重复）")
+    p.add_argument("--end-marker", default="")
+    p.add_argument("--request-id", default="")
+    p.add_argument("--dedupe-key", default="",
+                   help="稳定业务键：同一键（含终态请求）只允许一个请求")
+    p.add_argument("--ref", action="append")
+
+    p = add("bridge-show", cmd_bridge_show, "查看请求")
+    p.add_argument("--id", required=True)
+    p = add("bridge-list", cmd_bridge_list, "列出请求")
+    p.add_argument("--state", default="")
+    p.add_argument("--limit", type=int, default=200)
+
+    p = add("bridge-permit", cmd_bridge_permit, "点击前消耗单次发送许可")
+    p.add_argument("--id", required=True)
+    p.add_argument("--holder", required=True)
+    p = add("bridge-authorize", cmd_bridge_authorize,
+            "复核后台发送授权（不发送）")
+    p.add_argument("--id", required=True)
+    p = add("bridge-clear-write", cmd_bridge_clear_write, "结束在途写标记")
+    p.add_argument("--id", required=True)
+    p.add_argument("--holder", required=True)
+    p.add_argument("--note", default="")
+
+    p = add("bridge-ingest", cmd_bridge_ingest, "吸收执行结果信封")
+    p.add_argument("--result-file", default="")
+    p.add_argument("--result-json", default="")
+
+    p = add("bridge-reconcile", cmd_bridge_reconcile,
+            "SEND_UNKNOWN 只读对账（永不重发）")
+    p.add_argument("--id", required=True)
+    p.add_argument("--verdict", required=True,
+                   choices=("conversation_found", "not_found",
+                            "ambiguous"))
+    p.add_argument("--evidence", default="")
+    p.add_argument("--message-sha256", default="")
+    p.add_argument("--unique", action="store_true")
+    p.add_argument("--submitted", action="store_true")
+    p.add_argument("--note", default="")
+
+    p = add("bridge-record", cmd_bridge_record, "RECEIVED 入账")
+    p.add_argument("--id", required=True)
+    p.add_argument("--disposition", required=True,
+                   choices=("accepted", "rejected", "tracking", "continue"))
+    p.add_argument("--next-review-at", default="")
+    p.add_argument("--note", default="")
+    p = add("bridge-dispose", cmd_bridge_dispose, "关闭已入账请求")
+    p.add_argument("--id", required=True)
+    p.add_argument("--disposition", required=True,
+                   choices=("accepted", "rejected", "tracking", "continue"))
+    p.add_argument("--note", default="")
+
+    p = add("bridge-pause", cmd_bridge_pause, "暂停请求")
+    p.add_argument("--id", required=True)
+    p.add_argument("--note", default="")
+    p = add("bridge-resume", cmd_bridge_resume, "恢复请求（不会恢复发送许可）")
+    p.add_argument("--id", required=True)
+    p.add_argument("--note", default="")
+
+    p = add("dispatch-decide", cmd_dispatch_decide, "判断是否调用 Dot")
+    p.add_argument("--task-id", required=True)
+    p.add_argument("--task-kind", default="")
+    p.add_argument("--risk", default="medium")
+    p.add_argument("--complexity", default="")
+    p.add_argument("--purpose", default="consult")
+    p.add_argument("--text", default="")
+    p.add_argument("--text-file", default="")
+    p.add_argument("--background", action="store_true")
+    p.add_argument("--explicit", action="store_true",
+                   help="用户明确要求调用 Dot")
+    p.add_argument("--responsibility", default="")
+    p.add_argument("--context-ref", action="append")
+    p.add_argument("--mode", choices=DISPATCH.MODES)
+
+    p = add("dispatch-mode", cmd_dispatch_mode, "设置 OFF/EXPLICIT/AUTO")
+    p.add_argument("--mode", required=True, choices=DISPATCH.MODES)
+    p.add_argument("--by", default="user")
+    p.add_argument("--note", default="")
+
+    p = add("dispatch-records", cmd_dispatch_records, "列出调度记录")
+    p.add_argument("--limit", type=int, default=100)
+
+    p = add("dispatch-authorize-background", cmd_dispatch_authorize,
+            "登记后台发送授权（责任+载荷+有效期）")
+    p.add_argument("--responsibility", required=True)
+    p.add_argument("--dot-id", required=True)
+    p.add_argument("--chat-id", required=True)
+    p.add_argument("--payload-sha256", required=True)
+    p.add_argument("--expires-at", required=True)
+    p.add_argument("--by", default="user")
+    p.add_argument("--note", default="")
+
+    p = add("dispatch-revoke-background", cmd_dispatch_revoke,
+            "撤销后台发送授权")
+    p.add_argument("--id", required=True)
+    p.add_argument("--by", default="user")
+    p.add_argument("--note", default="")
+
+    p = add("dispatch-check-background", cmd_dispatch_check,
+            "复核后台发送授权")
+    p.add_argument("--responsibility", required=True)
+    p.add_argument("--dot-id", required=True)
+    p.add_argument("--chat-id", required=True)
+    p.add_argument("--payload-sha256", required=True)
+
+    p = add("update-build", cmd_update_build, "生成只含已验证事实的 UPDATE")
+    p.add_argument("--task-id", required=True)
+    p.add_argument("--project", required=True)
+    p.add_argument("--version", required=True)
+    p.add_argument("--responsibility", default="")
+    p.add_argument("--dot-id", required=True)
+    p.add_argument("--chat-id", required=True)
+    p.add_argument("--objective", default="")
+    p.add_argument("--task-state", default="")
+    p.add_argument("--fact", action="append")
+    p.add_argument("--facts-file", default="")
+    p.add_argument("--solved", action="append")
+    p.add_argument("--unresolved", action="append")
+    p.add_argument("--user-decision", action="append")
+    p.add_argument("--follow-up", action="append")
+    p.add_argument("--evidence-ref", action="append")
+    p.add_argument("--id", default="")
+
+    p = add("update-show", cmd_update_show, "查看 UPDATE")
+    p.add_argument("--id", required=True)
+    p = add("update-list", cmd_update_list, "列出 UPDATE")
+    p.add_argument("--limit", type=int, default=100)
+
+    p = add("update-delivery", cmd_update_delivery, "推进投递状态")
+    p.add_argument("--id", required=True)
+    p.add_argument("--state", required=True, choices=UPDATE.DELIVERY_STATES)
+    p.add_argument("--request-id", default="")
+    p.add_argument("--evidence", default="")
+    p.add_argument("--note", default="")
+    p.add_argument("--quoted-fact", action="append")
+    p.add_argument("--observation-reference", default="")
+    p.add_argument("--observation-description", default="")
+    p.add_argument("--by", default="copilot")
+
+    p = add("update-sync", cmd_update_sync, "从 Bridge 同步 SENT/RECEIVED")
+    p.add_argument("--id", required=True)
+
+    p = add("lease-status", cmd_lease_status, "查看浏览器租约")
+    p.add_argument("--profile", required=True)
+    p.add_argument("--tab-id", required=True)
+    p = add("lease-acquire", cmd_lease_acquire, "获取/续租浏览器租约")
+    p.add_argument("--profile", required=True)
+    p.add_argument("--tab-id", required=True)
+    p.add_argument("--holder", required=True)
+    p.add_argument("--purpose", default="dot-bridge")
+    p.add_argument("--ttl", type=float, default=STORE.LEASE_TTL_S)
+    p.add_argument("--write", action="store_true")
+    p.add_argument("--break-stale-write", action="store_true",
+                   help="心跳过期的写租约人工接管（须先核实旧执行者已停止）")
+    p.add_argument("--old-executor-confirmed-stopped", action="store_true",
+                   help="人工确认旧执行者及其排队动作均已停止（写接管必需）")
+    p = add("lease-heartbeat", cmd_lease_heartbeat, "租约心跳")
+    p.add_argument("--profile", required=True)
+    p.add_argument("--tab-id", required=True)
+    p.add_argument("--holder", required=True)
+    p.add_argument("--ttl", type=float, default=STORE.LEASE_TTL_S)
+    p.add_argument("--write", action="store_true")
+    p = add("lease-release", cmd_lease_release, "释放租约")
+    p.add_argument("--profile", required=True)
+    p.add_argument("--tab-id", required=True)
+    p.add_argument("--holder", required=True)
+
+    p = add("queue-add", cmd_queue_add, "追加队列项")
+    p.add_argument("--kind", required=True)
+    p.add_argument("--ref", required=True)
+    p.add_argument("--priority", default="consult",
+                   choices=STORE.QUEUE_PRIORITIES)
+    p.add_argument("--profile", default="")
+    p.add_argument("--tab-id", default="")
+    p.add_argument("--not-before")
+    p.add_argument("--note", default="")
+    p = add("queue-next", cmd_queue_next, "取下一个可执行项")
+    p.add_argument("--profile", default="")
+    p.add_argument("--tab-id", default="")
+    p = add("queue-update", cmd_queue_update, "更新队列项状态")
+    p.add_argument("--id", required=True)
+    p.add_argument("--status", required=True)
+    p.add_argument("--note", default="")
+    add("queue-list", cmd_queue_list, "查看队列")
+
+    p = add("progress-init", cmd_progress_init,
+            "为一个任务启用 Dot 推进循环（不发送、不改任务状态）")
+    p.add_argument("--state", required=True)
+    p.add_argument("--responsibility", default="")
+    p.add_argument("--dot-id", required=True)
+    p.add_argument("--chat-id", required=True)
+    p.add_argument("--display-name", default="")
+    p.add_argument("--profile", default="google-chrome")
+    p.add_argument("--tab-id", required=True)
+    p.add_argument("--created-branch", action="append")
+
+    p = add("progress-advance", cmd_progress_advance,
+            "求值并推进：PARTIAL→GUIDANCE 草稿；PASS→POST_PASS_REVIEW")
+    p.add_argument("--state", required=True)
+    p.add_argument("--foreground", action="store_true",
+                   help="用户在场：把草稿标记为可发送（仍不发送）")
+    p.add_argument("--source", default="manual", choices=("manual", "drive"))
+    p.add_argument("--note", default="")
+
+    p = add("progress-guidance", cmd_progress_guidance,
+            "独立校验 GUIDANCE 回复并生成本地 ZCode 下一步任务")
+    p.add_argument("--state", required=True)
+    p.add_argument("--request-id", required=True)
+    p.add_argument("--decision", required=True,
+                   choices=("accepted", "modified", "rejected"))
+    p.add_argument("--rationale", required=True)
+    p.add_argument("--evidence-ref", action="append")
+    p.add_argument("--field-note", default="")
+
+    p = add("progress-round", cmd_progress_round,
+            "记录一轮 ZCode 结果、证据与 UPDATE（不写任务状态）")
+    p.add_argument("--state", required=True)
+    p.add_argument("--summary", required=True)
+    p.add_argument("--fact", action="append")
+    p.add_argument("--solved", action="append")
+    p.add_argument("--unresolved", action="append")
+    p.add_argument("--user-decision", action="append")
+    p.add_argument("--follow-up", action="append")
+    p.add_argument("--evidence-ref", action="append")
+    p.add_argument("--changed-file", action="append")
+    p.add_argument("--no-update", action="store_true")
+
+    p = add("progress-post-pass", cmd_progress_post_pass,
+            "校验 POST_PASS_REVIEW 回复并记录必须修复/可选优化")
+    p.add_argument("--state", required=True)
+    p.add_argument("--request-id", required=True)
+
+    p = add("progress-post-pass-foreground", cmd_progress_post_pass_foreground,
+            "用户在场：开启 POST_PASS 草稿的前台发送")
+    p.add_argument("--state", required=True)
+
+    p = add("progress-post-pass-skip", cmd_progress_post_pass_skip,
+            "登记跳过 POST_PASS_REVIEW 的理由（不静默）")
+    p.add_argument("--state", required=True)
+    p.add_argument("--reason", required=True)
+
+    p = add("progress-adjudicate", cmd_progress_adjudicate,
+            "本地裁定 Dot 的必须修复项"
+            "（confirmed/out_of_scope/unverified/discharged；"
+            "可选优化用 accepted/declined）")
+    p.add_argument("--state", required=True)
+    p.add_argument("--item", required=True)
+    p.add_argument("--verdict", required=True,
+                   choices=("confirmed", "out_of_scope", "unverified",
+                            "discharged", "accepted", "declined"))
+    p.add_argument("--rationale", required=True)
+    p.add_argument("--evidence-ref", action="append")
+    p.add_argument("--criterion", default="")
+    p.add_argument("--field-note", default="")
+
+    p = add("progress-delivery", cmd_progress_delivery,
+            "生成 Git 交付建议（commit/push 只生成指令，不执行）")
+    p.add_argument("--state", required=True)
+    p.add_argument("--workspace", default="")
+
+    p = add("progress-status", cmd_progress_status, "查看推进循环状态")
+    p.add_argument("--state", required=True)
+
+    p = add("progress-continuation", cmd_progress_continuation,
+            "为已收口任务的未完成能力生成 continuation 计划（可选创建新任务）")
+    p.add_argument("--state", required=True)
+    p.add_argument("--objective", default="")
+    p.add_argument("--unverified", action="append")
+    p.add_argument("--new-condition", action="append",
+                   help="ID|描述 或仅描述")
+    p.add_argument("--inherited-evidence", action="append")
+    p.add_argument("--authorization-scope", default="")
+    p.add_argument("--new-task-id", default="")
+    p.add_argument("--create", action="store_true")
+
+    add("status", cmd_status, "汇总本地状态")
+    add("doctor", cmd_doctor, "只读自检")
+    return parser
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    # 模块统一以 `.copilot-tasks/.dot` 为根；CLI 接收工作区根目录。
+    args.root = STORE.dot_root(args.root)
+    try:
+        payload = args.func(args)
+    except STORE.DotNeedsUser as exc:
+        _emit({"ok": False, "needs_user": str(exc)})
+        return 3
+    except STORE.DotConflict as exc:
+        _emit({"ok": False, "conflict": str(exc)})
+        return 4
+    except STORE.DotError as exc:
+        _emit({"ok": False, "error": str(exc)})
+        return 2
+    if payload is None:
+        payload = {"ok": True}
+    if isinstance(payload, dict) and "ok" not in payload:
+        payload = {"ok": True, **payload}
+    _emit(payload)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
