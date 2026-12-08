@@ -205,11 +205,35 @@ class UnknownAndReconcileTests(BridgeBase):
     def test_paused_cannot_transition_back_to_prepared(self):
         self.assertNotIn("PREPARED", B._TRANSITIONS["PAUSED"])
 
-    def test_resume_with_unused_permit_restores_prepared(self):
+    def test_resume_with_unused_permit_refuses_sendable_state(self):
+        # AGENTS.md 不变量：PAUSED 不可回 PREPARED。未发送的交接只能由后续
+        # 信封（新许可）承接，不能靠 resume 重新打开发送。
         request = self.prepare()["request"]
         B.pause(self.root, request_id=request["request_id"])
-        resumed = B.resume(self.root, request_id=request["request_id"])
-        self.assertEqual(resumed["state"], "PREPARED")
+        with self.assertRaises(S.DotConflict):
+            B.resume(self.root, request_id=request["request_id"])
+        stored = B.show(self.root, request["request_id"])
+        self.assertEqual(stored["state"], "PAUSED")
+
+    def test_prepare_successor_requires_no_send_evidence(self):
+        request = self.prepare()["request"]
+        B.pause(self.root, request_id=request["request_id"], note="摘要口径不一致")
+        with self.assertRaises(S.DotNeedsUser):
+            B.prepare_successor(self.root, request_id=request["request_id"],
+                                reason="目标会话确认未出现本方消息后重建交接")
+        successor = B.prepare_successor(
+            self.root, request_id=request["request_id"],
+            reason="目标会话确认未出现本方消息后重建交接",
+            no_send_evidence=True, target_reconfirmed=True)
+        self.assertEqual(successor["request"]["state"], "PREPARED")
+        self.assertEqual(successor["request"]["supersedes"],
+                         request["request_id"])
+        self.assertNotEqual(
+            successor["request"]["single_send_permit"]["permit_id"],
+            request["single_send_permit"]["permit_id"])
+        old = B.show(self.root, request["request_id"])
+        self.assertEqual(old["state"], "DISPOSED")
+        self.assertEqual(old["disposed"]["disposition"], "superseded")
 
 
 class CrashWindowTests(BridgeBase):

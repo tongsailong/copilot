@@ -24,6 +24,30 @@
 
 <!-- v9.5.0–v9.7.1 条目于 2026-11-24 从 SKILL.md 版本段迁入，正文未改写；SKILL.md 只保留当前版本与跨版本不变量。 -->
 
+## v9.28.1（2026-12-08）Dot 交接可靠性与独立复核闭环
+
+修复“用户已批准 POST_PASS_REVIEW 却执行不下去”的交接链：不再重复索取授权、不再把
+“点了发送”当成送达、不再用重发解决 SEND_UNKNOWN，并让复核完成有可审查的证据门。
+
+- **根因（两封真实信封）**：`DRQ-20261208-fb32c0a5` `PAUSED`（许可未消费、无发送/回执，
+  摘要与编辑器输入不一致）；`DRQ-20261208-fb32c0a6` 停在 `PREPARED` 但许可已消费、回执
+  从未登记（`clear_write` 把“写结束”当“发送结束”）。
+- **两层授权**：`business_authorization`（`copilot-dot-business-authorization/v1`，绑定原始
+  Task ID）与 `single_send_permit`（冻结 `target`）分开记录、互不替代；`send_ready` 统一
+  对外口径，修正 `PREPARED + consumed` 被当待发送。
+- **恢复**：`PAUSED` 只能 `prepare_successor`（需 `--no-send-evidence` + 目标重确认）/
+  `resume`（消费许可 → `SEND_UNKNOWN`）/ `supersede`；禁止 `PAUSED→PREPARED`。
+  `bridge-reconcile` 只读 A/B/C；`bridge-reissue` 需显式接受重复风险。保证级别
+  **at-most-once**。
+- **复核证据门**：`review_check` 要求回复引用材料内 ≥2 真实路径 + 摘要前缀 + ≥1 测试数字，
+  否则失败关闭；事件 detail 明示证据上限为格式核对。
+- **发送证明四级**：`strict`/`equivalence`/`rendered`/`claimed`；新增 `rendered`（信封在
+  `prepare` 时预算 `rendered_sha256`，折叠 Markdown 渲染差异 + 空白），因为 GUI 回读文本
+  必然不含标记。该缺口由真实 GUI 往返实测定性后修复，不是放宽门禁。
+- **并发**：`_mutate_loop_locked` 锁内重读-改-写，修掉锁外回写覆盖已发布轮次。
+- **实测**：真实 Dot 往返跑通一次（`SENT` rendered 级、`RECEIVED` 三次读一致、`review_check
+  =verified`）；`tests/test_dot_v9281.py` 48 项覆盖 18 类可靠性场景。
+
 ## v9.28.0（2026-12-08）Dot 目标推进与自动交付闭环
 
 把 Dot 从“被动收消息”升级为“长期责任主体”：不再依赖手工 `progress-init` 或用户复制

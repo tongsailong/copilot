@@ -191,7 +191,12 @@ def cmd_bridge_prepare(args):
         request_id=args.request_id or "", update_id=args.update_id or "",
         refs=args.ref or [], sections=args.section or [],
         end_marker=args.end_marker or "",
-        dedupe_key=getattr(args, "dedupe_key", "") or "")
+        dedupe_key=getattr(args, "dedupe_key", "") or "",
+        permit_ttl_s=float(getattr(args, "permit_ttl", 0) or 0),
+        business_authorization=(
+            {"source": args.business_source, "quote": args.business_quote,
+             "decision_id": args.business_decision_id or ""}
+            if getattr(args, "business_quote", "") else None))
 
 
 def cmd_bridge_authorize(args):
@@ -228,11 +233,20 @@ def cmd_bridge_ingest(args):
 
 
 def cmd_bridge_reconcile(args):
+    reply = None
+    reply_payload = getattr(args, "reply_json", "") or ""
+    if reply_payload:
+        try:
+            reply = json.loads(reply_payload)
+        except json.JSONDecodeError as exc:
+            raise STORE.DotError(f"--reply-json 不是合法 JSON：{exc}") from exc
     return BRIDGE.reconcile(
         args.root, request_id=args.id, verdict=args.verdict,
         evidence_path=args.evidence or "",
         message_sha256=args.message_sha256 or "",
-        unique=args.unique, submitted=args.submitted, note=args.note or "")
+        unique=args.unique, submitted=args.submitted, note=args.note or "",
+        observed_text_path=args.observed_text or "",
+        reply=reply, reply_path=args.reply_path or "")
 
 
 def cmd_bridge_record(args):
@@ -248,11 +262,44 @@ def cmd_bridge_dispose(args):
 
 
 def cmd_bridge_pause(args):
-    return BRIDGE.pause(args.root, request_id=args.id, note=args.note or "")
+    return BRIDGE.pause(args.root, request_id=args.id, note=args.note or "",
+                        reason_code=args.reason_code or "")
 
 
 def cmd_bridge_resume(args):
-    return BRIDGE.resume(args.root, request_id=args.id, note=args.note or "")
+    return BRIDGE.resume(args.root, request_id=args.id, note=args.note or "",
+                         target_reconfirmed=bool(args.target_reconfirmed),
+                         no_send_evidence=bool(args.no_send_evidence))
+
+
+def cmd_bridge_reissue(args):
+    return BRIDGE.reissue_permit(
+        args.root, request_id=args.id, reason=args.reason,
+        accepted_redelivery_risk=bool(args.accept_redelivery_risk),
+        target_reconfirmed=bool(args.target_reconfirmed),
+        holder=args.holder or "", permit_ttl_s=float(args.permit_ttl or 0))
+
+
+def cmd_bridge_supersede(args):
+    return BRIDGE.supersede(args.root, request_id=args.id, reason=args.reason)
+
+
+def cmd_bridge_succeed(args):
+    return BRIDGE.prepare_successor(
+        args.root, request_id=args.id, reason=args.reason,
+        no_send_evidence=bool(args.no_send_evidence),
+        target_reconfirmed=bool(args.target_reconfirmed),
+        profile=args.profile or "", tab_id=args.tab_id or "",
+        holder=args.holder or "")
+
+
+def cmd_bridge_authorize_business(args):
+    return BRIDGE.authorize(
+        args.root, request_id=args.id,
+        business_authorization={
+            "source": args.source, "quote": args.quote,
+            "decision_id": args.decision_id or "",
+            "authorized_at": args.authorized_at or ""})
 
 
 # ── dispatch ────────────────────────────────────────────────────────────────
@@ -484,6 +531,18 @@ def cmd_progress_post_pass_foreground(args):
 def cmd_progress_post_pass_skip(args):
     return PROGRESS.progress_post_pass_skip(
         args.root, state_path=args.state, reason=args.reason)
+
+
+def cmd_progress_business_auth(args):
+    return PROGRESS.progress_business_auth(
+        args.root, state_path=args.state, decision_id=args.decision_id or "",
+        scope=args.scope or "POST_PASS_REVIEW", note=args.note or "")
+
+
+def cmd_progress_review_extra(args):
+    return PROGRESS.progress_review_extra(
+        args.root, state_path=args.state, state_file=args.state_file,
+        label=args.label or "", workspace=args.workspace or "")
 
 
 def cmd_progress_adjudicate(args):
@@ -735,6 +794,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--request-id", default="")
     p.add_argument("--dedupe-key", default="",
                    help="稳定业务键：同一键（含终态请求）只允许一个请求")
+    p.add_argument("--permit-ttl", type=float, default=0,
+                   help="单次发送许可有效期（秒）；0 表示不过期")
+    p.add_argument("--business-quote", default="",
+                   help="用户业务授权原文（与 --business-source 一起使用）")
+    p.add_argument("--business-source", default="",
+                   help="业务授权来源（user-decision/user-message/task-contract）")
+    p.add_argument("--business-decision-id", default="")
     p.add_argument("--ref", action="append")
 
     p = add("bridge-show", cmd_bridge_show, "查看请求")
@@ -768,6 +834,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--message-sha256", default="")
     p.add_argument("--unique", action="store_true")
     p.add_argument("--submitted", action="store_true")
+    p.add_argument("--observed-text", default="",
+                   help="会话原文文件路径（证明“那条消息就是本信封”）")
+    p.add_argument("--reply-path", default="", help="对账时发现的回复文件")
+    p.add_argument("--reply-json", default="", help="对账时发现的回复元数据 JSON")
     p.add_argument("--note", default="")
 
     p = add("bridge-record", cmd_bridge_record, "RECEIVED 入账")
@@ -785,9 +855,47 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("bridge-pause", cmd_bridge_pause, "暂停请求")
     p.add_argument("--id", required=True)
     p.add_argument("--note", default="")
-    p = add("bridge-resume", cmd_bridge_resume, "恢复请求（不会恢复发送许可）")
+    p.add_argument("--reason-code", default="")
+    p = add("bridge-resume", cmd_bridge_resume,
+            "恢复请求（已消费许可只能回 SEND_UNKNOWN；永不恢复发送）")
     p.add_argument("--id", required=True)
     p.add_argument("--note", default="")
+    p.add_argument("--no-send-evidence", action="store_true")
+    p.add_argument("--target-reconfirmed", action="store_true")
+
+    p = add("bridge-reissue", cmd_bridge_reissue,
+            "重新签发单次许可（接受重复风险，恢复同一逻辑交接）")
+    p.add_argument("--id", required=True)
+    p.add_argument("--reason", required=True)
+    p.add_argument("--holder", default="")
+    p.add_argument("--permit-ttl", type=float, default=0)
+    p.add_argument("--accept-redelivery-risk", action="store_true")
+    p.add_argument("--target-reconfirmed", action="store_true")
+
+    p = add("bridge-supersede", cmd_bridge_supersede,
+            "关闭未发送、不再使用的信封为 superseded")
+    p.add_argument("--id", required=True)
+    p.add_argument("--reason", required=True)
+
+    p = add("bridge-succeed", cmd_bridge_succeed,
+            "PAUSED 且从未发送：创建带新许可的后续信封（旧信封 superseded）")
+    p.add_argument("--id", required=True)
+    p.add_argument("--reason", required=True)
+    p.add_argument("--no-send-evidence", action="store_true")
+    p.add_argument("--target-reconfirmed", action="store_true")
+    p.add_argument("--profile", default="")
+    p.add_argument("--tab-id", default="")
+    p.add_argument("--holder", default="")
+
+    p = add("bridge-authorize-business", cmd_bridge_authorize_business,
+            "给既有 PREPARED 信封补登用户业务授权（仍不发送）")
+    p.add_argument("--id", required=True)
+    p.add_argument("--source", required=True,
+                   choices=("user-decision", "user-message", "task-contract",
+                            "user-intent"))
+    p.add_argument("--quote", required=True)
+    p.add_argument("--decision-id", default="")
+    p.add_argument("--authorized-at", default="")
 
     p = add("dispatch-decide", cmd_dispatch_decide, "判断是否调用 Dot")
     p.add_argument("--task-id", required=True)
@@ -972,6 +1080,20 @@ def build_parser() -> argparse.ArgumentParser:
             "登记跳过 POST_PASS_REVIEW 的理由（不静默）")
     p.add_argument("--state", required=True)
     p.add_argument("--reason", required=True)
+
+    p = add("progress-business-auth", cmd_progress_business_auth,
+            "把任务里既有的用户决定登记为 POST_PASS_REVIEW 业务授权")
+    p.add_argument("--state", required=True)
+    p.add_argument("--decision-id", default="")
+    p.add_argument("--scope", default="POST_PASS_REVIEW")
+    p.add_argument("--note", default="")
+
+    p = add("progress-review-extra", cmd_progress_review_extra,
+            "登记额外交付物状态，让独立复核核对它的真实 diff/测试证据")
+    p.add_argument("--state", required=True)
+    p.add_argument("--state-file", required=True)
+    p.add_argument("--label", default="")
+    p.add_argument("--workspace", default="")
 
     p = add("progress-adjudicate", cmd_progress_adjudicate,
             "本地裁定 Dot 的必须修复项"

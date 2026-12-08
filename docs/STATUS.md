@@ -19,6 +19,71 @@
 （`subprocess` 收到 dict 报 TypeError）；修复为计划时冻结 `remote_name` 并在 push/cleanup
 使用，附 3 项回归测试，修复后 CLEANUP 实测删除本地与远端临时分支。
 
+## v9.28.1 交接可靠性与独立复核闭环（2026-12-08，进行中）
+
+本轮在独立 worktree `/var/tmp/copilot-v9281`（分支 `v9281-handoff`，基线 `a6b02f0`）实现，
+**未 commit / 未 push / 未 PR**。主工作区的性能候选（11 个改动 + 1 个未跟踪测试）未被触碰：
+开工时对 12 个路径记录 sha256，未 stash、未 reset、未 checkout 覆盖。
+
+- **两层授权**：`business_authorization`（`copilot-dot-business-authorization/v1`，source/
+  decision_id/quote/task_id/scope/expires_at）+ `single_send_permit`（permit_id/expires_at/
+  state/consumed_*/`target`）。`POST_PASS_REVIEW` 缺业务授权或 Task ID 不符即拒绝消耗许可；
+  许可签发时冻结目标（dot_id/chat_id/profile/tab_id/task_id/kind），消费前逐项复核，
+  信封被改绑即拒绝（`send_ready` 同时为 false）。
+- **`send_ready`**：`PREPARED` + `send_allowed` + 许可未消费未过期 + 目标一致 才报告可发送；
+  `progress_advance`、`on_pass`、`_attach_post_pass` 全部改用它（修 a6 的
+  `PREPARED + consumed` 被当待发送）。
+- **PAUSED**：只有 `prepare_successor`（许可未消费 + 无发送/回执记录 + `--no-send-evidence`
+  + `--target-reconfirmed` + ≥10 字理由 + 业务授权有效 → 新信封新许可，旧信封
+  `DISPOSED(superseded)`）、`resume`（许可已消费 → 只能落 SEND_UNKNOWN）、`supersede`；
+  禁止 `PAUSED→PREPARED`、过期许可复用、`PAUSED→SENT` 跳跃。
+- **SEND_UNKNOWN**：`reconcile` 只读 A/B/C；`conversation_found` 在 `POST_PASS_REVIEW` 上要求
+  真实会话原文（自报摘要 `claimed` 不再够用）；`not_found` → NEEDS_USER，重签需
+  `--accept-redelivery-risk` + 理由 + 目标重确认 + 授权有效，并写入 `permit_reissues` 审计；
+  `ambiguous` 保持状态。保证级别 at-most-once。
+- **复核证据门**：`review_check` 要求回复引用材料内 ≥2 个真实路径 + 1 个摘要前缀 + ≥1 个
+  测试数字，否则失败关闭、不写 REVIEW_STARTED/COMPLETED；事件 detail 明示“证据上限=格式
+  核对，不证明逐项理解”。
+- **并发**：`_mutate_loop_locked` 锁内重读-改-写，修掉 `progress_advance` 锁外回写旧副本
+  覆盖并发轮次；4 进程 × 25 轮压力 `bad=0/25`。
+- **恢复扫描**：`bridge.scan_recovery` 纯函数分类 + `progress-dispatch` 汇总
+  recoverable/reconciliation/blocked_recovery；无新后台服务、无高频轮询、不自动点击。
+
+**验证（对应当前代码）**：
+
+- `tests/test_dot*.py`：`tests/test_dot_v9281.py` 48 项（18 类可靠性场景、故障注入、真实
+  子进程并发与 Dispatcher 重启恢复）在最终代码上 `Ran 48 tests ... OK`。
+- `legacy/tests`：853 tests，99 failures / 47 errors / 32 skipped，失败与错误 ID 与干净
+  `a6b02f0` 逐条一致（146 条；legacy 不 import 新模块，无新增失败不等于回归通过）。
+- 全量 `tests/`：1911 项，见本轮最终日志（基线 manifest 重建前曾 1 项失败——正是
+  `test_sync_runtime` 的基线校验守卫，重建后通过；不是功能回归）。
+- C10 微基准（`COPILOT_TEST_MODE=1` 关 fsync）：`progress-dispatch` 单活跃请求 11.9 ms /
+  21 次文件打开（基线 10.4 ms / 18），4 活跃请求 13.2 ms（基线 11.5 ms），每任务最多读
+  4 个请求文件；`progress-post-pass` 7.3–8.1 ms / 10 次打开（基线 7.4–11.5 ms / 8）。
+  这是单命令微基准，不代表生产端到端；fsync 关闭会低估写成本。
+- **C11 真实 SOL 复核**：call `SCcb64759b2307920df842371f`，`requested_model=actual_model=
+  gpt-6.2-sol`、`fallback_used=false`、`primary_model_confirmed=true`、`zero_tool=true`、
+  `reasoning.effort=high`、84964 ms、`verdict=partial`（9 blocking + 2 major，全部为
+  “材料未证明”类）。处置：采纳“许可目标绑定”（已实现 + 测试）、“POST_PASS 对账必须有真实
+  原文”（已实现 + 测试）、“review_check 只是格式核对”（事件 detail + 文档披露）；
+  “无真实 Dot 往返”即本轮 C8 待办；“baseline 归属”属主工作区性能候选（非本任务）；
+  “模型身份未证明”由本条调用记录反驳。
+- **C8 真实 GUI 往返（已完成，2026-12-08）**：扩展桥恢复后（用户授权用 computer use 点击
+  huashu-chrome「重连」，见 `references/dot.md` §14.7）在本仓库真实 Dot 会话跑通一次：
+  `bridge-prepare` → `bridge-permit`（点击前原子消费）→ 点击 → 气泡 `innerText` 落盘 →
+  `bridge-ingest` 登记 `SENT`（`proof_level=rendered`，折叠后逐字符一致）；Dot 回复
+  2045 字符 / 9 章节 / 带 `[COPILOT-POST-PASS-END:…]`，47 秒内三次短读 `sha256` 一致、
+  无停止控件、无 typing → `RECEIVED`（`verification_level=strict`）；`review_check`
+  判 `verified`（引用 6 个真实路径、2 个文件摘要 + diff 摘要、8 个材料内测试数字）。
+  证据 7 文件在任务 `evidence/E-C8-*`。
+- **本轮实测发现并修复的缺陷**：v9.28.1 初版发送证明门在 GUI 下不可能通过（严格/等价口径
+  都与渲染文本不同）。修复为在 `prepare` 预存 `rendered_sha256` 并新增 `rendered` 级
+  （5 条单测），不是放宽门禁。`rendered` 只证明“渲染后字符一致”，不证明 Markdown 标记被
+  传输；附件材料不在消息摘要覆盖范围；Dot 自述未重算源码摘要、未读本地工作区。
+- **已知限制（如实披露）**：at-most-once 不等于 exactly-once；`not_found` 不是“未送达”
+  结论；`review_check=verified` 是格式核对，不排除“照抄材料”；真实 GUI 往返只 1 次，
+  不构成长期稳定性证据。
+
 ## v9.28.0 Dot 目标推进与自动交付闭环（2026-12-08）
 
 - **根因（现场证据）**：v9.27.0 及以前 Dot 推进循环必须手工 `progress-init`；`dot_registry`

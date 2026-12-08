@@ -141,6 +141,79 @@ def normalize_message(text: str) -> str:
     return "\n".join(out)
 
 
+def message_equivalence_key(text: str) -> str:
+    """跨渲染口径的消息等价键（只用于确认“会话里那条就是本信封”）。
+
+    Chrome 富文本编辑器把空行/段落渲染成独立块，DOM innerText 读回时的空白
+    结构与写入文本不同（同一段内容会多出或少掉空行）。等价键把所有连续空白
+    折叠成单个空格；任何**文字内容**变化都会改变等价键。
+
+    严格摘要 `normalize_message` 仍是默认口径：等价键只在严格摘要对不上、
+    且提供了会话原文时作为“同一消息”的补充证明，不能替代内容校验。
+    """
+    return " ".join(str(text or "").split())
+
+
+def equivalent_sha256(text: str) -> str:
+    return sha256_text(message_equivalence_key(text))
+
+
+_TABLE_SEPARATOR = re.compile(r"^\|?[\s:\-|]+\|?$")
+_TABLE_ROW = re.compile(r"^\|(.*)\|$")
+_ATX_HEADING = re.compile(r"^#{1,6}\s+")
+_ORDERED_ITEM = re.compile(r"^\d+[.)]\s+")
+_UNORDERED_ITEM = re.compile(r"^[-*+]\s+")
+_HORIZONTAL_RULE = re.compile(r"^([-*_]\s*){3,}$")
+_INLINE_MARKS = ("`", "**", "__")
+
+
+def render_message(text: str) -> str:
+    """把消息源文本折叠成“渲染后会话文本”的口径。
+
+    聊天前端把 Markdown 渲染成块级元素，DOM innerText 读回时只剩文字：
+    标题去掉 `#`、粗体/行内代码去掉标记、表格变成制表符分隔的行、有序与
+    无序列表项去掉编号与项目符号、分隔线消失。这个函数按同一规则折叠源
+    文本，用于和真实回读文本比对“会话里那条就是本信封”。
+
+    只折叠**渲染时会被吃掉的标记**；路径、摘要、数字、标点等内容字符一律
+    保留，任何内容变化都会改变折叠结果。局限：它不能证明 Markdown 标记
+    本身被正确传递（本来也不属于消息内容），也不能区分仅标记不同的两条
+    消息；这类事实在 `sent_proof.level` 里如实记为 `rendered`，不与
+    `strict` / `equivalence` 混为一谈。
+    """
+    lines: list[str] = []
+    for raw in str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw.strip()
+        if _TABLE_SEPARATOR.match(line) and line.count("-") >= 3:
+            continue
+        match = _TABLE_ROW.match(line)
+        if match:
+            lines.append("\t".join(cell.strip()
+                                   for cell in match.group(1).split("|")))
+            continue
+        while line.startswith(">"):
+            line = line[1:].lstrip()
+        line = _ATX_HEADING.sub("", line)
+        line = re.sub(r"\s+#+$", "", line)
+        line = _ORDERED_ITEM.sub("", line)
+        line = _UNORDERED_ITEM.sub("", line)
+        if _HORIZONTAL_RULE.match(line):
+            continue
+        for mark in _INLINE_MARKS:
+            line = line.replace(mark, "")
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def rendered_key(text: str) -> str:
+    """渲染口径等价键：先折叠 Markdown 渲染差异，再折叠空白。"""
+    return message_equivalence_key(render_message(text))
+
+
+def rendered_sha256(text: str) -> str:
+    return sha256_text(rendered_key(text))
+
+
 def id_from(prefix: str, *parts: object, width: int = 16) -> str:
     digest = sha256_text("|".join(str(part) for part in parts))
     return f"{prefix}-{digest[:width]}"

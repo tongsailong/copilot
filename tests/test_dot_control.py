@@ -217,8 +217,9 @@ class SendUnknownTests(ControlBase):
         self.assertEqual(stored["state"], "FAILED")
         self.assertEqual(stored["error_class"], "PLATFORM")
         self.assertTrue(stored["retryable"])
-        # 失败不会把单次发送许可复位；恢复只回到 FAILED（仍不可发送），
-        # 既不回到 PREPARED，也不会自动重发。
+        # 失败不会把单次发送许可复位；已消费许可的暂停信封恢复后只能进入
+        # SEND_UNKNOWN（是否已送达未知，只能对账），既不回到 PREPARED，
+        # 也不会自动重发。
         self.assertEqual(stored["single_send_permit"]["state"], "consumed")
         code, out, _ = run(self.ws, "bridge-pause", "--id",
                            request["request_id"])
@@ -226,8 +227,11 @@ class SendUnknownTests(ControlBase):
         code, out, _ = run(self.ws, "bridge-resume", "--id",
                            request["request_id"])
         self.assertEqual(code, 0, out)
-        self.assertEqual(out["state"], "FAILED")
+        self.assertEqual(out["state"], "SEND_UNKNOWN")
+        self.assertEqual(out["basis"]["reason"], "permit_consumed")
         self.assertNotEqual(out["state"], "PREPARED")
+        self.assertEqual(B.show(self.root, request["request_id"])["state"],
+                         "SEND_UNKNOWN")
 
     def test_stale_write_takeover_needs_explicit_break_via_cli(self):
         request = self.prepare()
