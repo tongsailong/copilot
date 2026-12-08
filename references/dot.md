@@ -1,4 +1,4 @@
-# Dot 长期协作层（v9.28.0）
+# Dot 长期协作层（v9.28.0；v9.28.1 见 §14）
 
 外部长期 Agent **Dot** 的治理运行时。Copilot 只做本地确定性治理与文件交接：
 Python 侧不联网、不启动浏览器、不调用模型；Chrome 动作由 ZCode 主 Agent 用
@@ -146,7 +146,7 @@ PREPARED → SENT → WAITING → RECEIVED → RECORDED → DISPOSED
 |---|---|
 | registry | `init` `create` `list` `show` `update` `transition` `reconcile` `status` |
 | observe | `due` `request` `ingest` `list` `notifications` `checkpoint` |
-| bridge | `prepare` `authorize` `show` `list` `permit` `clear-write` `ingest` `reconcile` `record` `dispose` `pause` `resume` |
+| bridge | `prepare` `authorize` `show` `list` `permit` `clear-write` `ingest` `reconcile` `reissue` `succeed` `supersede` `record` `dispose` `pause` `resume` |
 | dispatch | `decide` `mode` `records` `authorize-background` `revoke-background` `check-background` |
 | update | `build` `show` `list` `delivery` `sync` |
 | lease | `status` `acquire` `heartbeat` `release` |
@@ -379,3 +379,145 @@ CLEANUP → REPORT
 - 命令：`delivery-plan`、`delivery-authorize`、`delivery-step`、`delivery-post`、
   `delivery-status`、`delivery-report`。真实适配器 `GitCliAdapter` 只被显式调用时执行
   git/gh；隔离测试用注入的测试替身。Gitee 项目不套用本协议。
+
+## 14 交接可靠性：两层授权、恢复与复核证据（v9.28.1）
+
+本轮修复的失败形态：**业务授权已存在却仍被当成缺授权**、**点击后进程崩溃留下
+`PREPARED + 许可已消费`**、**`SEND_UNKNOWN` 之后靠重发“解决”**、**Dot 回一段文字就算
+复核完成**。以下规则由代码强制，不是提示词约定。
+
+### 14.1 两层授权，互不替代
+
+| 层 | 记录字段 | 作用 | 拒绝路径 |
+|---|---|---|---|
+| 业务授权 `business_authorization` | `schema/required/present/task_id/scope/source/decision_id/quote/authorized_at/expires_at/state` | 证明“用户批准了这件业务事” | 缺失 → `missing_business_authorization`；task 不符 → `business_authorization_task_mismatch`；过期/撤销 → 拒绝消耗许可（`DotNeedsUser`） |
+| 传输许可 `single_send_permit` | `permit_id/issued_at/expires_at/state/consumed_at/consumed_by/consumed_from_state` | 证明“这一次点击被单独授权” | 未消费/已消费/已过期都拒绝再次发送 |
+
+- `POST_PASS_REVIEW` **必须**有业务授权；`CONSULT`/`GUIDANCE` 不强制，但一旦记录了就
+  按同一规则复核。
+- 业务授权绑定**原始 Task ID**：显式传入其他 `task_id` 时原样保留并判为
+  `task_id_mismatch`，绝不静默改绑到当前信封。
+- 已批准的任务不再重复索取：`bridge.derive_business_authorization(state)` 从任务
+  `intent` 与 `source=user` 的决定里确定性识别复核语义并给出 `decision_id`，
+  `progress-business-auth` 把用户决定补登到既有 `PREPARED` 信封（未消耗许可才可补登）。
+- 两层都不满足时**不发送**：`send_ready(request)` = `PREPARED` + `outbound.send_allowed`
+  + 许可 `unused` 且未过期。`outbound.send_allowed` 只表示“信封获准发送”，不含许可状态。
+
+### 14.2 许可生命周期
+
+1. `bridge-prepare` 生成 `PREPARED`；前台策略下许可 `unused`，可带 `permit_ttl_s`。
+2. `bridge-permit` 在校验业务授权与有效期后**原子消耗**，并发下只有一个进程成功；
+   失败不复位（这是 at-most-once 的基础，不是 exactly-once）。
+3. 点击后无论结果如何都不得复用该许可；`bridge-clear-write` 在“许可已消费 + `PREPARED`”
+   时拒绝，必须先登记 `SENT`/`SEND_UNKNOWN` 或走对账。
+4. 许可已消费的信封一律不再报告 `send_allowed`（`progress-advance`/`progress-dispatch`
+   都用 `send_ready`），避免把“点击后崩溃”误当成“待发送”。
+
+### 14.3 PAUSED：只能重建或对账，不能回退
+
+- `PAUSED` **不可回 `PREPARED`**（全局不变量）。恢复按许可状态分两条：
+  - 许可 `unused` 且无发送/回执记录 → `prepare_successor`：**新信封**继承
+    `dedupe_key`/意图，旧信封 `DISPOSED(superseded)`；新许可 `unused`。前置必须显式给出
+    `--no-send-evidence`（确认目标会话没有本方消息）与 `--target-reconfirmed`（目标未变），
+    理由 ≥10 字。这不新建责任、不改历史。
+  - 许可 `consumed` → `resume` 只能落 `SEND_UNKNOWN`（`basis.reason=permit_consumed`），
+    随后只读对账；`prepare_successor` 拒绝“许可已消费”的暂停信封。
+- 不可恢复时给显式终态：`bridge-supersede`（`DISPOSED(superseded)`，理由必填）或
+  `NEEDS_USER`；不滞留 `PAUSED`。
+
+### 14.4 SEND_UNKNOWN：只读对账 A/B/C
+
+`bridge-reconcile` 永不发送（任何路径 `resent=False`）：
+
+| 情况 | 判定 | 结果 |
+|---|---|---|
+| A 已送达 | `conversation_found` + `unique` + `submitted` + 会话原文匹配 | 补 `sent_proof` → `WAITING`；附有效回执则 `RECEIVED` |
+| B 未送达 | `not_found` | 转 `NEEDS_USER`，**不是**“未送达”结论（可能迟到） |
+| C 无法确认 | `ambiguous` | 保持 `SEND_UNKNOWN`，只累计 `reconcile_attempts` |
+
+- 原文匹配四级（都要求真实会话原文，最后一级除外）：
+  - `strict`：`normalize_message` 后相等；
+  - `equivalence`：折叠全部空白后相等（编辑器/消息行段落差异）；
+  - `rendered`：折叠 Markdown 渲染差异**再**折叠空白后相等（GUI 会话必然如此：`#`/`**`/
+    表格分隔行/列表标记不会出现在回读文本里）。信封在 `prepare` 时预先算好
+    `rendered_sha256`（`dot_store.render_message`），发送后按同一函数折叠会话原文比对，
+    因此这一级**不需要**发送后再猜口径；命中记录 `proof_level=rendered` +
+    `rendered_sha256`。
+  - `claimed`：没有原文、只有调用方自报摘要且与信封严格相等。`POST_PASS_REVIEW` 不接受
+    `claimed` 作为发送证明。
+  - `rendered` 的证据上限如实声明：它证明“对话里那条消息在这些字符被渲染后与本信封一致”，
+    **不能**证明 Markdown 标记本身被传输，也不能区分仅标记不同的两条消息；因此只用于
+    “确认就是本信封这条”，不升级成 `strict`。
+  - 新增的标记不会重复：`intent_hash`/`dedupe_key` 幂等。
+- 情况 B 的唯一重发入口是 `bridge-reissue`：要求许可已消费、理由 ≥10 字、显式
+  `--accept-redelivery-risk` 与 `--target-reconfirmed`、业务授权仍有效；旧许可进
+  `permit_history`，新许可 `unused`，不新建信封/责任。查无消息**不等于**未送达，
+  所以必须先有 `not_found` 或显式风险接受。
+- 保证级别如实声明：**at-most-once**。不凭“许可已消费”推断送达，不凭发送函数返回
+  推断 Dot 已收到，不用 Activity 普通条目冒充接收回执。
+
+### 14.5 状态语义与证据
+
+| 状态/事件 | 成立条件 | 不算证据 |
+|---|---|---|
+| `PREPARED` | 信封已建、未点击 | 起草完成 ≠ 可发送（还要两层授权） |
+| `SENT` | 已消耗许可 **且** 有会话原文证明（`strict`/`equivalence`/`rendered`） | 函数返回、自报摘要（POST_PASS 不接受 `claimed`） |
+| `SEND_UNKNOWN` | 许可已消费 + 保留现场截图 | 超时、断连 |
+| `RECEIVED` | 回执通过稳定性/长度/SHA/marker/章节/结束标记全部校验 | 只看到一条新消息；`backfill` 还必须有截图 |
+| `REVIEW_STARTED` | `progress-post-pass` 的 `review_check` 判为 `verified` | 请求已创建、回执已收到 |
+| `COPILOT_REVIEW_COMPLETED` | 复核结论已解析（verdict/must_fix 落盘） | Dot 回复了文字、章节齐全但没引用材料证据 |
+| `HANDOFF_RECEIVED` | Bridge 回复已吸收（`RECEIVED`/`RECORDED`/`DISPOSED`） | 发送成功、Activity 条目 |
+
+`review_check` 是确定性校验：回复必须在“实际检查的文件和证据/源码版本或 diff 摘要/
+实际检查的测试证据/未能访问材料”里**引用材料内 ≥2 个真实路径 + 1 个文件或 diff 摘要
+前缀 + 复述 ≥1 个材料内测试数字**，才判 `verified`；否则 `partial`/`not_verified`，
+`progress-post-pass` 失败关闭，只能重新发起或显式 `progress-post-pass-skip`（用户接受不
+做独立复核并记录理由）。
+
+### 14.6 Dispatcher 只读恢复扫描与单推进者
+
+- `bridge.scan_recovery(request)` 是纯函数：返回
+  `{classification, recoverable, requires, command, permit_state, business_authorization...}`，
+  分类包括 `send_outcome_unknown`（`PREPARED`+许可已消费+无结果）、
+  `paused_resumable`（`PAUSED`+许可未消费+无证据）、`paused_needs_reconciliation`、
+  `send_unknown`、`awaiting_reply`、`needs_business_authorization`、`needs_foreground`、
+  `failed_after_click`、`terminal` 等；**只读**，不写文件、不发消息、不建队列项。
+- `progress-dispatch` 把它并入每行 `recovery`，并汇总 `recoverable` / `reconciliation` /
+  `blocked_recovery`；主代理据此决定 `bridge-succeed` / `bridge-reconcile` / 人工处理。
+- 单推进者：`progress-advance` 的求值记账、`_advance_guidance` 的认领与建请求都在同一
+  `flock` 临界区内**重读台账再写**（`_mutate_loop_locked`）。v9.28.1 修复了“锁外用旧副本
+  回写”导致已发布轮次被覆盖、同一交接被两次报告为新建的竞态；并发下仍只有一个请求
+  （`round_key` 幂等 + `dedupe_key` 覆盖终态）。
+- 不新增第二套 Dispatcher、无高频轮询、无无人值守 GUI 点击。
+
+### 14.7 GUI 发送取证与扩展重连（主 Agent 操作口径）
+
+Python 侧从不碰浏览器；以下步骤由主 Agent 在显式 `profile` + `tabId` 上执行，**取证优先于
+判断**：
+
+1. **发送前**（`bridge-prepare` 之后、点发送之前）：把信封 `message.text` 写入本地文件，
+   记录源文本 `sha256` 与 `rendered_sha256`（信封已预存），用于点击后核对。
+2. **发送后立即取证**：会话气泡的 `innerText` 原文写文件，才是 `observed_text`；不要把
+   composer（编辑器）里残留/清空后的文本当发送证据。若气泡文本读回与信封在
+   `rendered` 口径下一致，才登记 `SENT`（`bridge-ingest` 附 `seen_self=true` 与
+   `observed_text_path`）。
+3. **从页面把长文本带回本地**：`fetch('http://127.0.0.1:...')` 会被 CSP/PNA 拦
+   (`Failed to fetch`)，改用**表单 POST 导航**（`target="_blank"`）把页面文本 POST 到本机
+   接收端；注意表单会把 `\n` 规范化成 `\r\n`，写盘前替换回 `\n`，再与页面侧 `sha256` 对照。
+   不要用 base64 手工分块转写长回复——分块切在多字节字符/代理对边界上会**静默丢字**，
+   长度对不上就等于没有证据。
+4. **读回复**：不要一次 `eval` 等 30s+（React 重渲染会让节点 detached）；用 ≥3 次短读取，
+   累计间隔 ≥30s，每次都算 `sha256` 与长度，**三次一致**才登记 `RECEIVED`
+   （`verification_level=strict`），并核对 9 个 `POST_PASS_FIELDS` 章节与结束标记。
+5. **回执上限**：`review_check=verified` 只证明“回复引用了材料内真实路径/摘要/测试数字”，
+   不等于 Dot 逐项理解；`REVIEW_STARTED`/`COPILOT_REVIEW_COMPLETED` 的 detail 必须写这条。
+
+**扩展桥断开时的恢复（huashu-chrome「重连」）**：`mcp__huashu-chrome__*` 报
+`NO_EXTENSION`/桥断开时，恢复动作是**点击 Chrome 工具栏的 huashu-chrome 扩展图标 →
+「重连」**。这一步需要前台窗口与用户在场，因此：
+
+- 由用户本人点击，或经用户当轮明确同意后由主 Agent 用 computer use 点击；属**有人值守**
+  的人工恢复动作，**不是** Copilot 运行时的无人值守能力。
+- 不在无人值守循环里自动点击、不轮询、不新建第二套消息系统；重连后仍然按 Bridge 状态机
+  从当前状态（`PAUSED`/`SEND_UNKNOWN`/`awaiting_reply`）只读恢复，禁止因“重连了”就重发。
+- 重连不改变授权：断开期间的点击与恢复都受同一 `send_ready` 与许可规则约束。

@@ -13,6 +13,22 @@ Copilot 不直接调用浏览器。它只生成不可变请求信封；ZCode 主
 * SEND_UNKNOWN 只允许在原会话按 marker + 规范化载荷摘要对账，永不自动重发；
 * 同一 `intent_hash` 未终结时不得用新 request_id 绕过；
 * 结果迟到可推进状态，但不能把状态回退。
+
+两层授权（v9.28.1，C2）：**业务授权**（用户已批准这件事，记在信封
+`business_authorization`，绑定原始 task_id/范围/来源）与**传输发送许可**
+（`single_send_permit`，绑定 dot_id/chat_id/tab_id/profile/操作/有效期/消费
+状态）。两层互不替代：有许可没业务授权拒绝发送；有业务授权没许可同样拒绝。
+
+传输保证级别：**at-most-once**（点击前消耗许可，绝不自动重发），不是
+exactly-once。因此“已消费许可”不能推断“已送达”，“会话里没找到”也不能
+证明“没送达”（可能迟到）。任何重发都必须显式记录风险接受。
+
+发送/接收的摘要口径分级：`sha256` 是规范化严格摘要；`sha256_equivalent`
+（见 `dot_store.message_equivalence_key`）只用于证明“会话里那条消息就是本
+信封”，要求随结果提供会话原文，由本地重算，不接受调用方自报摘要；
+`rendered_sha256` 再折叠 Markdown 渲染差异（见 `dot_store.render_message`），
+因为 GUI 会话回读的是渲染后文本，标题、粗体、表格的标记必然消失。三级都
+要求真实会话原文，`claimed`（只自报摘要）对 POST_PASS_REVIEW 一律拒绝。
 """
 
 from __future__ import annotations
@@ -32,11 +48,14 @@ from dot_store import (
     classify_error,
     dot_root,
     ensure_dir,
+    equivalent_sha256,
     load_json,
+    message_equivalence_key,
     new_request_id,
     normalize_message,
     now_iso,
     parse_iso,
+    rendered_sha256,
     scan_sensitive,
     sha256_file,
     sha256_text,
@@ -45,6 +64,7 @@ from dot_store import (
 
 REQUEST_SCHEMA = "copilot-dot-request/v1"
 RESULT_SCHEMA = "copilot-dot-result/v1"
+BUSINESS_AUTH_SCHEMA = "copilot-dot-business-authorization/v1"
 REQUEST_KINDS = ("CONSULT", "ASSIGN", "UPDATE", "STATUS",
                  "GUIDANCE", "POST_PASS_REVIEW")
 REQUEST_STATES = (
@@ -55,11 +75,13 @@ FINAL_STATES = ("DISPOSED",)
 _ACTIVE_FOR_INTENT = ("PREPARED", "SENT", "WAITING", "RECEIVED", "RECORDED",
                       "SEND_UNKNOWN", "NEEDS_USER", "PAUSED")
 _TRANSITIONS = {
-    "PREPARED": {"SENT", "SEND_UNKNOWN", "FAILED", "NEEDS_USER", "PAUSED"},
+    "PREPARED": {"SENT", "SEND_UNKNOWN", "FAILED", "NEEDS_USER", "PAUSED",
+                 "DISPOSED"},
     "SENT": {"WAITING", "RECEIVED", "SEND_UNKNOWN", "FAILED", "NEEDS_USER",
              "PAUSED"},
     "WAITING": {"RECEIVED", "FAILED", "NEEDS_USER", "PAUSED"},
-    "SEND_UNKNOWN": {"WAITING", "FAILED", "NEEDS_USER", "PAUSED"},
+    "SEND_UNKNOWN": {"WAITING", "SENT", "RECEIVED", "FAILED", "NEEDS_USER",
+                     "PAUSED"},
     "RECEIVED": {"RECORDED", "PAUSED"},
     "RECORDED": {"DISPOSED"},
     "NEEDS_USER": {"PAUSED", "DISPOSED"},
@@ -70,6 +92,19 @@ _TRANSITIONS = {
 _ERROR_CLASSES = ("QUOTA", "COMPETITION", "POLICY", "PLATFORM", "AUTH",
                   "UNKNOWN")
 _DISPOSITIONS = ("accepted", "rejected", "tracking", "continue")
+
+# 业务授权的确定性识别口径：只认用户侧决定/输入文本里明确出现的复核语义。
+# 这是“用户已经批准过”的机器可复核记录，不是模型推断，也不等于发送许可。
+BUSINESS_SCOPE_PATTERNS = {
+    "POST_PASS_REVIEW": re.compile(
+        r"POST[_ -]?PASS[_ -]?REVIEW|PASS\s*后\s*(?:审查|复核|评审)|"
+        r"Post-Pass|Dot\s*(?:完成|执行|负责|进行)\s*(?:一次)?\s*(?:最终)?\s*"
+        r"(?:复盘|复核|审查|评审)|(?:交接|交办|指派)\s*(?:给|由)?\s*Dot\s*"
+        r"(?:完成|执行|进行|做)?\s*(?:最终)?\s*(?:复盘|复核|审查)", re.I),
+}
+_AUTH_DECISION_SOURCES = ("user",)
+_CAPTURE_KINDS = ("dom-innertext",)
+_CAPTURE_BACKFILL = ("dom-innertext-backfill",)
 
 
 def requests_dir(root: str | None = None) -> str:
@@ -149,6 +184,222 @@ def _authorization_record(root: str | None, *, responsibility_id: str,
     return {}
 
 
+def _business_authorization_required(kind: str) -> bool:
+    return kind == "POST_PASS_REVIEW"
+
+
+def normalize_business_authorization(authorization: dict | None, *,
+                                     task_id: str, scope: str,
+                                     required: bool) -> dict:
+    """规范化业务授权记录；不接受空记录冒充“已授权”。
+
+    必填字段是来源与依据：`source`（user-decision / user-message /
+    task-contract）、`quote`（原文片段）、`decision_id` 或 `authorized_at`。
+    """
+    if not authorization:
+        return {
+            "schema": BUSINESS_AUTH_SCHEMA,
+            "required": bool(required),
+            "present": False,
+            "task_id": task_id,
+            "scope": scope,
+            "state": "missing",
+            "reason": "缺少用户业务授权记录",
+        }
+    source = str(authorization.get("source") or "").strip()
+    quote = str(authorization.get("quote") or "").strip()
+    decision_id = str(authorization.get("decision_id") or "").strip()
+    if not source or not quote:
+        raise DotError("业务授权记录必须带 source 与 quote（用户原文依据）")
+    if not decision_id and not str(authorization.get("authorized_at") or ""):
+        raise DotError("业务授权记录必须带 decision_id 或 authorized_at")
+    expires_at = str(authorization.get("expires_at") or "").strip() or None
+    if expires_at:
+        parse_iso(expires_at)
+    # 授权必须绑定原始任务：显式给出其他 task_id 时原样保留，让状态复核判为
+    # task_id_mismatch 并拒绝发送，绝不静默改绑到当前信封。
+    supplied_task_id = str(authorization.get("task_id") or "").strip()
+    return {
+        "schema": BUSINESS_AUTH_SCHEMA,
+        "required": bool(required),
+        "present": True,
+        "task_id": supplied_task_id or task_id,
+        "scope": scope,
+        "source": source,
+        "decision_id": decision_id,
+        "quote": quote,
+        "authorized_at": str(authorization.get("authorized_at") or "") or None,
+        "expires_at": expires_at,
+        "revoked_at": None,
+        "state": "active",
+        "recorded_at": now_iso(),
+        "recorded_by": str(authorization.get("recorded_by") or "copilot"),
+    }
+
+
+def business_authorization_status(request: dict) -> dict:
+    """复核信封记录的业务授权现在的有效性（本地确定性，无模型）。"""
+    record = request.get("business_authorization") or {}
+    if not record:
+        return {"valid": False, "present": False, "reason": "missing"}
+    if not record.get("present"):
+        return {"valid": False, "present": False,
+                "reason": record.get("reason") or "missing"}
+    if record.get("revoked_at"):
+        return {"valid": False, "present": True, "reason": "revoked",
+                "record": record}
+    if str(record.get("task_id") or "") != str(request.get("task_id") or ""):
+        return {"valid": False, "present": True, "reason": "task_id_mismatch",
+                "record": record}
+    try:
+        expires_at = str(record.get("expires_at") or "")
+        if expires_at and parse_iso(expires_at) <= datetime.now().astimezone():
+            return {"valid": False, "present": True, "reason": "expired",
+                    "record": record}
+    except DotError:
+        return {"valid": False, "present": True, "reason": "bad_expiry",
+                "record": record}
+    return {"valid": True, "present": True, "reason": "ok", "record": record}
+
+
+def _permit_status(request: dict) -> dict:
+    permit = request.get("single_send_permit") or {}
+    state = str(permit.get("state") or "missing")
+    expired = False
+    try:
+        expires_at = str(permit.get("expires_at") or "")
+        expired = bool(expires_at) and parse_iso(expires_at) <= \
+            datetime.now().astimezone()
+    except DotError:
+        expired = True
+    return {"state": state, "expired": expired,
+            "permit_id": str(permit.get("permit_id") or ""),
+            "consumed_at": permit.get("consumed_at")}
+
+
+def send_ready(request: dict) -> bool:
+    """现在是否真的还能执行一次发送：PREPARED + 授权 + 许可未消费未过期。
+
+    `outbound.send_allowed` 只表示“信封获准发送”，不含许可状态。许可已消费
+    （点击后崩溃/断连）时信封可能仍是 PREPARED，但绝不能再报告可发送，
+    否则调用方会按“待发送”再次操作——这正是 a6 的失败模式（C4/C6）。
+    """
+    if str(request.get("state") or "") != "PREPARED":
+        return False
+    if not (request.get("outbound") or {}).get("send_allowed"):
+        return False
+    permit = _permit_status(request)
+    if _permit_target_problems(request):
+        return False
+    return permit["state"] == "unused" and not permit["expired"]
+
+
+def _target_identity(request: dict) -> dict:
+    identity = request.get("dot_identity") or {}
+    browser = request.get("browser") or {}
+    return {
+        "dot_id": str(identity.get("dot_id") or ""),
+        "chat_id": str(identity.get("chat_id") or ""),
+        "profile": str(browser.get("profile") or ""),
+        "tab_id": str(browser.get("tab_id") or ""),
+    }
+
+
+def _permit_target(*, dot_id: str, chat_id: str, profile: str,
+                   tab_id, task_id: str, kind: str) -> dict:
+    """许可签发时冻结的目标绑定（C2/C3）：消费时逐项复核，防止错目标/被改绑。"""
+    return {"dot_id": str(dot_id or ""), "chat_id": str(chat_id or ""),
+            "profile": str(profile or ""), "tab_id": str(tab_id or ""),
+            "task_id": str(task_id or ""), "kind": str(kind or "")}
+
+
+def _permit_target_problems(request: dict) -> list[str]:
+    """许可目标与信封当前目标不一致时返回差异（空表示一致）。"""
+    permit = request.get("single_send_permit") or {}
+    recorded = permit.get("target")
+    if not isinstance(recorded, dict):
+        # 历史信封（v9.28.0 及以前）没有目标绑定：不因此拒绝，但明确不证明绑定。
+        return []
+    current = _permit_target(
+        dot_id=(request.get("dot_identity") or {}).get("dot_id") or "",
+        chat_id=(request.get("dot_identity") or {}).get("chat_id") or "",
+        profile=(request.get("browser") or {}).get("profile") or "",
+        tab_id=(request.get("browser") or {}).get("tab_id") or "",
+        task_id=str(request.get("task_id") or ""),
+        kind=str(request.get("kind") or ""))
+    return [f"{key} 不符（许可 {recorded.get(key)!r}）"
+            for key in ("dot_id", "chat_id", "profile", "tab_id", "task_id",
+                        "kind")
+            if str(recorded.get(key) or "") != current[key]]
+
+
+def derive_business_authorization(state: dict, *,
+                                  scope: str = "POST_PASS_REVIEW") -> dict:
+    """从任务现场的用户决定/输入里确定性识别业务授权（C2）。
+
+    只读任务状态，不调用模型、不推断：只认 `source=user` 且原文命中复核
+    语义的决定，返回可追溯到 decision_id 的记录；识别不到就明确返回缺失，
+    由调用方走“需要用户授权”，而不是用其他授权替代。
+    """
+    pattern = BUSINESS_SCOPE_PATTERNS.get(scope)
+    if pattern is None:
+        return {"present": False, "reason": f"unknown_scope:{scope}"}
+    hits = []
+    intent = state.get("intent")
+    intent_text = str(intent.get("text") if isinstance(intent, dict)
+                      else intent or "")
+    match = pattern.search(intent_text)
+    if match:
+        hits.append({
+            "source": "user-intent",
+            "decision_id": "INTENT",
+            "quote": _quote_around(intent_text, match),
+            "authorized_at": str(state.get("created") or "") or None,
+            "matched": match.group(0),
+        })
+    for row in state.get("decisions") or []:
+        if str(row.get("source") or "") not in _AUTH_DECISION_SOURCES:
+            continue
+        text = str(row.get("text") or row.get("authorization_quote") or "")
+        match = pattern.search(text)
+        if not match:
+            continue
+        hits.append({
+            "source": "user-decision",
+            "decision_id": str(row.get("decision_id") or ""),
+            "quote": _quote_around(text, match),
+            "authorized_at": str(row.get("at") or "") or None,
+            "matched": match.group(0),
+        })
+    for row in state.get("user_inputs") or []:
+        if str(row.get("consumed_by") or row.get("decision_id") or "") == "":
+            continue
+        text = str(row.get("text") or "")
+        match = pattern.search(text)
+        if match:
+            hits.append({
+                "source": "user-message",
+                "decision_id": str(row.get("decision_id") or
+                                   row.get("input_id") or ""),
+                "quote": _quote_around(text, match),
+                "authorized_at": str(row.get("at") or "") or None,
+                "matched": match.group(0),
+            })
+    if not hits:
+        return {"present": False, "reason": "no_user_authorization_found",
+                "scope": scope}
+    latest = hits[-1]
+    return {"present": True, "scope": scope, "task_id":
+            str(state.get("task_id") or ""), **latest,
+            "candidates": len(hits)}
+
+
+def _quote_around(text: str, match, *, width: int = 120) -> str:
+    start = max(0, match.start() - width // 2)
+    end = min(len(text), match.end() + width // 2)
+    return text[start:end].replace("\n", " ").strip()
+
+
 def prepare(root: str | None = None, *, kind: str, dot_id: str, chat_id: str,
             display_name: str = "", profile: str = "google-chrome",
             tab_id: int | str = "", message: str,
@@ -159,7 +410,8 @@ def prepare(root: str | None = None, *, kind: str, dot_id: str, chat_id: str,
             min_reply_chars: int = 0, request_id: str = "",
             update_id: str = "", refs=None, sections=None,
             end_marker: str = "", background_authorization_id: str = "",
-            dedupe_key: str = "") -> dict:
+            dedupe_key: str = "", business_authorization: dict | None = None,
+            permit_ttl_s: float = 0, supersedes: str = "") -> dict:
     """创建不可变请求信封；不触碰浏览器，不做任何发送。"""
     root = root or dot_root()
     if kind not in REQUEST_KINDS:
@@ -188,6 +440,8 @@ def prepare(root: str | None = None, *, kind: str, dot_id: str, chat_id: str,
         # 终态请求同样占位，不能被新 request_id 绕过（F1）。
         for existing in list_requests(root):
             if existing.get("dedupe_key") == dedupe_key:
+                if supersedes and existing.get("request_id") == supersedes:
+                    continue
                 return {
                     "created": False,
                     "reason": "dedupe_key_already_used",
@@ -202,6 +456,10 @@ def prepare(root: str | None = None, *, kind: str, dot_id: str, chat_id: str,
         raise DotError("消息正文不得预先包含 marker")
     text = f"{marker}\n{body}"
     payload_sha = sha256_text(normalize_message(text))
+    auth_required = _business_authorization_required(kind)
+    business = normalize_business_authorization(
+        business_authorization, task_id=task_id, scope=kind,
+        required=auth_required)
     send_allowed = False
     authorization_id = ""
     if policy == "foreground-authorized":
@@ -220,6 +478,14 @@ def prepare(root: str | None = None, *, kind: str, dot_id: str, chat_id: str,
                 chat_id=chat_id, payload_sha=payload_sha)
             if not authorization:
                 send_allowed = False
+    auth_block = ""
+    if not business.get("present") and auth_required:
+        send_allowed = False
+        auth_block = "missing_business_authorization"
+    elif business.get("present") and str(business.get("task_id") or "") != \
+            str(task_id or ""):
+        send_allowed = False
+        auth_block = "business_authorization_task_mismatch"
     intent_hash = sha256_text(canonical_json({
         "kind": kind,
         "responsibility_id": responsibility_id,
@@ -232,6 +498,8 @@ def prepare(root: str | None = None, *, kind: str, dot_id: str, chat_id: str,
     }))
     for existing in list_requests(root):
         if existing.get("intent_hash") != intent_hash:
+            continue
+        if supersedes and existing.get("request_id") == supersedes:
             continue
         if existing.get("state") in _ACTIVE_FOR_INTENT:
             return {
@@ -257,6 +525,10 @@ def prepare(root: str | None = None, *, kind: str, dot_id: str, chat_id: str,
             "marker": marker,
             "sha256": payload_sha,
             "normalized_sha256": payload_sha,
+            "sha256_equivalent": equivalent_sha256(text),
+            "rendered_sha256": rendered_sha256(text),
+            "rendered_differs": (rendered_sha256(text)
+                                 != equivalent_sha256(text)),
             "min_reply_chars": int(min_reply_chars),
         },
         "await": {
@@ -273,16 +545,29 @@ def prepare(root: str | None = None, *, kind: str, dot_id: str, chat_id: str,
             "sensitive_scan": "passed",
             "send_allowed": send_allowed,
             "background_authorization_id": authorization_id,
+            "authorization_block": auth_block,
             "refs": list(refs or []),
         },
+        "business_authorization": business,
         "intent_hash": intent_hash,
         "dedupe_key": dedupe_key,
         "single_send_permit": {
             "state": "unused",
             "permit_id": "PERMIT-" + uuid.uuid4().hex[:12],
+            "issued_at": now_iso(),
+            "expires_at": ((datetime.now().astimezone()
+                            + timedelta(seconds=float(permit_ttl_s))).isoformat(
+                                timespec="seconds")
+                           if float(permit_ttl_s or 0) > 0 else None),
+            "target": _permit_target(dot_id=dot_id, chat_id=chat_id,
+                                     profile=profile, tab_id=tab_id,
+                                     task_id=task_id, kind=kind),
             "consumed_at": None,
             "consumed_by": None,
+            "consumed_from_state": None,
         },
+        "permit_history": [],
+        "permit_reissues": [],
         "state": "PREPARED",
         "result_ids": [],
         "reply": {},
@@ -344,6 +629,36 @@ def reevaluate_send_authorization(root: str | None,
             "authorization": authorization}
 
 
+def authorize(root: str | None = None, request_id: str = "",
+              business_authorization: dict | None = None) -> dict:
+    """给既有 PREPARED 信封补登用户业务授权（仍不发消息、不消耗许可）。
+
+    只用于“请求先创建、用户随后批准”的路径：许可未消耗时才能补登；补登后
+    仍须显式 `enable_foreground`/`consume_permit` 才能发送。
+    """
+    root = root or dot_root()
+    request = load_request(root, request_id)
+    if request.get("state") != "PREPARED":
+        raise DotConflict(
+            f"只有 PREPARED 可补登业务授权，当前 {request.get('state')}")
+    if (request.get("single_send_permit") or {}).get("state") == "consumed":
+        raise DotConflict("发送许可已消耗，不能再补登业务授权")
+    record = normalize_business_authorization(
+        business_authorization, task_id=str(request.get("task_id") or ""),
+        scope=str(request.get("kind") or ""),
+        required=_business_authorization_required(
+            str(request.get("kind") or "")))
+    if not record.get("present"):
+        raise DotError("补登的业务授权缺少用户原文依据（source/quote）")
+    request["business_authorization"] = record
+    _history(request, before="PREPARED", after="PREPARED", by="copilot",
+             note="补登用户业务授权；仍未发送、未消耗许可",
+             evidence=str(record.get("decision_id") or record.get("source")))
+    save_request(root, request)
+    return {"request": request,
+            "business_authorization": business_authorization_status(request)}
+
+
 def enable_foreground(root: str | None = None, request_id: str = "",
                       note: str = "") -> dict:
     """把既有草稿标记为“前台可发送”；仍不发消息、不消耗许可。
@@ -370,7 +685,11 @@ def enable_foreground(root: str | None = None, request_id: str = "",
 
 
 def consume_permit(root: str | None, request_id: str, holder: str) -> dict:
-    """点击前原子消耗单次发送许可；此后请求永不再可发送。"""
+    """点击前原子消耗单次发送许可；此后请求永不再可发送。
+
+    两层授权分别校验（C2）：业务授权必须仍然有效；许可必须未消费、未过期。
+    任何一项不满足都拒绝，且不消耗许可。
+    """
     root = root or dot_root()
     if not str(holder or "").strip():
         raise DotError("消耗发送许可必须带执行者 token")
@@ -384,27 +703,57 @@ def consume_permit(root: str | None, request_id: str, holder: str) -> dict:
             raise DotConflict(f"只有 PREPARED 可消耗许可，当前 {request.get('state')}")
         if not (request.get("outbound") or {}).get("send_allowed"):
             raise DotConflict("请求未获发送授权，拒绝消耗发送许可")
+        target_problems = _permit_target_problems(request)
+        if target_problems:
+            raise DotConflict(
+                "发送许可绑定的目标与信封不一致，拒绝消耗（"
+                + "；".join(target_problems) + "）")
+        auth_record = request.get("business_authorization") or {}
+        if auth_record.get("required") or auth_record.get("present"):
+            auth = business_authorization_status(request)
+            if not auth["valid"]:
+                raise DotNeedsUser(
+                    "业务授权无效或缺失（%s），拒绝发送；这需要用户授权，不是"
+                    "传输许可问题" % auth.get("reason"))
         permit = request.setdefault("single_send_permit", {})
         if permit.get("state") == "consumed":
             raise DotConflict(
                 "单次发送许可已被消耗；只能对账，不能再次发送")
+        if _permit_status(request)["expired"]:
+            raise DotConflict(
+                "发送许可已过期；不得继续使用（需按恢复流程重新签发许可）")
         permit["state"] = "consumed"
         permit["consumed_at"] = now_iso()
         permit["consumed_by"] = holder
+        permit["consumed_from_state"] = "PREPARED"
         request["write_in_flight"] = True
         request["execution_holder"] = holder
         _history(request, before="PREPARED", after="PREPARED", by="agent",
-                 note="单次发送许可已消耗；点击前持久化", evidence="")
+                 note="单次发送许可已消耗；点击前持久化",
+                 evidence=str(permit.get("permit_id") or ""))
         save_request(root, request)
         return request
 
 
 def clear_write(root: str | None, request_id: str, holder: str,
                 note: str = "") -> dict:
+    """结束在途写标记。
+
+    许可已消费时，“写操作结束”不等于“发送结果已登记”：v9.28.1 起拒绝
+    只清标记就把信封留在 PREPARED（这正是 a6 进入“已消费许可 + 无结果”的
+    路径）。必须先用 `bridge-ingest` 登记 SENT/SEND_UNKNOWN，或
+    `bridge-reconcile` 对账。
+    """
     root = root or dot_root()
     request = load_request(root, request_id)
     if request.get("execution_holder") not in (None, "", holder):
         raise DotConflict("只有当前执行者可结束在途写操作")
+    permit_state = (request.get("single_send_permit") or {}).get("state")
+    if permit_state == "consumed" and request.get("state") == "PREPARED":
+        raise DotConflict(
+            "发送许可已消费但未登记发送结果：必须先 bridge-ingest 登记 "
+            "SENT/SEND_UNKNOWN，或用 bridge-reconcile 只读对账；不能只结束"
+            "写操作")
     request["write_in_flight"] = False
     _history(request, before=request.get("state"), after=request.get("state"),
              by="agent", note=note or "写操作结束", evidence="")
@@ -455,11 +804,74 @@ def _duplicate_paragraphs(text: str) -> list[str]:
     return duplicates
 
 
+def _observed_text(payload: dict, base_dir: str) -> tuple[str, str]:
+    """读取结果里的会话原文；返回 (文本, 来源)。不接受只有摘要没有原文。"""
+    text = str(payload.get("text") or "")
+    if text.strip():
+        return text, "inline"
+    raw = str(payload.get("text_path") or "")
+    if raw:
+        path = raw if os.path.isabs(raw) else os.path.join(base_dir, raw)
+        if not os.path.exists(path):
+            raise DotError(f"会话原文不存在：{path}")
+        with open(path, "r", encoding="utf-8") as handle:
+            return handle.read(), path
+    return "", ""
+
+
+def prove_sent_message(request: dict, result: dict, base_dir: str) -> dict:
+    """证明“会话里那条消息就是本信封”，返回证据等级。
+
+    * `strict`：结果附带的会话原文经规范化后与信封摘要一致；
+    * `equivalence`：原文与信封在“折叠全部空白”口径下一致（跨渲染结构差异）；
+    * `rendered`：原文与信封在“折叠 Markdown 渲染差异后再折叠空白”口径下一致
+      （GUI 会话必然如此：标题/粗体/表格的标记不会出现在回读文本里）；
+    * `claimed`：没有原文，只有调用方自报的摘要且与信封严格相等（弱证据）。
+    """
+    payload = result.get("message") or {}
+    if not payload.get("seen_self"):
+        raise DotError("发送结果未证明本方消息已出现在会话中")
+    expected = request.get("message") or {}
+    expected_sha = str(expected.get("sha256") or "")
+    expected_eq = str(expected.get("sha256_equivalent") or "")
+    claimed = str(payload.get("sha256") or "")
+    text, source = _observed_text(payload, base_dir)
+    if text:
+        normalized = sha256_text(normalize_message(text))
+        if normalized == expected_sha:
+            return {"level": "strict", "sha256": normalized,
+                    "source": source}
+        equivalent = sha256_text(message_equivalence_key(text))
+        if expected_eq and equivalent == expected_eq:
+            return {"level": "equivalence", "sha256": normalized,
+                    "equivalent_sha256": equivalent, "source": source}
+        expected_rendered = str(expected.get("rendered_sha256") or "") \
+            or rendered_sha256(str(expected.get("text") or ""))
+        if expected_rendered == rendered_sha256(text):
+            return {"level": "rendered", "sha256": normalized,
+                    "rendered_sha256": expected_rendered,
+                    "source": source}
+        raise DotError(
+            "发送结果的会话原文与请求不一致（message_mismatch）；不能登记 SENT")
+    if claimed and claimed == expected_sha:
+        return {"level": "claimed", "sha256": claimed, "source": "claimed"}
+    raise DotError(
+        "发送结果既没有会话原文，摘要也与请求不一致；无法证明同一条消息")
+
+
 def verify_reply(reply: dict, base_dir: str, *, await_spec: dict,
                  message: dict, sections_expected=None,
-                 end_marker: str = "") -> dict:
-    """校验长回复：文件/SHA/长度/稳定性/停止控件/截断/重复/章节。"""
+                 end_marker: str = "", require_capture: bool = False) -> dict:
+    """校验长回复：文件/SHA/长度/稳定性/停止控件/截断/重复/章节。
+
+    `capture=dom-innertext-backfill` 表示“事后从页面补录”：允许缺少多次稳定
+    读取，但必须带 `captured_at`，且调用方还要提供截图证据（见 ingest）。
+    """
     problems: list[str] = []
+    capture = str(reply.get("capture") or "")
+    backfill = capture in _CAPTURE_BACKFILL
+    if require_capture and capture not in _CAPTURE_KINDS + _CAPTURE_BACKFILL:
+        problems.append("回复未声明原始抓取方式（capture=dom-innertext）")
     path = _resolve_reply_path(reply, base_dir)
     actual_sha = sha256_file(path)
     claimed_sha = str(reply.get("sha256") or "")
@@ -473,17 +885,21 @@ def verify_reply(reply: dict, base_dir: str, *, await_spec: dict,
         if int(reply.get("utf16_length") or -1) != len(text.encode("utf-16-le")) // 2:
             problems.append("回复长度与文件不一致")
     stability = reply.get("stability") or {}
-    if int(stability.get("reads") or 0) < int(await_spec.get("min_reads") or 3):
-        problems.append("稳定性读取次数不足")
-    if float(stability.get("window_s") or 0) < float(
-            await_spec.get("stability_window_s") or 0):
-        problems.append("稳定性时间窗不足")
-    if not stability.get("stable"):
-        problems.append("多次读取未稳定")
-    if not stability.get("stop_control_absent"):
-        problems.append("停止生成控件仍存在")
-    if not stability.get("typing_absent"):
-        problems.append("正在输入指示仍存在")
+    if backfill:
+        if not str(reply.get("captured_at") or "").strip():
+            problems.append("补录回复缺少 captured_at")
+    else:
+        if int(stability.get("reads") or 0) < int(await_spec.get("min_reads") or 3):
+            problems.append("稳定性读取次数不足")
+        if float(stability.get("window_s") or 0) < float(
+                await_spec.get("stability_window_s") or 0):
+            problems.append("稳定性时间窗不足")
+        if not stability.get("stable"):
+            problems.append("多次读取未稳定")
+        if not stability.get("stop_control_absent"):
+            problems.append("停止生成控件仍存在")
+        if not stability.get("typing_absent"):
+            problems.append("正在输入指示仍存在")
     if not reply.get("marker_match"):
         problems.append("回复未绑定本次请求 marker")
     min_chars = int(message.get("min_reply_chars") or 0)
@@ -515,6 +931,8 @@ def verify_reply(reply: dict, base_dir: str, *, await_spec: dict,
         "length": len(text),
         "text": text,
         "path": path,
+        "capture": capture or "unspecified",
+        "verification_level": "backfill" if backfill else "strict",
     }
 
 
@@ -546,11 +964,22 @@ def ingest_result(root: str | None = None, *, result_path: str = "",
     _assert_transition(request, target)
     before = request.get("state")
     if target == "SENT":
-        claimed = str((result.get("message") or {}).get("sha256") or "")
-        if claimed != (request.get("message") or {}).get("sha256"):
-            raise DotError("发送结果的消息摘要与请求不一致")
-        if not (result.get("message") or {}).get("seen_self"):
-            raise DotError("发送结果未证明本方消息已出现在会话中")
+        proof = prove_sent_message(request, result, base_dir)
+        if (request.get("kind") == "POST_PASS_REVIEW"
+                and proof["level"] == "claimed"):
+            raise DotError(
+                "POST_PASS_REVIEW 的 SENT 必须附会话原文（text/text_path），"
+                "只有自报摘要不足以证明发送")
+        request["sent_proof"] = {"level": proof["level"],
+                                 "sha256": proof.get("sha256") or "",
+                                 "rendered_sha256": proof.get("rendered_sha256") or "",
+                                 "source": str(proof.get("source") or ""),
+                                 "at": now_iso()}
+        if before == "SEND_UNKNOWN":
+            request["recovered_from_send_unknown"] = {
+                "at": now_iso(), "evidence": str(
+                    (result.get("evidence") or {}).get("screenshot") or ""),
+                "level": proof["level"]}
     if target == "RECEIVED":
         reply = result.get("reply") or {}
         verification = verify_reply(
@@ -559,16 +988,24 @@ def ingest_result(root: str | None = None, *, result_path: str = "",
             sections_expected=(result.get("sections_expected")
                                or request.get("sections_expected") or []),
             end_marker=str(result.get("end_marker")
-                           or request.get("end_marker") or ""))
+                           or request.get("end_marker") or ""),
+            require_capture=(request.get("kind") == "POST_PASS_REVIEW"))
         if not verification["ok"]:
             raise DotError("回复不完整或无法证实，拒绝 RECEIVED："
                            + "；".join(verification["problems"]))
+        backfill = verification["verification_level"] == "backfill"
+        if backfill and not str(
+                (result.get("evidence") or {}).get("screenshot") or "").strip():
+            raise DotError("补录回复必须保留页面截图证据（evidence.screenshot）")
         request["reply"] = {
             "path": verification["path"],
             "sha256": verification["sha256"],
             "length": verification["length"],
             "verified_at": now_iso(),
             "stability": reply.get("stability") or {},
+            "capture": verification["capture"],
+            "verification_level": verification["verification_level"],
+            "recovered": bool(before in ("SEND_UNKNOWN", "SENT")),
             "problems": [],
         }
     if target == "SEND_UNKNOWN":
@@ -617,44 +1054,304 @@ def ingest_result(root: str | None = None, *, result_path: str = "",
 def reconcile(root: str | None = None, *, request_id: str, verdict: str,
               evidence_path: str = "", message_sha256: str = "",
               unique: bool = False, submitted: bool = False,
-              note: str = "") -> dict:
-    """SEND_UNKNOWN 只读对账：永不重发；只能转 WAITING 或 NEEDS_USER。"""
+              note: str = "", observed_text_path: str = "",
+              reply: dict | None = None, reply_path: str = "",
+              business_authorization: dict | None = None) -> dict:
+    """SEND_UNKNOWN / 已消费许可的只读对账：永不重发（C4）。
+
+    * `conversation_found`：唯一命中且已提交 + 原文摘要证明 → 登记 SENT；
+      附带回执时继续校验并推进 RECEIVED；
+    * `not_found`：只能转 NEEDS_USER，并标记需要“重发风险接受”才能重新
+      签发许可（查无消息不等于未送达，可能迟到）；
+    * `ambiguous`：保持原状态，只记录一次对账尝试。
+    """
+    root = root or dot_root()
+    path = request_path(root, request_id)
+    with STORE._Guard(path + ".guard"):
+        request = load_request(root, request_id)
+        state = request.get("state")
+        if state not in ("SEND_UNKNOWN", "PREPARED"):
+            raise DotConflict(f"当前状态 {state} 不需要对账")
+        permit = _permit_status(request)
+        if permit["state"] != "consumed":
+            raise DotError("未消耗发送许可，没有待对账的点击")
+        before = state
+        if verdict == "conversation_found":
+            if not (unique and submitted):
+                raise DotError("对账证据不足：必须唯一、已提交")
+            proof = {"level": "claimed", "sha256": message_sha256,
+                     "source": "claimed"}
+            if observed_text_path:
+                if not os.path.exists(observed_text_path):
+                    raise DotError(f"会话原文不存在：{observed_text_path}")
+                with open(observed_text_path, "r", encoding="utf-8") as handle:
+                    text = handle.read()
+                expected = request.get("message") or {}
+                normalized = sha256_text(normalize_message(text))
+                if normalized == str(expected.get("sha256") or ""):
+                    proof = {"level": "strict", "sha256": normalized,
+                             "source": observed_text_path}
+                elif sha256_text(message_equivalence_key(text)) == str(
+                        expected.get("sha256_equivalent") or ""):
+                    proof = {"level": "equivalence", "sha256": normalized,
+                             "source": observed_text_path}
+                elif rendered_sha256(text) == (
+                        str(expected.get("rendered_sha256") or "")
+                        or rendered_sha256(str(expected.get("text") or ""))):
+                    proof = {"level": "rendered", "sha256": normalized,
+                             "rendered_sha256": rendered_sha256(text),
+                             "source": observed_text_path}
+                else:
+                    raise DotError(
+                        "对账原文与信封内容不一致（message_mismatch）；"
+                        "不能登记为同一交接")
+            else:
+                if str(request.get("kind") or "") == "POST_PASS_REVIEW":
+                    raise DotError(
+                        "POST_PASS 对账必须提供真实会话原文"
+                        "（observed_text_path）；自报摘要（claimed）不能证明"
+                        "会话里那条就是本交接，也不足以支持复核完成")
+                if not message_sha256:
+                    raise DotError(
+                        "对账必须提供 observed_text_path 或 message_sha256")
+                if message_sha256 != str(
+                        (request.get("message") or {}).get("sha256") or ""):
+                    raise DotError("对账摘要与信封不一致")
+            verification = None
+            if reply or reply_path:
+                reply_obj = reply or load_json(reply_path, None, required=True)
+                base_dir = (os.path.dirname(os.path.abspath(reply_path))
+                            if reply_path else results_dir(root))
+                verification = verify_reply(
+                    reply_obj, base_dir, await_spec=request.get("await") or {},
+                    message=request.get("message") or {},
+                    sections_expected=(request.get("sections_expected") or []),
+                    end_marker=str(request.get("end_marker") or ""),
+                    require_capture=(request.get("kind") == "POST_PASS_REVIEW"))
+                if not verification["ok"]:
+                    raise DotError("对账回执不完整，不能推进 RECEIVED："
+                                   + "；".join(verification["problems"]))
+            request["sent_proof"] = {"level": proof["level"],
+                                     "sha256": proof.get("sha256") or "",
+                                     "rendered_sha256": proof.get("rendered_sha256") or "",
+                                     "source": proof.get("source") or "",
+                                     "at": now_iso(), "via": "reconcile"}
+            request["reconcile"] = {
+                "verdict": verdict, "at": now_iso(),
+                "message_sha256": proof.get("sha256") or message_sha256,
+                "proof_level": proof["level"],
+                "evidence": evidence_path, "note": note,
+            }
+            hops = []
+            if before == "PREPARED":
+                request["state"] = "SENT"
+                _history(request, before="PREPARED", after="SENT", by="agent",
+                         note=f"只读对账确认已发送（{proof['level']}）；不重发",
+                         evidence=evidence_path)
+                hops.append("SENT")
+            if verification is not None:
+                request["state"] = "RECEIVED"
+                request["reply"] = {
+                    "path": verification["path"],
+                    "sha256": verification["sha256"],
+                    "length": verification["length"],
+                    "verified_at": now_iso(),
+                    "capture": verification["capture"],
+                    "verification_level": verification["verification_level"],
+                    "recovered": True,
+                    "problems": [],
+                }
+                _history(request, before=hops[-1] if hops else before,
+                         after="RECEIVED", by="agent",
+                         note="对账时补齐有效回执", evidence=verification["path"])
+                hops.append("RECEIVED")
+            elif request["state"] != "WAITING":
+                request["state"] = "WAITING"
+                _history(request, before=hops[-1] if hops else before,
+                         after="WAITING", by="agent",
+                         note="确认已发送，等待回执；不重发",
+                         evidence=evidence_path)
+                hops.append("WAITING")
+            request["write_in_flight"] = False
+            save_request(root, request)
+            return {"state": request["state"], "request": request,
+                    "resent": False, "hops": hops,
+                    "proof_level": proof["level"]}
+        if verdict == "ambiguous":
+            attempts = list(request.get("reconcile_attempts") or [])
+            attempts.append({"at": now_iso(), "verdict": verdict,
+                             "unique": bool(unique), "submitted": bool(submitted),
+                             "note": note, "evidence": evidence_path})
+            request["reconcile_attempts"] = attempts[-20:]
+            _history(request, before=before, after=before, by="agent",
+                     note="对账无法确认送达；保持原状态，不重发",
+                     evidence=evidence_path)
+            save_request(root, request)
+            return {"state": before, "request": request, "resent": False,
+                    "reason": "unconfirmed"}
+        # not_found：查无消息不证明未送达（可能迟到），只交人工决定是否重发。
+        request["state"] = "NEEDS_USER"
+        request["reconcile"] = {
+            "verdict": verdict, "at": now_iso(),
+            "message_sha256": message_sha256, "evidence": evidence_path,
+            "note": note, "unique_search": bool(unique),
+            "requires_redelivery_decision": True,
+        }
+        _history(request, before=before, after="NEEDS_USER", by="agent",
+                 note="对账未找到本方消息；不重发，交用户/主代理决定是否接受"
+                      "重复风险",
+                 evidence=evidence_path)
+        save_request(root, request)
+        return {"state": "NEEDS_USER", "request": request, "resent": False,
+                "requires_redelivery_decision": True}
+
+
+def _queue_mark(root: str | None, ref: str, status: str, note: str = "") -> None:
+    """把队列项与信封状态对齐；队列只是投递提示，不是状态事实来源。"""
+    queue_file = STORE.queue_path(root or dot_root())
+    try:
+        queue = load_json(queue_file, None)
+    except DotError:
+        return
+    if not queue:
+        return
+    changed = False
+    for item in queue.get("items") or []:
+        if item.get("ref") != ref or item.get("status") not in ("pending",):
+            continue
+        item["status"] = status
+        item["note"] = note or item.get("note") or ""
+        item["updated_at"] = now_iso()
+        changed = True
+    if changed:
+        write_json_atomic(queue_file, queue)
+
+
+def reissue_permit(root: str | None = None, *, request_id: str, reason: str,
+                   accepted_redelivery_risk: bool = False,
+                   target_reconfirmed: bool = False, holder: str = "",
+                   permit_ttl_s: float = 0) -> dict:
+    """情况 B 的唯一恢复入口：重新签发单次许可，恢复同一逻辑交接。
+
+    前置条件全部满足才签发：许可已消费、对账结论为未找到、调用方显式接受
+    重复风险、目标会话已重新确认、业务授权仍有效。旧许可进 `permit_history`，
+    新许可是 `unused`；不新建信封、不新建责任。
+    """
+    root = root or dot_root()
+    path = request_path(root, request_id)
+    with STORE._Guard(path + ".guard"):
+        request = load_request(root, request_id)
+        if request.get("state") not in ("NEEDS_USER", "SEND_UNKNOWN"):
+            raise DotConflict(
+                f"只有 NEEDS_USER/SEND_UNKNOWN 可重新签发许可，当前 "
+                f"{request.get('state')}")
+        permit = request.get("single_send_permit") or {}
+        if permit.get("state") != "consumed":
+            raise DotError("没有已消费的许可可重新签发")
+        reconcile_info = request.get("reconcile") or {}
+        if reconcile_info.get("verdict") != "not_found" and not \
+                accepted_redelivery_risk:
+            raise DotNeedsUser(
+                "对账尚未给出“未找到”结论；查无消息不等于未送达（可能迟到）。"
+                "确需重发须显式接受重复风险")
+        if not accepted_redelivery_risk:
+            raise DotNeedsUser(
+                "重新签发发送许可等于接受重复消息风险；必须显式 "
+                "--accept-redelivery-risk 并说明理由")
+        if len(str(reason or "").strip()) < 10:
+            raise DotError("重新签发许可必须给出至少 10 字的理由")
+        if not target_reconfirmed:
+            raise DotNeedsUser(
+                "目标会话可能已变化；必须重新确认 dot_id/chat_id/tab_id/"
+                "profile 并显式 --target-reconfirmed")
+        auth = business_authorization_status(request)
+        if _business_authorization_required(
+                str(request.get("kind") or "")) and not auth["valid"]:
+            raise DotNeedsUser(
+                f"业务授权无效（{auth.get('reason')}），不能重新签发许可")
+        history = list(request.get("permit_history") or [])
+        history.append({**permit, "voided_at": now_iso(),
+                        "void_reason": "reissue", "reissued_by": holder})
+        request["permit_history"] = history[-20:]
+        request["single_send_permit"] = {
+            "state": "unused",
+            "permit_id": "PERMIT-" + uuid.uuid4().hex[:12],
+            "issued_at": now_iso(),
+            "target": _permit_target(
+                dot_id=(request.get("dot_identity") or {}).get("dot_id") or "",
+                chat_id=(request.get("dot_identity") or {}).get("chat_id")
+                or "",
+                profile=(request.get("browser") or {}).get("profile") or "",
+                tab_id=(request.get("browser") or {}).get("tab_id") or "",
+                task_id=str(request.get("task_id") or ""),
+                kind=str(request.get("kind") or "")),
+            "expires_at": ((datetime.now().astimezone()
+                            + timedelta(seconds=float(permit_ttl_s))).isoformat(
+                                timespec="seconds")
+                           if float(permit_ttl_s or 0) > 0 else None),
+            "consumed_at": None,
+            "consumed_by": None,
+            "consumed_from_state": None,
+            "reissued_from": str(permit.get("permit_id") or ""),
+        }
+        reissues = list(request.get("permit_reissues") or [])
+        reissues.append({"at": now_iso(), "by": holder, "reason": reason,
+                         "accepted_redelivery_risk": True,
+                         "target": _target_identity(request),
+                         "reconcile_verdict": reconcile_info.get("verdict")})
+        request["permit_reissues"] = reissues[-20:]
+        before = request.get("state")
+        request["state"] = "PREPARED"
+        request["write_in_flight"] = False
+        request["execution_holder"] = ""
+        _history(request, before=before, after="PREPARED", by="copilot",
+                 note="重新签发单次许可（接受重复风险）：" + reason,
+                 evidence=str(reconcile_info.get("evidence") or ""))
+        save_request(root, request)
+        STORE.queue_add(root, kind="bridge", ref=request_id,
+                        priority="decision",
+                        profile=str((request.get("browser") or {})
+                                    .get("profile") or ""),
+                        tab_id=(request.get("browser") or {}).get("tab_id") or "",
+                        note="重新签发的单次许可：可发送")
+        return {"request": request, "state": "PREPARED",
+                "permit_id": request["single_send_permit"]["permit_id"],
+                "resent": False,
+                "note": "许可已重新签发；实际发送仍需前台执行并再次消耗许可"}
+
+
+def supersede(root: str | None = None, *, request_id: str, reason: str,
+              by_request_id: str = "") -> dict:
+    """把“未发送、不再使用”的信封显式关闭，避免滞留 PAUSED（C3）。"""
     root = root or dot_root()
     request = load_request(root, request_id)
-    if request.get("state") not in ("SEND_UNKNOWN", "PREPARED"):
-        raise DotConflict(f"当前状态 {request.get('state')} 不需要对账")
-    permit = (request.get("single_send_permit") or {}).get("state")
-    if permit != "consumed":
-        raise DotError("未消耗发送许可，没有待对账的点击")
-    if verdict == "conversation_found":
-        expected = (request.get("message") or {}).get("sha256")
-        if not (unique and submitted and message_sha256 == expected):
-            raise DotError("对账证据不足：必须唯一、已提交且载荷摘要一致")
-        before = request.get("state")
-        request["state"] = "WAITING"
-        request["reconcile"] = {
-            "verdict": verdict,
-            "at": now_iso(),
-            "message_sha256": message_sha256,
-            "evidence": evidence_path,
-            "note": note,
-        }
-        _history(request, before=before, after="WAITING", by="agent",
-                 note="只读对账确认已发送；不重发", evidence=evidence_path)
-        save_request(root, request)
-        return {"state": "WAITING", "request": request, "resent": False}
+    if request.get("state") == "DISPOSED":
+        return {"changed": False, "request": request, "reason": "already_disposed"}
+    if request.get("state") not in ("PREPARED", "PAUSED", "NEEDS_USER",
+                                    "FAILED"):
+        raise DotConflict(
+            f"当前状态 {request.get('state')} 不能 supersede")
+    if (request.get("single_send_permit") or {}).get("state") == "consumed":
+        raise DotConflict(
+            "发送许可已消费的信封不能 supersede：必须先对账确认是否已送达")
+    if len(str(reason or "").strip()) < 6:
+        raise DotError("supersede 必须给出理由")
+    if by_request_id:
+        if by_request_id == request_id:
+            raise DotError("不能由自己 supersede 自己")
+        load_request(root, by_request_id)  # 目标必须存在
     before = request.get("state")
-    request["state"] = "NEEDS_USER"
-    request["reconcile"] = {
-        "verdict": verdict, "at": now_iso(),
-        "message_sha256": message_sha256, "evidence": evidence_path,
-        "note": note,
+    request["state"] = "DISPOSED"
+    request["disposed"] = {
+        "at": now_iso(), "disposition": "superseded", "note": reason,
+        "superseded_by": by_request_id or None,
     }
-    _history(request, before=before, after="NEEDS_USER", by="agent",
-             note="对账无法确认送达；交用户决定，不重发",
-             evidence=evidence_path)
+    _history(request, before=before, after="DISPOSED", by="copilot",
+             note="已关闭为 superseded：" + reason,
+             evidence=by_request_id)
     save_request(root, request)
-    return {"state": "NEEDS_USER", "request": request, "resent": False}
+    _queue_mark(root, request_id, "superseded", reason)
+    return {"changed": True, "request": request}
 
 
 def record(root: str | None = None, *, request_id: str, disposition: str,
@@ -698,7 +1395,8 @@ def dispose(root: str | None = None, *, request_id: str, disposition: str,
     return {"request": request}
 
 
-def pause(root: str | None = None, *, request_id: str, note: str = "") -> dict:
+def pause(root: str | None = None, *, request_id: str, note: str = "",
+          reason_code: str = "") -> dict:
     """暂停不影响单次发送许可；恢复时不会回到可发送状态。"""
     root = root or dot_root()
     request = load_request(root, request_id)
@@ -709,30 +1407,272 @@ def pause(root: str | None = None, *, request_id: str, note: str = "") -> dict:
                 "reason": "already_paused"}
     before = request.get("state")
     request["paused_from"] = before
+    request["pause_reason"] = reason_code or ""
     request["state"] = "PAUSED"
-    _history(request, before=before, after="PAUSED", by="copilot", note=note)
+    _history(request, before=before, after="PAUSED", by="copilot", note=note,
+             evidence=reason_code)
     save_request(root, request)
     return {"changed": True, "request": request}
 
 
-def resume(root: str | None = None, *, request_id: str, note: str = "") -> dict:
-    """恢复暂停；许可一旦消耗就绝不恢复成可发送状态。"""
+def resume(root: str | None = None, *, request_id: str, note: str = "",
+           target_reconfirmed: bool = False,
+           no_send_evidence: bool = False) -> dict:
+    """恢复暂停；PAUSED 永不回到可发送状态（AGENTS.md 不变量）。
+
+    * 许可已消费 → `SEND_UNKNOWN`（只能对账）；
+    * 许可未消费且原状态是 PREPARED → **拒绝**：要恢复这次逻辑交接必须用
+      `prepare_successor` 新建一封带新许可的后续信封，旧信封关闭为
+      superseded（保留历史，不重复责任）；
+    * 其余非发送状态 → 回到原状态。
+    """
     root = root or dot_root()
     request = load_request(root, request_id)
     if request.get("state") != "PAUSED":
         raise DotConflict(f"只有 PAUSED 可恢复，当前 {request.get('state')}")
     target = request.get("paused_from") or "NEEDS_USER"
-    permit = (request.get("single_send_permit") or {}).get("state")
-    if target == "PREPARED" and permit == "consumed":
+    permit = _permit_status(request)
+    basis = {"at": now_iso(), "note": note,
+             "permit_id": permit.get("permit_id"),
+             "permit_state": permit.get("state")}
+    if permit["state"] == "consumed":
         target = "SEND_UNKNOWN"
-    if target not in ("PREPARED", "SENT", "WAITING", "RECEIVED",
+        basis["reason"] = "permit_consumed"
+    elif target == "PREPARED":
+        raise DotConflict(
+            "PAUSED 不可直接回到 PREPARED（会重新打开发送）；恢复未发送的"
+            "交接请用 bridge-succeed 新建带新许可的后续信封")
+    if target not in ("SENT", "WAITING", "RECEIVED",
                       "SEND_UNKNOWN", "NEEDS_USER", "FAILED"):
         target = "NEEDS_USER"
+    request["resume_basis"] = basis
     request["state"] = target
     _history(request, before="PAUSED", after=target, by="copilot",
-             note=note or "恢复暂停")
+             note=note or "恢复暂停", evidence=target)
     save_request(root, request)
-    return {"request": request, "state": target}
+    return {"request": request, "state": target, "basis": basis}
+
+
+def prepare_successor(root: str | None = None, *, request_id: str,
+                      reason: str, no_send_evidence: bool = False,
+                      target_reconfirmed: bool = False,
+                      business_authorization: dict | None = None,
+                      profile: str = "", tab_id: int | str = "",
+                      holder: str = "") -> dict:
+    """为“暂停且从未发送”的交接创建后续信封（C3 的唯一安全恢复路径）。
+
+    保留原信封与历史（关闭为 superseded），同一 dedupe_key/intent 只能有一个
+    活跃信封；后续信封拿到**新的**未消费许可。前置条件：许可未消费、没有任何
+    发送结果或回执、已确认目标会话中没有本方消息、目标已重新确认、业务授权
+    仍有效（或本次显式补充）。
+    """
+    root = root or dot_root()
+    old = load_request(root, request_id)
+    if old.get("state") != "PAUSED":
+        raise DotConflict(f"只有 PAUSED 可创建后续信封，当前 {old.get('state')}")
+    if (old.get("single_send_permit") or {}).get("state") == "consumed":
+        raise DotConflict(
+            "许可已消费的暂停信封不能创建后续信封：必须先对账确认是否已送达")
+    if old.get("result_ids") or old.get("reply") or old.get("sent_proof"):
+        raise DotConflict(
+            "该信封已有发送/回执记录，不能当作“未发送”重建；请按对账流程处理")
+    if not no_send_evidence:
+        raise DotNeedsUser(
+            "创建后续信封前必须确认目标会话中没有本方消息（--no-send-evidence）")
+    if not target_reconfirmed:
+        raise DotNeedsUser(
+            "创建后续信封前必须重新确认 dot_id/chat_id/tab_id/profile"
+            "（--target-reconfirmed）")
+    if len(str(reason or "").strip()) < 10:
+        raise DotError("创建后续信封必须给出至少 10 字的理由")
+    auth_record = old.get("business_authorization") or {}
+    if business_authorization:
+        auth_record = normalize_business_authorization(
+            business_authorization, task_id=str(old.get("task_id") or ""),
+            scope=str(old.get("kind") or ""),
+            required=bool(auth_record.get("required")))
+    auth = {"valid": False, "reason": "missing"}
+    if auth_record.get("present") or auth_record.get("required"):
+        probe = dict(old)
+        probe["business_authorization"] = auth_record
+        auth = business_authorization_status(probe)
+        if not auth["valid"]:
+            raise DotNeedsUser(
+                f"业务授权无效（{auth.get('reason')}），不能重建交接")
+    identity = _target_identity(old)
+    identity["profile"] = str(profile or identity["profile"])
+    identity["tab_id"] = str(tab_id or identity["tab_id"])
+    outbound = old.get("outbound") or {}
+    prepared = prepare(
+        root, kind=str(old.get("kind") or "CONSULT"),
+        dot_id=identity["dot_id"], chat_id=identity["chat_id"],
+        display_name=str((old.get("dot_identity") or {}).get("display_name")
+                         or ""),
+        profile=identity["profile"], tab_id=identity["tab_id"],
+        message=str((old.get("message") or {}).get("body") or ""),
+        responsibility_id=str(old.get("responsibility_id") or ""),
+        task_id=str(old.get("task_id") or ""),
+        policy=str(outbound.get("policy") or "foreground-authorized"),
+        foreground=bool(outbound.get("send_allowed")),
+        timeout_s=float((old.get("await") or {}).get("timeout_s") or 180),
+        stability_window_s=float(
+            (old.get("await") or {}).get("stability_window_s") or 30),
+        min_reads=int((old.get("await") or {}).get("min_reads") or 3),
+        min_reply_chars=int((old.get("message") or {}).get("min_reply_chars")
+                            or 0),
+        update_id=str(old.get("update_id") or ""),
+        refs=list(outbound.get("refs") or []),
+        sections=list(old.get("sections_expected") or []),
+        end_marker=str(old.get("end_marker") or ""),
+        dedupe_key=str(old.get("dedupe_key") or ""),
+        business_authorization=auth_record if auth.get("valid") else None,
+        permit_ttl_s=0, supersedes=request_id)
+    new_request = prepared["request"]
+    new_request["supersedes"] = request_id
+    new_request["recovery_reason"] = reason
+    new_request["recovered_by"] = holder
+    save_request(root, new_request)
+    old["state"] = "DISPOSED"
+    old["disposed"] = {"at": now_iso(), "disposition": "superseded",
+                       "note": reason, "superseded_by":
+                           str(new_request.get("request_id") or "")}
+    _history(old, before="PAUSED", after="DISPOSED", by="copilot",
+             note="由后续信封承接：" + reason,
+             evidence=str(new_request.get("request_id") or ""))
+    save_request(root, old)
+    _queue_mark(root, request_id, "superseded", reason)
+    return {"created": True, "request": new_request, "superseded": request_id,
+            "permit_id": (new_request.get("single_send_permit") or {})
+            .get("permit_id")}
+
+
+def scan_recovery(request: dict) -> dict:
+    """只读分类一封请求的可恢复性（C7）；不写文件、不发消息、不调用模型。
+
+    分类只决定“下一步该走哪个显式命令”，不代表恢复已经发生。任何分类都不
+    允许自动重发：已消费许可只能对账或按显式风险接受重新签发。
+    """
+    state = str(request.get("state") or "")
+    permit = _permit_status(request)
+    auth = business_authorization_status(request)
+    auth_required = bool((request.get("business_authorization") or {}).get("required"))
+    outbound = request.get("outbound") or {}
+    has_evidence = bool(request.get("result_ids") or request.get("sent_proof")
+                        or request.get("reply"))
+    row = {
+        "request_id": str(request.get("request_id") or ""),
+        "kind": str(request.get("kind") or ""),
+        "state": state,
+        "permit_state": permit["state"],
+        "permit_expired": permit["expired"],
+        "permit_id": permit["permit_id"],
+        "business_authorization": {
+            "required": auth_required, "valid": auth["valid"],
+            "reason": auth.get("reason")},
+        "send_allowed": bool(outbound.get("send_allowed")),
+        "has_send_evidence": has_evidence,
+        "classification": "unknown",
+        "recoverable": False,
+        "requires": [],
+        "command": "",
+        "note": "",
+    }
+    rid = row["request_id"]
+
+    def mark(name: str, *, recoverable: bool = False, requires=None,
+             command: str = "", note: str = "") -> dict:
+        row.update({"classification": name, "recoverable": recoverable,
+                    "requires": list(requires or []), "command": command,
+                    "note": note})
+        return row
+
+    if state in FINAL_STATES:
+        return mark("terminal", note="已终结，不需要恢复")
+    if permit["state"] == "consumed" and not has_evidence:
+        # 已点击但无任何结果/回执：结果未知，只能对账。
+        if state == "PREPARED":
+            return mark(
+                "send_outcome_unknown", recoverable=False,
+                requires=["登记 SENT/SEND_UNKNOWN 或只读对账"],
+                command=(f"dot_control.py bridge-reconcile --id {rid} "
+                         "--verdict conversation_found|not_found|ambiguous "
+                         "--observed-text <会话原文文件>"),
+                note="许可已消费但没有结果：既不能当作未发送，也不能自动重发")
+        if state == "PAUSED":
+            return mark(
+                "paused_needs_reconciliation", recoverable=False,
+                requires=["先恢复为 SEND_UNKNOWN，再只读对账"],
+                command=(f"dot_control.py bridge-resume --id {rid} --note "
+                         "\"许可已消费：恢复为 SEND_UNKNOWN 以便对账\""),
+                note="已消费许可的暂停信封不可重建；恢复后只能对账")
+    if state == "SEND_UNKNOWN":
+        return mark(
+            "send_unknown", recoverable=False,
+            requires=["原会话按 marker + 原文/摘要对账"],
+            command=(f"dot_control.py bridge-reconcile --id {rid} "
+                     "--verdict conversation_found|not_found|ambiguous "
+                     "--observed-text <会话原文文件>"),
+            note="SEND_UNKNOWN 永不自动重发；查无消息不等于未送达")
+    if state == "PAUSED":
+        if permit["state"] != "consumed" and not has_evidence:
+            return mark(
+                "paused_resumable", recoverable=True,
+                requires=["确认未发送（--no-send-evidence）",
+                          "重新确认目标（--target-reconfirmed）",
+                          "业务授权仍有效", "理由 ≥10 字"],
+                command=(f"dot_control.py bridge-succeed --id {rid} --reason "
+                         "\"<确认未发送的原因>\" --no-send-evidence "
+                         "--target-reconfirmed"),
+                note="许可未消费的暂停交接由后续信封承接（新许可），"
+                     "旧信封关闭为 superseded")
+        return mark(
+            "paused_not_recoverable", recoverable=False,
+            requires=["核对发送/回执证据"],
+            note="暂停信封已有发送证据或状态不明：按对账流程处理")
+    if state == "PREPARED":
+        if not auth["valid"] and auth_required:
+            return mark(
+                "needs_business_authorization", recoverable=False,
+                requires=["用户原文授权"],
+                command=(f"dot_control.py progress-business-auth --state "
+                         "<state.json> 或 bridge-authorize-business"),
+                note="没有用户业务授权不能发送")
+        if not outbound.get("send_allowed"):
+            return mark(
+                "needs_foreground", recoverable=False,
+                requires=["前台会话显式开启发送"],
+                command=(f"dot_control.py bridge-permit --id {rid} "
+                         "--holder <session-token>"),
+                note="草稿状态：需要前台授权后才能消耗发送许可")
+        return mark(
+            "dispatchable", recoverable=True, requires=["单次发送许可"],
+            command=(f"dot_control.py bridge-permit --id {rid} "
+                     "--holder <session-token>"),
+            note="可以按单次许可发送；发送许可消耗后永不重发")
+    if state in ("SENT", "WAITING"):
+        return mark("awaiting_reply", recoverable=False,
+                    requires=["等待 Dot 回复或超时后登记结果"],
+                    note="已发送，只能等待或登记结果；不得重发")
+    if state in ("RECEIVED", "RECORDED"):
+        return mark("reply_available", recoverable=False,
+                    requires=["本地解析与处置"],
+                    note="回执已收到，等待本地解析")
+    if state == "NEEDS_USER":
+        return mark("needs_user", recoverable=False,
+                    requires=["用户决定"], note="需要用户决策，不自动推进")
+    if state == "FAILED":
+        if permit["state"] == "consumed":
+            return mark(
+                "failed_after_click", recoverable=False,
+                requires=["核对是否实际送达"],
+                command=(f"dot_control.py bridge-pause --id {rid} && "
+                         f"dot_control.py bridge-resume --id {rid}"),
+                note="点击后的失败可能已送达：恢复后进入 SEND_UNKNOWN，"
+                     "只能对账")
+        return mark("failed_not_sent", recoverable=False,
+                    requires=["核对原因后按新结论处理"],
+                    note="未点击的失败不产生重复风险，但仍不自动重发")
+    return mark("unknown", note=f"未识别的状态：{state}")
 
 
 def list_requests(root: str | None = None, *, state: str = "",

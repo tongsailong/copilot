@@ -89,6 +89,10 @@ POST_PASS_FIELDS = (
     ("must_fix", "必须修复"),
     ("optional", "可选优化"),
     ("git_advice", "Git 交付建议"),
+    ("checked_evidence", "实际检查的文件和证据"),
+    ("source_version", "源码版本或diff摘要"),
+    ("test_evidence", "实际检查的测试证据"),
+    ("inaccessible", "未能访问或无法验证的材料"),
 )
 
 # 回复中命中这些动作即视为“需要额外授权”，只能记录为建议，不能执行。
@@ -1340,6 +1344,19 @@ def _blocked_notification(info: dict) -> dict:
     }
 
 
+def _mutate_loop_locked(root: str, task_id: str, mutate) -> dict:
+    """在推进锁内重读台账再改再写，返回落盘后的新台账。
+
+    并发推进时绝不能用锁外读到的旧副本回写：那会把别的进程刚发布的本轮
+    记录覆盖掉，导致同一逻辑交接被两次“创建”（v9.28.1 C7 单推进者）。
+    """
+    with STORE._Guard(progress_path(root, task_id) + ".lock"):
+        loop = load_progress(root, task_id)
+        mutate(loop)
+        save_progress(root, loop)
+        return loop
+
+
 def progress_advance(root: str | None = None, *, state_path: str,
                      foreground: bool = False, source: str = "manual",
                      note: str = "") -> dict:
@@ -1363,29 +1380,41 @@ def progress_advance(root: str | None = None, *, state_path: str,
     evaluation = G.evaluate(state)
     snapshot = build_snapshot(state, evaluation)
     phase = snapshot["phase"]
-    loop["gap_family"] = snapshot["gap_family"]
-    loop["gap_id"] = gap_id_for(snapshot, loop.get("iteration_id") or 1)
-    loop["materials_digest"] = snapshot["materials_digest"]
-    # C4/C5：每次求值都幂等 upsert 长期责任并同步 Bridge 回执事件。
-    sync_responsibility(root, state, snapshot, loop)
-    sync_bridge_events(root, loop)
+
+    def _bookkeep(fresh: dict) -> None:
+        fresh["gap_family"] = snapshot["gap_family"]
+        fresh["gap_id"] = gap_id_for(snapshot, fresh.get("iteration_id") or 1)
+        fresh["materials_digest"] = snapshot["materials_digest"]
+        # C4/C5：每次求值都幂等 upsert 长期责任并同步 Bridge 回执事件。
+        sync_responsibility(root, state, snapshot, fresh)
+        sync_bridge_events(root, fresh)
+
     # 责任 id 必须先落盘：后续 _advance_guidance/on_pass 会在锁内重新加载台账。
-    save_progress(root, loop)
+    loop = _mutate_loop_locked(root, task_id, _bookkeep)
 
     if phase == "CLOSED":
-        loop["status"] = STATUS_CLOSED
-        loop["stage"] = "DOT_UPDATE"
-        loop["blocked_info"] = {}
-        _log(loop, "task_closed")
-        save_progress(root, loop)
+        def _mark_closed(fresh: dict) -> None:
+            fresh["status"] = STATUS_CLOSED
+            fresh["stage"] = "DOT_UPDATE"
+            fresh["blocked_info"] = {}
+            _log(fresh, "task_closed")
+
+        loop = _mutate_loop_locked(root, task_id, _mark_closed)
         return {"action": "closed", "phase": phase, "status": loop["status"],
                 "responsibility_id": loop.get("responsibility_id") or ""}
     if phase == "BLOCKED":
-        loop["status"] = STATUS_BLOCKED
         info = _blocked_info(state, evaluation, loop)
-        action = _record_blocked(loop, info)
-        loop["replan_required"] = False
-        _log(loop, action, reason=info.get("reason"))
+        outcome = {}
+
+        def _mark_blocked(fresh: dict) -> None:
+            fresh["status"] = STATUS_BLOCKED
+            action = _record_blocked(fresh, info)
+            outcome["action"] = action
+            fresh["replan_required"] = False
+            _log(fresh, action, reason=info.get("reason"))
+
+        loop = _mutate_loop_locked(root, task_id, _mark_blocked)
+        action = outcome["action"]
         if action == "blocked":
             _emit(root, loop, "BLOCKED", key=info.get("block_key") or "",
                   result="new_block",
@@ -1393,7 +1422,6 @@ def progress_advance(root: str | None = None, *, state_path: str,
                           f"{_clip(str(info.get('reason') or ''), 300)}；"
                           f"需要={_clip(str(info.get('resolution_condition') or ''), 200)}"),
                   evidence_refs=list(info.get("evidence") or []))
-        save_progress(root, loop)
         payload = {"action": action, "phase": phase,
                    "status": loop["status"], "blocked_info": info,
                    "repeat": info.get("repeat"),
@@ -1402,9 +1430,11 @@ def progress_advance(root: str | None = None, *, state_path: str,
                    "responsibility_id": loop.get("responsibility_id") or ""}
         return payload
     if loop.get("blocked_info"):
-        loop["blocked_info"] = {}
-        _log(loop, "blocked_cleared")
-        save_progress(root, loop)
+        def _clear_blocked(fresh: dict) -> None:
+            fresh["blocked_info"] = {}
+            _log(fresh, "blocked_cleared")
+
+        loop = _mutate_loop_locked(root, task_id, _clear_blocked)
     if phase == "PASS":
         return on_pass(root, state_path=state_path, state=state,
                        snapshot=snapshot)
@@ -1472,11 +1502,10 @@ def _advance_guidance(root: str, task_id: str, state: dict, snapshot: dict,
                          request_id=request.get("request_id"))
                 _attach_state(existing, request)
                 save_progress(root, loop)
-                # 只有 PREPARED 且授权仍在的请求才可能发送；SEND_UNKNOWN、
-                # 暂停与终态一律不得报告 send_allowed（不自动重发）。
-                sendable = (str(request.get("state") or "") == "PREPARED"
-                            and bool((request.get("outbound") or {}).get(
-                                "send_allowed")))
+                # 只有 PREPARED、授权仍在且许可未消费的请求才可能发送；
+                # SEND_UNKNOWN、暂停、终态与“许可已消费但无结果”一律不得
+                # 报告 send_allowed（不自动重发，见 C4/C6）。
+                sendable = BRIDGE.send_ready(request)
                 return {"action": "request_reused", "phase": phase,
                         "status": loop["status"],
                         "request_id": request.get("request_id"),
@@ -1538,8 +1567,7 @@ def _advance_guidance(root: str, task_id: str, state: dict, snapshot: dict,
                        else "request_created"),
             "phase": phase, "status": loop["status"],
             "request_id": request.get("request_id"),
-            "send_allowed": bool((request.get("outbound") or {}).get(
-                "send_allowed")),
+            "send_allowed": BRIDGE.send_ready(request),
             "gap_id": loop.get("gap_id"), "gap_family": loop.get("gap_family"),
             "iteration_id": loop.get("iteration_id"),
             "command": (f"dot_control.py bridge-permit --id "
@@ -1970,20 +1998,200 @@ def progress_round(root: str | None = None, *, state_path: str, summary: str,
 
 
 # ── PASS 后审查 ─────────────────────────────────────────────────────────────
-def _post_pass_materials(state: dict, snapshot: dict, loop: dict) -> str:
+REVIEW_DIFF_LIMIT = 120000
+REVIEW_UNTRACKED_LIMIT = 4000
+
+
+def _review_evidence_bundle(state: dict, loop: dict,
+                            workspace: str = "") -> dict:
+    """为独立复核打包原始工程证据（只读 Git + 文件摘要，不调用模型）。
+
+    Dot 只能看到消息正文，因此“检查原始证据”必须靠把真实 diff、逐文件摘要
+    和原始测试输出放进材料，并要求 Dot 回引其中至少两项路径与一项摘要。
+    """
+    workspace = str(workspace or state.get("workspace") or "")
+    git = loop.get("baseline_git") or {}
+    bundle = {
+        "schema": "copilot-review-evidence-bundle/v1",
+        "workspace": workspace,
+        "branch": str(git.get("branch") or ""),
+        "head": str(git.get("head") or ""),
+        "dirty": git.get("dirty"),
+        "files": [],
+        "diff_sha256": "",
+        "diff_text": "",
+        "diff_truncated": False,
+        "untracked": [],
+        "test_evidence": [],
+        "captured_at": STORE.now_iso(),
+    }
+    if workspace and os.path.isdir(workspace):
+        ok, branch = _try_git(workspace, "rev-parse", "--abbrev-ref", "HEAD")
+        if ok and branch:
+            bundle["branch"] = branch
+        ok, head = _try_git(workspace, "rev-parse", "HEAD")
+        if ok and head:
+            bundle["head"] = head
+        ok, status = _try_git(workspace, "status", "--porcelain=v1", "-z",
+                              strip=False)
+        entries = _parse_status_z(status) if ok else {}
+        ok, diff = _try_git(workspace, "diff", strip=False)
+        diff_text = diff if ok else ""
+        untracked_rows = []
+        for path, info in sorted(entries.items()):
+            if _excluded_path(path):
+                continue
+            sha = _file_content_sha(workspace, path)
+            bundle["files"].append({
+                "path": path, "code": info.get("code") or "",
+                "sha256": sha[:12] if sha != "deleted" else "deleted",
+            })
+            if info.get("code") == "??":
+                absolute = os.path.join(workspace, path)
+                text = ""
+                if os.path.isfile(absolute):
+                    try:
+                        text = _read_text(absolute)[:REVIEW_UNTRACKED_LIMIT]
+                    except OSError:
+                        text = ""
+                untracked_rows.append({
+                    "path": path, "sha256": sha[:12],
+                    "text": text,
+                    "truncated": os.path.isfile(absolute) and
+                    os.path.getsize(absolute) > len(text.encode("utf-8")),
+                })
+        bundle["untracked"] = untracked_rows
+        bundle["dirty"] = len(bundle["files"])
+        if len(diff_text) > REVIEW_DIFF_LIMIT:
+            diff_text = diff_text[:REVIEW_DIFF_LIMIT]
+            bundle["diff_truncated"] = True
+        bundle["diff_text"] = diff_text
+        digest_source = diff_text + "\n".join(
+            f"{row['path']}::{row['text']}" for row in untracked_rows)
+        bundle["diff_sha256"] = STORE.sha256_text(digest_source)
+    rounds = loop.get("rounds") or []
+    for row in rounds[-5:]:
+        summary = str(row.get("summary") or "")
+        if re.search(r"(?i)\b(Ran\s+\d+|OK\b|FAILED\b|\d+\s*(?:tests?|通过|失败))",
+                     summary):
+            bundle["test_evidence"].append(
+                f"round {row.get('iteration')}: {_clip(summary, 400)}")
+    for item in state.get("evidence") or []:
+        note = str(item.get("note") or "")
+        kind = str(item.get("kind") or "")
+        if re.search(r"(?i)test|测试|回归|OK\b|FAILED", kind + " " + note):
+            bundle["test_evidence"].append(
+                f"{item.get('id')}: {_clip(note, 300)}")
+    return bundle
+
+
+def review_check(sections: dict, bundle) -> dict:
+    """确定性校验复核输出是否真的引用了材料里的原始证据（C8/C6）。"""
+    bundles = bundle if isinstance(bundle, list) else [bundle or {}]
+    files: list[dict] = []
+    test_lines: list[str] = []
+    diff_shas: list[str] = []
+    for item in bundles:
+        item = item or {}
+        files.extend(row for row in item.get("files") or [] if row.get("path"))
+        test_lines.extend(str(line) for line in item.get("test_evidence") or [])
+        if item.get("diff_sha256"):
+            diff_shas.append(str(item["diff_sha256"]))
+    checked = " ".join(str(sections.get(key) or "") for key in
+                       ("checked_evidence", "test_evidence", "source_version",
+                        "inaccessible"))
+    lowered = checked.lower()
+    cited_paths = [row["path"] for row in files]
+    cited_paths = [path for path in cited_paths if path in checked]
+    cited_digests = [row["sha256"] for row in files
+                     if row.get("sha256") and row["sha256"] != "deleted"
+                     and row["sha256"].lower() in lowered]
+    diff_cited = any(sha[:12].lower() in lowered for sha in diff_shas)
+    expected_numbers = set()
+    for line in test_lines:
+        expected_numbers.update(re.findall(r"\b\d{2,5}\b", line))
+    test_section = str(sections.get("test_evidence") or "")
+    test_hits = sorted(num for num in re.findall(r"\b\d{2,5}\b", test_section)
+                       if num in expected_numbers)
+    level = "not_verified"
+    if len(cited_paths) >= 2 and (diff_cited or cited_digests) and test_hits:
+        level = "verified"
+    elif cited_paths or cited_digests:
+        level = "partial"
+    return {
+        "level": level,
+        "cited_paths": cited_paths[:12],
+        "cited_digests": cited_digests[:12],
+        "diff_sha256_cited": diff_cited,
+        "test_numbers_matched": test_hits[:8],
+        "expected_numbers": sorted(expected_numbers)[:20],
+        "files_in_bundle": len(files),
+        "bundles": len(bundles),
+        "method": ("要求至少引用 2 个材料内文件路径、1 个 diff/文件摘要前缀，"
+                   "并复述 1 个材料内测试数字"),
+    }
+
+
+def _bundle_text(bundle: dict) -> str:
+    rows = [f"- {row['path']} [{row['code'] or '-'}] sha256={row['sha256']}"
+            for row in bundle.get("files") or []]
+    untracked = []
+    for row in bundle.get("untracked") or []:
+        untracked.append(
+            f"### {row['path']} sha256={row['sha256']}"
+            + ("（已截断，仅前 %d 字符）" % REVIEW_UNTRACKED_LIMIT
+               if row.get("truncated") else ""))
+        untracked.append("```text")
+        untracked.append(str(row.get("text") or "").rstrip())
+        untracked.append("```")
+    diff_text = str(bundle.get("diff_text") or "")
+    return "\n".join([
+        f"- workspace：{bundle.get('workspace') or '（未登记）'}",
+        f"- git：branch={bundle.get('branch') or '-'} "
+        f"head={bundle.get('head') or '-'} dirty={bundle.get('dirty')}",
+        f"- diff_sha256：{bundle.get('diff_sha256') or '（未采集）'}"
+        + ("（diff 已截断，见下方声明）" if bundle.get("diff_truncated")
+           else ""),
+        "- 变更文件（路径 + 内容摘要前 12 位）：",
+        _bullet(rows),
+        "- 原始 diff（git diff）：",
+        "```diff",
+        diff_text.rstrip() or "（无未提交改动）",
+        "```",
+        "- 未跟踪文件（原始内容）：",
+        "\n".join(untracked) if untracked else "（无）",
+        "- 原始测试证据（任务记录）：",
+        _bullet(list(bundle.get("test_evidence") or [])),
+    ])
+
+
+def _post_pass_materials(state: dict, snapshot: dict, loop: dict,
+                         bundle: dict | None = None,
+                         extras=None) -> str:
     criteria = [f"{row['criterion_id']}={row['status']}"
                 for row in snapshot["criteria"]]
     readiness = snapshot["readiness"]
     updates = loop.get("updates") or []
     ctx = _handoff_context(state, snapshot, loop)
+    bundle = bundle if bundle is not None else _review_evidence_bundle(
+        state, loop)
     evidence_rows = [
         f"{item['id']} [{item['kind'] or '-'}] sha256={item['sha256'][:12]}"
         f" {_clip(item['note'], 80)}"
         for item in snapshot["evidence"][-15:]]
+    authorization = _post_pass_business_authorization(loop, state)
+    auth_line = ("已登记：" + str(authorization.get("decision_id") or
+                                  authorization.get("source") or "user"))
+    if not authorization.get("present"):
+        auth_line = "缺失（不得发送；需要用户明确授权）"
+    extra_text = ""
+    for item in extras or []:
+        extra_text += (f"\n### 关联证据包：{item.get('label') or '未命名'}\n\n"
+                       + _bundle_text(item.get("bundle") or {}) + "\n")
     return f"""# POST_PASS_REVIEW 请求（Copilot → Dot）
 
 任务首次达到 PASS，请做最终独立分析。只依据下列事实；推测必须标注 `[推测]`。
-这是完整交接：任务合同随本消息自带，不依赖 Dot 的历史记忆。
+这是完整交接：任务合同与原始证据随本消息自带，不依赖 Dot 的历史记忆。
 
 ## 请求字段
 
@@ -1997,6 +2205,7 @@ def _post_pass_materials(state: dict, snapshot: dict, loop: dict) -> str:
 - pending_conditions：{', '.join(ctx['pending']) or '（无）'}
 - must_do（进入交付前必须满足）：{json.dumps(ctx['must_do'], ensure_ascii=False)}
 - project_repo：{json.dumps(ctx['project_repo'], ensure_ascii=False)}
+- business_authorization：{auth_line}
 - zcode_report（最近轮次与变更文件）：
 {json.dumps(ctx['zcode_report'], ensure_ascii=False, indent=1)}
 - evidence_index（已登记，摘要可复核）：
@@ -2008,6 +2217,13 @@ def _post_pass_materials(state: dict, snapshot: dict, loop: dict) -> str:
 - known_constraints：{_clip(str((state.get('contract') or {}).get('boundaries') or ''), 1500)}
 - authorization_scope（逐项）：{json.dumps(ctx['authorization']['per_action'], ensure_ascii=False)}
   仅分析，不得执行任何 Git/发布/部署动作；commit、push、PR、merge 都需要用户单独授权。
+
+## 原始证据包（必须逐项核对，不得只读总结）
+
+{_bundle_text(bundle)}
+{extra_text}
+## 请求字段（续）
+
 - next_action（Copilot 视角）：{ctx['next_action']}
 - requested_output（逐项回答，不得省略；不适用时写“不适用：<理由>”）：
   1. 目标完成度
@@ -2015,21 +2231,51 @@ def _post_pass_materials(state: dict, snapshot: dict, loop: dict) -> str:
   3. 必须修复
   4. 可选优化
   5. Git 交付建议
+  6. 实际检查的文件和证据（逐条列出你核对过的路径）
+  7. 源码版本或diff摘要（写出你核对的 git head / diff_sha256 / 文件摘要）
+  8. 实际检查的测试证据（复述真实数字：用例数、失败数、耗时）
+  9. 未能访问或无法验证的材料（明确写 NOT VERIFIED，不得猜测）
 
 ## 回复格式（机器校验）
 
-- 必须逐字包含 5 个章节名：目标完成度 / 遗漏与风险 / 必须修复 / 可选优化 / Git 交付建议。
+- 必须逐字包含 9 个章节名：目标完成度 / 遗漏与风险 / 必须修复 / 可选优化 / Git 交付建议 / 实际检查的文件和证据 / 源码版本或diff摘要 / 实际检查的测试证据 / 未能访问或无法验证的材料。
+- 第 6 章至少引用 2 个上表里的真实路径；第 7 章至少引用 1 个上表里的摘要前缀（diff_sha256 前 12 位或文件 sha256 前 12 位）。
+- 第 8 章必须复述上表测试证据里的真实数字；不能只写“测试通过”。
 - 必须修复项每行用 `- ` 开头；没有则写“- 无”。
 - 可选优化项每行用 `- ` 开头；没有则写“- 无”。
 - 结尾单独一行：`[COPILOT-POST-PASS-END:{loop['task_id']}]`
 - 必须修复项必须区分：影响当前合同完成条件的（会阻止收口）、合同外的后续工作。
+- 若把“测试写路径提速”表述为“生产端到端提速”，必须能被下方证据推翻；请独立判断。
 """
+
+
+def _post_pass_business_authorization(loop: dict, state: dict) -> dict:
+    """优先用循环里显式登记的业务授权，其次从任务决定确定性识别。"""
+    post = loop.get("post_pass") or {}
+    recorded = post.get("business_authorization")
+    if recorded:
+        return {**recorded, "present": bool(recorded.get("present", True))}
+    derived = BRIDGE.derive_business_authorization(state)
+    if derived.get("present"):
+        record = BRIDGE.normalize_business_authorization(
+            derived, task_id=str(state.get("task_id") or ""),
+            scope="POST_PASS_REVIEW", required=True)
+        post["business_authorization"] = record
+        return record
+    return {"present": False, "reason": derived.get("reason") or "missing"}
 
 
 def _ensure_post_pass_request(root: str, loop: dict, state: dict,
                               snapshot: dict) -> dict:
+    extras_spec = loop.get("post_pass", {}).get("extra_evidence_states") or []
+    extras_key = [
+        {"path": str(spec.get("state_path") or ""),
+         "digest": STORE.sha256_file(str(spec.get("state_path") or ""))
+         if os.path.isfile(str(spec.get("state_path") or "")) else ""}
+        for spec in extras_spec]
     plan_key = _sha({"task_id": loop["task_id"], "stage": "POST_PASS_REVIEW",
-                     "digest": snapshot["progress_digest"]})
+                     "digest": snapshot["progress_digest"],
+                     "extras": extras_key})
     post = loop.setdefault("post_pass", {})
     request_id = post.get("request_id") or ""
     if request_id:
@@ -2065,7 +2311,39 @@ def _ensure_post_pass_request(root: str, loop: dict, state: dict,
         "verdict": "", "must_fix": [], "optional": [],
         "git_advice": "", "delivery_plan": {},
     })
-    body = _post_pass_materials(state, snapshot, loop)
+    authorization = _post_pass_business_authorization(loop, state)
+    bundle = _review_evidence_bundle(state, loop)
+    extras = []
+    for spec in post.get("extra_evidence_states") or []:
+        extra_path = str(spec.get("state_path") or "")
+        if not extra_path or not os.path.isfile(extra_path):
+            continue
+        try:
+            extra_state = STORE.load_json(extra_path, None, required=False) or {}
+        except STORE.DotError:
+            continue
+        extra_bundle = _review_evidence_bundle(
+            extra_state, {}, workspace=str(spec.get("workspace") or ""))
+        extras.append({
+            "label": str(spec.get("label") or extra_state.get("task_id") or
+                         os.path.basename(os.path.dirname(extra_path))),
+            "bundle": extra_bundle})
+    post["evidence_bundle"] = {
+        "files": bundle["files"], "diff_sha256": bundle["diff_sha256"],
+        "test_evidence": bundle["test_evidence"],
+        "workspace": bundle["workspace"], "branch": bundle["branch"],
+        "head": bundle["head"], "captured_at": bundle["captured_at"],
+    }
+    if extras:
+        post["extra_bundles"] = [
+            {"label": item["label"],
+             "files": item["bundle"]["files"],
+             "diff_sha256": item["bundle"]["diff_sha256"],
+             "test_evidence": item["bundle"]["test_evidence"],
+             "workspace": item["bundle"]["workspace"],
+             "branch": item["bundle"]["branch"],
+             "head": item["bundle"]["head"]} for item in extras]
+    body = _post_pass_materials(state, snapshot, loop, bundle, extras)
     request = BRIDGE.prepare(
         root, kind="POST_PASS_REVIEW",
         dot_id=(loop.get("dot_identity") or {}).get("dot_id") or "",
@@ -2080,28 +2358,34 @@ def _ensure_post_pass_request(root: str, loop: dict, state: dict,
         refs=["state:" + loop["task_id"]],
         sections=[label for _, label in POST_PASS_FIELDS],
         end_marker=f"[COPILOT-POST-PASS-END:{loop['task_id']}]",
-        dedupe_key=plan_key)["request"]
+        dedupe_key=plan_key,
+        business_authorization=(authorization if authorization.get("present")
+                                else None))["request"]
     post["request_id"] = request.get("request_id") or ""
     post["state"] = "REQUESTED"
     _attach_post_pass(post, request)
-    _log(loop, "post_pass_requested", request_id=post["request_id"])
+    _log(loop, "post_pass_requested", request_id=post["request_id"],
+         business_authorization=(authorization.get("decision_id")
+                                 or authorization.get("source") or ""))
     save_progress(root, loop)
-    _emit(root, loop, "POST_PASS_REVIEW_STARTED", key=post["request_id"],
-          result="requested",
-          detail=(f"PASS 后审查已启动：{post['request_id']}；"
+    _emit(root, loop, "POST_PASS_REVIEW_REQUESTED", key=post["request_id"],
+          result=("send_allowed" if request.get("outbound", {}).get(
+              "send_allowed") else "blocked"),
+          detail=(f"PASS 后审查请求已创建：{post['request_id']}；"
                   f"progress_digest={str(snapshot.get('progress_digest') or '')[:12]}"))
     return {"created": True, "reused": False, "request": request,
-            "reason": "created"}
+            "reason": "created", "business_authorization": authorization}
 
 
 def _attach_post_pass(post: dict, request: dict) -> None:
-    state_value = str(request.get("state") or "")
-    if state_value in ("FAILED", "NEEDS_USER", "SENT_UNKNOWN"):
-        post["request_state"] = state_value
-    else:
-        post["request_state"] = state_value
-    post["send_allowed"] = bool((request.get("outbound") or {}).get("send_allowed"))
+    post["request_state"] = str(request.get("state") or "")
+    outbound = request.get("outbound") or {}
+    post["send_allowed"] = BRIDGE.send_ready(request)
+    post["authorization_block"] = str(outbound.get("authorization_block") or "")
     post["reply_sha256"] = str((request.get("reply") or {}).get("sha256") or "")
+    permit = request.get("single_send_permit") or {}
+    post["permit_state"] = str(permit.get("state") or "")
+    post["permit_id"] = str(permit.get("permit_id") or "")
 
 
 def on_pass(root: str | None, *, state_path: str, state: dict | None = None,
@@ -2209,14 +2493,13 @@ def on_pass(root: str | None, *, state_path: str, state: dict | None = None,
         except STORE.DotError:
             request = {}
         _attach_post_pass(post, request) if request else None
-        if request.get("state") in ("FAILED", "NEEDS_USER"):
-            save_progress(root, loop)
-            return {"action": "needs_user", "phase": "PASS",
-                    "status": loop["status"],
-                    "reason": request.get("error") or "Dot 请求失败",
-                    "command": ("dot_control.py progress-post-pass-skip --state "
-                                f"{state_path} --reason <用户接受的理由>")}
-        if request.get("state") in ("RECEIVED", "RECORDED", "DISPOSED"):
+        request_state = str(request.get("state") or "")
+        permit_state = str(post.get("permit_state") or "")
+        if request_state in ("RECEIVED", "RECORDED", "DISPOSED"):
+            _emit(root, loop, "POST_PASS_REVIEW_ACKNOWLEDGED",
+                  key=post["request_id"], result=request_state,
+                  detail="Dot 回执已通过 Bridge 校验并落盘",
+                  evidence_refs=[f"bridge:{post['request_id']}:reply"])
             save_progress(root, loop)
             return {"action": "awaiting_review", "phase": "PASS",
                     "status": loop["status"],
@@ -2224,6 +2507,82 @@ def on_pass(root: str | None, *, state_path: str, state: dict | None = None,
                     "command": ("dot_control.py progress-post-pass --state "
                                 f"{state_path} --request-id "
                                 f"{post.get('request_id')}")}
+        if request_state == "PAUSED":
+            save_progress(root, loop)
+            if permit_state == "consumed":
+                return {
+                    "action": "paused_recovery_required", "phase": "PASS",
+                    "status": loop["status"], "reason": "permit_consumed",
+                    "pause_reason": request.get("pause_reason") or "",
+                    "request_id": post.get("request_id"),
+                    "command": ("dot_control.py bridge-resume --id "
+                                f"{post.get('request_id')} --note "
+                                "\"恢复为 SEND_UNKNOWN，先对账\""),
+                    "next": ("dot_control.py bridge-reconcile --id "
+                             f"{post.get('request_id')} --verdict "
+                             "conversation_found|not_found|ambiguous ...")}
+            return {
+                "action": "paused_recovery_required", "phase": "PASS",
+                "status": loop["status"], "reason": "permit_unused",
+                "pause_reason": request.get("pause_reason") or "",
+                "request_id": post.get("request_id"),
+                "command": ("dot_control.py bridge-succeed --id "
+                            f"{post.get('request_id')} --reason "
+                            "\"<至少 10 字：确认未发送、目标未变化>\" "
+                            "--no-send-evidence --target-reconfirmed"),
+                "note": ("PAUSED 不可直接回 PREPARED；未发送的交接由后续信封"
+                         "承接（新许可），旧信封关闭为 superseded")}
+        if request_state == "SEND_UNKNOWN" or (
+                request_state == "PREPARED" and permit_state == "consumed"):
+            save_progress(root, loop)
+            return {
+                "action": "reconcile_required", "phase": "PASS",
+                "status": loop["status"], "request_id": post.get("request_id"),
+                "reason": ("permit_consumed_without_result"
+                           if request_state == "PREPARED"
+                           else "send_unknown"),
+                "command": ("dot_control.py bridge-reconcile --id "
+                            f"{post.get('request_id')} --verdict "
+                            "conversation_found --unique --submitted "
+                            "--observed-text <会话原文文件> [--reply-path <回执>]"),
+                "note": ("只能只读对账；确认未送达时用 bridge-reissue 重新签发"
+                         "许可（需显式接受重复风险），不得超时重发")}
+        if request_state == "NEEDS_USER":
+            reconcile_info = request.get("reconcile") or {}
+            save_progress(root, loop)
+            return {
+                "action": "needs_user", "phase": "PASS",
+                "status": loop["status"], "request_id": post.get("request_id"),
+                "reason": request.get("error") or "Dot 请求需要人工处理",
+                "reconcile_verdict": reconcile_info.get("verdict") or "",
+                "requires_redelivery_decision": bool(
+                    reconcile_info.get("requires_redelivery_decision")),
+                "command": ("dot_control.py bridge-reissue --id "
+                            f"{post.get('request_id')} --reason ... "
+                            "--accept-redelivery-risk --target-reconfirmed"),
+                "alternative": ("dot_control.py progress-post-pass-skip --state "
+                                f"{state_path} --reason <用户接受的理由>")}
+        if request_state == "FAILED":
+            save_progress(root, loop)
+            return {"action": "needs_user", "phase": "PASS",
+                    "status": loop["status"],
+                    "reason": request.get("error") or "Dot 请求失败",
+                    "command": ("dot_control.py progress-post-pass-skip --state "
+                                f"{state_path} --reason <用户接受的理由>")}
+        if request_state == "PREPARED" and not post.get("send_allowed"):
+            save_progress(root, loop)
+            block = post.get("authorization_block") or "send_blocked"
+            return {
+                "action": ("needs_business_authorization"
+                           if block == "missing_business_authorization"
+                           else "send_blocked"),
+                "phase": "PASS", "status": loop["status"],
+                "request_id": post.get("request_id"),
+                "authorization_block": block,
+                "command": ("dot_control.py progress-business-auth --state "
+                            f"{state_path} --decision-id <D#> --quote "
+                            "\"<用户批准原文>\" --reason <说明>"),
+                "note": "业务授权缺失不是传输许可问题；需要用户明确批准后才能发送"}
         save_progress(root, loop)
         return {"action": "requested", "phase": "PASS",
                 "status": loop["status"], "kind": "POST_PASS_REVIEW",
@@ -2233,13 +2592,21 @@ def on_pass(root: str | None, *, state_path: str, state: dict | None = None,
                             f"{post.get('request_id')} --holder <session-token>")}
     prepared = _ensure_post_pass_request(root, loop, state, snapshot)
     request = prepared["request"]
-    return {"action": "request_created" if prepared.get("created")
-            else "request_reused", "phase": "PASS",
+    send_allowed = BRIDGE.send_ready(request)
+    block = str((request.get("outbound") or {}).get("authorization_block") or "")
+    action = "request_created" if prepared.get("created") else "request_reused"
+    if not send_allowed and block == "missing_business_authorization":
+        action = "needs_business_authorization"
+    return {"action": action, "phase": "PASS",
             "status": loop["status"], "kind": "POST_PASS_REVIEW",
             "request_id": request.get("request_id"),
-            "send_allowed": bool((request.get("outbound") or {}).get("send_allowed")),
+            "send_allowed": send_allowed,
+            "authorization_block": block,
             "command": (f"dot_control.py bridge-permit --id "
-                        f"{request.get('request_id')} --holder <session-token>")}
+                        f"{request.get('request_id')} --holder <session-token>"),
+            "note": ("缺少业务授权时不能发送：先 progress-business-auth 记录用户"
+                     "批准，或确认任务合同/决定里已包含 POST_PASS_REVIEW")
+            if action == "needs_business_authorization" else ""}
 
 
 _ITEM_LABEL = re.compile(r"^([^*：:。，；]{1,60}?)[：:]\s*\**\s*(.*)$")
@@ -2307,6 +2674,18 @@ def progress_post_pass(root: str | None = None, *, state_path: str,
             "（旧请求绑定已清除，drive 会生成新请求）")
     text = _load_reply_text(request)
     sections = parse_sections(text, POST_PASS_FIELDS)
+    bundles = [post.get("evidence_bundle") or {}] + list(
+        post.get("extra_bundles") or [])
+    check = review_check(sections, bundles)
+    if check["level"] != "verified":
+        raise STORE.DotConflict(
+            "Dot 回复没有引用材料中的原始证据（level=%s；引用路径 %d 个、"
+            "摘要 %d 个、测试数字 %d 个）：不能作为独立复核完成。"
+            "重新发起并附更完整材料；若用户接受不做独立复核，必须显式 "
+            "progress-post-pass-skip 并写明理由" % (
+                check["level"], len(check["cited_paths"]),
+                len(check["cited_digests"]),
+                len(check["test_numbers_matched"])))
     must_fix = _extract_items(sections["must_fix"])
     optional = _extract_items(sections["optional"])
     completion = sections["goal_completion"]
@@ -2328,6 +2707,8 @@ def progress_post_pass(root: str | None = None, *, state_path: str,
         "reply_sha256": str((request.get("reply") or {}).get("sha256") or ""),
         "verdict": "incomplete" if incomplete else "complete",
         "sections": {key: _clip(value, 2500) for key, value in sections.items()},
+        "review_check": check,
+        "independent_verification": check["level"],
         "must_fix": items,
         "optional": [{"item_id": "PO-" + _sha({"request_id": request_id,
                                                "index": index,
@@ -2339,12 +2720,23 @@ def progress_post_pass(root: str | None = None, *, state_path: str,
         "reviewed_at": STORE.now_iso(),
     })
     _log(loop, "post_pass_reviewed", request_id=request_id,
-         verdict=post["verdict"], must_fix=len(items))
+         verdict=post["verdict"], must_fix=len(items),
+         independent_verification=check["level"])
     save_progress(root, loop)
+    _emit(root, loop, "REVIEW_STARTED", key=request_id,
+          result=check["level"],
+          detail=("Dot 回执引用了材料内原始证据：路径 "
+                  f"{len(check['cited_paths'])} 个、摘要 "
+                  f"{len(check['cited_digests'])} 个、测试数字 "
+                  f"{len(check['test_numbers_matched'])} 个"
+                  "；证据上限=材料引用格式核对，不证明逐项理解或真实阅读"),
+          evidence_refs=[f"bridge:{request_id}:reply"] +
+          [f"path:{path}" for path in check["cited_paths"][:5]])
     _emit(root, loop, "COPILOT_REVIEW_COMPLETED", key=request_id,
           result=post["verdict"],
           detail=(f"POST_PASS_REVIEW 解析：结论={post['verdict']}；"
-                  f"必须修复={len(items)}；可选={len(post.get('optional') or [])}"))
+                  f"必须修复={len(items)}；可选={len(post.get('optional') or [])}；"
+                  f"证据等级={check['level']}（格式核对，不证明理解）"))
     return {"verdict": post["verdict"], "must_fix": items,
             "optional": post["optional"], "sections": sections,
             "next_action": "progress-adjudicate" if items else "progress-delivery"}
@@ -2437,6 +2829,95 @@ def progress_adjudicate(root: str | None = None, *, state_path: str,
     return {"item_id": item_id, "adjudication": verdict,
             "pending": pending, "confirmed": confirmed,
             "unverified": unverified, "next_action": next_step()}
+
+
+def progress_business_auth(root: str | None = None, *, state_path: str,
+                           decision_id: str = "", scope: str = "POST_PASS_REVIEW",
+                           note: str = "") -> dict:
+    """把任务里既有的用户决定登记为业务授权（不创造授权）。
+
+    只认当前任务 `decisions` 中 `source=user` 的记录，并把该记录的原文作为
+    quote；识别不到就拒绝，绝不把 Copilot 自己的判断写成“用户已批准”。
+    """
+    root = root or STORE.dot_root()
+    state = G.load_state(state_path)
+    loop = load_progress(root, str(state.get("task_id") or ""))
+    rows = [row for row in state.get("decisions") or []
+            if str(row.get("source") or "") == "user"]
+    if decision_id:
+        rows = [row for row in rows
+                if str(row.get("decision_id") or "") == decision_id]
+    if not rows:
+        raise STORE.DotNeedsUser(
+            "任务里没有可绑定的用户决定：业务授权必须来自用户原文，"
+            "不能由 Copilot 自建；请先由用户输入落地（input --consume）")
+    decision = rows[-1]
+    record = BRIDGE.normalize_business_authorization(
+        {"source": "user-decision",
+         "decision_id": str(decision.get("decision_id") or ""),
+         "quote": str(decision.get("text") or
+                      decision.get("authorization_quote") or ""),
+         "authorized_at": str(decision.get("at") or "") or None},
+        task_id=str(state.get("task_id") or ""), scope=scope,
+        required=BRIDGE._business_authorization_required(scope))
+    post = loop.setdefault("post_pass", {})
+    post["business_authorization"] = record
+    attached = ""
+    request_id = str(post.get("request_id") or "")
+    if request_id:
+        try:
+            request = BRIDGE.load_request(root, request_id)
+        except STORE.DotError:
+            request = {}
+        if request and request.get("state") == "PREPARED" and \
+                (request.get("single_send_permit") or {}).get("state") != "consumed":
+            BRIDGE.authorize(root, request_id, {
+                "source": "user-decision",
+                "decision_id": record["decision_id"],
+                "quote": record["quote"],
+                "authorized_at": record.get("authorized_at")})
+            attached = request_id
+    _log(loop, "post_pass_business_authorization", decision_id=record["decision_id"],
+         scope=scope, request_id=attached, note=note)
+    save_progress(root, loop)
+    return {"business_authorization": record, "decision_id":
+            record["decision_id"], "scope": scope, "attached_request": attached,
+            "send_requires_foreground": True}
+
+
+def progress_review_extra(root: str | None = None, *, state_path: str,
+                          state_file: str, label: str = "",
+                          workspace: str = "") -> dict:
+    """登记额外交付物的任务状态，让独立复核看到它的真实 diff/测试证据。
+
+    只接受存在的状态文件；材料摘要变化会使旧请求只留档，必须重新发起。
+    """
+    root = root or STORE.dot_root()
+    state = G.load_state(state_path)
+    state_file = os.path.abspath(str(state_file or ""))
+    if not state_file or not os.path.isfile(state_file):
+        raise STORE.DotError(f"额外交付物状态文件不存在：{state_file}")
+    extra_state = STORE.load_json(state_file, None, required=True) or {}
+    entry = {
+        "state_path": state_file,
+        "label": str(label or extra_state.get("task_id") or
+                     os.path.basename(os.path.dirname(state_file))),
+        "workspace": str(workspace or extra_state.get("workspace") or ""),
+        "digest": STORE.sha256_file(state_file),
+        "registered_at": STORE.now_iso(),
+    }
+    loop = load_progress(root, str(state.get("task_id") or ""))
+    post = loop.setdefault("post_pass", {})
+    rows = [row for row in post.get("extra_evidence_states") or []
+            if str(row.get("state_path") or "") != state_file]
+    rows.append(entry)
+    post["extra_evidence_states"] = rows
+    post["request_id"] = ""
+    _log(loop, "post_pass_extra_evidence", path=state_file, label=entry["label"])
+    save_progress(root, loop)
+    return {"registered": True, "entry": entry,
+            "extra_evidence_states": len(rows),
+            "next_action": "progress-advance"}
 
 
 def progress_post_pass_skip(root: str | None = None, *, state_path: str,
@@ -3403,6 +3884,27 @@ def _task_state_paths(workspace: str) -> list[str]:
     return out
 
 
+def _recovery_rows(root: str, loop: dict | None) -> list[dict]:
+    """只读分类某任务里活跃请求的恢复路径（C7）；不写文件、不发送。"""
+    loop = loop or {}
+    ids: list[str] = []
+    post_id = str((loop.get("post_pass") or {}).get("request_id") or "")
+    if post_id:
+        ids.append(post_id)
+    for row in reversed((loop.get("guidance_rounds") or [])[-3:]):
+        request_id = str(row.get("request_id") or "")
+        if request_id:
+            ids.append(request_id)
+    out = []
+    for request_id in dict.fromkeys(ids):
+        try:
+            request = BRIDGE.load_request(root, request_id)
+        except STORE.DotError:
+            continue
+        out.append(BRIDGE.scan_recovery(request))
+    return out
+
+
 def progress_dispatch(root: str | None = None, *, workspace: str,
                       foreground: bool = False, limit: int = 20,
                       task_ids=None) -> dict:
@@ -3431,6 +3933,7 @@ def progress_dispatch(root: str | None = None, *, workspace: str,
         row["loop"] = bool(loop)
         row["responsibility_id"] = str((loop or {}).get("responsibility_id")
                                        or "")
+        row["recovery"] = _recovery_rows(root, loop)
         if not loop and not loop_enabled_for_state(state):
             row.update({"action": "skipped", "reason": "loop_not_enabled",
                         "next_step": "未启用自动接管：configure 或在需要时 "
@@ -3465,10 +3968,21 @@ def progress_dispatch(root: str | None = None, *, workspace: str,
         row["next_step"] = _next_step_for(
             loop_now, build_snapshot(state, G.evaluate(state)))
         rows.append(row)
+    flat = [{"task_id": row.get("task_id"), "state_path": row.get("state_path"),
+             **item} for row in rows for item in row.get("recovery") or []]
     return {
         "schema": "copilot-dot-dispatch/v1",
         "workspace": workspace,
         "checked": len(rows),
+        "recoverable": [item for item in flat if item.get("recoverable")],
+        "reconciliation": [item for item in flat if item.get("classification")
+                           in ("send_unknown", "send_outcome_unknown",
+                               "paused_needs_reconciliation",
+                               "failed_after_click")],
+        "blocked_recovery": [item for item in flat if item.get("classification")
+                             in ("needs_business_authorization",
+                                 "needs_foreground", "paused_not_recoverable",
+                                 "needs_user")],
         "advanced": [row for row in rows if row.get("action") in (
             "request_created", "request_reused", "requested",
             "awaiting_review", "awaiting_adjudication", "awaiting_delivery",

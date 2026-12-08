@@ -64,7 +64,8 @@ class Base(unittest.TestCase):
             criteria=[{"criterion_id": "C1", "description": "完成实现"},
                       {"criterion_id": "C2", "description": "通过测试"}],
             test_policy={"required": False}, workspace=self.ws,
-            task_id=task_id)
+            task_id=task_id,
+            intent="用户要求 Dot 执行最终 POST_PASS_REVIEW 独立复核")
         state = G.load_state(self.state_path)
         G.register_evidence(state, "E1", text="实现完成")
         if met:

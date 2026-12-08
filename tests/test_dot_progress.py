@@ -60,15 +60,22 @@ class Base(unittest.TestCase):
         return proc.stdout
 
     def make_state(self, *, met: bool = False, task_id: str = TASK_ID,
-                   with_loop: bool = False, created_branches=None) -> str:
+                   with_loop: bool = False, created_branches=None,
+                   authorize_post_pass: bool = True) -> str:
         G.start_state(
             self.state_path, "测试目标：验证 Dot 持续推进与 PASS 收口",
             contract="## 边界\n- 只改本任务工作区\n- 不执行未授权 Git 操作",
             criteria=[{"criterion_id": "C1", "description": "完成实现"},
                       {"criterion_id": "C2", "description": "通过测试"}],
             test_policy={"required": False}, workspace=self.ws,
-            task_id=task_id)
+            task_id=task_id,
+            intent="用户要求 Dot 执行最终 POST_PASS_REVIEW 独立复核")
         state = G.load_state(self.state_path)
+        if authorize_post_pass:
+            state.setdefault("decisions", []).append({
+                "decision_id": "D1", "source": "user",
+                "text": "用户要求 Dot 执行最终 POST_PASS_REVIEW 独立复核",
+                "at": S.now_iso()})
         G.register_evidence(state, "E1", text="实现完成")
         if met:
             for cid in ("C1", "C2"):
@@ -89,6 +96,35 @@ class Base(unittest.TestCase):
         return P.load_progress(self.root, TASK_ID)
 
     # ── Dot 投递模拟（本地信封，不连浏览器） ────────────────────────────────
+    def install_review_evidence(self, *, test_line="Ran 245 tests in 12.30s（OK）"):
+        """给当前循环装一份可核验的复核材料包（真实文件摘要 + 测试数字）。
+
+        复核输出必须回引材料里的路径、摘要与测试数字，单元测试无法运行真实
+        GUI，所以这里提供确定性夹具；真实往返证据见专项任务的 C8 验收。
+        """
+        loop = self.loop()
+        post = loop.setdefault("post_pass", {})
+        files = []
+        for path, code in (("README.md", "M"), ("feature.py", "??")):
+            absolute = os.path.join(self.ws, path)
+            if os.path.isfile(absolute):
+                digest = S.sha256_file(absolute)[:12]
+            else:
+                digest = "deleted"
+            files.append({"path": path, "code": code, "sha256": digest})
+        bundle = {
+            "schema": "copilot-review-evidence-bundle/v1",
+            "workspace": self.ws, "branch": "main",
+            "head": self.git("rev-parse", "HEAD").strip(),
+            "dirty": len(files), "files": files,
+            "diff_sha256": S.sha256_text("review-evidence-fixture"),
+            "test_evidence": [test_line],
+            "captured_at": S.now_iso(),
+        }
+        post["evidence_bundle"] = bundle
+        P.save_progress(self.root, loop)
+        return bundle
+
     def _ingest(self, request: dict, state: str, extra=None) -> dict:
         result = {
             "schema": B.RESULT_SCHEMA,
@@ -109,6 +145,7 @@ class Base(unittest.TestCase):
         B.consume_permit(self.root, request_id, "h1")
         self._ingest(request, "SENT", {
             "message": {"sha256": request["message"]["sha256"],
+                        "text": request["message"]["text"],
                         "seen_self": True}})
         self._ingest(request, "WAITING")
         import hashlib
@@ -121,6 +158,7 @@ class Base(unittest.TestCase):
         self._ingest(request, "RECEIVED", {
             "reply": {
                 "text_path": path, "sha256": digest, "length": len(text),
+                "capture": "dom-innertext",
                 "stability": {"reads": 5, "window_s": 40, "stable": True,
                               "stop_control_absent": True,
                               "typing_absent": True},
@@ -141,6 +179,11 @@ class Base(unittest.TestCase):
 
     def post_pass_text(self, *, must_fix="- 无", optional="- 无",
                        task_id=TASK_ID) -> str:
+        bundle = self.install_review_evidence()
+        cited = "\n".join(
+            f"- {row['path']}（sha256={row['sha256']}）"
+            for row in bundle["files"])
+        test_line = str((bundle.get("test_evidence") or ["无"])[0])
         return "\n\n".join([
             "## 目标完成度",
             "目标已完成：C1、C2 均 met，E1 可复核。",
@@ -152,6 +195,14 @@ class Base(unittest.TestCase):
             optional,
             "## Git 交付建议",
             "建议在用户单独授权后执行 commit/push；不要提交 .copilot-tasks。",
+            "## 实际检查的文件和证据",
+            cited,
+            "## 源码版本或diff摘要",
+            f"- git head={bundle['head']}；diff_sha256={bundle['diff_sha256']}",
+            "## 实际检查的测试证据",
+            f"- {test_line}；用例数 245，失败 0",
+            "## 未能访问或无法验证的材料",
+            "- 无：本记录全部来自请求材料。",
             f"[COPILOT-POST-PASS-END:{task_id}]",
         ]) + "\n"
 
@@ -446,6 +497,14 @@ class GuidanceTests(Base):
             "在摘要里并列记录请求标识。",
             "## Git 交付建议",
             "只给建议，未执行任何 Git 动作。",
+            "## 实际检查的文件和证据",
+            "已核对 E1 与请求材料里的文件摘要。",
+            "## 源码版本或diff摘要",
+            "git head 与 diff_sha256 与材料一致。",
+            "## 实际检查的测试证据",
+            "材料记录 Ran 245 tests，本次核对数字一致。",
+            "## 未能访问或无法验证的材料",
+            "无。",
             "[COPILOT-POST-PASS-END:t1]",
         ]) + "\n"
         sections = P.parse_sections(text, P.POST_PASS_FIELDS)
@@ -460,6 +519,10 @@ class GuidanceTests(Base):
             "**必须修复：**先核对 E1 是否覆盖首次 PASS。",
             "**可选优化：**在摘要里并列记录评审请求标识。",
             "**Git 交付建议：**只给建议，未执行任何 Git 动作。",
+            "**实际检查的文件和证据：**已核对 E1 与请求材料里的文件摘要。",
+            "**源码版本或diff摘要：**git head 与 diff_sha256 与材料一致。",
+            "**实际检查的测试证据：**材料记录 Ran 245 tests，本次核对数字一致。",
+            "**未能访问或无法验证的材料：**无。",
         ])
         sections = P.parse_sections(text, P.POST_PASS_FIELDS)
         self.assertEqual(sections["must_fix"], "先核对 E1 是否覆盖首次 PASS。")

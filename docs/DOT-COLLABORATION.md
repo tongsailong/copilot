@@ -616,3 +616,125 @@ Git 交付指令 → 按分别授权执行”做成可恢复、可审计、不�
 - 交付授权覆盖 commit/push/pr/merge/delete_branch/release/deploy 七项；`delivery-post`
   的 Release/Deploy 属十二步之后的独立扩展，适配器无能力时只记 `UNAVAILABLE`；
   Commit/PR/Merge 前会只读对账，外部已成功时记 `reconciled` 而不重复执行。
+
+## 19 交接可靠性与独立复核证据（v9.28.1）
+
+本节记录 v9.28.1 对“已获用户批准的 POST_PASS_REVIEW 能否可靠执行”的实现取舍。触发
+现场是两个真实信封（`lele-pedometer-xin` 工作区，只读取证）：
+
+- `DRQ-20261208-fb32c0a5`：`PAUSED`。许可未消费、无发送结果、无回执；历史记录显示
+  信封摘要与编辑器实际输入不一致（每段之间有空行），因此从未发送。
+- `DRQ-20261208-fb32c0a6`：状态停在 `PREPARED`，但许可已 `consumed`，历史里写着“已发送、
+  Dot 已回复并带 end marker”，**回执却从未登记**（`result_ids=[]`、无 `sent_proof`、
+  无 `reply`）。`clear_write` 当时把“写结束”当“发送结束”，信封永远进不了 `SENT`。
+
+根因不是单点 bug，而是三层语义混在一起：**用户业务授权**与**单次传输许可**没有分开记录、
+**暂停/已消费许可没有安全出口**、**复核完成只看“有没有回复文字”**。可证边界只到“点击前
+许可已持久化 + 主代理自述已发送并收到回复”；具体点击触发点与宿主返回无法从现有记录证明。
+
+### 19.1 两层授权（业务 vs 传输）
+
+- `business_authorization`（schema `copilot-dot-business-authorization/v1`）记录用户为何
+  批准这件事：`source`（user-decision/user-message/task-contract）、`decision_id`、
+  `quote`（用户原文）、`task_id`、`scope`、`expires_at`。`POST_PASS_REVIEW` 必需；
+  缺失 → `missing_business_authorization`，任务不符 → `business_authorization_task_mismatch`，
+  过期/撤销 → 拒绝消耗许可。授权显式携带的其他 task_id 原样保留并判不符，**绝不静默改绑**。
+- `single_send_permit` 记录这一次点击的传输许可：`permit_id`、`expires_at`、`state`
+  （`unused`/`consumed`）、`consumed_at/by/from_state`。两层互不替代：有业务授权仍要许可；
+  有许可也必须有业务授权（对必需类型）。
+- **不重复索取授权**：`derive_business_authorization(state)` 只读任务 `intent` 与
+  `source=user` 决定里命中复核语义的原文，返回可追溯 `decision_id`；
+  `progress-business-auth` 把用户决定补登到既有 `PREPARED` 信封（许可未消耗才可），
+  之后 `drive` 不再报缺授权。
+- 许可签发时冻结目标绑定（`target`：dot_id/chat_id/profile/tab_id/task_id/kind）；消费前
+  逐项复核，信封被改绑时拒绝消耗（`send_ready` 同时返回 false）。历史信封没有该字段时不
+  因此拒绝，但明确“不证明绑定”。
+- 对外报告的统一口径是 `send_ready(request)`：`PREPARED` + `outbound.send_allowed` +
+  许可 `unused` 且未过期 + 目标绑定一致。它修正了“点击后崩溃留下 `PREPARED + consumed`
+  被当成待发送”的 a6 失败模式。
+
+### 19.2 恢复规则（PAUSED / SEND_UNKNOWN）
+
+| 现场 | 允许动作 | 结果 |
+|---|---|---|
+| `PAUSED` + 许可 `unused` + 无发送/回执证据 | `bridge-succeed`（`--no-send-evidence` + `--target-reconfirmed` + ≥10 字理由） | 新信封（新许可）承接，旧信封 `DISPOSED(superseded)` |
+| `PAUSED` + 许可 `consumed` | `bridge-resume` | 只能落 `SEND_UNKNOWN`，随后只读对账 |
+| `PAUSED` 不再需要 | `bridge-supersede` | `DISPOSED(superseded)`，理由必填 |
+| `SEND_UNKNOWN` | `bridge-reconcile` | A `conversation_found` → `WAITING`/`RECEIVED`；B `not_found` → `NEEDS_USER`；C `ambiguous` → 保持 |
+| `NEEDS_USER`（B 之后） | `bridge-reissue` | 显式接受重复风险 + 目标重确认 + 授权有效 → 新许可 `unused`，同一信封 |
+| `PREPARED` + 许可 `consumed` | `bridge-reconcile`（或 `bridge-ingest` 登记 SENT/SEND_UNKNOWN） | 与 `SEND_UNKNOWN` 同一条只读路径；`clear_write` 拒绝只清标记 |
+
+- 禁止 `PAUSED → PREPARED`；禁止许可过期后继续使用；禁止目标变化后沿用旧许可；禁止
+  `PAUSED` 直接改 `SENT`。
+- `SENT` 证明分级：`strict`（严格摘要）/ `equivalence`（会话原文经空白折叠等价）/ `rendered`
+  （再折叠 Markdown 渲染差异后等价；GUI 回读文本必然不含 `#`/`**`/表格分隔行，信封在
+  `prepare` 时即预算 `rendered_sha256`）/ `claimed`（自报摘要）。`POST_PASS_REVIEW` 不接受
+  `claimed`。`rendered` 只证明“渲染后字符一致”，不证明 Markdown 标记被传输，也不区分仅标记
+  不同的消息，不升级成 `strict`。
+- 保证级别：**at-most-once**。许可消费是“最多一次点击”的锚点，不是送达证明；不凭
+  “许可已消费”或“发送函数返回”推断 Dot 已收到，也不把 Activity 条目当回执。
+
+### 19.3 复核完成的证据门
+
+`progress-post-pass` 在解析 Dot 回复前先跑 `review_check`：回复必须在“实际检查的文件和
+证据 / 源码版本或 diff 摘要 / 实际检查的测试证据 / 未能访问或无法验证的材料”里引用
+**材料内 ≥2 个真实路径 + 1 个文件或 diff 摘要前缀 + 复述 ≥1 个材料内测试数字**，否则
+`partial`/`not_verified` 一律失败关闭，`REVIEW_STARTED`/`COPILOT_REVIEW_COMPLETED` 都不写。
+材料包 `evidence_bundle` 在创建请求时构建一次（真实 diff、逐文件 SHA、未跟踪文件原文、
+测试证据行），请求的 `plan_key` 含材料与额外证据摘要；新增证据用
+`progress-review-extra` 登记并强制重发新请求。
+
+用户明确接受不做独立复核时走 `progress-post-pass-skip`（记录理由），这是唯一的降级出口，
+不得用“回复看起来合理”替代。
+
+`review_check=verified` 的证据上限是**格式核对**：它证明回复引用了材料内真实存在的路径、
+摘要与测试数字，**不证明** Dot 逐项理解了实现，也不能排除“照抄材料”的伪造。事件
+`REVIEW_STARTED` / `COPILOT_REVIEW_COMPLETED` 的 detail 明确写这一点；需要更强证据时，
+由主代理比对 Dot 指出的具体行号/行为差异，或要求其给出材料中没有的新观察。对账
+`conversation_found` 在 `POST_PASS_REVIEW` 上要求真实会话原文（`observed_text_path`），
+自报摘要（`claimed`）不足以建立“同一条交接已送达”。
+
+### 19.4 并发与恢复扫描
+
+- `_mutate_loop_locked` 是推进台账的唯一写入口：锁内重读 → 修改 → 写。此前
+  `progress_advance` 在锁外回写旧副本，会覆盖并发进程刚发布的轮次，使同一逻辑交接被两次
+  报告为新建；修复后 4 进程压力测试 25/25 轮只有一个逻辑请求。
+- `bridge.scan_recovery` 是纯函数分类器（不写文件、不发消息）：`send_outcome_unknown`、
+  `paused_resumable`、`paused_needs_reconciliation`、`send_unknown`、`awaiting_reply`、
+  `needs_business_authorization`、`needs_foreground`、`failed_after_click`、`terminal` 等；
+  `progress-dispatch` 汇总 `recoverable`/`reconciliation`/`blocked_recovery`，供主代理按
+  命令恢复，Dispatcher 自身仍不发送。
+
+### 19.5 未验证与已知限制
+
+- 真实 GUI 往返（本仓库真实 Dot 会话）在本节实现完成后单独执行并留证据；单元测试
+  不能替代真实发送/回执。
+- 一条消息可能已发出但会话被人工清理，对账只能给 `not_found`，此时“未送达”仍是推断，
+  所以重新签发必须显式接受重复风险。
+- 编辑器与消息行的空白/渲染差异只能靠 `equivalence`/`rendered` 证明；语义篡改仍可能骗过
+  等价键，只在确认“会话里那条就是本信封”时使用。
+- `rendered` 级是 GUI 场景的必然口径，但它不证明 Markdown 标记被传输；信封附件
+  （材料文件）也不在消息摘要覆盖范围内，附件是否被 Dot 读取只能靠回复里的引用质量
+  （`review_check`）推断。
+- 扩展桥断开后的恢复（点击 huashu-chrome 图标「重连」）是**有人值守**动作：用户本人或
+  经用户当轮同意后由主 Agent 用 computer use 点击。它不是无人值守能力，重连后仍按状态机
+  只读恢复，不因重连而重发。
+
+### 19.6 真实 GUI 往返回收（2026-12-08 实测）
+
+v9.28.1 的 POST_PASS 交接在本仓库真实 Dot 会话上跑通一次，按 `references/dot.md`
+§14.7 的取证口径留证：
+
+- 提交：`bridge-prepare` → `bridge-permit`（点击前原子消费）→ 点击 → 气泡 `innerText`
+  读取 → `bridge-ingest` 登记 `SENT`，`proof_level=rendered`（GUI 渲染差异下唯一可证的
+  等级；实测折叠后逐字符一致）。
+- 回执：Dot 回复 2045 字符、9 章节齐、以 `[COPILOT-POST-PASS-END:…]` 结束；47 秒内三次
+  短读 `sha256` 一致、无停止控件、无 typing → `RECEIVED`（`verification_level=strict`）。
+- 复核：`progress-post-pass` 的 `review_check` 判 `verified`，引用材料内 6 个真实路径、
+  2 个文件摘要 + diff 摘要前缀、8 个材料内测试数字。
+- 发现并修复的真实缺陷：v9.28.1 初版的发送证明门在 GUI 下**不可能**通过（严格/等价口径
+  都与渲染文本不同），据此新增 `rendered` 级并配 5 条单测，而非放宽门禁。
+- 证据上限：`verified` 仍是格式核对，不等于 Dot 逐项理解；附件材料不在消息摘要覆盖范围；
+  Dot 自述未重算源码摘要、未读本地工作区。
+- 取证操作细节（表单 POST 回传、CRLF 还原、≥3 次短读、避免 base64 手抄、重连恢复）见
+  `references/dot.md` §14.7。

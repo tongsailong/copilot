@@ -1,6 +1,6 @@
 ---
 name: copilot
-description: "Copilot v9.28.0 轻量协作治理：任务承接、合同与完成条件、状态与证据登记、用户输入落地（`input --consume`）、PARTIAL 强制续跑、认知咨询与 G1–G3 收口。用于多步骤工程任务、跨会话续跑、需要证据与审计绑定、用户明确要求独立复核（REVIEW）或评审优化的场景；单步小改与纯问答不进入。只做治理，不实施工程、不替代技术决策；ZCode 原生 Agent 才是执行与技术决策主体。用户批准/授权/解除阻塞必须落到原任务，钩子只记录不推断授权。PARTIAL 不是终点：仍有授权内可执行工作就继续；阻塞按工作项成立，单项缺授权不冻结整个任务。认知默认 gpt-6.2-sol（Astra 可显式选择且是唯一单次兜底；high、零工具单轮），为 advisory：按 T0–T3 与用户原始意图决定窗口，评审优化任务强制一次真实主模型 CONSULT（兜底不算、未兑现则收口失败关闭）；命令行 --cognition 只影响当次调用，任务级策略由 start/cognition-policy 持久化。REVIEW 仅在用户明确要求时执行。不新增第二套规则系统，不修改 Provider、模型路由与凭据。G4 已退役。另含模型推理幂等与未知结果边界、只读能力评测入口、召回过期/冲突标记与沉淀质量检查、建议-验证分离与逐条验证失败关闭、Finding 来源追踪（不推断历史来源）、评测基线逐文件校验、能力评测三态独立复核。另含外部长期 Agent Dot 的 Activity 观察、责任治理、Chrome Bridge 单次发送与 UPDATE 反馈；PARTIAL 经 GUIDANCE 循环持续推进，PASS 自动进入 POST_PASS_REVIEW 并生成绑定最终候选的 Git 交付指令，commit/push 按分别校验的授权执行（未授权只给指令、分支保护拒绝即停、不建 PR）；BLOCKED 同一阻塞只提醒一次。v9.28 起 configure 启用自动接管：PASS/PARTIAL/BLOCKED 自动交接且每次自带完整合同，责任按 Task ID 自动 upsert，本地活动账本与 progress-dispatch 巡检可跨会话恢复，GitHub 交付按十二步逐项授权（未授权即停、不直推保护分支）。"
+description: "Copilot v9.28.1 轻量协作治理：任务承接、合同与完成条件、状态与证据登记、用户输入落地（`input --consume`）、PARTIAL 强制续跑、认知咨询与 G1–G3 收口。用于多步骤工程任务、跨会话续跑、需要证据与审计绑定、用户明确要求独立复核（REVIEW）或评审优化的场景；单步小改与纯问答不进入。只做治理，不实施工程、不替代技术决策；ZCode 原生 Agent 才是执行与技术决策主体。用户批准/授权/解除阻塞必须落到原任务，钩子只记录不推断授权。PARTIAL 不是终点：仍有授权内可执行工作就继续；阻塞按工作项成立，单项缺授权不冻结整个任务。认知默认 gpt-6.2-sol（Astra 可显式选择且是唯一单次兜底；high、零工具单轮），为 advisory：按 T0–T3 与用户原始意图决定窗口，评审优化任务强制一次真实主模型 CONSULT（兜底不算、未兑现则收口失败关闭）；命令行 --cognition 只影响当次调用，任务级策略由 start/cognition-policy 持久化。REVIEW 仅在用户明确要求时执行。不新增第二套规则系统，不修改 Provider、模型路由与凭据。G4 已退役。另含模型推理幂等与未知结果边界、只读能力评测入口、召回过期/冲突标记与沉淀质量检查、建议-验证分离与逐条验证失败关闭、Finding 来源追踪（不推断历史来源）、评测基线逐文件校验、能力评测三态独立复核。另含外部长期 Agent Dot 的 Activity 观察、责任治理、Chrome Bridge 单次发送与 UPDATE 反馈；PARTIAL 经 GUIDANCE 循环持续推进，PASS 自动进入 POST_PASS_REVIEW 并生成绑定最终候选的 Git 交付指令，commit/push 按分别校验的授权执行（未授权只给指令、分支保护拒绝即停、不建 PR）；BLOCKED 同一阻塞只提醒一次。v9.28 起 configure 启用自动接管：PASS/PARTIAL/BLOCKED 自动交接且每次自带完整合同，责任按 Task ID 自动 upsert，本地活动账本与 progress-dispatch 巡检可跨会话恢复，GitHub 交付按十二步逐项授权（未授权即停、不直推保护分支）。"
 when_to_use: >
   需要把多步骤工程任务纳入可追踪治理时：合同/完成条件需要固定、证据与审计需要绑定、
   长任务需要 PARTIAL 持续推进与上下文恢复、存在真实认知价值信号（架构取舍、多方案
@@ -8,7 +8,7 @@ when_to_use: >
   或只读查看历史调用与台账。简单、单步、低风险任务直接由 ZCode 原生完成，不进入本 Skill。
 ---
 
-# copilot：轻量协作治理（v9.28.0）
+# copilot：轻量协作治理（v9.28.1）
 
 Copilot 是运行在 ZCode 内的**协作治理层**，不是决策模型，也不是执行体。它负责把任务变成可
 追踪的合同、状态、证据与收口条件，并在任务没有真正完成时继续推进。
@@ -864,7 +864,7 @@ python3 -B scripts/efficiency_report.py --workspace <ws> [--workspace <ws2>] \
 集中修复 → 定向验证 → 收口**。认知不是收口前提：主代理判断材料是否具备、意见是否有增量价值。
 目标 1–2 轮收敛是性能目标，不是硬上限；不得为减少轮次而漏报或降低标准。
 
-## Dot 长期协作（v9.28.0）
+## Dot 长期协作（v9.28.1）
 
 外部长期 Agent Dot 的治理入口是 `scripts/dot_control.py`（本地确定性脚本：不联网、
 不启动浏览器、不调用模型）。协议细节见 `references/dot.md`，架构与取舍见
@@ -885,6 +885,35 @@ python3 -B scripts/efficiency_report.py --workspace <ws> [--workspace <ws2>] \
   永不重发；写租约心跳过期需显式 `break_stale_write` 人工接管。
 - **验证边界**：单测/CLI 并发用真实子进程；真实 GUI 验收（Activity 读取、短消息、
   长回复、锁冲突、身份错配、人工接管）不可由 mock 替代，须留证据。
+
+### 交接可靠性与独立复核证据（v9.28.1）
+
+- **两层授权分开**：信封同时记录用户业务授权（`business_authorization`：来源/原始 Task
+  ID/范围/原文/有效期）与单次传输许可（`single_send_permit`：dot/chat/tab/profile/
+  Task ID/有效期/消费状态）。`POST_PASS_REVIEW` 必须有业务授权；已批准的任务从用户决定
+  确定性识别并补登（`progress-business-auth`），**不重复索取**；缺任一层的发送一律拒绝，
+  两层互不替代。`send_ready` 还要求许可未消费未过期——“点击后崩溃”的 `PREPARED` 不得
+  再报告可发送。
+- **PAUSED 只能重建或对账**：许可未消费 → `bridge-succeed` 创建后续信封（新许可、旧
+  信封 superseded，需 `--no-send-evidence` + `--target-reconfirmed`）；许可已消费 →
+  `bridge-resume` 落 `SEND_UNKNOWN`；不可恢复用 `bridge-supersede` 显式关闭。禁止
+  `PAUSED → PREPARED`。
+- **SEND_UNKNOWN 只读对账**：`bridge-reconcile` 永不重发。情况 A（唯一命中 + 已提交 +
+  会话原文匹配）补 SENT 证明并继续；B（`not_found`）只转 `NEEDS_USER`，重新签发需
+  `bridge-reissue` + 显式接受重复风险 + 目标重确认；C（`ambiguous`）保持原状。保证级别是
+  **at-most-once**，不凭许可已消费或函数返回推断送达。
+- **复核必须引证据**：`progress-post-pass` 要求 Dot 回复引用材料内真实路径/摘要/测试
+  数字（`review_check=verified`）才算 `REVIEW_STARTED`；只回文字、只说“通过”一律失败关闭，
+  只能重新发起或显式 `progress-post-pass-skip`（用户接受不做独立复核）。发送成功、
+  回执收到、开始复核、复核完成是四个不同事实。
+- **发送证明分级**：`strict`/`equivalence`/`rendered`/`claimed`；GUI 回读文本必然不含
+  Markdown 标记，`rendered`（折叠渲染差异 + 空白）是 GUI 唯一可证等级，`POST_PASS_REVIEW`
+  不接受 `claimed`。扩展桥断开时由用户或经用户同意的 computer use 点击 huashu-chrome
+  图标「重连」（有人值守），重连后从当前状态只读恢复、不重发。
+- **恢复扫描与单推进者**：`progress-dispatch` 每行带只读 `recovery` 分类
+  （`send_outcome_unknown` / `paused_resumable` / `awaiting_reply` 等）与
+  `recoverable`/`reconciliation` 汇总；推进台账的读改写都在 flock 内重读（锁外旧副本
+  回写会让已发布轮次丢失）。不新增第二套 Dispatcher、无高频轮询、无无人值守点击。
 
 ### Dot 驱动持续推进与 PASS 收口（v9.28.0）
 
@@ -997,7 +1026,10 @@ PASS    → POST_PASS_REVIEW（Dot 目标完成度/遗漏/必须修复/Git 建�
 
 ## 版本
 
-当前 **v9.28.0**（Dot 目标推进与自动交付闭环：`configure` 自动接管、责任按 Task ID 自动
+当前 **v9.28.1**（交接可靠性与独立复核闭环：业务授权与单次传输许可分离、`send_ready` 统一
+“能否发送”口径、PAUSED 只能重建或转对账、SEND_UNKNOWN 只读 A/B/C 对账与显式重签、
+复核须引用材料证据才记完成、恢复扫描与单进程推进锁；延续 v9.28.0 的 Dot 目标推进与自动
+交付闭环：`configure` 自动接管、责任按 Task ID 自动
 upsert、本地活动账本、完整合同交接、`progress-dispatch` 巡检与跨会话恢复、BLOCKED 五类
 归因、GitHub 十二步逐项授权交付与交付包；延续 GUIDANCE 循环、POST_PASS_REVIEW、
 BLOCKED 单次提醒、UPDATE 反馈与 Chrome Bridge）。逐版本变更、设计理由与
