@@ -65,6 +65,90 @@ class SkillEntryTests(unittest.TestCase):
         self.assertLessEqual(len(re.search(r"when_to_use: >\n(.*?)\n---", self.doc, re.S)
                                  .group(1)), 1024)
 
+    def test_trigger_semantics_are_front_loaded(self):
+        """触发判断只看 description/when_to_use；宿主按 ~250 字符截断展示，故触发词必须前置。"""
+        desc = re.search(r'description: "(.*?)"', self.front, re.S).group(1)
+        head = desc[:250]
+        # 正向：Dot 承接/续跑/收口、工程现场 REVIEW 与评审优化（评审优化≠正式 REVIEW）
+        for token in ("委托 Dot", "统筹", "PARTIAL", "REVIEW", "评审优化"):
+            self.assertIn(token, head, f"description 前 250 字符缺少正向触发词：{token}")
+        # 负向：简单任务、直接执行、仅提及都不加载
+        for token in ("简单修复", "单步问答", "普通 UI", "直接执行", "仅提及"):
+            self.assertIn(token, head, f"description 前 250 字符缺少负向边界：{token}")
+        wtu = re.search(r"when_to_use: >\n(.*?)\n---", self.doc, re.S).group(1)
+        self.assertIn("PARTIAL", wtu)
+        self.assertIn("不加载", wtu)
+        # F4：直接执行指定优先于跨会话/PARTIAL 判据，窗口与 when_to_use 必须同结论。
+        self.assertIn("即使请求涉及跨会话或 PARTIAL 续跑", wtu)
+        self.assertIn("跨会话/PARTIAL 续跑同样以直接执行指定为准", self.doc)
+        # 正文必须写清两类入口、优先级与“多步骤不是理由”。
+        for token in ("入口一：Dot 治理链路", "入口二：独立 REVIEW / 评审优化链路", "不加载：直接由 ZCode 完成"):
+            self.assertIn(token, self.doc)
+        self.assertIn("任务规模不构成否决", self.doc)
+        self.assertIn("不推定新增治理状态", self.doc)
+        self.assertIn("多步骤、跨模块、风险默认值都不能单独构成加载理由", self.doc)
+        # 混合情形按规则口径固定：明确委托优先于规模；仅 REVIEW 不建治理；仅提及不加载。
+        for row in ("让 Dot 跟踪这个小修复", "ZCode 直接修这个 bug",
+                    "由 ZCode 直接续跑上个会话的 PARTIAL，不委托 Dot",
+                    "修完让 SOL 独立 REVIEW",
+                    "ZCode 直接修这个小 bug，先评审并给优化建议",
+                    "分两阶段更新配置，先改再验证",
+                    "请恢复上个会话的任务状态，继续完成那个小修复",
+                    "解释一下 PARTIAL 徽标为什么是红色",
+                    "不加载（技术问答/仅提及）"):
+            self.assertIn(row, self.doc)
+        # 描述不能把 REVIEW 请求与治理接管混为一条链路。
+        self.assertIn("只走复核/评审优化", desc)
+        self.assertIn("不新增治理", desc)
+        # 评审优化是独立正向入口，且必须与正式 REVIEW 区分（v9.29.0 复审 F1/F2）。
+        self.assertIn("评审优化", head, "description 前 250 字符缺少评审优化入口")
+        self.assertIn("评审优化≠正式 REVIEW", desc)
+        self.assertIn("评审优化不是正式 REVIEW", self.doc)
+        # 窗口内必须是完整规则，而不是被截断的关键词：负向边界与优先级都要落在 250 字符内。
+        self.assertIn("仅提及历史→不加载", head)
+        self.assertIn("指定 ZCode 直接执行且无上述请求", head)
+        # 优先级必须是带适用条件的完整句（去掉条件或改上下文都应失败）。
+        self.assertIn("委托 Dot、要求 REVIEW/评审优化、或恢复/续跑未指定方→加载，规模不否决", head)
+        # F10：窗口必须写成「跨会话恢复/PARTIAL 续跑」的动作，不能是裸词，否则单步问答会同时命中。
+        self.assertIn("跨会话恢复", head)
+        self.assertIn("PARTIAL 续跑", head)
+        self.assertNotIn("跨会话、PARTIAL", head)
+        # F11：恢复/续跑但未指定执行方时按治理链路加载，优先级必须写进窗口。
+        self.assertIn("恢复/续跑未指定方→加载", head)
+        # F12：description 就是完整规则窗口，必须在完整句处结束（不靠截断点后的角色文字）。
+        self.assertTrue(desc.endswith("。"), "description 必须以完整句结束")
+        self.assertLessEqual(len(desc), 250, "description 应能整段落入宿主 250 字符窗口")
+        # 独立 REVIEW 入口在窗口内必须限定 Copilot/SOL，避免把普通「独立评审」导入复核链路。
+        self.assertIn("Copilot/SOL 独立 REVIEW", head)
+        # F5：窗口内把「点名 Copilot/SOL 做独立 REVIEW」与「要求对当前任务评审优化」写成并列条件。
+        self.assertIn("或要求评审优化", head)
+        self.assertNotIn("独立 REVIEW 或评审优化", head)
+        # F8：窗口只把「多阶段协调」当治理信号，不能把单纯多步骤写成加载条件。
+        self.assertIn("多阶段协调", head)
+        # F13：交付协调是独立正向信号，窗口不能把它丢给正文。
+        self.assertIn("交付协调", head)
+        self.assertNotIn("多阶段、跨会话", head)
+        self.assertIn("对这个小修做评审优化，按意见改", self.doc)
+        # 评审优化：加载不等于已履行 CONSULT；未登记任务时不得凭加载新建治理或核销义务。
+        self.assertIn("若尚无已登记", self.doc)
+        self.assertIn("不把未履行的义务记为已核销", self.doc)
+        # F7/F9：直接执行 + 评审优化必须归入评审优化链路；元数据与正文对义务范围一致。
+        self.assertIn("没有要求评审优化", self.doc)
+        self.assertIn("评审优化在已登记任务内建立真实主模型 CONSULT", self.doc)
+        self.assertIn("生命周期认知调度默认策略为 `advise`", self.doc)
+        self.assertIn("评审优化在已登记任务内建立真实主模型 CONSULT", wtu)
+        # 核心循环不得把日常 PLAN/CONSULT 写成自动执行（默认 advise）。
+        self.assertNotIn("动态追加；主代理自主采纳", self.doc)
+        for macro in ("cognition-consult A（understanding", "cognition-plan B（方案比较",
+                      "cognition-consult C 动态追加", "cognition-consult E（综合判断"):
+            self.assertIn(macro, self.doc)
+        loop = self.doc.split("## 核心循环", 1)[1].split("**用户回合必须落地到状态**", 1)[0]
+        for label in ("cognition-consult A", "cognition-plan B",
+                      "cognition-consult C", "cognition-consult E"):
+            line = next(l for l in loop.splitlines() if label in l)
+            self.assertIn("advise", line, f"{label} 未标注默认 advise：{line.strip()}")
+        self.assertIn("评审优化任务（T0–T3 均可）：强制一次真实主模型 CONSULT", loop)
+
     def test_version_and_cognition_call_only(self):
         self.assertIn(f"v{current_version()}", self.doc)
         self.assertIn(f"# copilot：轻量协作治理（v{current_version()}）", self.doc)
