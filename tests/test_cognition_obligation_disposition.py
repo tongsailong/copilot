@@ -135,16 +135,18 @@ class NotExecutedTests(DispositionBase):
         self.add(family="B", mode="PLAN")
         self.sync(closed=True)
         row = self.row()
-        # 状态与漏调口径不变：处置只描述“关闭时仍未执行”，不改 status。
+        # 状态与终态处置不变：处置只描述“关闭时仍未执行”，不改 status。
         self.assertEqual(row["status"], "due")
         self.assertEqual(row["closed_reason"], "task-closed")
-        self.assertTrue(SCH.is_missed(row))
+        # v9.30 SO1：没有策略快照时按默认 advise 处理——机制只提示、不自动付费，
+        # 未执行属于“已提示未采纳”，不计漏调（auto/强制主模型义务仍计漏调）。
+        self.assertFalse(SCH.is_missed(row))
         self.assertEqual(row["disposition"], "not-executed")
         self.assertIn("窗口关闭（task-closed）时仍未执行", row["disposition_reason"])
         # 没有当时的策略快照：记 unknown，不用当前配置倒推。
         self.assertIn("unknown", row["disposition_reason"])
         summary = SCH.summary(self.state())
-        self.assertEqual(summary["missed"], 1)
+        self.assertEqual(summary["missed"], 0)
         self.assertEqual(summary["dispositions"]["not-executed"], 1)
 
     def test_policy_snapshot_explains_policy_off_without_calling(self):
@@ -447,7 +449,9 @@ class CycleIsolationTests(DispositionBase):
             self.assertEqual(stats["coverage"][key]["numerator"],
                              before["coverage"][key]["numerator"], key)
         self.assertEqual(stats["obligations"], before["obligations"])
-        self.assertEqual(SCH.summary(self.state())["missed"], 1)
+        # 未记录 auto 策略的窗口按默认 advise 处理：仍以 not-executed 终止，
+        # 但不计漏调（v9.30 SO1）。
+        self.assertEqual(SCH.summary(self.state())["missed"], 0)
 
 
     def test_late_settlement_of_old_cycle_does_not_cover_new_cycle(self):
@@ -551,7 +555,8 @@ class ClosureNotBlockedTests(DispositionBase):
         self.assertEqual(closure["verdict"], "pass")
         self.assertTrue(closure["gate"]["passed"])
         # 收口快照同时保留未执行事实与终态处置，且仍是非阻断提醒。
-        self.assertEqual(closure["cognition_schedule"]["missed"], 1)
+        # v9.30 SO1：advise 下的未执行窗口不计漏调（机制只提示、不自动付费）。
+        self.assertEqual(closure["cognition_schedule"]["missed"], 0)
         self.assertEqual(closure["cognition_schedule"]["dispositions"]["not-executed"], 1)
         row = self.row()
         self.assertEqual(row["disposition"], "not-executed")

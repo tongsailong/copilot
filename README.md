@@ -208,8 +208,9 @@ copilot/
 ```bash
 python3 -B -m unittest discover -s tests -p 'test_*.py'          # 当前套件（1289 项）
 python3 -B -m unittest discover -s legacy/tests -p 'test_*.py'   # 历史回归（已知非全绿）
-python3 -B scripts-sync/sync_runtime.py --apply                  # 改动后单向下发
-python3 -B scripts-sync/sync_runtime.py --baseline --verify-baseline
+python3 -B scripts-sync/sync_runtime.py --apply                  # 改动后单向下发（干净提交树；源落后/脏默认拒绝）
+python3 -B scripts-sync/sync_runtime.py --baseline               # 重建 manifest 基线（干净树）
+python3 -B scripts-sync/sync_runtime.py --verify-baseline        # 只读校验基线
 ```
 
 新增行为需要有对应测试；不为通过而放宽断言或删除测试。提交只暂存明确路径。详见

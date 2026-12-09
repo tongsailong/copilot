@@ -220,8 +220,10 @@ class CliTests(unittest.TestCase):
 
     def test_apply_syncs_target_and_reruns_clean(self):
         write(os.path.join(self.skill_dest, "SKILL.md"), "drifted\n")
+        # 该用例故意从工作区（在开发/CI 中都可能是脏的）同步，显式允许脏源；
+        # 干净树上 --allow-dirty 为无操作。
         code, out, _ = self.run_cli("--apply", "--skill-dest", self.skill_dest,
-                                    "--force")
+                                    "--force", "--allow-dirty")
         self.assertEqual(code, 0, out)
         code, out, _ = self.run_cli("--check", "--skill-dest", self.skill_dest)
         self.assertEqual(code, 0, out)
@@ -291,6 +293,116 @@ class BaselineGenerationTests(unittest.TestCase):
         os.remove(os.path.join(self.root, "scripts", "b.py"))
         with self.assertRaises(S.SyncError):
             S.write_baseline(self.root)
+
+
+class DowngradeAndDirtyGuardTests(unittest.TestCase):
+    """防降级与 WIP 防污染：源版本低于运行时、或源工作区脏时默认拒绝 --apply。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = os.path.join(self.tmp.name, "repo")
+        make_repo(self.repo)
+        write(os.path.join(self.repo, "scripts", "copilot_dispatch.py"),
+              '__version__ = "9.29.0"\n')
+        subprocess.run(["git", "init", "-q", self.repo], check=True)
+        subprocess.run(["git", "-C", self.repo, "add", "-A"], check=True)
+        subprocess.run(["git", "-C", self.repo, "-c", "user.email=t@t",
+                        "-c", "user.name=t", "commit", "-qm", "init"], check=True)
+        self.target = os.path.join(self.tmp.name, "target")
+        write(os.path.join(self.target, "SKILL.md"),
+              "---\nname: copilot\n---\n")
+        write(os.path.join(self.target, "scripts", "copilot_dispatch.py"),
+              '__version__ = "9.29.0"\n')
+        self._orig_repo = S.REPO_ROOT
+        S.REPO_ROOT = self.repo
+        self.addCleanup(lambda: setattr(S, "REPO_ROOT", self._orig_repo))
+
+    def run_cli(self, *args):
+        import contextlib
+        import io
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = S.main(list(args))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_check_prints_source_identity_and_target_version(self):
+        code, out, _ = self.run_cli("--check", "--skill-dest", self.target)
+        self.assertIn("源身份：HEAD", out)
+        self.assertIn("运行时版本 9.29.0", out)
+        self.assertIn("工作区干净", out)
+
+    def test_apply_refuses_downgrade(self):
+        write(os.path.join(self.target, "scripts", "copilot_dispatch.py"),
+              '__version__ = "9.30.0"\n')
+        code, out, err = self.run_cli("--apply", "--skill-dest", self.target)
+        self.assertEqual(code, 2, err)
+        self.assertIn("拒绝降级同步", err)
+        self.assertIn("降级风险", out)
+
+    def test_allow_downgrade_proceeds(self):
+        write(os.path.join(self.target, "scripts", "copilot_dispatch.py"),
+              '__version__ = "9.30.0"\n')
+        code, _, err = self.run_cli("--apply", "--skill-dest", self.target,
+                                    "--allow-downgrade")
+        self.assertEqual(code, 0, err)
+
+    def test_apply_refuses_dirty_source(self):
+        write(os.path.join(self.repo, "scripts", "a.py"), "print('changed')\n")
+        code, _, err = self.run_cli("--apply", "--skill-dest", self.target)
+        self.assertEqual(code, 2, err)
+        self.assertIn("未提交的受分发文件改动", err)
+
+    def test_allow_dirty_proceeds(self):
+        write(os.path.join(self.repo, "scripts", "a.py"), "print('changed')\n")
+        code, _, err = self.run_cli("--apply", "--skill-dest", self.target,
+                                    "--allow-dirty")
+        self.assertEqual(code, 0, err)
+
+    def test_apply_refuses_unknown_target_version(self):
+        # 已安装（有 SKILL.md/name: copilot）但读不出版本：无法证明不是降级。
+        write(os.path.join(self.target, "scripts", "copilot_dispatch.py"),
+              "print('no version')\n")
+        code, out, err = self.run_cli("--apply", "--skill-dest", self.target)
+        self.assertEqual(code, 2, err)
+        self.assertIn("版本不可判定", err)
+        self.assertIn("无法证明不是降级", err)
+
+    def test_apply_refuses_unknown_source_version(self):
+        write(os.path.join(self.repo, "scripts", "copilot_dispatch.py"),
+              "print('no version')\n")
+        code, _, err = self.run_cli("--apply", "--skill-dest", self.target)
+        self.assertEqual(code, 2, err)
+        self.assertIn("版本不可判定", err)
+
+    def test_allow_unknown_version_proceeds(self):
+        write(os.path.join(self.repo, "scripts", "copilot_dispatch.py"),
+              "print('no version')\n")
+        code, _, err = self.run_cli("--apply", "--skill-dest", self.target,
+                                    "--allow-dirty", "--allow-unknown-version")
+        self.assertEqual(code, 0, err)
+
+    def test_first_install_without_target_version_is_allowed(self):
+        # 首次安装（目标还不存在）没有“已安装版本”可比，不要求版本覆盖开关。
+        fresh = os.path.join(self.tmp.name, "fresh")
+        code, _, err = self.run_cli("--apply", "--skill-dest", fresh,
+                                    "--force")
+        self.assertEqual(code, 0, err)
+
+    def test_allow_dirty_does_not_bypass_version_guard(self):
+        write(os.path.join(self.repo, "scripts", "copilot_dispatch.py"),
+              "print('no version')\n")
+        code, _, err = self.run_cli("--apply", "--skill-dest", self.target,
+                                    "--allow-dirty")
+        self.assertEqual(code, 2, err)
+        self.assertIn("版本不可判定", err)
+
+    def test_allow_unknown_version_does_not_bypass_dirty_guard(self):
+        write(os.path.join(self.repo, "scripts", "a.py"), "print('changed')\n")
+        code, _, err = self.run_cli("--apply", "--skill-dest", self.target,
+                                    "--allow-unknown-version")
+        self.assertEqual(code, 2, err)
+        self.assertIn("未提交的受分发文件改动", err)
 
 
 if __name__ == "__main__":

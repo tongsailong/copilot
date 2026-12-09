@@ -497,12 +497,15 @@ def due_obligations(state: dict, *, recommended_only: bool = True) -> list[dict]
 
 
 def is_missed(obligation: dict) -> bool:
-    """窗口关闭且从未执行 = 漏调。
+    """窗口关闭且从未执行 = 漏调（仅限“本应执行”的窗口）。
 
-    但“从未被要求执行”的窗口关闭不算漏调：任务级策略为 `off` 时义务仍会被物化
-    （用于审计窗口边界），关闭时按已持久化的 `missed=False` + `disposition=
-    not-executed` 记录，漏调率与收口报告不会把“按策略关闭”误报成 agent 漏做。
-    注意口径是**任务级**策略：单次命令的 `--cognition off` 覆盖不影响该判定。
+    不计漏调的窗口：任务级策略 `off`（义务从未被要求执行）、策略 `advise`
+    （机制只物化义务并打印命令，不自动付费，未执行属“已提示未采纳”）、以及
+    显式跳过/覆盖（`disposition=skipped/covered`）。强制主模型义务
+    （`require_primary_model`，评审优化）与策略 `auto` 下未执行仍计漏调。
+
+    口径以窗口**打开时**的策略为准：单次命令的 `--cognition off` 覆盖不影响
+    该判定，事后把配置改回 `auto` 也不会追溯改变历史窗口。
     """
     if obligation.get("window") != "closed":
         return False
@@ -833,11 +836,16 @@ def _stamp_disposition(obligation: dict, *, now: str,
     obligation["disposition_at"] = now
     if kind == "not-executed":
         obligation["terminal"] = "window-closed"
-        # 漏调口径：只有“本应自动执行”的窗口关闭才算漏调。窗口打开时策略已是 off
-        # （显式关闭自动认知）时义务从未被要求执行，计入 missed 会把策略选择误报成
-        # agent 漏做，并污染 missed_rate 与收口报告。
+        # 漏调口径：只把“本应执行而没执行”的窗口计为漏调。
+        #   * 策略 auto：机制被授权自动执行，未执行就是漏做；
+        #   * 强制主模型义务（评审优化）：无论策略如何都必须由主模型真实答复；
+        #   * 策略 advise：机制只物化义务并打印命令、不自动付费，未执行属于
+        #     “已提示未采纳”，不是 agent 漏调（v9.30 起，旧口径把它算漏调，
+        #     导致不适用/被用户禁止的 PLAN/CONSULT 窗口被误报）；
+        #   * 策略 off：义务从未被要求执行，不计漏调。
         opened_value = _text(_policy_at_open(obligation, schedule).get("value"))
-        obligation["missed"] = opened_value != "off"
+        required_primary = obligation_requires_primary(obligation)
+        obligation["missed"] = (opened_value == "auto") or required_primary
         obligation.setdefault("responsible", "zcode")
         obligation.setdefault(
             "resolution_condition",
@@ -846,7 +854,15 @@ def _stamp_disposition(obligation: dict, *, now: str,
         basis = (
             f"窗口关闭（{_text(obligation.get('closed_reason')) or 'closed'}）时"
             f"仍未执行；策略={opened_value or 'unknown'}"
-            + ("；策略为 off，义务未被要求执行，不计漏调" if opened_value == "off" else ""))
+            + ("；强制主模型义务未执行，计为漏调" if required_primary
+               else "；策略为 auto，义务本应自动执行，计为漏调"
+               if opened_value == "auto"
+               else "；策略为 advise，机制只物化命令、未要求自动执行，不计漏调"
+               if opened_value == "advise"
+               else "；策略为 off，义务未被要求执行，不计漏调"
+               if opened_value == "off"
+               else "；打开时的策略不可证（历史义务缺快照），按默认 advise"
+                    " 不计漏调，但义务未执行的事实保留"))
         # 关闭窗口的这次命令如果用了命令级覆盖（如 `closure --cognition off`），
         # 必须写进依据：否则事后只能看到任务级策略（auto），无法解释“为什么这次
         # 收口没有执行”，也就无法区分“agent 漏做”与“调用方主动在这次命令里关掉”。
@@ -1134,8 +1150,15 @@ def sync(schedule: dict, state: dict, advice: dict, *, now: str,
         and obligation_requires_primary(item)
         for item in schedule["obligations"])
     suppress_advice_window = (required and family != "A" and open_primary)
+    # Dot 主导任务（`lifecycle_owner=dot`）：任务生命周期、PLAN 与收口判断由 Dot
+    # 负责，SOL PLAN/CONSULT 窗口在架构上不适用，不物化这类义务（避免制造永远
+    # 不会被执行的“幽灵义务”）。唯一例外是用户明确要求的评审优化强制主模型
+    # 义务：它必须由主模型真实答复，不受生命周期归属影响。
+    dot_led = _text(state.get("lifecycle_owner")).lower() == "dot"
+    dot_led_suppresses = dot_led and not (required and family == "A")
     if action in ("consult", "plan") and family in RP.COGNITION_FAMILIES \
-            and event and not suppress_advice_window:
+            and event and not suppress_advice_window \
+            and not dot_led_suppresses:
         existing = find_obligation(state, family=family, event=event,
                                    instance=instance)
         if existing is None or existing.get("contract_sha256") != \
@@ -1267,6 +1290,26 @@ def sync(schedule: dict, state: dict, advice: dict, *, now: str,
         closing_source = _text(command_source)
         for item in schedule["obligations"]:
             if not isinstance(item, dict) or item.get("window") != "open":
+                continue
+            if dot_led and not obligation_requires_primary(item) \
+                    and _text(_policy_at_open(item, schedule).get("value")) \
+                    != "auto":
+                # Dot 主导：普通 A/B/C/E 窗口在架构上不适用（生命周期判断由 Dot
+                # 负责），收口时按“不适用”结算，不写成未执行的漏调。
+                # 例外：窗口打开时策略为 auto——那一刻义务确实被要求自动执行，
+                # 归属变更只影响之后不再物化，不能把已成立的真实漏调改判成
+                # “不适用”（F2）。
+                item["status"] = "skipped"
+                item["skip_by"] = "not-applicable"
+                item["skip_reason"] = (
+                    "Dot 主导任务：SOL PLAN/CONSULT 窗口在架构上不适用"
+                    "（任务判断由 Dot 负责）")
+                item["finished_at"] = now
+                _close(schedule, item, now=now, reason="not-applicable",
+                       closing_policy=closing_value,
+                       closing_source=closing_source)
+                changes.append(
+                    f"义务 {item['obligation_id']} 不适用（Dot 主导），收口时跳过")
                 continue
             if _text(item.get("status")) in ("due", "claimed") \
                     and _text(item.get("level")) != "recommended":

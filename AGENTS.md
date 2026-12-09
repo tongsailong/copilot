@@ -19,13 +19,19 @@ SOL PLAN/CONSULT；REVIEW 只在用户明确要求时由 `gpt-6.2-sol` 零工具
 模型级/传输级故障时唯一的单次兜底目标）。没有第二认知通道、没有 `--model` 切换；兜底只有
 一次、同一认知对象、不写默认模型、不切 Provider、不产生第三次尝试。
 
-当前基线 **v9.29.0**（Dot 主导，Copilot 仅 REVIEW）：
+当前基线 **v9.30.0**（Dot 主导，Copilot 仅 REVIEW）：
 
 - **默认路由与认知策略**：任务默认由 Dot 主导推进与收口，Dot 可直接宣告 CLOSED/PASS，无需
   Copilot 二次治理收口；Copilot 保留 ZCode 工程现场 REVIEW（用户明确要求时、按需、指定
   SOL 主模型）。`cognition_schedule.DEFAULT_POLICY = "advise"`：生命周期 A/B/E 普通
   CONSULT/PLAN 只物化义务并打印命令、不自动付费；评审优化强制主模型义务仍自动执行；
   `--cognition auto` 或 `cognition-policy` 可显式恢复自动认知；常量不写回既有任务策略。
+
+- **Dot 主导窗口抑制（v9.30）**：`lifecycle_owner=dot`（`start --lifecycle-owner dot` 或
+  `lifecycle-owner --owner dot --reason …`，省略 `--owner` 只读）表示任务判断与收口由 Dot
+  负责：机制不再派生 SOL PLAN/CONSULT 义务，收口时已打开的普通窗口按
+  `skipped`/`not-applicable` 结算（不计漏调）；评审优化强制主模型义务不受影响，历史状态
+  无该字段时按 `zcode` 处理。
 
 - **Dot 自动接管**：`dot_control.py configure --workspace … --dot-id … --chat-id … --tab-id …`
   登记 Dot 身份后，`drive` 对 PASS/PARTIAL/BLOCKED 自动建/更新责任并生成交接，无需手工
@@ -116,8 +122,9 @@ SOL PLAN/CONSULT；REVIEW 只在用户明确要求时由 `gpt-6.2-sol` 零工具
   义务窗口关闭时写 `disposition`：`not-executed` 用**窗口打开时**的策略
   （`policy_at_open`；历史义务按周期策略快照的变更历史回推，无可证明快照记 `unknown`），
   不用当前配置倒推；`cycle` = 1 + 重开次数，窗口比较不跨周期追溯。义务终态须可审计：
-  关闭仍 due 记 `not-executed` + `missed` + `finished_at` + `responsible` +
-  `resolution_condition`，`cognition-audit` 只读列出、`cognition-skip` 只登记
+  关闭仍 due 记 `not-executed` + `finished_at` + `responsible` + `resolution_condition`
+  （`missed` 只在打开时策略为 `auto` 或义务为强制主模型时为 true；v9.30 起 `advise`/`off`
+  不再误计漏调），`cognition-audit` 只读列出、`cognition-skip` 只登记
   waiver/external/replaced 处置；PASS、G1–G3 与 `cognition-accept` 都不改写义务终态。
   `cognition-accept` 只记录采纳
   事实，**不因代码已改、测试通过或任务 PASS 推断采纳**。CONSULT / PLAN 失败只登记并降级

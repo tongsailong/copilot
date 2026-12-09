@@ -369,6 +369,74 @@ def verify_baseline(repo_root: str) -> list[str]:
     return problems
 
 
+def _git(repo_root: str, *args: str) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(["git", "-C", repo_root, *args],
+                              capture_output=True, check=False)
+    except OSError:
+        return 127, ""
+    return proc.returncode, proc.stdout.decode("utf-8", "replace").strip()
+
+
+def _read_version(path: str) -> str:
+    """从 copilot_dispatch.py 的 __version__ 或 SKILL.md 的 “Copilot vX.Y.Z” 读版本。"""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return ""
+    match = re.search(r'__version__\s*=\s*"(\d+\.\d+\.\d+)"', text)
+    if match:
+        return match.group(1)
+    match = re.search(r"Copilot v(\d+\.\d+\.\d+)", text)
+    return match.group(1) if match else ""
+
+
+def _version_tuple(version: str):
+    try:
+        return tuple(int(part) for part in str(version).split("."))
+    except (ValueError, AttributeError):
+        return None
+
+
+def source_identity(repo_root: str) -> dict:
+    """同步源身份：HEAD / 分支 / 受分发文件是否脏 / 版本。
+
+    `dirty` 为 None 表示无法判定（非 git 仓库或无提交），此时不做脏检查，
+    以免把无法核验的临时目录误判为安全；只有可判定为脏时才拒绝。
+    """
+    rc, head = _git(repo_root, "rev-parse", "HEAD")
+    head = head if rc == 0 else ""
+    rc, branch = _git(repo_root, "rev-parse", "--abbrev-ref", "HEAD")
+    branch = branch if rc == 0 else ""
+    dirty = None
+    if head:
+        rc, status = _git(repo_root, "status", "--porcelain", "--",
+                          "SKILL.md", "scripts", "references")
+        if rc == 0:
+            dirty = bool([line for line in status.splitlines() if line.strip()])
+    version = (_read_version(os.path.join(repo_root, "scripts",
+                                          "copilot_dispatch.py"))
+               or _read_version(os.path.join(repo_root, "SKILL.md")))
+    return {"head": head[:12], "branch": branch, "dirty": dirty,
+            "version": version}
+
+
+def target_version(skill_dest: str) -> str:
+    return (_read_version(os.path.join(skill_dest, "scripts",
+                                       "copilot_dispatch.py"))
+            or _read_version(os.path.join(skill_dest, "SKILL.md")))
+
+
+def _identity_line(identity: dict) -> str:
+    dirty = identity.get("dirty")
+    dirty_text = ("工作区脏" if dirty is True
+                  else "工作区干净" if dirty is False else "git 状态未知")
+    return (f"源身份：HEAD {identity.get('head') or '（非 git 或无提交）'}"
+            f" · 分支 {identity.get('branch') or '?'}"
+            f" · 版本 {identity.get('version') or '未知'} · {dirty_text}")
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Copilot 源码 → 运行时单向下发")
     mode = ap.add_mutually_exclusive_group()
@@ -384,6 +452,14 @@ def main(argv=None) -> int:
                     help=f"Skill 运行时目录（默认 {DEFAULT_SKILL_DEST}）")
     ap.add_argument("--force", action="store_true",
                     help="目标还不是 Copilot skill 时仍允许写入（仅首次安装/测试用）")
+    ap.add_argument("--allow-dirty", action="store_true",
+                    help="源工作区有未提交的受分发文件改动时仍允许 --apply（显式授权；"
+                         "默认拒绝，避免把 WIP 同步进运行时）")
+    ap.add_argument("--allow-downgrade", action="store_true",
+                    help="源版本低于运行时版本时仍允许 --apply（显式回滚；默认拒绝降级）")
+    ap.add_argument("--allow-unknown-version", action="store_true",
+                    help="源或已安装运行时的版本无法判定时仍允许 --apply"
+                         "（显式确认不是降级；默认拒绝写入无法核验版本的运行时）")
     args = ap.parse_args(argv)
 
     if args.prune and not args.apply:
@@ -402,6 +478,7 @@ def main(argv=None) -> int:
                 print(f"  ! {item}", file=sys.stderr)
             return 1
         print("基线校验通过：manifest 与 Git 跟踪源码一致。")
+        print(_identity_line(source_identity(REPO_ROOT)))
         return 0
 
     if args.baseline:
@@ -414,6 +491,7 @@ def main(argv=None) -> int:
         if untracked:
             print("未跟踪、未写入基线的分发文件（保持本地，不进入提交）："
                   + ", ".join(untracked))
+        print(_identity_line(source_identity(REPO_ROOT)))
         return 0
 
     skill_dest = os.path.abspath(os.path.expanduser(args.skill_dest))
@@ -430,8 +508,27 @@ def main(argv=None) -> int:
         return 2
 
     missing, different, extra = compare_maps(src, dst)
+    src_id = source_identity(REPO_ROOT)
+    tgt_ver = target_version(skill_dest)
+    installed = _looks_like_copilot_skill(skill_dest)
+    src_ver = _version_tuple(src_id.get("version") or "")
+    tgt_ver_t = _version_tuple(tgt_ver or "")
+    downgrade = bool(src_ver and tgt_ver_t and src_ver < tgt_ver_t)
+    # 版本不可判定 ≠ 安全：已安装运行时读不出版本时无法证明“不是降级”，
+    # 因此默认拒绝写入，要求显式 --allow-unknown-version（首次安装不受影响，
+    # 那时根本没有已安装版本可比）。只打印“未知”不构成拦截。
+    version_unknown = src_ver is None or (installed and tgt_ver_t is None)
     print(f"源码：{REPO_ROOT}（分发 {len(src)} 个文件）")
-    print(f"Skill：{skill_dest}")
+    print(f"Skill：{skill_dest}（运行时版本 {tgt_ver or '未知'}）")
+    print(_identity_line(src_id))
+    if downgrade:
+        print(f"⚠ 降级风险：源版本 {src_id.get('version')} < 运行时 {tgt_ver}；"
+              "默认拒绝 --apply，确需回滚请显式加 --allow-downgrade。")
+    if version_unknown:
+        print(f"⚠ 版本不可判定：源 {src_id.get('version') or '未知'} / "
+              f"运行时 {tgt_ver or '未知'}"
+              + ("（已安装但读不出版本）" if installed and tgt_ver_t is None else "")
+              + "；默认拒绝 --apply，确需写入请显式加 --allow-unknown-version。")
     print(f"缺失：{len(missing)} · 不同：{len(different)} · "
           f"运行时不参与分发/多出：{len(extra)}")
     for rel in missing:
@@ -448,9 +545,24 @@ def main(argv=None) -> int:
         print("\n结论：受管理文件一致（缺失 0，不同 0）。")
         return 0
 
-    if not args.force and not _looks_like_copilot_skill(skill_dest):
+    if not args.force and not installed:
         print(f"错误：{skill_dest} 不像 Copilot skill（缺 SKILL.md 或 name: copilot）；"
               "确认目标后用 --force。", file=sys.stderr)
+        return 2
+
+    if downgrade and not args.allow_downgrade:
+        print("错误：拒绝降级同步（源版本低于运行时版本，会把运行时写回旧版）；"
+              "如确需回滚请显式加 --allow-downgrade。", file=sys.stderr)
+        return 2
+    if version_unknown and not args.allow_unknown_version:
+        print("错误：版本不可判定（源或已安装运行时读不出版本），无法证明不是降级，"
+              "拒绝写入；确认安全后请显式加 --allow-unknown-version。",
+              file=sys.stderr)
+        return 2
+    if src_id.get("dirty") is True and not args.allow_dirty:
+        print("错误：源工作区存在未提交的受分发文件改动，拒绝同步（避免 WIP 污染"
+              "运行时）；请在干净提交树执行，或显式加 --allow-dirty。",
+              file=sys.stderr)
         return 2
 
     try:

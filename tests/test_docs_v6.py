@@ -150,8 +150,29 @@ class SkillEntryTests(unittest.TestCase):
         self.assertIn("评审优化任务（T0–T3 均可）：强制一次真实主模型 CONSULT", loop)
 
     def test_version_and_cognition_call_only(self):
-        self.assertIn(f"v{current_version()}", self.doc)
-        self.assertIn(f"# copilot：轻量协作治理（v{current_version()}）", self.doc)
+        version = current_version()
+        # 版本口径单一来源：frontmatter description、H1、版本段必须与 __version__ 完全一致。
+        # 逐字段定位（而不是全文 assertIn）：历史沿革里出现旧版本表述不算错误，
+        # 但当前字段漂移（H1/版本段/AGENTS 基线）必须被抓住（SOL F4）。
+        front = self.doc.split("---", 2)[1]
+        desc = next(line for line in front.splitlines()
+                    if line.startswith("description:"))
+        self.assertTrue(
+            desc.startswith(f'description: "Copilot v{version}（'),
+            f"frontmatter description 未以 v{version} 开头：{desc[:60]}")
+        lines = self.doc.splitlines()
+        self.assertIn(f"# copilot：轻量协作治理（v{version}）", lines,
+                      "SKILL.md H1 未写当前版本")
+        current = [line for line in lines if line.startswith("当前 **v")]
+        self.assertTrue(current, "SKILL.md 缺少“当前 **vX.Y.Z**”版本段")
+        self.assertTrue(current[0].startswith(f"当前 **v{version}**（"),
+                        f"版本段不是当前版本：{current[0]}")
+        agents = text(os.path.join(ROOT, "AGENTS.md"))
+        agent_current = [line for line in agents.splitlines()
+                         if line.startswith("当前基线 **v")]
+        self.assertTrue(agent_current, "AGENTS.md 缺少“当前基线 **vX.Y.Z**”")
+        self.assertTrue(agent_current[0].startswith(f"当前基线 **v{version}**"),
+                        f"AGENTS.md 当前基线不是 v{version}：{agent_current[0]}")
         # 单轮复核仍是入口规则；完整的版本沿革迁到 references/history.md，
         # 入口只保留当前摘要、不变量与指针（见 v9.8.0 文档瘦身）。
         self.assertIn("零工具单轮", self.doc)

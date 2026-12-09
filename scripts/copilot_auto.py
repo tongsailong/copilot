@@ -243,8 +243,8 @@ def _drive_cognition_step(path: str, args, *, gates_passed: bool = False,
     try:
         D = _dispatch_module()
         # 传 `execute=None`：由调度层按“有效策略 + 本命令是否为调度点”判定。
-        # drive 是调度点，因此 `--cognition` 省略时按任务记录的策略（默认 auto）
-        # 执行，显式 off/advise 或任务级 off 都不会付费。
+        # drive 是调度点，`--cognition` 省略时按任务策略（v9.29 起默认 advise：只打印，
+        # 不付费；任务级或命令行 auto 才执行，显式 off/advise 都不付费）。
         return D._cognition_schedule_step(
             path, args, gates_passed=gates_passed,
             prefer_family=prefer_family,

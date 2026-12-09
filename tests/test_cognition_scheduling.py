@@ -908,9 +908,15 @@ class GateAndStatsTests(SchedulingBase):
         self.assertEqual(closure["closed"], True)
 
     def test_missed_is_derived_from_closed_window(self):
+        # 漏调只针对“本应执行”的窗口（v9.30 SO1）：把窗口打开时的任务级策略
+        # 固定为 auto，确认未执行仍被如实记为漏调。
         state = {"task_id": "t", "contract_sha256": "c",
                  "cognition_schedule": {"schema": SCH.SCHEDULE_SCHEMA,
-                                  "next_id": 3, "obligations": [
+                                  "next_id": 3,
+                                  "policy_snapshots": {"1": {
+                                      "value": "auto", "auto_execution": True,
+                                      "at": "0"}},
+                                  "obligations": [
             {"obligation_id": "SO1", "family": "A", "event": "startup",
              "mode": "CONSULT", "instance": "i1", "status": "due",
              "window": "open", "level": "recommended", "opened_at": "1"},
@@ -927,6 +933,54 @@ class GateAndStatsTests(SchedulingBase):
         self.assertFalse(SCH.is_missed(rows["SO2"]))
         stats = SCH.task_stats(state)
         self.assertEqual(stats["by_family"]["A"]["missed"], 1)
+
+    def test_advise_and_off_windows_are_not_missed(self):
+        """v9.30 SO1：advise/off 下未执行的窗口不是漏调，auto 下仍是。"""
+        for policy, expected in (("advise", False), ("off", False),
+                                 ("auto", True)):
+            with self.subTest(policy=policy):
+                state = {"task_id": f"t-{policy}", "contract_sha256": "c",
+                         "cognition_schedule": {
+                             "schema": SCH.SCHEDULE_SCHEMA, "next_id": 2,
+                             "policy_snapshots": {"1": {
+                                 "value": policy, "at": "0",
+                                 "auto_execution": policy == "auto"}},
+                             "obligations": [
+                                 {"obligation_id": "SO1", "family": "A",
+                                  "event": "startup", "mode": "CONSULT",
+                                  "instance": "i1", "status": "due",
+                                  "window": "open", "level": "recommended",
+                                  "opened_at": "1"},
+                             ]}}
+                SCH.sync(state["cognition_schedule"], state,
+                         {"action": "reuse"}, now="3", closed=True)
+                row = SCH.obligations(state)[0]
+                self.assertEqual(SCH.is_missed(row), expected, policy)
+                self.assertEqual(bool(row.get("missed")), expected, policy)
+                self.assertIn(f"策略={policy}", row["disposition_reason"])
+
+    def test_primary_model_obligation_is_missed_even_under_advise(self):
+        """评审优化强制主模型义务：advise 下未执行仍计漏调（v9.30 SO1）。"""
+        state = {"task_id": "t-primary", "contract_sha256": "c",
+                 "cognition_schedule": {
+                     "schema": SCH.SCHEDULE_SCHEMA, "next_id": 2,
+                     "policy_snapshots": {"1": {
+                         "value": "advise", "at": "0",
+                         "auto_execution": False}},
+                     "obligations": [
+                         {"obligation_id": "SO1", "family": "A",
+                          "event": "review-optimization", "mode": "CONSULT",
+                          "instance": "i1", "status": "due",
+                          "window": "open", "level": "recommended",
+                          "opened_at": "1",
+                          "require_primary_model": True,
+                          "required_model": "gpt-6.2-sol"},
+                     ]}}
+        SCH.sync(state["cognition_schedule"], state,
+                 {"action": "reuse"}, now="3", closed=True)
+        row = SCH.obligations(state)[0]
+        self.assertTrue(SCH.is_missed(row))
+        self.assertIn("强制主模型义务未执行", row["disposition_basis"])
 
     def test_reopen_closure_windows_never_exceed_full_coverage(self):
         """多轮 reopen 的多次收口判断按任务计 1 次：覆盖率不得 > 100%。
@@ -1567,6 +1621,10 @@ class ClosureAdmissionTests(SchedulingBase):
         误收口），而是把没执行的 E 实例记成漏调。
         """
         self.verified()
+        # 任务级策略显式设为 auto：命令级 `--cognition off` 只影响本次命令，
+        # 不改变任务级策略；后续窗口按“本应自动执行而未执行”如实记漏调。
+        G.set_cognition_policy(self.state_path, policy="auto",
+                               reason="本测试验证命令级覆盖不改变任务级策略")
         with self.cognition_channel():
             self.step("auto")
         first = self.closure_calls()[0]

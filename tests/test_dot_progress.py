@@ -141,6 +141,10 @@ class Base(unittest.TestCase):
 
     def deliver_reply(self, request_id: str, text: str) -> None:
         request = B.load_request(self.root, request_id)
+        # 回复契约要求首行回显请求标识；夹具与真实 Dot 回复保持一致。
+        marker = str((request.get("message") or {}).get("marker") or "")
+        if marker and marker not in text:
+            text = f"{marker}\n{text}"
         B.enable_foreground(self.root, request_id)
         B.consume_permit(self.root, request_id, "h1")
         self._ingest(request, "SENT", {
