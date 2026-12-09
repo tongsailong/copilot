@@ -91,6 +91,7 @@ class ThinkBase(unittest.TestCase):
             risk=risk, task_id="cognition-consult", workspace=self.dir,
             task_kind=kind,
             test_policy={"required": False} if risk == "high" else None)
+        F.allow_cognition(self.state_path)
 
     def plan(self, actions: int, *, deps: bool = False) -> None:
         items = []

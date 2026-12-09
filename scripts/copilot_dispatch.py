@@ -56,7 +56,7 @@ import model_inference as MI  # noqa: E402
 # `agent_policy` 只服务 `agent-policy` 子命令，且不参与 `build_parser` 的默认值，
 # 因此在命令内部按需导入（其余三个模块被 argparse 默认值引用，顶层导入无法省）。
 
-__version__ = "9.30.0"
+__version__ = "9.30.1"
 
 
 class CLIError(Exception):
@@ -436,6 +436,10 @@ def _is_read_only(args) -> bool:
     command = str(getattr(args, "command", "") or "")
     if command in READ_ONLY_COMMANDS:
         return True
+    if command == "authorize-cognition":
+        # 只查看授权台账是纯读取；`--mode/--revoke` 才是可审计的写入。
+        return not (str(getattr(args, "mode", "") or "").strip()
+                    or str(getattr(args, "revoke", "") or "").strip())
     if command == "evidence":
         return not (getattr(args, "add", None) or getattr(args, "drop", None))
     if command == "contract":
@@ -653,8 +657,13 @@ def _defer_for_backoff(path: str, obligation_id: str, status: dict) -> None:
         G.save_state(path, current)
 
 
-def _execute_obligation(path: str, obligation: dict) -> int:
-    """执行一个调度义务：复用既有通道，一次请求，失败只记录不阻断。"""
+def _execute_obligation(path: str, obligation: dict, *,
+                        task_policy: str = "") -> int:
+    """执行一个调度义务：复用既有通道，一次请求，失败只记录不阻断。
+
+    `task_policy` 是本次调度已经解析出的有效策略：义务的 argv 不带 `--cognition`，
+    授权边界不能再从 argv 反推（那会得到任务默认值），必须沿用调用方的解析结果。
+    """
     state = G.load_state(path)
     obligation_id = str(obligation.get("obligation_id") or "")
     mode = str(obligation.get("mode") or "CONSULT").upper()
@@ -681,7 +690,7 @@ def _execute_obligation(path: str, obligation: dict) -> int:
           f"（{obligation.get('family')}/{obligation.get('event')} → "
           f"{mode} stage={obligation.get('stage')}）", file=sys.stderr)
     try:
-        return _run_cognition_channel(ns, mode)
+        return _run_cognition_channel(ns, mode, task_policy=task_policy)
     except G.LockBusyError as exc:
         # 条件成立但本次没能调度：只留痕（次数与真实原因），不结算、不改状态，
         # 也不阻断工程命令；窗口关闭时这条事实会写进终态处置。
@@ -702,6 +711,26 @@ def _execute_obligation(path: str, obligation: dict) -> int:
         print(f"认知调度：义务 {obligation_id} 未能执行（{exc}）；"
               "工程进展不受影响。", file=sys.stderr)
         return 0
+
+
+def _note_schedule_denial(path: str, state: dict, obligation: dict,
+                          decision: dict) -> None:
+    """调度预检拒绝：义务保持待执行，拒绝事实写授权台账（同一原因只记一次）。"""
+    obligation_id = str(obligation.get("obligation_id") or "")
+    source = str(decision.get("source") or "")
+    reason = str(decision.get("reason") or "")
+    previous = str(obligation.get("denied_source") or "")
+    if previous != source:
+        G.note_cognition_denial(
+            state, {**decision, "mode": str(obligation.get("mode") or ""),
+                    "dispatch": "auto-obligation",
+                    "obligation_id": obligation_id})
+    obligation["denied_at"] = G.now_iso()
+    obligation["denied_source"] = source
+    obligation["denied_reason"] = reason[:400]
+    G.save_state(path, state)
+    print(f"认知调度：义务 {obligation_id} 未授权执行（{source}）：{reason}"
+          "；本次不发起请求，义务保持待执行。")
 
 
 def _cognition_schedule_step(path: str, args, *, gates_passed: bool = False,
@@ -799,8 +828,25 @@ def _cognition_schedule_step(path: str, args, *, gates_passed: bool = False,
             print(f"认知调度：{_backoff_text(backoff)}，本次不执行"
                   f"{target.get('obligation_id')}；义务保持待执行。")
             return result
+        # 授权预检（只读，不消费授权）：用户意图禁止或没有授权时**不发起请求**。
+        # 义务不结算、不改窗口——授权补齐后同一条义务仍可执行；拒绝事实写入
+        # 授权台账（同一原因只记一次），不会把“没调用”记成调用。
+        target_mode = str(target.get("mode") or "CONSULT").upper()
+        precheck = G.cognition_call_allowed(
+            state, target_mode, dispatch="auto-obligation",
+            obligation_id=str(target.get("obligation_id") or ""),
+            task_policy=policy, forced=force_primary)
+        if not precheck.get("allowed"):
+            _note_schedule_denial(path, state, target, precheck)
+            result["denied"] = {
+                "obligation": str(target.get("obligation_id") or ""),
+                "mode": target_mode,
+                "source": str(precheck.get("source") or ""),
+                "reason": str(precheck.get("reason") or ""),
+            }
+            return result
         result["executed"] = str(target.get("obligation_id"))
-        result["exit"] = _execute_obligation(path, target)
+        result["exit"] = _execute_obligation(path, target, task_policy=policy)
         return result
     if policy == "off":
         # `off` 的作用域是“本次命令不发起付费调用”，不是“把窗口当作不存在”。
@@ -1926,6 +1972,8 @@ def _sum_usage(trail: list[dict]) -> dict | None:
 def _run_model_chain(*, state_path: str, prompt: str, digest: str, mode: str,
                      args, audit_log: str, stage: str,
                      images: list[dict] | None, chain: list[str],
+                     fallback_disabled: bool = False,
+                     authorization: dict | None = None,
                      visual_review: dict | None = None) -> tuple[dict | None, int]:
     """按 `chain` 顺序尝试模型：主模型一次，备用模型至多一次。
 
@@ -1949,6 +1997,8 @@ def _run_model_chain(*, state_path: str, prompt: str, digest: str, mode: str,
     # “兜底被运维关闭”，而不是把 allowed 的故障误记成 denied。
     if len(chain) > 1:
         fallback_unavailable = ""
+    elif fallback_disabled:
+        fallback_unavailable = "disabled-by-authorization"
     elif not CC.fallback_enabled():
         fallback_unavailable = "disabled"
     else:
@@ -1998,6 +2048,7 @@ def _run_model_chain(*, state_path: str, prompt: str, digest: str, mode: str,
                 decision=decision, primary_exc=primary_exc,
                 primary_decision=primary_decision,
                 fallback_unavailable=fallback_unavailable,
+                authorization=authorization,
                 visual_review=visual_review,
                 total_ms=int((time.monotonic() - started) * 1000))
         latency = int((time.monotonic() - attempt_started) * 1000)
@@ -2037,6 +2088,7 @@ def _run_model_chain(*, state_path: str, prompt: str, digest: str, mode: str,
         decision=primary_decision, primary_exc=primary_exc,
         primary_decision=primary_decision,
         fallback_unavailable=fallback_unavailable,
+        authorization=authorization,
         total_ms=int((time.monotonic() - started) * 1000))
 
 
@@ -2045,6 +2097,7 @@ def _record_chain_failure(*, state_path: str, mode: str, args, digest: str,
                           exc, decision: dict, primary_exc,
                           primary_decision: dict,
                           fallback_unavailable: str = "",
+                          authorization: dict | None = None,
                           visual_review: dict | None = None,
                           total_ms: int) -> tuple[None, int]:
     """登记一次认知失败（主模型失败；备用未执行、被跳过或也失败）。
@@ -2106,6 +2159,7 @@ def _record_chain_failure(*, state_path: str, mode: str, args, digest: str,
         fallback_skipped="backoff-window" if skipped else "",
         fallback_exhausted=exhausted,
         attempt_trail=trail, attempt_count=len(trail) or 1,
+        authorization=authorization,
         image_delivery=(final.get("image_delivery") or {}),
         visual_review=visual_review)
     label = CC.ERROR_CLASS_LABEL.get(str(record.get("error_class") or ""), "")
@@ -2162,13 +2216,41 @@ def _record_chain_failure(*, state_path: str, mode: str, args, digest: str,
     return None, 0
 
 
+def _authorization_gate(state_path: str, mode: str, args, *,
+                        obligation_id: str = "",
+                        task_policy: str = "") -> dict:
+    """Provider 请求前的最后一道授权检查（唯一网络边界，不可绕过）。
+
+    判定由 `governance.authorize_cognition_call` 给出：用户意图的**禁止**优先，
+    其次意图授权 / 未用尽的显式授权，否则拒绝。允许时消费一次显式授权；拒绝时
+    只写授权台账的拒绝记录（不是一次调用尝试、不记为成功）。
+    """
+    state = G.load_state(state_path)
+    obligation = SCH.find_obligation(state, obligation_id=obligation_id) \
+        if obligation_id else None
+    forced = bool(obligation and SCH.obligation_requires_primary(obligation))
+    # 调度自动执行路径已经解析过有效策略并显式传入；**只有**这条路径的策略事实
+    # 可以用来判“本次是否允许自动付费”。义务 argv 不带 `--cognition`，从它反推
+    # 会得到任务默认值（advise），把 auto 误杀成未授权。手动路径的授权判定与
+    # 策略无关（`authorize_cognition_call` 只对 auto-obligation 施加策略闸）。
+    decision = G.authorize_cognition_call(
+        state, mode, dispatch=_dispatch_label(args),
+        obligation_id=obligation_id,
+        task_policy=str(task_policy), forced=forced)
+    if decision.get("recorded"):
+        G.save_state(state_path, state)
+    return decision
+
+
 def _invoke_cognition_once(*, state_path: str, task_dir: str, prompt: str,
                      digest: str, mode: str, args, audit_log: str,
                      audit_subdir: str,
                      stage: str = "",
                      images: list[dict] | None = None,
                      model: str = "",
-                     visual_review: dict | None = None) -> tuple[dict | None, int]:
+                     visual_review: dict | None = None,
+                     obligation_id: str = "",
+                     task_policy: str = "") -> tuple[dict | None, int]:
     """共享的一次调用路径：pending 恢复 → 一次认知调用（至多一次兜底）→ 落可恢复结果。
 
     返回 `(result, exit_code)`；result 为 None 表示失败且已打印真实原因。
@@ -2183,24 +2265,55 @@ def _invoke_cognition_once(*, state_path: str, task_dir: str, prompt: str,
     PASS。
     """
     recovered = False
+    gate: dict = {}
     result = _load_pending_result(task_dir, digest, audit_subdir, prompt)
     if result is not None:
         recovered = True
         print("发现已取得、尚未登记完成的认知结果：直接恢复登记，"
               "不重复发起请求。", file=sys.stderr)
     else:
+        # 授权判定只在“真的要发一次请求”之前执行：已取得的 pending 结果属于恢复
+        # 登记（不产生新请求），不受本次授权影响。
+        gate = _authorization_gate(state_path, mode, args,
+                                   obligation_id=obligation_id,
+                                   task_policy=task_policy)
+        if not gate.get("allowed"):
+            print(f"认知调用未执行（{gate.get('source')}）：{gate.get('reason')}",
+                  file=sys.stderr)
+            # REVIEW 是明确要求的独立结论：未执行就是失败（真实非零退出码）；
+            # CONSULT / PLAN 属建议层，未授权只降级，不阻断工程推进。
+            return None, (2 if mode == "REVIEW" else 0)
         requested = CC.resolve_model(model)
         chain = [requested]
-        candidate = CC.fallback_model(requested)
+        # REVIEW 的授权只覆盖“一次指定模型的正式复核”：默认不追加兜底出站，
+        # 只有用户/操作者显式 `--allow-fallback` 才允许同一调用内的单次接管。
+        no_fallback = bool(getattr(args, "no_fallback", False))
+        if mode == "REVIEW" and not bool(getattr(args, "allow_fallback", False)):
+            no_fallback = True
+        candidate = "" if no_fallback else CC.fallback_model(requested)
         if candidate and candidate != requested:
             chain.append(candidate)
+        # 授权事实随调用记录留档（成功与失败同一口径）：本次是哪个来源的授权
+        # （意图 / 显式台账）、授权覆盖的模型，以及是否关闭了兜底。
+        authorization = {
+            "source": str(gate.get("source") or ""),
+            "grant_id": str(gate.get("grant_id") or ""),
+            "mode": str(gate.get("mode") or mode),
+            "dispatch": str(gate.get("dispatch") or ""),
+            "obligation_id": str(gate.get("obligation_id") or ""),
+            "authorized_model": requested,
+            "fallback_disabled": no_fallback,
+        }
         result, code = _run_model_chain(
             state_path=state_path, prompt=prompt, digest=digest, mode=mode,
             args=args, audit_log=audit_log, stage=stage,
             images=images or None, chain=chain,
+            fallback_disabled=no_fallback,
+            authorization=authorization,
             visual_review=visual_review)
         if result is None:
             return None, code
+        result["authorization"] = authorization
         # 远程已成功：先落一份可恢复结果，再写状态。状态/审计落盘失败时，
         # 下一次同材料调用直接恢复这份结果，不会再次付费。
         # pending 以 subject 摘要命名，必须显式保存该键；`materials_sha256`
@@ -2331,8 +2444,13 @@ def _cognition_reuse_or_refuse(decision: dict, args, mode: str, cfg: dict, *,
     return 0
 
 
-def _run_cognition_channel(args, mode: str) -> int:
-    """认知两模式共用的一次调用路径；模式差异只在提示词、记录结构与失败语义。"""
+def _run_cognition_channel(args, mode: str, *,
+                           task_policy: str = "") -> int:
+    """认知两模式共用的一次调用路径；模式差异只在提示词、记录结构与失败语义。
+
+    `task_policy` 只由调度自动执行路径传入：它是本次命令已解析的有效策略，避免
+    授权边界在义务 argv 上重新解析出任务默认值。
+    """
     path = _state_path(args)
     state = G.load_state(path)
     # 单次调用内复用证据摘要：收口准入在锁外预检、锁内复核都读同一份缓存。
@@ -2660,7 +2778,8 @@ def _run_cognition_channel(args, mode: str) -> int:
             state_path=path, task_dir=task_dir, prompt=prompt,
             digest=digest, mode=mode, args=args, audit_log=audit_log,
             audit_subdir=cfg["subdir"], stage=stage, images=images,
-            model=model, visual_review=visual)
+            model=model, visual_review=visual, obligation_id=obligation_id,
+            task_policy=task_policy)
         if result is None:
             return code
         reply_text = result.pop("reply_text", "")
@@ -2733,6 +2852,8 @@ def _run_cognition_channel(args, mode: str) -> int:
             "actual_model": result.get("actual_model") or result["model"],
             "fallback_used": bool(result.get("fallback_used")),
             "fallback_reason": str(result.get("fallback_reason") or ""),
+            # 授权事实（来源/授权模型/兜底是否关闭）：恢复登记没有新授权，留空。
+            "authorization": result.get("authorization") or {},
             "primary_error": result.get("primary_error"),
             "fallback_error": result.get("fallback_error"),
             "attempt_count": int(result.get("attempt_count") or 1),
@@ -3023,6 +3144,8 @@ def cmd_cognition_accept(args) -> int:
             "已登记 " + ("、".join(work_items.get("linked") or []) or "无"),
             "待核 " + ("、".join(work_items.get("unresolved") or []) or "无")]))
         print("说明：这是主代理对建议的事实判断记录；不是用户授权，也不改变 G1–G3。")
+        print("说明：采纳只表示接受该次成果，**不构成对这次调用的授权或事后追认**；"
+              "未授权的调用仍按授权台账与历史记录保留。")
     return 0
 
 
@@ -3327,6 +3450,56 @@ def _iter_task_states(root: str) -> list[tuple[str, dict]]:
     return found
 
 
+def cmd_cognition_authorization(args) -> int:
+    """查看/登记/撤销模型调用授权（意图没有明确授权时的唯一显式入口）。
+
+    授权只补“用户没说”的部分：用户原话里的禁止永远优先，台账不能把它改写成
+    许可；一次授权按模式、按次数消费，不跨模式扩大。登记必须带用户原话
+    （`--quote`），否则视为无法核实的授权，调用边界仍会拒绝。
+    """
+    path = _state_path(args)
+    state = G.load_state(path)
+    if args.revoke:
+        row = G.revoke_cognition_grant(state, args.revoke, reason=args.reason)
+        G.save_state(path, state)
+        print(f"授权已撤销：{row['grant_id']}（{row['mode']}）")
+        return 0
+    if not str(args.mode or "").strip():
+        summary = G.authorization_summary(state)
+        if args.json:
+            _print({"task_id": state.get("task_id"), **summary})
+            return 0
+        modes = summary["intent"]["modes"]
+        print("意图授权方向："
+              + "、".join(f"{mode}={value}" for mode, value in modes.items()))
+        print("当前可调用："
+              + "、".join(f"{mode}={'是' if row.get('allowed') else '否'}"
+                          f"（{row.get('source') or '-'}）"
+                          for mode, row in (summary.get("callable") or {}).items()))
+        if summary["open_grants"]:
+            for row in summary["open_grants"]:
+                print(f"- 可用授权 {row['grant_id']} {row['mode']} "
+                      f"{row['used']}/{row['count']}（{row['by']}，{row['granted_at']}）")
+            print("  说明：余额只是台账事实；意图禁止或次数用尽时仍不可调用。")
+        else:
+            print("- 无未使用的显式授权")
+        if summary["denials"]:
+            print(f"累计拒绝 {summary['denials']} 次"
+                  f"（当前环内可见 {summary['denials_recent']} 次）：")
+            for row in summary["recent_denials"]:
+                print(f"- {row.get('at')} {row.get('mode')} {row.get('source')}"
+                      f"：{str(row.get('reason') or '')[:120]}")
+        return 0
+    grant = G.grant_cognition_authorization(
+        state, args.mode, count=args.count, by=str(args.by or "user"),
+        quote=args.quote, reason=args.reason)
+    G.save_state(path, state)
+    print(f"已登记显式授权 {grant['grant_id']}：{grant['mode']} "
+          f"{grant['count']} 次（{grant['by']}）；调用边界消费后即失效。")
+    print("提示：该授权只覆盖指定模式与次数；用户原话里的禁止仍优先。")
+    return 0
+
+
 def cmd_cognition_stats(args) -> int:
     """认知调度覆盖率（显式分母）：建议/执行/复用/跳过/失败/漏调分开统计。"""
     if args.workspace:
@@ -3341,6 +3514,8 @@ def cmd_cognition_stats(args) -> int:
         scoped = [G.load_state(path)]
         scope = f"state:{os.path.abspath(path)}"
     result = SCH.stats(scoped, scope=scope)
+    # 授权事实单独统计：被拒绝的调用既不是“成功”也不是“漏调”，必须可区分。
+    result["authorization"] = G.authorization_stats(scoped)
     _print(result)
     return 0
 
@@ -3505,6 +3680,29 @@ def cmd_closure(args) -> int:
                   "--stage closure --force --trigger new-evidence "
                   "--reason '最终验证摘要已变化'")
     resolution = _policy_resolution(args, state)
+    deviation = {}
+    # 偏差字段是一个整体：只给 --deviation-quote/--deviation-scope 而不给
+    # --deviation 时，若静默忽略就成了“无保留 PASS”——这正是最危险的误读。
+    # 任何偏差附属字段单独出现都拒绝，绝不把半个偏差收口成普通 PASS。
+    deviation_extras = {
+        "--deviation-accepted-by": str(
+            getattr(args, "deviation_accepted_by", "") or "").strip(),
+        "--deviation-quote": str(getattr(args, "deviation_quote", "") or "").strip(),
+        "--deviation-scope": str(getattr(args, "deviation_scope", "") or "").strip(),
+    }
+    if str(getattr(args, "deviation", "") or "").strip():
+        deviation = {
+            "text": str(args.deviation or "").strip(),
+            "accepted_by": deviation_extras["--deviation-accepted-by"],
+            "quote": deviation_extras["--deviation-quote"],
+            "scope": deviation_extras["--deviation-scope"],
+        }
+    else:
+        stray = [name for name, value in deviation_extras.items() if value]
+        if stray:
+            raise CLIError("、".join(stray) + " 必须与 --deviation 同时使用："
+                           "没有偏差说明就不存在偏差事实；只给附属字段会被"
+                           "静默收口成无保留 PASS，因此拒绝。")
     closure = G.close_task(path, by=args.by, cache=cache,
                            cognition_entry="closure-command",
                            # 任务级策略（不是本次命令的覆盖）：收口快照要解释
@@ -3514,10 +3712,22 @@ def cmd_closure(args) -> int:
                            # 本次命令的有效策略单独传递：只用于处置依据（如实
                            # 说明“这次收口为什么没执行”），不写任务级快照。
                            command_policy=str(resolution["override"]),
-                           command_source=str(resolution["source"]))
+                           command_source=str(resolution["source"]),
+                           deviation=deviation or None)
     quality = closure.get("quality") or {}
-    print(f"任务已收口：verdict={closure['verdict']} "
-          f"iteration={closure['iteration_id']} by={closure['closed_by']}")
+    if closure.get("verdict") == G.DEVIATION_VERDICT:
+        record = closure.get("deviation") or {}
+        print(f"任务已收口：verdict={closure['verdict']} "
+              f"iteration={closure['iteration_id']} by={closure['closed_by']}")
+        print(f"偏差：{str(record.get('text') or '')[:300]}")
+        print(f"接受主体：{record.get('accepted_by')}"
+              + (f"（原话：{str(record.get('quote') or '')[:160]}）"
+                 if record.get("quote") else ""))
+        print("说明：该结论不是无保留 PASS；已接受的偏差与历史授权偏差记录保持原样，"
+              "接受不构成事后授权。")
+    else:
+        print(f"任务已收口：verdict={closure['verdict']} "
+              f"iteration={closure['iteration_id']} by={closure['closed_by']}")
     # 认知不是门禁，但未执行窗口必须留下可见事实（不只藏在 state.json 里）。
     closed_state = G.load_state(path)
     for warning in G.cognition_schedule_warnings(closed_state):
@@ -4194,6 +4404,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--state", required=True)
     p.add_argument("--materials", default="",
                    help="主代理整理的审查材料文件（- 表示 stdin）；--list 时可省略")
+    # 评审优化的强制 A 义务以 REVIEW 模式物化（v9.30.1），与手动 REVIEW 走同一
+    # 通道：义务编号用于补齐材料/问题并把结果结算回该义务。
+    p.add_argument("--obligation", dest="obligation_id", default="",
+                   help="按调度义务执行（cognition-schedule 给出编号）：材料/问题/"
+                        "阶段缺省时从义务补齐，并把结果结算到该义务")
     p.add_argument("--knowledge-file", default="",
                    help="知识交接 JSON（由 knowledge_handoff.py 校验）；摘录追加到 materials")
     _add_site_args(p)
@@ -4217,6 +4432,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ignore-backoff", action="store_true",
                    help="忽略上游退避窗口强制发起请求（默认窗口内不发请求；"
                         "仅在上游已确认恢复时使用，仍然只发一次、不重试）")
+    p.add_argument("--no-fallback", action="store_true",
+                   help="禁止单次兜底接管（REVIEW 默认即为禁止；显式声明可审计）")
+    p.add_argument("--allow-fallback", action="store_true",
+                   help="REVIEW 显式允许同一调用内的一次兜底接管（默认禁止："
+                        "授权只覆盖指定模型时，失败即结束、不追加出站请求）")
     p.add_argument("--dry-run", action="store_true",
                    help="只构建并校验请求（零工具/材料大小），不发请求、不写状态")
     p.add_argument("--list", action="store_true", help="只读列出生效的认知复核记录")
@@ -4284,6 +4504,11 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument("--ignore-backoff", action="store_true",
                             help="忽略上游退避窗口强制发起请求（默认窗口内不发请求；"
                                  "仅在上游已确认恢复时使用，仍然只发一次、不重试）")
+        parser.add_argument("--no-fallback", action="store_true",
+                            help="禁止单次兜底接管（REVIEW 默认即为禁止；显式声明可审计）")
+        parser.add_argument("--allow-fallback", action="store_true",
+                            help="REVIEW 显式允许同一调用内的一次兜底接管"
+                                 "（默认禁止）")
         parser.add_argument("--dry-run", action="store_true",
                             help="只构建并校验请求（零工具/材料预算/推理强度），"
                                  "不发请求、不写状态")
@@ -4428,6 +4653,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--close", action="store_true")
     p.add_argument("--json", action="store_true")
     p.add_argument("--by", default="zcode-native")
+    p.add_argument("--deviation", default="",
+                   help="已接受偏差的内容：收口结论记为 pass_with_accepted_deviation（非无保留 PASS）")
+    p.add_argument("--deviation-accepted-by", default="",
+                   choices=["", "user", "dot"],
+                   help="偏差接受主体：user / dot（不能由执行方自行接受）")
+    p.add_argument("--deviation-quote", default="",
+                   help="接受主体的原话（--deviation-accepted-by user 必填）")
+    p.add_argument("--deviation-scope", default="",
+                   help="偏差影响范围（可选，写入收口记录）")
     p.set_defaults(func=cmd_closure)
     _add_cognition_policy(p)
 
@@ -4470,6 +4704,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--by", default="zcode", help="操作者标记（默认 zcode）")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_lifecycle_owner)
+
+    p = sub.add_parser("authorize-cognition",
+                       help="查看/登记/撤销模型调用授权（意图未明确授权时的显式入口）")
+    p.add_argument("--state", required=True)
+    p.add_argument("--mode", default="",
+                   help="REVIEW / CONSULT / PLAN；省略时只查看")
+    p.add_argument("--count", type=int, default=1,
+                   help="授权次数（默认 1，消费一次即失效）")
+    p.add_argument("--quote", default="",
+                   help="用户原话（--mode 必填）：无法核实的授权不得用于付费调用")
+    p.add_argument("--reason", default="", help="授权用途/范围说明")
+    p.add_argument("--by", default="user", help="授权来源标记（默认 user）")
+    p.add_argument("--revoke", default="", help="撤销指定 grant_id")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_cognition_authorization)
 
     p = sub.add_parser("cognition-stats",
                        help="认知调度覆盖率：应调用/执行/复用/跳过/失败/漏调（显式分母）")

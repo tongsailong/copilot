@@ -54,6 +54,9 @@ QUALITY_SCHEMA = "copilot-verify-result/v1"
 QUALITY_INGEST_VERSION = "6.7.1"
 QUALITY_VERDICTS = ("pass", "pass_with_warnings", "partial", "blocked", "fail")
 PWW = "pass_with_warnings"
+# 带已接受偏差的收口结论（v9.30.1）：生命周期仍是 CLOSED，但治理结论**不是**
+# 无保留 PASS。它只能由接受主体（用户/Dot）显式接受后产生，永不与 `pass` 混用。
+DEVIATION_VERDICT = "pass_with_accepted_deviation"
 QUALITY_REPORT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 QUALITY_WARNING_RE = re.compile(r"^W[1-9][0-9]{0,2}$")
 QUALITY_RISK_RE = re.compile(r"^R[1-9][0-9]{0,2}$")
@@ -262,6 +265,9 @@ def _default_closure() -> dict:
         "closed": False,
         "closed_by": None,
         "verdict": None,
+        # 带已接受偏差的收口事实（v9.30.1）不放默认值：缺键表示“该状态没有偏差记录”，
+        # 而不是“已确认无偏差”。补 `deviation: None` 会把缺证据的旧状态伪装成清白，
+        # 因此只有真正写收口/重开的路径才显式写这个键。
         "iteration_id": None,
         "closed_at": None,
         "gate": {"passed": None, "iteration_id": None, "reasons": []},
@@ -6939,6 +6945,7 @@ def record_cognition_call_failure(path: str, *, mode: str = "CONSULT",
                             fallback_exhausted: bool = False,
                             attempt_trail: list[dict] | None = None,
                             attempt_count: int = 0,
+                            authorization: dict | None = None,
                             image_delivery: dict | None = None,
                             visual_review: dict | None = None) -> dict:
     """登记一次失败的认知调用；失败不改变任务阶段，也不阻断主代理继续。
@@ -7002,6 +7009,9 @@ def record_cognition_call_failure(path: str, *, mode: str = "CONSULT",
                    .get("payload_image_count") or 0) else "text"),
         "image_delivery": image_delivery or {},
         "visual_review": visual_review or {},
+        # 授权事实（来源/授权模型/兜底是否关闭）：失败记录同样保留，审计才能
+        # 判断“这次失败是否仍在授权范围内”，而不是只看成功记录。
+        "authorization": authorization or {},
         "created_at": now_iso(),
     }
     # 主/备模型与逐次尝试：成功记录与失败记录同一口径，统计不需要按模式猜测。
@@ -7765,6 +7775,380 @@ def forced_primary_task(state: dict) -> bool:
     return False
 
 
+# ── 模型调用授权台账（v9.30.1）────────────────────────────────────────────
+# 识别（用户是否要求评审）与授权（是否允许真的发起一次 Provider 请求）是两件事。
+# 授权事实只有两个来源：
+#   1. 用户原始意图里明确的授权语句（`RP.call_authorization`，确定性解析）；
+#   2. 操作者代用户登记的显式一次性授权（`authorize-cognition`，必须带用户原话）。
+# 意图里的**禁止**永远优先于台账：台账只能补齐“用户没说”的部分，不能把禁令改写成
+# 许可，也不能被自动识别、强制义务、默认策略或续跑逻辑绕过。
+AUTHORIZATION_SCHEMA = "copilot-cognition-authorization-ledger/v1"
+AUTHORIZATION_MODES = RP.CALL_MODES
+AUTHORIZATION_DENIAL_LIMIT = 20
+
+
+def authorization_ledger(state: dict) -> dict:
+    """读取（必要时就地初始化）授权台账；只归一结构，不写盘。"""
+    ledger = state.get("cognition_authorization")
+    if not isinstance(ledger, dict):
+        ledger = {}
+        state["cognition_authorization"] = ledger
+    ledger["schema"] = str(ledger.get("schema") or AUTHORIZATION_SCHEMA)
+    if not isinstance(ledger.get("grants"), list):
+        ledger["grants"] = []
+    if not isinstance(ledger.get("denials"), list):
+        ledger["denials"] = []
+    # 拒绝环只保留最近 N 条用于展示；累计拒绝次数单独计数，避免“环形截断”
+    # 让统计低估真实拒绝次数（两者含义不同，不能混用）。
+    try:
+        ledger["denials_total"] = max(0, int(ledger.get("denials_total") or 0))
+    except (TypeError, ValueError):
+        ledger["denials_total"] = 0
+    return ledger
+
+
+def grant_cognition_authorization(state: dict, mode: str, *, count: int = 1,
+                                  by: str = "", quote: str = "",
+                                  reason: str = "",
+                                  now: str = "") -> dict:
+    """登记一次显式授权：按模式、按次数消费，不跨模式、不跨任务扩大。"""
+    resolved = str(mode or "").upper()
+    if resolved not in AUTHORIZATION_MODES:
+        raise GovernanceError("授权模式必须是 " + "/".join(AUTHORIZATION_MODES))
+    quote = str(quote or "").strip()
+    if not quote:
+        raise GovernanceError(
+            "显式授权必须登记用户原话（--quote）：无法核实的授权不得用于发起付费调用。")
+    try:
+        amount = int(count)
+    except (TypeError, ValueError):
+        raise GovernanceError("--count 必须是正整数。") from None
+    if amount < 1:
+        raise GovernanceError("--count 必须是正整数。")
+    ledger = authorization_ledger(state)
+    # 同一条用户原话、同一模式只登记一次：重复执行同一命令（或重放脚本）不得把
+    # 一次授权变成多次付费调用。确需更多次时用 --count 明确登记。
+    for row in ledger["grants"]:
+        if not isinstance(row, dict) or row.get("revoked_at"):
+            continue
+        if str(row.get("mode") or "").upper() == resolved \
+                and str(row.get("quote") or "").strip() == quote:
+            return row
+    grant = {
+        "grant_id": "AU" + secrets.token_hex(8),
+        "mode": resolved,
+        "count": amount,
+        "used": 0,
+        "by": str(by or "user"),
+        "quote": quote[:400],
+        "reason": str(reason or "")[:400],
+        "granted_at": now or now_iso(),
+        "source": "caller-declared",
+    }
+    ledger["grants"].append(grant)
+    ledger["updated_at"] = grant["granted_at"]
+    _history(state, "cognition_authorization_granted", {
+        "grant_id": grant["grant_id"], "mode": resolved, "count": amount,
+        "by": grant["by"], "quote": quote[:200]})
+    return grant
+
+
+def open_cognition_grant(state: dict, mode: str) -> dict | None:
+    """某模式当前尚未用尽的最新显式授权（只读，不消费）。"""
+    resolved = str(mode or "").upper()
+    ledger = state.get("cognition_authorization")
+    rows = (ledger or {}).get("grants") if isinstance(ledger, dict) else None
+    candidates = [row for row in rows or []
+                  if isinstance(row, dict)
+                  and str(row.get("mode") or "").upper() == resolved
+                  and not row.get("revoked_at")
+                  and int(row.get("used") or 0) < int(row.get("count") or 0)]
+    if not candidates:
+        return None
+    return sorted(candidates, key=lambda row: str(row.get("granted_at") or ""))[-1]
+
+
+def revoke_cognition_grant(state: dict, grant_id: str, *, reason: str = "") -> dict:
+    """撤销一条尚未用尽的显式授权（用户收回授权的可审计落点）。"""
+    ledger = authorization_ledger(state)
+    for row in ledger["grants"]:
+        if isinstance(row, dict) and str(row.get("grant_id") or "") == grant_id:
+            if row.get("revoked_at"):
+                return row
+            row["revoked_at"] = now_iso()
+            row["revoke_reason"] = str(reason or "")[:400]
+            ledger["updated_at"] = row["revoked_at"]
+            _history(state, "cognition_authorization_revoked", {
+                "grant_id": grant_id, "reason": str(reason or "")[:200]})
+            return row
+    raise GovernanceError(f"授权台账中不存在 {grant_id}。")
+
+
+def _record_authorization_denial(state: dict, decision: dict, *, at: str) -> None:
+    """拒绝事实必须留档：它不是成功，也不是一次调用尝试。"""
+    ledger = authorization_ledger(state)
+    ledger["denials"].append({
+        "at": at,
+        "mode": str(decision.get("mode") or ""),
+        "source": str(decision.get("source") or ""),
+        "dispatch": str(decision.get("dispatch") or ""),
+        "obligation_id": str(decision.get("obligation_id") or ""),
+        "reason": str(decision.get("reason") or "")[:600],
+        "intent_modes": dict(decision.get("intent_modes") or {}),
+    })
+    if len(ledger["denials"]) > AUTHORIZATION_DENIAL_LIMIT:
+        del ledger["denials"][:-AUTHORIZATION_DENIAL_LIMIT]
+    ledger["denials_total"] = int(ledger.get("denials_total") or 0) + 1
+    ledger["updated_at"] = at
+    _history(state, "cognition_call_denied", {
+        "mode": decision.get("mode"), "source": decision.get("source"),
+        "dispatch": decision.get("dispatch"),
+        "obligation_id": decision.get("obligation_id"),
+        "reason": str(decision.get("reason") or "")[:300]})
+
+
+def note_cognition_denial(state: dict, decision: dict) -> None:
+    """登记一条拒绝事实（调度预检用；不消费授权、不产生调用记录）。"""
+    _record_authorization_denial(state, decision, at=now_iso())
+
+
+def intent_grant_used(state: dict, mode: str) -> int:
+    """意图授权已消费的次数（只读）。
+
+    用户原话里的“授权一次 REVIEW”同样是一次性许可：重试、续跑、重复执行都不能
+    让它变成多次付费调用。需要多次时由操作者用 `authorize-cognition --count N`
+    显式登记，不在意图文本里推断数量。
+    """
+    ledger = state.get("cognition_authorization")
+    usage = (ledger or {}).get("intent_usage") if isinstance(ledger, dict) else None
+    if not isinstance(usage, dict):
+        return 0
+    try:
+        return max(0, int(usage.get(str(mode or "").upper()) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def cognition_call_allowed(state: dict, mode: str, *, dispatch: str = "manual",
+                           obligation_id: str = "", task_policy: str = "",
+                           forced: bool = False) -> dict:
+    """**唯一的调用授权判定**（只读）：在真正发起 Provider 请求之前执行。
+
+    判定顺序（失败关闭）：
+    1. 用户原始意图明确禁止该模式 → 拒绝（禁令不可被任何台账/策略覆盖）；
+    2. 用户原始意图明确要求该模式 → 允许（标准授权，不逐次确认）；
+    3. 存在未用尽的显式授权 → 允许（一次性，不跨模式，由调用边界消费）；
+    4. 其它 → 拒绝：识别、强制义务、默认策略与续跑都不是授权。
+    自动义务（`dispatch=auto-obligation`）另有策略约束：普通义务只在 `auto` 下
+    自动执行；评审优化强制义务（`forced`）本身就是用户要求的独立 REVIEW，不受
+    `advise` 静默降级（`off` 依旧阻止，由调用方先判）。
+
+    只读：不消费授权、不写拒绝记录。真正调用前由 `authorize_cognition_call`
+    在此基础上消费/留痕；调度层预检用本函数，因此重复预检不会吃掉授权。
+    """
+    resolved = str(mode or "").upper()
+    at = now_iso()
+    intent = RP.call_authorization(state)
+    modes = dict(intent.get("modes") or {})
+    decision = {
+        "schema": "copilot-cognition-call-decision/v1",
+        "allowed": False, "mode": resolved, "source": "",
+        "reason": "", "dispatch": str(dispatch or "manual"),
+        "obligation_id": str(obligation_id or ""),
+        "intent_modes": modes, "grant_id": "", "at": at,
+    }
+    verdict = str(modes.get(resolved) or "unknown")
+    if resolved not in AUTHORIZATION_MODES:
+        decision["source"] = "invalid-mode"
+        decision["reason"] = f"未知认知模式 {resolved or '-'}。"
+    elif verdict == "denied":
+        quotes = [str(row.get("quote") or "") for row in intent.get("denials") or []
+                  if resolved in (row.get("modes") or [])]
+        decision["source"] = "intent-denied"
+        decision["reason"] = (
+            "用户原始意图明确不授权该类调用"
+            + (f"（“{quotes[0][:120]}”）" if quotes else "")
+            + "：意图中的禁止优先于识别、强制义务、默认策略与续跑逻辑。")
+    elif decision["dispatch"] == "auto-obligation" and not forced \
+            and str(state.get("lifecycle_owner") or "").strip().lower() == "dot":
+        # Dot 主导任务的 PLAN/CONSULT 归 Dot：Copilot 不自动派生、也不自动执行
+        # 这类调用（用户明确要求的评审优化 REVIEW 是唯一例外，`forced`）。
+        decision["source"] = "dot-led"
+        decision["reason"] = (
+            "任务生命周期归 Dot（lifecycle_owner=dot）：PLAN/CONSULT 认知由 Dot "
+            "负责，Copilot 不自动派生或自动执行这类调用；只有用户明确要求的"
+            "评审优化 REVIEW 例外。")
+    else:
+        # 意图授权按用户写明的次数消费：写了“一次/两次”就用尽即止（重试、续跑、
+        # 重复执行都不能把它变成多次付费调用）；没写次数是本次任务的标准授权。
+        budget = int((intent.get("budgets") or {}).get(resolved) or 0)
+        used = intent_grant_used(state, resolved)
+        if verdict == "granted" and (budget == 0 or used < budget):
+            decision["allowed"] = True
+            decision["source"] = "intent"
+            decision["reason"] = ("用户原始意图明确授权该模式的模型调用"
+                                  + (f"（{used}/{budget}）。" if budget else "。"))
+        else:
+            # 显式台账只补齐“用户没说”的部分（verdict=unknown）；用户意图写明
+            # 的次数一旦用尽就是 intent-exhausted，不回落台账、不因重复执行扩大
+            # 一次性授权（否则一次“授权一次 REVIEW”可被无限重试变成多次付费）。
+            grant = open_cognition_grant(state, resolved) if resolved else None
+            if grant is not None and verdict != "granted":
+                decision["allowed"] = True
+                decision["source"] = "explicit-grant"
+                decision["grant_id"] = str(grant.get("grant_id") or "")
+                decision["reason"] = ("使用操作者登记的显式授权 "
+                                      + decision["grant_id"] + "。")
+            elif verdict == "granted":
+                decision["source"] = "intent-exhausted"
+                decision["reason"] = (
+                    f"用户意图写明的 {budget} 次授权已消费（{used}/{budget}）："
+                    "一次性授权不因重试、续跑或重复执行扩大。如用户确需再次调用，"
+                    "先登记新的用户原话：copilot_dispatch.py authorize-cognition "
+                    f"--state <state> --mode {resolved or 'REVIEW'} --count 1 "
+                    "--quote \"<用户原话>\"。")
+            else:
+                decision["source"] = "not-authorized"
+                decision["reason"] = (
+                    "用户原始意图没有授权本次模型调用（既未要求也未禁止）；自动识别、"
+                    "强制义务、默认策略与续跑逻辑都不构成授权。确需调用时先登记用户"
+                    "原话：copilot_dispatch.py authorize-cognition --state <state> "
+                    f"--mode {resolved or 'REVIEW'} --count 1 "
+                    "--quote \"<用户原话>\"。")
+        # 普通义务的自动执行只由 auto 策略授权：advise/off 下不得借“义务存在”
+        # 自动付费（强制义务是用户要求的独立 REVIEW，不受 advise 降级）。
+        if decision["allowed"] and decision["dispatch"] == "auto-obligation" \
+                and not forced and str(task_policy or "") not in ("", "auto"):
+            decision["allowed"] = False
+            decision["source"] = "policy-" + str(task_policy)
+            decision["reason"] = (f"本次调度策略为 {task_policy}：普通认知义务只打印"
+                                  "命令，不自动发起请求。")
+    return decision
+
+
+def authorize_cognition_call(state: dict, mode: str, *, dispatch: str = "manual",
+                             obligation_id: str = "", task_policy: str = "",
+                             forced: bool = False) -> dict:
+    """调用边界的授权判定（写）：允许时消费一次显式授权，拒绝时留档。
+
+    拒绝不是成功，也不是一次调用尝试：只写授权台账的拒绝环与历史，不产生
+    `cognition_calls` 记录。授权被消费后即使请求失败也不复位（一次性许可）。
+    """
+    decision = cognition_call_allowed(
+        state, mode, dispatch=dispatch, obligation_id=obligation_id,
+        task_policy=task_policy, forced=forced)
+    decision["recorded"] = False
+    resolved = str(decision.get("mode") or "").upper()
+    at = str(decision.get("at") or now_iso())
+    if decision["allowed"] and decision["source"] == "explicit-grant":
+        grant = open_cognition_grant(state, resolved)
+        if grant is not None:
+            grant["used"] = int(grant.get("used") or 0) + 1
+            grant["last_used_at"] = at
+            authorization_ledger(state)["updated_at"] = at
+            decision["recorded"] = True
+            _history(state, "cognition_authorization_consumed", {
+                "grant_id": grant.get("grant_id"), "mode": resolved,
+                "used": grant["used"], "count": grant.get("count"),
+                "dispatch": decision["dispatch"],
+                "obligation_id": decision["obligation_id"]})
+        else:  # 并发/重复消费防御：没有可用授权就不允许调用
+            decision["allowed"] = False
+            decision["source"] = "grant-exhausted"
+            decision["reason"] = "显式授权已在本次判定前耗尽。"
+    elif decision["allowed"] and decision["source"] == "intent":
+        usage = authorization_ledger(state).setdefault("intent_usage", {})
+        usage[resolved] = int(usage.get(resolved) or 0) + 1
+        authorization_ledger(state)["updated_at"] = at
+        decision["recorded"] = True
+        _history(state, "cognition_authorization_consumed", {
+            "grant_id": "", "mode": resolved, "source": "intent",
+            "used": usage[resolved], "count": 1,
+            "dispatch": decision["dispatch"],
+            "obligation_id": decision["obligation_id"]})
+    if not decision["allowed"]:
+        _record_authorization_denial(state, decision, at=at)
+        decision["recorded"] = True
+    return decision
+
+
+def authorization_stats(states: list[dict]) -> dict:
+    """跨任务的授权事实统计（只读）：拒绝次数、未授权终态义务、显式授权余量。"""
+    denials_recent = 0
+    denials_total = 0
+    by_source: dict[str, int] = {}
+    not_authorized = 0
+    open_grants = 0
+    for state in states:
+        if not isinstance(state, dict):
+            continue
+        ledger = state.get("cognition_authorization")
+        rows = (ledger or {}).get("denials") if isinstance(ledger, dict) else []
+        recent = [row for row in rows or [] if isinstance(row, dict)]
+        denials_recent += len(recent)
+        # 累计值优先；旧台账没有该字段时退回环长度（至少不虚高）。
+        try:
+            total = int((ledger or {}).get("denials_total") or 0)
+        except (TypeError, ValueError):
+            total = 0
+        denials_total += max(total, len(recent))
+        for row in recent:
+            source = str(row.get("source") or "unknown")
+            by_source[source] = by_source.get(source, 0) + 1
+        for item in SCH.obligations(state):
+            if isinstance(item, dict) and str(item.get("skip_by") or "") \
+                    == "not-authorized":
+                not_authorized += 1
+        for mode in AUTHORIZATION_MODES:
+            if open_cognition_grant(state, mode) is not None:
+                open_grants += 1
+    return {
+        "schema": AUTHORIZATION_SCHEMA,
+        "denials": denials_total,
+        "denials_total": denials_total,
+        "denials_recent": denials_recent,
+        "denials_by_source": by_source,
+        "obligations_not_authorized": not_authorized,
+        "open_grants": open_grants,
+        "note": ("拒绝不是成功：被拒绝的调用没有任何 Provider 请求，也不计入"
+                 "执行/复用；not-authorized 义务是用户明确禁止导致的终态。"
+                 "`denials`/`denials_total` 是累计次数，`denials_recent` 只是"
+                 "当前环内可见条数（环按上限截断）。"),
+    }
+
+
+def authorization_summary(state: dict) -> dict:
+    """只读摘要：意图授权方向 + 显式授权余量 + 当前可否调用（不写状态）。
+
+    余量（`open_grants`）与“当前能否真的调用”（`callable`）是两件事：意图禁止
+    或意图次数用尽时，台账里即使还有余量也不可调用。分开呈现，避免把余额误读
+    成许可。
+    """
+    intent = RP.call_authorization(state)
+    ledger = state.get("cognition_authorization")
+    rows = (ledger or {}).get("grants") if isinstance(ledger, dict) else []
+    grants = [row for row in rows or [] if isinstance(row, dict)
+              and not row.get("revoked_at")
+              and int(row.get("used") or 0) < int(row.get("count") or 0)]
+    denials = (ledger or {}).get("denials") if isinstance(ledger, dict) else []
+    callable_modes = {mode: cognition_call_allowed(state, mode)
+                      for mode in AUTHORIZATION_MODES}
+    return {
+        "schema": AUTHORIZATION_SCHEMA,
+        "intent": intent,
+        "open_grants": grants,
+        "callable": {mode: {"allowed": bool(row.get("allowed")),
+                            "source": str(row.get("source") or "")}
+                     for mode, row in callable_modes.items()},
+        "recent_denials": list(denials or [])[-5:],
+        "denials": int((ledger or {}).get("denials_total") or len(denials or []))
+        if isinstance(ledger, dict) else len(denials or []),
+        "denials_recent": len(denials or []),
+        "denial_total": int((ledger or {}).get("denials_total") or len(denials or []))
+        if isinstance(ledger, dict) else len(denials or []),
+    }
+
+
 def _stale_forced_message(stale: dict) -> str:
     """收口认知结论已过期时的报错文本（只在强制主模型任务上使用）。
 
@@ -7841,10 +8225,44 @@ def closure_check(state: dict, *, task_dir: str = "",
             "warnings": result["warnings"]}
 
 
+def normalize_deviation(deviation: dict | None) -> dict:
+    """规范化“带已接受偏差收口”的偏差事实（唯一口径，失败关闭）。
+
+    偏差不是 PASS 的同义词：它必须有说明、有接受主体；用户接受的偏差还必须带
+    用户原话，否则视为无法核实的接受。任何字段缺失都拒绝收口，而不是退回
+    “无偏差 PASS”。
+    """
+    if not isinstance(deviation, dict) or not deviation:
+        return {}
+    text = str(deviation.get("text") or "").strip()
+    accepted_by = str(deviation.get("accepted_by") or "").strip().lower()
+    quote = str(deviation.get("quote") or "").strip()
+    if not text:
+        raise GovernanceError("带偏差收口必须写明偏差内容（--deviation）。")
+    if accepted_by not in ("user", "dot"):
+        raise GovernanceError(
+            "带偏差收口必须写明接受主体（--deviation-accepted-by user|dot）："
+            "偏差不能由执行方自行接受。")
+    if accepted_by == "user" and not quote:
+        raise GovernanceError(
+            "用户接受偏差必须登记用户原话（--deviation-quote）："
+            "无法核实的接受不得用于收口。")
+    return {
+        "text": text[:2000],
+        "accepted_by": accepted_by,
+        "quote": quote[:600],
+        "scope": str(deviation.get("scope") or "")[:400],
+        "at": now_iso(),
+        "note": ("偏差已由接受主体接受：收口结论是 pass_with_accepted_deviation，"
+                 "不等同无保留 PASS；历史授权偏差记录保持原样，接受不构成事后授权。"),
+    }
+
+
 def close_task(path: str, *, by: str = "zcode-native", cognition_entry: str = "",
                cache: dict | None = None, cognition_policy: str = "",
                cognition_auto: bool | None = None,
-               command_policy: str = "", command_source: str = "") -> dict:
+               command_policy: str = "", command_source: str = "",
+               deviation: dict | None = None) -> dict:
     if cache is None:
         cache = {}
     state = load_state(path)
@@ -7893,8 +8311,13 @@ def close_task(path: str, *, by: str = "zcode-native", cognition_entry: str = ""
     }
     quality = check["quality"] if isinstance(check.get("quality"), dict) \
         else quality_summary(state, cache=cache)
+    # 偏差收口：用户/ Dot 明确接受的偏差必须体现在治理结论里，不能显示成无保留
+    # PASS。偏差记录在 `closure.deviation`，历史授权偏差记录不被改写。
+    accepted_deviation = normalize_deviation(deviation)
     # 原始质量结论与任务关闭状态分离：用户接受 PWW 不把 verdict 改写为 PASS。
     verdict = PWW if quality.get("verdict") == PWW else "pass"
+    if accepted_deviation:
+        verdict = DEVIATION_VERDICT
     closure_quality = {
         "verdict": quality.get("verdict"),
         "raw_verdict": quality.get("raw_verdict"),
@@ -7954,6 +8377,8 @@ def close_task(path: str, *, by: str = "zcode-native", cognition_entry: str = ""
         "cognition_entry": str(cognition_entry or "unspecified"),
         "cognition_schedule": schedule_snapshot,
         "verdict": verdict,
+        # 偏差事实与治理结论同处一个记录：读取方不必推断“为什么不是 pass”。
+        "deviation": accepted_deviation or None,
         "quality": closure_quality,
         "cognition_acceptance": cognition_acceptance,
         "iteration_id": _current_iteration_id(state),
@@ -7965,7 +8390,10 @@ def close_task(path: str, *, by: str = "zcode-native", cognition_entry: str = ""
     _history(state, "task_closed", {
         "verdict": verdict, "quality_verdict": quality.get("verdict"),
         "report_id": quality.get("report_id") or "",
-        "accepted_ids": closure_quality["accepted_ids"], "by": by})
+        "accepted_ids": closure_quality["accepted_ids"], "by": by,
+        "deviation": ({"text": accepted_deviation.get("text"),
+                       "accepted_by": accepted_deviation.get("accepted_by")}
+                      if accepted_deviation else None)})
     # 收口时结束当前迭代：否则状态里会留下 phase=RUNNING、ended=null 的迭代，
     # 与已 CLOSED 的任务自相矛盾。历史记录只增不改，这里只补 ended/phase。
     for iteration in state.get("iterations") or []:
@@ -7997,6 +8425,8 @@ def reopen_task(path: str, reason: str, *, authorized_by: str = "") -> dict:
         "closed": False,
         "closed_by": None,
         "verdict": None,
+        # 偏差事实随这次收口归档在 reopen_history.previous 里，不在新周期复用。
+        "deviation": None,
         "quality": None,
         "iteration_id": None,
         "closed_at": None,

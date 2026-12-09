@@ -88,9 +88,11 @@ class AutoDispatchBase(unittest.TestCase):
     def start_state(self, *, goal: str = "交付可复核结果",
                     contract: str = CONTRACT, risk: str = "medium",
                     kind: str = "architecture") -> dict:
-        return G.start_state(
+        state = G.start_state(
             self.state_path, goal=goal, contract=contract, risk=risk,
             task_id="auto-dispatch", workspace=self.dir, task_kind=kind)
+        F.allow_cognition(self.state_path)
+        return state
 
     def state(self) -> dict:
         return G.load_state(self.state_path)
@@ -127,7 +129,9 @@ class AutoDispatchBase(unittest.TestCase):
         return self.run_cli([
             "start", "--state", self.state_path, "--goal", "交付可复核结果",
             "--contract-file", self.contract_path, "--task-kind", "architecture",
-            "--workspace", self.dir, *extra])
+            "--workspace", self.dir,
+            "--intent", "用户已授权 CONSULT 认知咨询与 PLAN 方案规划调用，"
+                        "用于生命周期调度验证。", *extra])
 
     @contextlib.contextmanager
     def channel(self, *, auto: str = "on", error: Exception | None = None,

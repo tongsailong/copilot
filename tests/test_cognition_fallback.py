@@ -146,6 +146,7 @@ class FallbackBase(unittest.TestCase):
                       contract=F.CONTRACT, risk="medium",
                       task_id="fallback", workspace=self.dir,
                       task_kind="standard")
+        F.allow_cognition(self.state_path)
         self.materials = os.path.join(self.dir, "materials.md")
         with open(self.materials, "w", encoding="utf-8") as fh:
             fh.write("材料正文\n")
@@ -442,6 +443,7 @@ class ModelIsolationTests(FallbackBase):
         G.start_state(second_state, goal="第二个任务", contract=F.CONTRACT,
                       risk="medium", task_id="fallback-2",
                       workspace=second_dir, task_kind="standard")
+        F.allow_cognition(second_state)
         materials = os.path.join(second_dir, "materials.md")
         with open(materials, "w", encoding="utf-8") as fh:
             fh.write("材料正文\n")
@@ -548,7 +550,7 @@ class ReuseIsolationTests(FallbackBase):
 
 
 class ReviewModeFallbackTests(FallbackBase):
-    def _review(self, table: dict) -> tuple[int, str, str]:
+    def _review(self, table: dict, *extra: str) -> tuple[int, str, str]:
         def fake(_prompt, **kwargs):
             model = str(kwargs.get("model") or CC.DEFAULT_MODEL)
             self.calls.append(model)
@@ -570,11 +572,13 @@ class ReviewModeFallbackTests(FallbackBase):
                 contextlib.redirect_stdout(out), \
                 contextlib.redirect_stderr(err):
             code = CD.main(["cognition-review", "--state", self.state_path,
-                            "--materials", self.materials])
+                            "--materials", self.materials, *extra])
         return code, out.getvalue(), err.getvalue()
 
     def test_review_fallback_success_is_registered_as_astra_result(self):
-        code, out, _err = self._review({CC.DEFAULT_MODEL: overload_error()})
+        # v9.30.1：REVIEW 默认不再追加兜底出站；接管路径需显式 --allow-fallback。
+        code, out, _err = self._review({CC.DEFAULT_MODEL: overload_error()},
+                                       "--allow-fallback")
         self.assertEqual(code, 0)
         self.assertEqual(self.calls, [CC.DEFAULT_MODEL, CC.FALLBACK_MODEL])
         record = self.last_record()
@@ -586,13 +590,27 @@ class ReviewModeFallbackTests(FallbackBase):
 
     def test_review_auth_failure_returns_real_code_without_fallback(self):
         error = auth_error(401)
-        code, _out, _err = self._review({CC.DEFAULT_MODEL: error})
+        code, _out, _err = self._review({CC.DEFAULT_MODEL: error},
+                                        "--allow-fallback")
         self.assertEqual(code, error.exit_code)
         self.assertEqual(self.calls, [CC.DEFAULT_MODEL])
         record = self.last_record()
         self.assertEqual(record["status"], "failed")
         self.assertFalse(record["fallback_used"])
         self.assertEqual(record["fallback_denied"], "denied:upstream_auth")
+
+    def test_review_default_stops_after_primary_failure(self):
+        """授权只覆盖指定模型：默认不产生第二个出站请求（v9.30.1）。"""
+        error = overload_error()
+        code, _out, _err = self._review({CC.DEFAULT_MODEL: error})
+        self.assertEqual(code, error.exit_code)
+        self.assertEqual(self.calls, [CC.DEFAULT_MODEL])
+        record = self.last_record()
+        self.assertEqual(record["status"], "failed")
+        self.assertFalse(record["fallback_used"])
+        self.assertEqual(record["fallback_denied"],
+                         "unavailable:disabled-by-authorization")
+        self.assertTrue((record.get("authorization") or {}).get("fallback_disabled"))
 
 
 class FallbackStatsTests(FallbackBase):

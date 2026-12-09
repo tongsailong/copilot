@@ -224,6 +224,7 @@ class CognitionFailureTests(unittest.TestCase):
         G.start_state(self.state_path, goal="认知失败不阻断", contract=CONTRACT,
                       task_id="v913-cognition", workspace=self.dir,
                       task_kind="architecture", test_policy={"required": False})
+        F.allow_cognition(self.state_path)
         state = G.load_state(self.state_path)
         synced = G.sync_cognition_schedule(state, policy="auto",
                                            auto_execution=True, origin="test")
@@ -403,6 +404,7 @@ class ObligationFixture(unittest.TestCase):
         G.start_state(self.state_path, goal="义务终态", contract=CONTRACT,
                       task_id="v913-obligation", workspace=self.dir,
                       task_kind="architecture", test_policy={"required": False})
+        F.allow_cognition(self.state_path)
         state = G.load_state(self.state_path)
         synced = G.sync_cognition_schedule(
             state, policy=self.POLICY,

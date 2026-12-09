@@ -81,11 +81,13 @@ class TierBase(unittest.TestCase):
                     contract: str = CONTRACT, risk: str = "medium",
                     kind: str = "standard", intent: str = "",
                     triggers: list[str] | None = None) -> dict:
-        return G.start_state(
+        state = G.start_state(
             self.state_path, goal=goal, contract=contract, risk=risk,
             task_id="tier-task", workspace=self.dir, task_kind=kind,
             triggers=triggers or [], intent=intent,
             test_policy={"required": False} if risk == "high" else None)
+        F.allow_cognition(self.state_path)
+        return state
 
     def write_contract(self, text: str = CONTRACT) -> None:
         with open(self.contract_path, "w", encoding="utf-8") as fh:
@@ -304,7 +306,9 @@ class AutoExecutionTests(TierBase):
             code, out, err = self.run_cli([
                 "start", "--state", self.state_path, "--goal", "交付可复核结果",
                 "--contract-file", self.contract_path, "--task-kind", "feature",
-                "--trigger", "core-logic", "--cognition", "auto", "--workspace", self.dir])
+                "--trigger", "core-logic", "--cognition", "auto",
+                "--workspace", self.dir,
+                "--intent", "授权一次 CONSULT 调用。"])
         self.assertEqual(code, 0, err)
         self.assertEqual(calls["count"], 1)
         self.assertIn("已执行义务", out)
@@ -425,6 +429,7 @@ class ClosureWindowTests(TierBase):
             task_kind="feature", triggers=["architecture"],
             test_policy={"required": True,
                          "commands": ["python3 -m unittest"]})
+        F.allow_cognition(self.state_path)
 
     def covered(self) -> None:
         self.start_strict()
@@ -587,8 +592,9 @@ class StatsOutputTests(TierBase):
             code, _out, err = self.run_cli([
                 "start", "--state", self.state_path, "--goal", "交付可复核结果",
                 "--contract-file", self.contract_path,
-                "--task-kind", "architecture", "--intent", GOVERNANCE_INTENT, "--cognition", "auto",
-                "--workspace", self.dir])
+                "--task-kind", "architecture",
+                "--intent", GOVERNANCE_INTENT + "。用户已授权 CONSULT 认知咨询调用。",
+                "--cognition", "auto", "--workspace", self.dir])
         self.assertEqual(code, 0, err)
         self.assertEqual(channel["count"], 1)
         code, out, _err = self.run_cli(

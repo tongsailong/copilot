@@ -173,9 +173,11 @@ class VisualAdmissionTests(unittest.TestCase):
     # ── 夹具 ──────────────────────────────────────────────────────────
     def start(self, *, kind: str = "product-design",
               goal: str = "评审页面布局质量") -> dict:
-        return G.start_state(
+        state = G.start_state(
             self.state_path, goal=goal, contract=CONTRACT, risk="low",
             task_id="v919-image", workspace=self.dir, task_kind=kind)
+        F.allow_cognition(self.state_path)
+        return state
 
     def state(self) -> dict:
         return G.load_state(self.state_path)

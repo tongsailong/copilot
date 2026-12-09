@@ -123,6 +123,7 @@ class DispatchMigrationTests(unittest.TestCase):
                       contract=F.CONTRACT, risk="medium",
                       task_id="astra-migration", workspace=self.dir,
                       task_kind="standard")
+        F.allow_cognition(self.state_path)
         self.materials = os.path.join(self.dir, "materials.md")
         with open(self.materials, "w", encoding="utf-8") as fh:
             fh.write("材料正文\n")
@@ -228,6 +229,7 @@ class RegistrationNoImplicitCallTests(unittest.TestCase):
                       # 方案类任务＝真实的认知价值信号：默认 standard/medium 不再
                       # 产生任何义务（P0-3），这里要验证的是“显式 auto 会执行”。
                       task_kind="architecture")
+        F.allow_cognition(self.state_path)
         self.materials = os.path.join(self.dir, "materials.md")
         with open(self.materials, "w", encoding="utf-8") as fh:
             fh.write("材料正文\n")
@@ -293,6 +295,7 @@ class ReuseEfficiencyTests(unittest.TestCase):
                       contract=F.CONTRACT, risk="medium",
                       task_id="astra-reuse", workspace=self.dir,
                       task_kind="standard")
+        F.allow_cognition(self.state_path)
         self.materials = os.path.join(self.dir, "materials.md")
         with open(self.materials, "w", encoding="utf-8") as fh:
             fh.write("材料正文\n")
@@ -475,6 +478,7 @@ class ResponseIntegrityTests(unittest.TestCase):
         self.state_path = os.path.join(self.dir, "state.json")
         G.start_state(self.state_path, goal="目标", contract=F.CONTRACT,
                       risk="medium", task_id="astra-integrity")
+        F.allow_cognition(self.state_path)
         self.materials = os.path.join(self.dir, "materials.md")
         with open(self.materials, "w", encoding="utf-8") as fh:
             fh.write("材料正文\n")

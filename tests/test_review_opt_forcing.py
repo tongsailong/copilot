@@ -49,7 +49,7 @@ def think_result(*, requested: str = CC.MODEL, actual: str = "",
                  fallback: bool = False, mode: str = "CONSULT") -> dict:
     """构造一次已完成的认知调用结果（默认真实主模型答复）。"""
     actual = actual or requested
-    return {
+    payload = {
         "schema": CC.THINK_SCHEMA, "mode": mode,
         "model": actual, "model_resolved": actual,
         "requested_model": requested, "actual_model": actual,
@@ -66,6 +66,14 @@ def think_result(*, requested: str = CC.MODEL, actual: str = "",
         "risks": [], "priority": [], "verify": [], "reconsult": [],
         "unverified": [], "completed_at": G.now_iso(),
     }
+    if mode == "REVIEW":
+        payload.update({
+            "schema": CC.REVIEW_SCHEMA, "verdict": "pass",
+            "findings": [], "findings_count": {"blocking": 0, "major": 0,
+                                              "minor": 0, "info": 0},
+            "materials_reviewed": [], "verdict_adjusted": [],
+        })
+    return payload
 
 
 class ReviewOptBase(unittest.TestCase):
@@ -131,12 +139,13 @@ class ReviewOptBase(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {"COPILOT_COGNITION_AUTO": auto}), \
                 mock.patch.object(CC, "run_consult", side_effect=fake("CONSULT")), \
-                mock.patch.object(CC, "run_plan", side_effect=fake("PLAN")):
+                mock.patch.object(CC, "run_plan", side_effect=fake("PLAN")), \
+                mock.patch.object(CC, "run_review", side_effect=fake("REVIEW")):
             yield calls
 
     def record_call(self, *, requested: str = CC.MODEL, actual: str = "",
                     fallback: bool = False, obligation_id: str = "",
-                    mode: str = "CONSULT") -> dict:
+                    mode: str = "REVIEW") -> dict:
         return G.record_cognition_call(
             self.state_path, think_result(requested=requested, actual=actual,
                                           fallback=fallback, mode=mode),
@@ -159,8 +168,8 @@ class ForcedTriggerTests(ReviewOptBase):
         self.assertEqual(SCH.obligations(self.state()), [])
         self.assertEqual(SCH.task_stats(self.state())["metrics"]["expected"], 0)
 
-    def test_t0_review_opt_forces_startup_consult(self):
-        """T0 评审优化任务：等级仍是 T0，但强制 A 窗口与主模型义务。"""
+    def test_t0_review_opt_forces_startup_review(self):
+        """T0 评审优化任务：等级仍是 T0，但强制 A 窗口与主模型 REVIEW 义务。"""
         self.start_state(goal="交付可复核结果", kind="mechanical", risk="low",
                          intent=REVIEW_OPT_INTENT)
         state = self.state()
@@ -172,7 +181,9 @@ class ForcedTriggerTests(ReviewOptBase):
         self.assertEqual(profile["windows"], ["A"])
         self.assertIn("评审优化", profile["tier_reason"])
         advice = G.cognition_advice_summary(state)
-        self.assertEqual(advice["action"], "consult")
+        # 专项三：评审优化执行的是独立 REVIEW，不再自动派生 CONSULT。
+        self.assertEqual(advice["action"], "review")
+        self.assertEqual(advice["mode"], "REVIEW")
         self.assertEqual(advice["family"], "A")
         self.assertTrue(advice["review_optimization_required"])
         self.assertTrue(advice["require_primary_model"])
@@ -266,6 +277,7 @@ class ForcedTriggerTests(ReviewOptBase):
                      if item.get("status") == "completed"]
         self.assertEqual(len(completed), 1)
         record = completed[0]
+        self.assertEqual(record["mode"], "REVIEW")
         self.assertEqual(record["dispatch"], "auto-obligation")
         self.assertEqual(record["cognition_family"], "A")
         self.assertTrue(record["primary_model_confirmed"])
@@ -425,7 +437,9 @@ class IntentScopeTests(ReviewOptBase):
             with self.subTest(text=text):
                 out = self.detect(text)
                 self.assertFalse(out["hit"], f"{text} → {out}")
-                self.assertEqual(out["source"], "none")
+                # 纯引用/讨论框架的子句会在 source 上写明 `intent-reference`
+                # （v9.30.1：回顾与讨论不再被当成本轮评审请求）；两者都是不命中。
+                self.assertIn(out["source"], ("none", "intent-reference"))
 
     def test_quoted_reference_does_not_create_paid_call(self):
         """引用/转述一段评审请求不是本轮要求：不建义务、不产生付费调用。
@@ -866,16 +880,21 @@ class MaterialsTests(ReviewOptBase):
 # ── D. 流程治理 ───────────────────────────────────────────────────────────
 class GovernanceBoundaryTests(ReviewOptBase):
     def test_review_opt_advice_stays_advisory(self):
-        """评审优化不进入 Finding 台账、不建 REVIEW 义务、不改任务阶段。"""
+        """评审优化走独立 REVIEW，但结论仍是 advisory：不进台账、不改阶段。"""
         self.start_state(goal="交付可复核结果", kind="mechanical", risk="low",
                          intent=REVIEW_OPT_INTENT)
         self.sync(origin="start")
         state = self.state()
         ledger = state.get("finding_ledger") or {}
         self.assertEqual(ledger.get("items") or [], [])
-        self.assertEqual(self.obligations("REVIEW"), [])
+        # 未执行前没有调用记录；强制义务本身以 REVIEW 模式物化（独立评审，
+        # 不再借用 CONSULT 通道）。
         self.assertEqual([item for item in self.calls()
                           if item.get("mode") == "REVIEW"], [])
+        rows = self.obligations("A")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["mode"], "REVIEW")
+        self.assertTrue(rows[0]["require_primary_model"])
         self.assertIn(G.evaluate(state)["phase"], ("RUNNING", "PARTIAL"))
 
     def test_formal_review_request_path_unchanged(self):
