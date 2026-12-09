@@ -718,7 +718,9 @@ class FindingFixTests(AuthzBase):
             posts.append(str(body.get("model") or ""))
             return self.provider_response(self.provider_reply())
 
-        with mock.patch.object(CC, "_post_once", side_effect=post):
+        with mock.patch.object(CC, "resolve_api_key",
+                               return_value="test-api-key"), \
+                mock.patch.object(CC, "_post_once", side_effect=post):
             code, _out, err = self.run_cli([
                 "cognition-review", "--state", self.state_path,
                 "--materials", self.materials_path])
@@ -745,14 +747,18 @@ class FindingFixTests(AuthzBase):
             posts["n"] += 1
             return failing()
 
-        with mock.patch.object(CC, "_post_once", side_effect=post):
+        with mock.patch.object(CC, "resolve_api_key",
+                               return_value="test-api-key"), \
+                mock.patch.object(CC, "_post_once", side_effect=post):
             code, _out, _err = self.run_cli([
                 "cognition-review", "--state", self.state_path,
                 "--materials", self.materials_path])
         self.assertNotEqual(code, 0, "REVIEW 失败必须如实非零")
         self.assertEqual(posts["n"], 1, "默认不得为该次授权再发出站请求")
 
-        with mock.patch.object(CC, "_post_once", side_effect=post):
+        with mock.patch.object(CC, "resolve_api_key",
+                               return_value="test-api-key"), \
+                mock.patch.object(CC, "_post_once", side_effect=post):
             code2, _out2, _err2 = self.run_cli([
                 "cognition-review", "--state", self.state_path,
                 "--materials", self.materials_path, "--allow-fallback",
