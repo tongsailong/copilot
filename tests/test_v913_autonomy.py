@@ -299,12 +299,14 @@ class CognitionFailureTests(unittest.TestCase):
 
 # ── T4：Stop / 跨会话恢复 ─────────────────────────────────────────────────
 class CrossSessionRecoveryTests(AutonomyBase):
-    def test_foreign_session_allows_but_bound_session_blocks(self):
+    def test_foreign_and_bound_session_both_allow(self):
+        # 本次 Hook 精简后任务推进/收口由 Dot 负责：Stop 守卫不再因“绑定会话仍有必续工作”
+        # 强制续跑；外部会话与本会话都只做安全兜底后放行。
         proc = self.run_guard(session=OTHER)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         proc = self.run_guard(session=SESSION)
-        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        self.assertIn("续跑守卫", proc.stderr)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stderr.strip(), "")
 
     def test_session_start_restores_next_step(self):
         self.run_cli("copilot_auto.py", "drive", "--state", self.state_path)

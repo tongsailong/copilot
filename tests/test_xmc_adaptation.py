@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""xmc=3 适配回归：单回合 3 次续跑上限、跨回合交接与 Goal 模式边界。
+"""xmc=3 适配回归：宿主续跑上限、跨回合交接与 Goal 模式边界。
 
-宿主每回合最多接受 3 次 Stop 自动续跑（发行版硬编码），第 4 次起退出码 2 被忽略。
-守卫因此必须把“上限存在、剩余次数不可知、一次拦截做一件可验证的事、结束前落盘、
-不得改状态规避”写进注入文本，同时保持只读、不持久化计数器。
+宿主每回合最多接受 3 次 Stop 自动续跑（发行版硬编码）。本次 Hook 精简后任务推进与收口由
+Dot 负责：Stop 守卫**不再**据此强制续跑，只保留只读安全兜底（输入落地/损坏
+fail-closed/Capture）。守卫必须保持只读、不写状态、不持久化任何计数器。
 """
 from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -96,70 +95,22 @@ class WorkspaceCase(unittest.TestCase):
         )
 
 
-class ContinuationCapTests(WorkspaceCase):
-    def test_states_host_cap_and_its_origin(self):
+class StopSafetyOnlyTests(WorkspaceCase):
+    def test_bound_task_guard_allows_without_forced_continuation(self):
+        # 绑定会话仍有必续工作时，Stop 守卫不再以退出码 2 强制续跑。
         proc = self.run_guard()
-        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        text = proc.stderr
-        self.assertIn("3 次", text)
-        self.assertIn("硬编码", text)
-        self.assertIn("不可配置", text)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stderr.strip(), "")
+        self.assertEqual(proc.stdout.strip(), "")
 
-    def test_does_not_fabricate_remaining_count(self):
-        for continued in (False, True):
-            proc = self.run_guard(payload={"cwd": self.workspace,
-                                           "stop_hook_active": continued})
-            text = proc.stderr
-            # 守卫拿不到计数：不得给出剩余次数或“最后一次”的断言。
-            self.assertIsNone(re.search(r"还剩\s*\d", text), text)
-            self.assertIsNone(re.search(r"还有\s*\d+\s*次", text), text)
-            self.assertIsNone(re.search(r"剩余\s*\d+\s*次", text), text)
-            self.assertNotIn("下一次 Stop", text)
-            self.assertNotIn("将放行", text)
-            self.assertNotIn("最后一次机会", text)
-            if continued:
-                self.assertIn("剩余次数未知", text)
-
-    def test_one_minimal_verifiable_unit_per_interception(self):
-        text = self.run_guard().stderr
-        self.assertIn("最小可验证工作单元", text)
-        self.assertIn("一个工作项或一条完成条件", text)
-        self.assertIn("不要用只读核对", text)
-
-    def test_requires_persisted_handoff_before_ending(self):
-        text = self.run_guard().stderr
-        self.assertIn("落盘", text)
-        self.assertIn("record/report", text)
-        self.assertIn("evidence --add", text)
-        self.assertIn("未完成工作项", text)
-        self.assertIn("不重做已完成工作", text)
-        self.assertIn("不覆盖既有证据", text)
-
-    def test_emits_copyable_absolute_resume_command(self):
-        text = self.run_guard().stderr
-        self.assertIn("可原样粘贴的续接命令", text)
-        self.assertIn(os.path.join(SCRIPTS, "copilot_auto.py"), text)
-        self.assertIn("drive --state " + os.path.abspath(self.state_path), text)
-
-    def test_forbids_status_rewrite_to_evade_host_limit(self):
-        text = self.run_guard().stderr
-        self.assertIn("不得为结束回合把 PARTIAL 改写成 BLOCKED 或 PASS", text)
-        self.assertIn("改状态规避", text)
-        self.assertIn("G1–G3", text)
-
-    def test_third_continuation_keeps_full_handoff_and_read_only(self):
+    def test_guard_is_read_only(self):
         state_before = read_bytes(self.state_path)
         session_before = read_bytes(os.path.join(self.task_dir, "session.json"))
         listing_before = sorted(os.listdir(self.task_dir))
         for _ in range(3):
             proc = self.run_guard(payload={"cwd": self.workspace,
                                            "stop_hook_active": True})
-            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-            text = proc.stderr
-            self.assertIn("可原样粘贴的续接命令", text)
-            self.assertIn(self.state_path, text)
-            self.assertIn("落盘", text)
-            self.assertLessEqual(len(text), 4000, "宿主把 stderr 截断到 4000 字符")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         # 守卫只读：不写状态、不写绑定、不产生计数器文件。
         self.assertEqual(read_bytes(self.state_path), state_before)
         self.assertEqual(read_bytes(os.path.join(self.task_dir, "session.json")),
@@ -191,10 +142,7 @@ class CrossTurnResumeTests(WorkspaceCase):
         self.assertIn(bound.returncode, (0, 10, 11), bound.stdout + bound.stderr)
 
         proc = self.run_guard(session=NEW_SESSION)
-        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        # 按状态文件的完整路径断言，而不是任务目录名（"t1"/"t9"）：临时目录的
-        # 随机后缀本身就可能包含这些短串，会让断言假过或假失败。
-        self.assertIn(self.task_dir, proc.stderr)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
         state = G.load_state(self.state_path)
         actions = {a["id"]: a for a in state["actions"]}
@@ -218,19 +166,23 @@ class CrossTurnResumeTests(WorkspaceCase):
                   encoding="utf-8") as fh:
             json.dump({"sessions": [{"session_id": SESSION,
                                     "at": "2026-11-20T00:00:00+00:00"}]}, fh)
+        # 隔离的可观测信号：在另一个工作区放一个“本会话绑定但状态损坏”的任务。
+        # 若守卫越界读取它，就会 fail-closed（exit 2）；只读本工作区才可能 exit 0。
+        canary_dir = os.path.join(other.name, ".copilot-tasks", "t9-corrupt")
+        os.makedirs(canary_dir, exist_ok=True)
+        with open(os.path.join(canary_dir, "state.json"), "w", encoding="utf-8") as fh:
+            fh.write("{broken json")
+        with open(os.path.join(canary_dir, "session.json"), "w", encoding="utf-8") as fh:
+            json.dump({"sessions": [{"session_id": SESSION,
+                                    "at": "2026-11-20T00:00:00+00:00"}]}, fh)
 
         here = self.run_guard()
-        self.assertEqual(here.returncode, 2, here.stdout + here.stderr)
-        # 用完整路径定位工作区，避免随机临时目录名（可能含 "t1"/"t9"）造成串扰误判。
-        self.assertIn(self.task_dir, here.stderr)
-        self.assertNotIn(other_dir, here.stderr,
-                         "不得把其它工作区的任务当成当前任务")
-
+        self.assertEqual(here.returncode, 0, here.stdout + here.stderr)
+        self.assertEqual(here.stderr.strip(), "")
+        # 反向验证哨兵本身有效：在另一个工作区里它就是 fail-closed 的触发源。
         there = self.run_guard(payload={"cwd": other.name})
         self.assertEqual(there.returncode, 2, there.stdout + there.stderr)
-        self.assertIn(other_dir, there.stderr)
-        self.assertNotIn(self.task_dir, there.stderr,
-                         "不得把本工作区的任务带进其它工作区")
+        self.assertIn("异常", there.stderr)
 
 
 class GoalModeDocsTests(unittest.TestCase):

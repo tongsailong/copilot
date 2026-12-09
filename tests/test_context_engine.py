@@ -450,15 +450,18 @@ class WiringTests(ContextEngineBase):
             json.dump({"task_id": "task-test", "workspace": self.ws,
                        "goal": "g", "contract": {"criteria": []}}, fh)
 
-    def test_session_start_text_has_project_context(self):
+    def test_session_start_text_has_no_project_context(self):
+        """SessionStart 快照只给任务定位信息：不再扫描 git/Memory/Vault 项目现场。"""
         row = {"task_id": "task-test", "phase": "RUNNING", "reason": "继续",
                "unmet_criteria": ["C1"], "next_command": "",
                "state_path": self.state_path,
                "task_dir": os.path.dirname(self.state_path)}
         text = GUARD._session_start_text([row], None, root=self.ws)
-        self.assertIn("项目现场", text)
-        self.assertIn("原生 Memory", text)
-        self.assertIn("context_engine.py", text)
+        self.assertNotIn("项目现场", text)
+        self.assertNotIn("原生 Memory", text)
+        self.assertNotIn("context_engine.py", text)
+        self.assertIn("task-test", text)
+        self.assertIn("C1", text)
         self.assertLessEqual(len(text), GUARD.SESSION_START_LIMIT)
         self.assertTrue(text.startswith(GUARD.SESSION_START_OPEN))
 
@@ -634,23 +637,24 @@ class HardeningTests(ContextEngineBase):
         self.assertTrue(any("符号链接" in note for note in result["notes"]))
 
     def test_session_start_git_unknown_is_not_clean(self):
-        fake = {"project": {"root": self.ws, "basename": "demo", "slug": "demo",
-                            "hash16": "0" * 16},
-                "git": {"available": True, "root": self.ws, "branch": "main",
-                        "head": "a" * 40, "dirty": None, "untracked": None},
-                "memory": [], "memory_root": self.memory_root,
-                "vault": {"root": self.vault_root, "status": "available"}, "rules": []}
-        state_path = os.path.join(self.base, "task", "state.json")
-        os.makedirs(os.path.dirname(state_path), exist_ok=True)
-        with open(state_path, "w", encoding="utf-8") as fh:
-            json.dump({"task_id": "task-test", "workspace": self.ws}, fh)
-        row = {"task_id": "task-test", "phase": "RUNNING", "reason": "",
-               "unmet_criteria": [], "next_command": "",
-               "state_path": state_path, "task_dir": os.path.dirname(state_path)}
-        with mock.patch.object(CE, "resolve", return_value=fake):
-            text = GUARD._session_start_text([row], None, root=self.ws)
-        self.assertIn("工作区 未知", text)
-        self.assertNotIn("工作区 clean", text)
+        """git 状态未知时现场文本必须写明“未知”，不得当成 clean。
+
+        该渲染已从 SessionStart 快照移到 Context Engine 的现场事实包
+        （`site_digest`），回归断言随之落到新住所。
+        """
+        fake_git = {"available": True, "root": self.ws, "branch": "main",
+                    "head": "a" * 40, "dirty": None, "untracked": None}
+        with mock.patch.object(CE, "_git_snapshot", return_value=fake_git), \
+                mock.patch.object(CE, "_git_status_rows",
+                                  return_value=(None, "git status 失败")), \
+                mock.patch.object(CE, "_worktree_digest",
+                                  return_value=("", "", {})):
+            result = CE.site_digest(self.ws)
+        self.assertIn("工作区 未知", result["text"])
+        self.assertIn("不是 clean", result["text"])
+        baseline = [ln for ln in result["text"].splitlines()
+                    if ln.startswith("- 工程基线：")][0]
+        self.assertNotIn("工作区 clean", baseline)
 
     def test_status_hint_quotes_workspace_path(self):
         spaced = os.path.join(self.base, "ws with space")

@@ -284,16 +284,10 @@ python3 -B scripts/copilot_dispatch.py cognition-consult --state <state.json> \
 - 仍是 advisory：不进入 Finding 台账、不改 G1–G3、不派生 `authorize-review`。
   正式 REVIEW 的准入（`review-admission --review-request`）与 fail-closed 契约不变。
 - 普通任务（未命中）的 T0–T3 窗口与非评审优化的“优化”表述不受影响。
-- **自然语言入口**：UserPromptSubmit 钩子对当轮用户原话跑同一套识别，命中即注入
-  `<copilot-review-opt>` 入口提示（建任务命令、真实主模型认知、结论只作 advisory、
-  治理元数据不碰工程文件），并写 `.copilot-tasks/.review-opt-pending/<session>.json`。
-  Stop 在该标记仍存在且本会话没有已核销 `require_primary_model` 义务时 exit 2 机械提醒
-  **至多 3 次**（每次未核销都阻断；用尽后放行但保留标记供审计，已核销即清除），这样
-  “自然语言 → 建任务 → 真实主模型认知”不依赖模型自觉。提醒文本不提供“可直接结束回合”
-  的等价出口，并写明确定性识别口径是权威、该次调用属机制自身任务成本、只写 Git 忽略的
-  治理元数据（真实 GUI 两次实测：只提醒一次时主代理会以“机制名提及”“需单独授权”为由
-  自行豁免）。钩子不建任务、不写任务状态、不调用模型；义务仍只在任务内由调度器物化，
-  钩子不代替 `start`。
+- **自然语言入口**：识别口径只在 Copilot 任务内由 `start`/`plan` 对原始意图（`--intent`）
+  应用，命中即打开 `require_primary_model` 义务。**UserPromptSubmit/Stop 钩子不再做自动注入
+  或多次提醒**（本次精简移除，避免“提到评审/机制”等无关表述被误触发）。钩子不建任务、不写状态、
+  不调用模型；识别口径不因钩子而改变，用户明确取消或用普通 `cognition-review` 都不产生冲突提醒。
 
 ## 4. 标准回合
 
