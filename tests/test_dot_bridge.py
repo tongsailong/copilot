@@ -757,3 +757,84 @@ class ReplyBindingTests(BridgeBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ForeignMarkerScopeTests(BridgeBase):
+    """串台标记（v10.0）：只有“唯一属于另一个请求”的标记才算外来。
+
+    任务级 ACK 之类的标记被多个请求共享：回复里引用它既不构成串台证据，
+    也不是归属凭证。归属仍只由本请求自己的独立证据决定（首行请求标识）。
+    """
+
+    def test_shared_task_marker_is_not_foreign(self):
+        first = self.prepare(message="请求一", end_marker="[ACK-TASK]",
+                             request_id="DRQ-TEST-SHARE-1")["request"]
+        self.prepare(message="请求二", end_marker="[ACK-TASK]",
+                     request_id="DRQ-TEST-SHARE-2")
+        self.prepare(message="请求三", end_marker="[ACK-TASK]",
+                     request_id="DRQ-TEST-SHARE-3")
+        foreign = B.foreign_binding_markers(self.root, first["request_id"])
+        self.assertNotIn("[ACK-TASK]", foreign)
+        self.assertNotIn(first["message"]["marker"], foreign)
+
+    def test_unique_other_marker_is_foreign(self):
+        self.prepare(message="旧请求", end_marker="[ACK-TASK]",
+                     request_id="DRQ-TEST-SHARE-1")
+        other = self.prepare(message="另一个请求", end_marker="[END-OTHER]",
+                             request_id="DRQ-TEST-UNIQ-1")["request"]
+        foreign = B.foreign_binding_markers(self.root,
+                                            "DRQ-TEST-SHARE-1")
+        self.assertIn("[END-OTHER]", foreign)
+        self.assertIn(other["message"]["marker"], foreign)
+
+    def test_reply_echoing_shared_ack_is_accepted(self):
+        request = self.prepare(message="请回复。", end_marker="[ACK-TASK]",
+                               request_id="DRQ-TEST-ACK-A")["request"]
+        self.prepare(message="另一件事", end_marker="[ACK-TASK]",
+                     request_id="DRQ-TEST-ACK-B")
+        self.consume(request["request_id"])
+        self.sent(request)
+        B.ingest_result(self.root, result=self.result(
+            request, state="WAITING", result_id="R2"))
+        text = (f"{request['message']['marker']}\n结论：已核对。\n[ACK-TASK]")
+        result = B.ingest_result(self.root, result=self.result(
+            request, **self.reply_result(request, text=text)))
+        self.assertEqual(result["state"], "RECEIVED")
+
+
+class PrepareMarkerDedupTests(BridgeBase):
+    def test_caller_body_with_own_marker_is_not_duplicated(self):
+        marker = "[COPILOT-REQ:DRQ-TEST-DUP-1]"
+        request = self.prepare(message=f"{marker}\n正文第一行",
+                               request_id="DRQ-TEST-DUP-1")["request"]
+        text = request["message"]["text"]
+        # 外发首行唯一；正文自带的标识不再额外前置一行（契约块里的那一份是
+        # 发给 Dot 的回复要求，不属于重复提示）。
+        self.assertEqual(text.split("\n")[0], marker)
+        self.assertEqual(text.count("正文第一行"), 1)
+        self.assertFalse(text.startswith(marker + "\n" + marker))
+
+    def test_foreign_marker_in_body_still_gets_own_prefix(self):
+        other = "[COPILOT-REQ:DRQ-TEST-OTHER-9]"
+        request = self.prepare(message=f"{other}\n正文",
+                               request_id="DRQ-TEST-DUP-2")["request"]
+        text = request["message"]["text"]
+        self.assertTrue(text.startswith("[COPILOT-REQ:DRQ-TEST-DUP-2]\n"))
+        self.assertIn(other, request["reply_contract"]["body_markers"])
+
+    def test_leading_blank_lines_do_not_push_marker_off_first_line(self):
+        marker = "[COPILOT-REQ:DRQ-TEST-DUP-3]"
+        request = self.prepare(message=f"\n\n{marker}\n正文",
+                               request_id="DRQ-TEST-DUP-3")["request"]
+        text = request["message"]["text"]
+        self.assertEqual(text.split("\n")[0], marker)
+        self.assertFalse(text.startswith("\n"))
+
+    def test_marker_with_suffix_is_treated_as_body(self):
+        marker = "[COPILOT-REQ:DRQ-TEST-DUP-4]"
+        request = self.prepare(message=f"{marker} 附言\n正文",
+                               request_id="DRQ-TEST-DUP-4")["request"]
+        text = request["message"]["text"]
+        # 带后缀的不是独立规范首行：仍补自己的首行，后缀内容保留在正文。
+        self.assertTrue(text.startswith(marker + "\n" + marker + " 附言\n"))
+        self.assertIn("附言", text)

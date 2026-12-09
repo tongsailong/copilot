@@ -19,7 +19,19 @@ SOL PLAN/CONSULT；REVIEW 只在用户明确要求时由 `gpt-6.2-sol` 零工具
 模型级/传输级故障时唯一的单次兜底目标）。没有第二认知通道、没有 `--model` 切换；兜底只有
 一次、同一认知对象、不写默认模型、不切 Provider、不产生第三次尝试。
 
-当前基线 **v9.30.1**（Dot 主导，Copilot 仅 REVIEW）：
+当前基线 **v10.0.0**（Dot 主导，Copilot 仅通信与 REVIEW）：
+
+- **轻量通信层（v10.0）**：连接入口 `dot_control.py attach` 一次给出身份、会话与活动
+  请求；身份每次从 `config.json` 重读，`.dot/session.json` 只记上次连接事实（不是凭证），
+  连接路径不读 Git/Memory/Vault、不物化认知义务、不调用模型。`bridge-open` 合并准备与
+  发送前核对清单（许可仍须点击前单独消耗，prepare≠sent），`bridge-close` 合并
+  RECEIVED→RECORDED→DISPOSED（非法状态直接拒绝），`bridge-list` 默认紧凑（`--full` 取
+  完整信封），`bridge-ingest` 支持多个 `--result-file` 按序吸收、任一被拒即停。
+  消息保真：`dot_store.render_message` 折叠成对单 `*`/`_` 强调（浏览器同样会吃掉），
+  代码片段/代码块/字面标识符原样保留；串台判定只认“唯一属于另一请求”的标记，
+  共享任务级 ACK 既不构成串台证据也不是归属凭证。收口主体 `--by dot` 必须同时给出
+  `--dot-request`，且该请求同任务、已 DISPOSED、disposition=accepted、带回执 sha。
+  以下 v9.30.1 授权基线继续有效。
 
 - **授权闸门（v9.30.1）**：识别不等于授权。`review_policy.call_authorization` 只从用户原始
   意图解析各模式的 `granted`/`denied`/`unknown`（否定/禁止、历史回顾、机制讨论、普通交付

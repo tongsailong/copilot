@@ -20,6 +20,7 @@ SCRIPTS = os.path.join(ROOT, "scripts")
 sys.path.insert(0, SCRIPTS)
 
 import dot_bridge as B  # noqa: E402
+import dot_control as C  # noqa: E402
 import dot_store as S  # noqa: E402
 
 SCRIPT = os.path.join(SCRIPTS, "dot_control.py")
@@ -36,6 +37,11 @@ def run(ws: str, *args, timeout: float = 60.0):
         except json.JSONDecodeError:
             payload = {"raw": proc.stdout}
     return proc.returncode, payload, proc.stderr
+
+
+def read_file(path: str) -> bytes:
+    with open(path, "rb") as fh:
+        return fh.read()
 
 
 def run_many(ws: str, argvs, timeout: float = 60.0):
@@ -270,3 +276,239 @@ class StatusTests(ControlBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AttachTests(ControlBase):
+    """热连接入口（v10.0）：一次调用给出身份、会话与活动请求。
+
+    身份每次都从 config.json 重读；热缓存只记录上次连接事实，不是凭证。
+    """
+
+    def configure(self, tab="42"):
+        code, payload, err = run(self.ws, "configure", "--workspace", self.ws,
+                                 "--dot-id", "dot1", "--chat-id", "chat1",
+                                 "--tab-id", tab)
+        self.assertEqual(code, 0, payload or err)
+        return payload
+
+    def attach(self, *extra):
+        code, payload, err = run(self.ws, "attach", "--workspace", self.ws, *extra)
+        self.assertEqual(code, 0, payload or err)
+        return payload
+
+    def test_attach_reports_identity_and_warms_cache(self):
+        self.configure()
+        first = self.attach()
+        self.assertTrue(first["attached"])
+        self.assertEqual(first["identity"]["dot_id"], "dot1")
+        self.assertEqual(first["identity"]["identity_source"], "config.json")
+        self.assertEqual(first["warm"]["state"], "absent")
+        # 只是本地预检：不宣告浏览器已连接或已复用（v10.0 REVIEW F4）。
+        self.assertEqual(first["connection"], "local-precheck")
+        self.assertFalse(first["browser_verified"])
+        self.assertTrue(first["warm"]["written"])
+        self.assertFalse(first["cost"]["browser"])
+        self.assertEqual(first["cost"]["model_calls"], 0)
+        second = self.attach()
+        self.assertEqual(second["warm"]["state"], "ok")
+        self.assertEqual(second["warm"]["attach_count"], 2)
+
+    def test_identity_is_reread_every_time(self):
+        self.configure("42")
+        self.attach()
+        self.configure("77")
+        payload = self.attach()
+        self.assertEqual(payload["identity"]["tab_id"], "77")
+        self.assertTrue(payload["warm"]["identity_changed"])
+
+    def test_corrupt_cache_does_not_block_attach(self):
+        self.configure()
+        cache = os.path.join(self.root, "session.json")
+        with open(cache, "w", encoding="utf-8") as fh:
+            fh.write("{broken")
+        payload = self.attach()
+        self.assertTrue(payload["attached"])
+        self.assertEqual(payload["warm"]["state"], "corrupt")
+        # 损坏缓存被重建为可用缓存。
+        with open(cache, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["schema"], "copilot-dot-session/v1")
+
+    def test_active_requests_are_limited_but_counted(self):
+        self.configure()
+        for index in range(3):
+            self.prepare(message=f"请求 {index}")
+        payload = self.attach("--max-active", "2")
+        self.assertEqual(payload["active_count"], 3)
+        self.assertEqual(len(payload["active_requests"]), 2)
+
+    def test_attach_does_not_materialize_cognition(self):
+        import governance as G
+        self.configure()
+        task_dir = os.path.join(self.ws, ".copilot-tasks", "t1")
+        os.makedirs(task_dir, exist_ok=True)
+        path = os.path.join(task_dir, "state.json")
+        G.start_state(path, goal="连接入口不触发认知", contract="## 完成条件\n- 完成\n",
+                      test_policy={"required": False}, workspace=self.ws,
+                      cognition_policy="advise")
+        before = read_file(path)
+        payload = self.attach("--task-id", "t1", "--state", path)
+        self.assertEqual(payload["task"]["task_id"], G.load_state(path)["task_id"])
+        self.assertFalse(payload["task"]["closed"])
+        self.assertEqual(read_file(path), before, "连接入口不得改写任务状态")
+        self.assertEqual(payload["cost"]["model_calls"], 0)
+
+
+class BridgeOpenCloseTests(ControlBase):
+    def open_request(self, message="请确认收到。", request_id=""):
+        args = ["bridge-open", "--kind", "CONSULT", "--dot-id", "dot1",
+                "--chat-id", "chat1", "--tab-id", "42",
+                "--message", message, "--section", "结论"]
+        if request_id:
+            args += ["--request-id", request_id]
+        code, payload, err = run(self.ws, *args)
+        self.assertEqual(code, 0, payload or err)
+        return payload
+
+    def result(self, request, state, *, result_id="R", **extra):
+        payload = {
+            "schema": B.RESULT_SCHEMA,
+            "request_id": request["request_id"],
+            "result_id": result_id,
+            "observed_dot_id": "dot1",
+            "observed_chat_id": "chat1",
+            "tab_id": "42",
+            "profile": "google-chrome",
+            "state": state,
+        }
+        payload.update(extra)
+        return payload
+
+    def test_open_prepares_without_consuming_permit(self):
+        payload = self.open_request(request_id="DRQ-TEST-OPEN-1")
+        request = payload["request"]
+        self.assertEqual(request["state"], "PREPARED")
+        self.assertEqual(payload["send_checklist"]["permit_state"], "unused")
+        self.assertEqual(payload["send_checklist"]["request_id"],
+                         request["request_id"])
+        code, _, _ = run(self.ws, "bridge-permit", "--id", request["request_id"],
+                         "--holder", "h1")
+        self.assertEqual(code, 0)
+        self.assertEqual(B.show(self.root, request["request_id"])
+                         ["single_send_permit"]["state"], "consumed")
+
+    def test_checklist_marks_prepare_only_and_flags_render_hazards(self):
+        payload = self.open_request(
+            message="见 scripts/*.py 与 tests/*.py", request_id="DRQ-TEST-OPEN-3")
+        checklist = payload["send_checklist"]
+        self.assertEqual(checklist["mode"], "prepare-only")
+        self.assertIn("未许可、未发送", checklist["notice"])
+        self.assertEqual(checklist["render_hazards"], ["*.py 与 tests/*"])
+        # 顺序安全：消耗许可必须排在正文核对之后。
+        steps = checklist["before_click"]
+        self.assertTrue(any("正文" in step for step in steps))
+        self.assertTrue(any("bridge-permit" in step for step in steps))
+        self.assertGreater(
+            [i for i, step in enumerate(steps) if "bridge-permit" in step][0],
+            [i for i, step in enumerate(steps) if "正文" in step][0])
+
+    def test_close_refuses_before_received(self):
+        payload = self.open_request(request_id="DRQ-TEST-OPEN-2")
+        run(self.ws, "bridge-permit", "--id", payload["request"]["request_id"],
+            "--holder", "h1")
+        code, refused, _ = run(self.ws, "bridge-close", "--id",
+                               payload["request"]["request_id"],
+                               "--disposition", "accepted")
+        self.assertNotEqual(code, 0)
+        self.assertTrue(refused.get("error") or refused.get("conflict"))
+        # 许可已消耗（不可复位），但状态不会因许可而推进：仍是 PREPARED。
+        stored = B.show(self.root, payload["request"]["request_id"])
+        self.assertEqual(stored["state"], "PREPARED")
+        self.assertEqual(stored["single_send_permit"]["state"], "consumed")
+
+    def test_close_records_and_disposes_in_one_call(self):
+        payload = self.open_request(request_id="DRQ-TEST-OPEN-3")
+        request = payload["request"]
+        run(self.ws, "bridge-permit", "--id", request["request_id"], "--holder", "h1")
+        B.ingest_result(self.root, result=self.result(
+            request, "SENT", result_id="R1",
+            message={"sha256": request["message"]["sha256"], "seen_self": True}))
+        B.ingest_result(self.root, result=self.result(
+            request, "WAITING", result_id="R2"))
+        reply = os.path.join(self.tmp.name, "reply.txt")
+        text = f"{request['message']['marker']}\n结论：已核对。\n"
+        with open(reply, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        import hashlib
+        with open(reply, "rb") as fh:
+            digest = hashlib.sha256(fh.read()).hexdigest()
+        B.ingest_result(self.root, result=self.result(
+            request, "RECEIVED", result_id="R3",
+            reply={"text_path": reply, "sha256": digest,
+                   "length": len(text),
+                   "stability": {"reads": 5, "window_s": 40, "stable": True,
+                                 "stop_control_absent": True,
+                                 "typing_absent": True},
+                   "marker_match": True},
+            sections_expected=[],
+            end_marker=""))
+        code, payload, err = run(self.ws, "bridge-close", "--id",
+                                 request["request_id"],
+                                 "--disposition", "accepted", "--note", "已核对")
+        self.assertEqual(code, 0, payload or err)
+        self.assertEqual(payload["state"], "DISPOSED")
+        self.assertEqual(payload["recorded"]["disposition"], "accepted")
+        self.assertEqual(payload["disposed"]["disposition"], "accepted")
+        stored = B.show(self.root, request["request_id"])
+        self.assertEqual(stored["state"], "DISPOSED")
+        self.assertEqual(stored["disposed"]["disposition"], "accepted")
+        self.assertTrue(stored["recorded"]["at"])
+
+
+class BridgeListAndBatchTests(ControlBase):
+    def test_list_is_compact_by_default(self):
+        self.prepare(message="这是一段很长的正文 " * 20)
+        code, payload, _ = run(self.ws, "bridge-list")
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["count"], 1)
+        row = payload["requests"][0]
+        self.assertNotIn("message", row)
+        self.assertEqual(row["permit"], "unused")
+        code, full, _ = run(self.ws, "bridge-list", "--full")
+        self.assertIn("message", full["requests"][0])
+        self.assertGreater(len(full["requests"][0]["message"]["text"]), 100)
+
+    def test_batch_ingest_applies_in_order_and_stops_on_rejection(self):
+        request = self.prepare()
+        run(self.ws, "bridge-permit", "--id", request["request_id"], "--holder", "h1")
+        good = os.path.join(self.tmp.name, "sent.json")
+        with open(good, "w", encoding="utf-8") as fh:
+            json.dump({"schema": B.RESULT_SCHEMA,
+                       "request_id": request["request_id"], "result_id": "R1",
+                       "observed_dot_id": "dot1", "observed_chat_id": "chat1",
+                       "tab_id": "42", "profile": "google-chrome",
+                       "state": "SENT",
+                       "message": {"sha256": request["message"]["sha256"],
+                                   "seen_self": True}}, fh)
+        bad = os.path.join(self.tmp.name, "wrong-dot.json")
+        with open(bad, "w", encoding="utf-8") as fh:
+            json.dump({"schema": B.RESULT_SCHEMA,
+                       "request_id": request["request_id"], "result_id": "R2",
+                       "observed_dot_id": "other", "observed_chat_id": "chat1",
+                       "tab_id": "42", "profile": "google-chrome",
+                       "state": "WAITING"}, fh)
+        code, payload, err = run(self.ws, "bridge-ingest",
+                                 "--result-file", good, "--result-file", bad)
+        self.assertNotEqual(code, 0)
+        self.assertIn("error", payload)
+        # 非事务批处理：报出已入账文件与失败位置，而不是笼统失败（REVIEW F10）。
+        self.assertIn("此前已入账", payload["error"])
+        self.assertIn("sent.json", payload["error"])
+        # 第一个已生效，第二个被拒：状态停在 SENT，没有跨步套用。
+        self.assertEqual(B.show(self.root, request["request_id"])["state"], "SENT")
+
+    def test_compact_request_keeps_full_reply_sha(self):
+        request = self.prepare()
+        request["reply"] = {"sha256": "c" * 64, "length": 3}
+        row = C._compact_request(request)
+        # 截断摘要不能当完整性依据（REVIEW F11）。
+        self.assertEqual(row["reply_sha256"], "c" * 64)

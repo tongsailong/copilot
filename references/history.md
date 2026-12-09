@@ -24,6 +24,36 @@
 
 <!-- v9.5.0–v9.7.1 条目于 2026-11-24 从 SKILL.md 版本段迁入，正文未改写；SKILL.md 只保留当前版本与跨版本不变量。 -->
 
+## v10.0.0（2026-12-10）轻量化 Dot 通信层
+
+Dot 仍是唯一任务大脑，Copilot 收窄为消息收发、回执与交付基础设施；不新增治理层，不重建
+第二套状态机，历史记录只读保留。
+
+- **连接入口**：新增 `dot_control.py attach`，一次给出身份、会话热缓存、活动请求与可选
+  任务事实。身份每次从 `config.json` 重读，`.dot/session.json` 只是“上次连接了什么”的
+  缓存（缺失/损坏时 `warm.state=absent|corrupt`，不影响连接），不读 Git/Memory/Vault，
+  不物化认知义务，不调用模型。
+- **往返命令**：`bridge-open` = 准备信封 + 发送前核对清单（不消耗许可，prepare≠sent）；
+  `bridge-close` = `record` + `dispose`（只走 RECEIVED→RECORDED→DISPOSED，非法状态
+  拒绝）；`bridge-list` 默认紧凑摘要（`--full` 取完整信封）；`bridge-ingest` 支持多个
+  `--result-file` 按序吸收，任一被拒即停，不跨步套用。
+- **消息保真**：`dot_store.render_message` 按浏览器规则折叠成对单 `*` / `_` 强调
+  （`scripts/*.py` 不再整体丢星号），代码片段、代码块、字面标识符（`dot_bridge.py`、
+  `snake_case_name`）原样保留。这是 DRQ-20261209-mrg1 `message_mismatch` 的根因修复：
+  修的是渲染投影，不放宽发送证明。
+- **串台归属**：`foreign_binding_markers` 只在标记唯一属于另一个请求时判为外来；被多个
+  请求共享的任务级 ACK 既不构成串台证据，也不是归属凭证，归属只由本请求自己的首行标识
+  与回执摘要决定。
+- **收口主体**：`closure --by dot` 必须同时给出 `--dot-request`，且该请求属于同一任务、
+  已 `DISPOSED`、`disposition=accepted`、带回执 sha；校验发生在收口门禁之前，只写来源
+  字符串会被拒绝。绑定写入 `closure.dot_ruling` 与 `task_closed` 历史。
+- **认知默认不变**：`cognition_schedule.DEFAULT_POLICY` 仍为 `advise`；连接入口不触发
+  认知，单任务或本次命令可用 `--cognition off` 关闭，不改写共享默认值。
+- **未采纳**：任务索引（`.copilot-tasks/.index.json`）实现后实测无墙钟收益（冷缓存下
+  甚至多 8–16 ms），仅减少约 66% `openat`，因此回退为 DEFER；Hook 真实成本主要来自
+  `SessionStart` 指针路径对所有任务 `state.json` 的求值，不能靠目录 mtime 推断内容不变
+  来缓存，也不应让它变成第二套台账。
+
 ## v9.30.1（2026-12-09）授权安全与治理准确性
 
 修复“识别即授权”的越权路径，并把偏差收口与调用记录的事实口径统一到可审计终态。

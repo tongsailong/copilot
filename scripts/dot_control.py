@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import sys
+import time
 
 import dot_bridge as BRIDGE
 import dot_delivery as DELIVERY
@@ -207,9 +208,232 @@ def cmd_bridge_show(args):
     return BRIDGE.show(args.root, args.id)
 
 
+ATTENTION_STATES = ("SEND_UNKNOWN", "NEEDS_USER", "FAILED", "PAUSED", "WAITING")
+FINAL_BRIDGE_STATES = ("DISPOSED",)
+
+
+def _compact_request(request: dict) -> dict:
+    """请求摘要：默认不打印正文（v10.0 把 bridge-list 默认输出从 319KB 收到
+    几 KB）。需要全文时用 `bridge-list --full` 或 `bridge-show`。"""
+    permit = request.get("single_send_permit") or {}
+    reply = request.get("reply") or {}
+    sent = request.get("sent_proof") or {}
+    disposed = request.get("disposed") or {}
+    recorded = request.get("recorded") or {}
+    return {
+        "request_id": str(request.get("request_id") or ""),
+        "kind": str(request.get("kind") or ""),
+        "state": str(request.get("state") or ""),
+        "task_id": str(request.get("task_id") or ""),
+        "created_at": str(request.get("created_at") or ""),
+        "updated_at": str(request.get("updated_at") or ""),
+        "permit": str(permit.get("state") or ""),
+        "sent_proof": str(sent.get("level") or ""),
+        # 完整摘要：截断摘要容易被误当作完整性核对依据（v10.0 REVIEW F11）。
+        "reply_sha256": str(reply.get("sha256") or ""),
+        "reply_length": int(reply.get("length") or 0),
+        "disposition": str(disposed.get("disposition")
+                           or recorded.get("disposition") or ""),
+    }
+
+
 def cmd_bridge_list(args):
-    return {"requests": BRIDGE.list_requests(
-        args.root, state=args.state or "", limit=args.limit)}
+    requests = BRIDGE.list_requests(args.root, state=args.state or "",
+                                     limit=args.limit)
+    if getattr(args, "full", False):
+        return {"count": len(requests), "requests": requests}
+    return {"count": len(requests),
+            "requests": [_compact_request(item) for item in requests]}
+
+
+SESSION_CACHE = "session.json"
+
+
+def cmd_attach(args):
+    """一次调用给出连接所需的全部本地事实（v10.0）。
+
+    只读 config.json / 请求目录 / 可选的任务状态文件：不操作浏览器、不联网、
+    不调用模型、不扫描 Git / Memory / Vault、不物化认知义务。身份**每次**都
+    从 config.json 重新读取——热缓存只记“上次连接了什么”，绝不是身份凭证。
+    缓存缺失或损坏都不影响连接，只是 `warm=false`。
+    """
+    started = time.perf_counter()
+    root = STORE.dot_root(args.workspace)
+    cache_path = os.path.join(root, SESSION_CACHE)
+    identity = PROGRESS.config_identity(root)
+    cached = {}
+    cache_state = "absent"
+    if os.path.exists(cache_path):
+        try:
+            loaded = STORE.load_json(cache_path, {})
+            cached = loaded if isinstance(loaded, dict) else {}
+            cache_state = "ok" if cached else "empty"
+        except STORE.DotError:
+            cache_state = "corrupt"
+            cached = {}
+    current = {key: str(identity.get(key) or "")
+               for key in ("dot_id", "chat_id", "profile", "tab_id")}
+    previous = {key: str(cached.get(key) or "") for key in current}
+    identity_changed = bool(cached) and any(
+        previous[key] and previous[key] != current[key] for key in current)
+    requests = BRIDGE.list_requests(root, limit=args.limit)
+    summary = [_compact_request(item) for item in requests]
+    # 活动统计在截断之前算：`active_count` 是本地请求目录的事实，不是采样数
+    # （v10.0 REVIEW F8）。
+    active = [row for row in summary]
+    active = [row for row in active
+              if row["state"] not in FINAL_BRIDGE_STATES]
+    active.sort(key=lambda row: row["updated_at"], reverse=True)
+    active_count = len(active)
+    attention = [row for row in active if row["state"] in ATTENTION_STATES]
+    summary = active[:args.max_active]
+    task = {}
+    if args.task_id:
+        state_path = args.state or os.path.join(
+            os.path.dirname(root), args.task_id, "state.json")
+        if os.path.exists(state_path):
+            try:
+                task_state = STORE.load_json(state_path, {}) or {}
+            except STORE.DotError:
+                task_state = {}
+            policy = task_state.get("cognition_policy") or ""
+            if isinstance(policy, dict):
+                policy = policy.get("value") or ""
+            next_step = task_state.get("next_step") or {}
+            task = {
+                "task_id": str(task_state.get("task_id") or args.task_id),
+                "phase": str(next_step.get("phase") or ""),
+                "closed": bool((task_state.get("closure") or {}).get("closed")),
+                "cognition_policy": str(policy),
+                "next_step": str(next_step.get("action") or ""),
+                "path": state_path,
+            }
+    try:
+        count = int(cached.get("attach_count") or 0) + 1
+    except (TypeError, ValueError):
+        # 缓存只是线索：计数字段坏了不阻断本地预检，按 1 重写（F8）。
+        count = 1
+    record = {
+        "schema": "copilot-dot-session/v1",
+        "dot_id": current["dot_id"],
+        "chat_id": current["chat_id"],
+        "profile": current["profile"],
+        "tab_id": current["tab_id"],
+        "display_name": str(identity.get("display_name") or ""),
+        "attach_count": count,
+        "first_at": str(cached.get("first_at") or STORE.now_iso()),
+        "last_at": STORE.now_iso(),
+        "last_task_id": args.task_id or str(cached.get("last_task_id") or ""),
+        "identity_source": "config.json",
+        "note": "热缓存只记录上次连接事实；身份每次从 config.json 重读，缓存不是凭证",
+    }
+    STORE.ensure_dir(os.path.dirname(cache_path))
+    cache_written = True
+    try:
+        STORE.write_json_atomic(cache_path, record)
+    except OSError:
+        # 缓存写失败不影响本地预检结果；warm=false 说明没有留下线索。
+        cache_written = False
+    elapsed = round((time.perf_counter() - started) * 1000.0, 1)
+    return {
+        # attach 只是本地预检：身份来自 config.json、活动请求来自本地目录，
+        # 不代表浏览器标签页/登录会话已被观测或可复用（v10.0 REVIEW F4）。
+        "attached": True,
+        "connection": "local-precheck",
+        "browser_verified": False,
+        "at": record["last_at"],
+        "identity": dict(identity, identity_source="config.json"),
+        "task": task,
+        "active_requests": summary,
+        "active_count": active_count,
+        "attention": [row["request_id"] for row in attention],
+        "warm": {
+            "cache": cache_path,
+            "state": cache_state,
+            "written": cache_written,
+            "attach_count": count,
+            "first_at": record["first_at"],
+            "identity_changed": identity_changed,
+            "previous": previous if cached else {},
+        },
+        "cost": {"elapsed_ms": elapsed, "browser": False, "model_calls": 0,
+                 "scanned": ["config.json", "bridge/requests", SESSION_CACHE]},
+        "next": [
+            "创建请求：dot_control.py bridge-open --kind ... --task-id ... "
+            "--message-file ... --section ...",
+            "点击前：dot_control.py bridge-permit --id <id> --holder <token>",
+            "回执：dot_control.py bridge-close --id <id> --disposition accepted",
+        ],
+    }
+
+
+def cmd_bridge_open(args):
+    """prepare 的同义入口（v10.0）：创建信封并打印发送前核对清单。
+
+    不消耗许可：准备信封不等于已发送，许可仍必须在点击前单独核验与消耗。
+    """
+    payload = cmd_bridge_prepare(args)
+    request = payload.get("request") if isinstance(payload, dict) else None
+    if not isinstance(request, dict):
+        return payload
+    request_id = str(request.get("request_id") or "")
+    message = request.get("message") or {}
+    permit = request.get("single_send_permit") or {}
+    payload["send_checklist"] = {
+        "request_id": request_id,
+        "mode": "prepare-only",
+        "notice": "本命令只准备信封：未许可、未发送；许可必须在点击前独立消耗。",
+        "permit_id": str(permit.get("permit_id") or ""),
+        "permit_state": str(permit.get("state") or ""),
+        "message_sha256": str(message.get("sha256") or ""),
+        "message_equivalent_sha256": str(
+            message.get("sha256_equivalent") or ""),
+        "message_rendered_sha256": str(message.get("rendered_sha256") or ""),
+        # 渲染会吃掉的字面标记（代码之外成对强调）：投影比对仍会匹配，
+        # 但 Dot 看到的字符变少；发送前披露，正文是否改用代码包裹由调用方定。
+        "render_hazards": list(message.get("render_hazards") or []),
+        "sections": list(request.get("sections_expected") or []),
+        # 顺序即安全顺序（v10.0 REVIEW F7）：先核验目标与正文，最后才消耗许可。
+        "before_click": [
+            "确认目标 profile / tab / dot_id / chat_id 与信封一致，且发送就绪",
+            "用空白折叠摘要核对输入框正文；不一致就停止，不重发",
+            "正文核对通过后，再消耗单次许可：bridge-permit --id %s --holder <token>"
+            % request_id,
+        ],
+        "after_click": [
+            "写入 SENT 结果信封（seen_self + 会话原文）并 bridge-ingest",
+            "收到回执后再写 RECEIVED；最后 bridge-close --disposition ...",
+        ],
+    }
+    return payload
+
+
+def cmd_bridge_close(args):
+    """record + dispose 一次完成（v10.0）。
+
+    不合并安全判断：只接受已 RECEIVED（再入账）→ RECORDED（再处置）的真实
+    链路，非法状态直接拒绝；RECORDED 与 DISPOSED 各自保留时间与处置证据。
+    """
+    BRIDGE.record(
+        args.root, request_id=args.id, disposition=args.disposition,
+        note=args.note or "", next_review_at=args.next_review_at or "")
+    try:
+        disposed = BRIDGE.dispose(
+            args.root, request_id=args.id, disposition=args.disposition,
+            note=args.note or "")
+    except STORE.DotError as exc:
+        # 非事务：record 已持久化、dispose 失败时不可报成功，也不得回退状态。
+        # 明确给出最后已持久化的阶段，便于从 RECORDED 继续（F10）。
+        raise STORE.DotError(
+            f"record 已入账（RECORDED），dispose 失败：{exc}；"
+            f"可用 bridge-dispose --id {args.id} --disposition "
+            f"{args.disposition} 从 RECORDED 继续，不要重发消息") from exc
+    request = disposed.get("request") or {}
+    # 只回一份终态事实：recorded / disposed 各自保留时间与处置，便于事后复核。
+    return {"request_id": args.id,
+            "state": str(request.get("state") or ""),
+            "recorded": request.get("recorded") or {},
+            "disposed": request.get("disposed") or {}}
 
 
 def cmd_bridge_permit(args):
@@ -221,15 +445,39 @@ def cmd_bridge_clear_write(args):
 
 
 def cmd_bridge_ingest(args):
+    """吸收结果信封；可按顺序一次给多个文件（每个仍独立校验）。
+
+    顺序即状态机顺序（例如 SENT 先于 RECEIVED）；任何一个被拒绝就立刻停止，
+    不会把后面的结果套用到未推进的请求上。
+    """
     if args.result_json:
         try:
             result = json.loads(args.result_json)
         except json.JSONDecodeError as exc:
             raise STORE.DotError(f"--result-json 不是合法 JSON：{exc}") from exc
         return BRIDGE.ingest_result(args.root, result=result)
-    if not args.result_file:
+    files = [item for item in (args.result_file or []) if str(item).strip()]
+    if not files:
         raise STORE.DotError("bridge-ingest 需要 --result-file 或 --result-json")
-    return BRIDGE.ingest_result(args.root, result_path=args.result_file)
+    if len(files) == 1:
+        return BRIDGE.ingest_result(args.root, result_path=files[0])
+    ingested = []
+    for path in files:
+        try:
+            payload = BRIDGE.ingest_result(args.root, result_path=path)
+        except STORE.DotError as exc:
+            # 非事务批处理（v10.0 REVIEW F10）：已入账的文件保持原样，报告
+            # 最后已持久化的阶段与失败文件；继续从该文件重试，不回退、不重发。
+            done = "、".join(
+                f"{item['file']}→{item['state']}" for item in ingested
+            ) or "无"
+            raise STORE.DotError(
+                f"批量吸收在第 {len(ingested) + 1} 个文件停止：{path}：{exc}；"
+                f"此前已入账：{done}。已入账结果不回退，修正后从该文件继续。"
+            ) from exc
+        ingested.append({"file": path, "state": payload.get("state"),
+                         "result_id": payload.get("result_id")})
+    return {"ingested": ingested}
 
 
 def cmd_bridge_reconcile(args):
@@ -685,6 +933,16 @@ def build_parser() -> argparse.ArgumentParser:
         item.set_defaults(func=func)
         return item
 
+    p = add("attach", cmd_attach,
+            "本地连接预检：身份、会话缓存、活动请求（读 config 与本地目录，"
+            "只写会话缓存；不操作浏览器、不调用模型、不触发认知）")
+    p.add_argument("--workspace", default="")
+    p.add_argument("--task-id", default="")
+    p.add_argument("--state", default="",
+                   help="任务状态文件（默认按 --task-id 在工作区下查找）")
+    p.add_argument("--limit", type=int, default=200)
+    p.add_argument("--max-active", type=int, default=5)
+
     p = add("registry-init", cmd_registry_init, "只读迁移 v1 注册表到 v2")
     p = add("registry-create", cmd_registry_create, "新建长期责任")
     p.add_argument("--objective", required=True)
@@ -765,49 +1023,57 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=100)
     add("observe-checkpoint", cmd_observe_checkpoint, "查看同步断点")
 
-    p = add("bridge-prepare", cmd_bridge_prepare, "创建不可变请求信封")
-    p.add_argument("--kind", required=True, choices=BRIDGE.REQUEST_KINDS)
-    p.add_argument("--dot-id", required=True)
-    p.add_argument("--chat-id", required=True)
-    p.add_argument("--display-name", default="")
-    p.add_argument("--profile", default="google-chrome")
-    p.add_argument("--tab-id", required=True)
-    p.add_argument("--message", default="")
-    p.add_argument("--message-file", default="")
-    p.add_argument("--responsibility", default="")
-    p.add_argument("--task-id", default="")
-    p.add_argument("--update-id", default="")
-    p.add_argument("--policy", default="",
-                   choices=("", "foreground-authorized", "background-draft-only",
-                            "background-authorized"))
-    p.add_argument("--background", action="store_true",
-                   help="无前台授权；只生成草稿")
-    p.add_argument("--priority", default="decision",
-                   choices=STORE.QUEUE_PRIORITIES)
-    p.add_argument("--timeout", type=float, default=180)
-    p.add_argument("--stability-window", type=float, default=30)
-    p.add_argument("--min-reads", type=int, default=3)
-    p.add_argument("--min-reply-chars", type=int, default=0)
-    p.add_argument("--section", action="append",
-                   help="回复必须包含的章节标题（可重复）")
-    p.add_argument("--end-marker", default="")
-    p.add_argument("--request-id", default="")
-    p.add_argument("--dedupe-key", default="",
-                   help="稳定业务键：同一键（含终态请求）只允许一个请求")
-    p.add_argument("--permit-ttl", type=float, default=0,
-                   help="单次发送许可有效期（秒）；0 表示不过期")
-    p.add_argument("--business-quote", default="",
-                   help="用户业务授权原文（与 --business-source 一起使用）")
-    p.add_argument("--business-source", default="",
-                   help="业务授权来源（user-decision/user-message/task-contract）")
-    p.add_argument("--business-decision-id", default="")
-    p.add_argument("--ref", action="append")
+    def _prepare_args(target):
+        target.add_argument("--kind", required=True, choices=BRIDGE.REQUEST_KINDS)
+        target.add_argument("--dot-id", required=True)
+        target.add_argument("--chat-id", required=True)
+        target.add_argument("--display-name", default="")
+        target.add_argument("--profile", default="google-chrome")
+        target.add_argument("--tab-id", required=True)
+        target.add_argument("--message", default="")
+        target.add_argument("--message-file", default="")
+        target.add_argument("--responsibility", default="")
+        target.add_argument("--task-id", default="")
+        target.add_argument("--update-id", default="")
+        target.add_argument("--policy", default="",
+                       choices=("", "foreground-authorized", "background-draft-only",
+                                "background-authorized"))
+        target.add_argument("--background", action="store_true",
+                       help="无前台授权；只生成草稿")
+        target.add_argument("--priority", default="decision",
+                       choices=STORE.QUEUE_PRIORITIES)
+        target.add_argument("--timeout", type=float, default=180)
+        target.add_argument("--stability-window", type=float, default=30)
+        target.add_argument("--min-reads", type=int, default=3)
+        target.add_argument("--min-reply-chars", type=int, default=0)
+        target.add_argument("--section", action="append",
+                       help="回复必须包含的章节标题（可重复）")
+        target.add_argument("--end-marker", default="")
+        target.add_argument("--request-id", default="")
+        target.add_argument("--dedupe-key", default="",
+                       help="稳定业务键：同一键（含终态请求）只允许一个请求")
+        target.add_argument("--permit-ttl", type=float, default=0,
+                       help="单次发送许可有效期（秒）；0 表示不过期")
+        target.add_argument("--business-quote", default="",
+                       help="用户业务授权原文（与 --business-source 一起使用）")
+        target.add_argument("--business-source", default="",
+                       help="业务授权来源（user-decision/user-message/task-contract）")
+        target.add_argument("--business-decision-id", default="")
+        target.add_argument("--ref", action="append")
 
+
+    _prepare_args(add("bridge-prepare", cmd_bridge_prepare,
+                    "创建不可变请求信封"))
+    _prepare_args(add("bridge-open", cmd_bridge_open,
+                    "创建信封并给出发送前核对清单（不消耗许可）"))
     p = add("bridge-show", cmd_bridge_show, "查看请求")
     p.add_argument("--id", required=True)
-    p = add("bridge-list", cmd_bridge_list, "列出请求")
+    p = add("bridge-list", cmd_bridge_list,
+            "列出请求（默认紧凑摘要，不打印正文）")
     p.add_argument("--state", default="")
     p.add_argument("--limit", type=int, default=200)
+    p.add_argument("--full", action="store_true",
+                   help="输出完整请求信封（含正文；v9 的默认行为）")
 
     p = add("bridge-permit", cmd_bridge_permit, "点击前消耗单次发送许可")
     p.add_argument("--id", required=True)
@@ -820,8 +1086,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--holder", required=True)
     p.add_argument("--note", default="")
 
-    p = add("bridge-ingest", cmd_bridge_ingest, "吸收执行结果信封")
-    p.add_argument("--result-file", default="")
+    p = add("bridge-ingest", cmd_bridge_ingest,
+            "吸收执行结果信封（--result-file 可重复，按给出顺序逐个校验）")
+    p.add_argument("--result-file", action="append", default=[],
+                   help="结果信封路径；重复给出时按顺序吸收，任一被拒即停")
     p.add_argument("--result-json", default="")
 
     p = add("bridge-reconcile", cmd_bridge_reconcile,
@@ -841,6 +1109,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--note", default="")
 
     p = add("bridge-record", cmd_bridge_record, "RECEIVED 入账")
+    p.add_argument("--id", required=True)
+    p.add_argument("--disposition", required=True,
+                   choices=("accepted", "rejected", "tracking", "continue"))
+    p.add_argument("--next-review-at", default="")
+    p.add_argument("--note", default="")
+    p = add("bridge-close", cmd_bridge_close,
+            "RECEIVED 入账并关闭（record + dispose 一次完成）")
     p.add_argument("--id", required=True)
     p.add_argument("--disposition", required=True,
                    choices=("accepted", "rejected", "tracking", "continue"))
