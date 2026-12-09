@@ -436,10 +436,6 @@ class RegressionTests(IntegrityBase):
         self.assertEqual(before["digest"], after["digest"])
         self.assertFalse(after["ready"])
 
-    def test_c10_user_cancel_semantics_unchanged(self):
-        self.assertTrue(SG._review_opt_cancel_prompt("取消"))
-        self.assertFalse(SG._review_opt_cancel_prompt(REVIEW_OPT_INTENT))
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -285,11 +285,12 @@ fail-closed exit 2），**零模型调用、不派生第二个执行体系**。
 
 - **任务位置是硬条件**：只有 `<workspace>/.copilot-tasks/<task>/state.json` 会被钩子扫描；
   放在别处时 CLI 仍可手工推进，但没有自动续跑与恢复。
-- **Stop**：仍有 `continuation.required=true` 且绑定本会话的任务时以 exit 2 让宿主续跑；
-  CLOSED、真实 BLOCKED、剩余工作全部项级阻塞时放行。归属按会话绑定（`session.json`），
-  不按“多久没更新”过期；旧任务需在本会话跑一次会写状态的命令才会绑定。若绑定任务存在
-  未处置且可处置的用户输入（`U<n>`），Stop 先把输入列出来并要求 `input --consume|--dismiss`，
-  处置完成后才恢复常规续跑提示——不靠模型“记得”处理用户批准。
+- **Stop**：本次 Hook 精简后只做工程安全兜底，**不再强制续跑**（任务推进与收口由 Dot 负责）：
+  绑定任务存在未处置且可处置的用户输入（`U<n>`）时以 exit 2 要求 `input --consume|--dismiss`；
+  状态/绑定损坏时 fail-closed；CLOSED 或真实 BLOCKED 任务的 Capture 未评估时要求一次
+  `capture-ack`；其余放行。
+  归属按会话绑定（`session.json`），不按“多久没更新”过期；旧任务需在本会话跑一次会写状态的
+  命令才会绑定。
 - **SessionStart**（`startup|resume|compact`）：`resume`/`compact` 且绑定本会话时注入只读
   快照（阶段、未闭合条件、续接命令）与本会话已召回结论；`startup` 只给未闭合任务的只读
   指针，不注入正文、不自动绑定、不强制续跑。全部只读，异常静默 exit 0。
@@ -298,9 +299,10 @@ fail-closed exit 2），**零模型调用、不派生第二个执行体系**。
   哈希去重，失败或零命中只记事件。
 - **收口后 Capture**：本会话任务进入 CLOSED/真实 BLOCKED 时要求一次 Capture 评估
   （`capture-ack --status done|skipped|failed --reason ...`），只要求判断与落盘，不改状态。
-- **单回合上限**：宿主硬编码每回合最多 3 次 Stop 续跑（`xmc=3`，无配置、不可读取剩余次数）。
-  一次拦截 = 一个最小可验证工作单元；结束前必须落盘并把未完成项留作 `pending`/`blocked`；
-  禁止为规避上限改状态。跨回合用同一 `--state` 续接（见 `references/runtime.md` §7）。
+- **单回合上限**：宿主硬编码每回合最多 3 次 Stop 自动续跑（`xmc=3`，无配置、不可读取剩余次数）。
+  本次精简后守卫不再强制续跑，这个上限只在宿主层面成立；任务推进由 Dot 决定，跨回合用同一
+  `--state` 续接（见 `references/runtime.md` §7），结束前仍应落盘并把未完成项留作
+  `pending`/`blocked`。
   用户明确要求且场景适合时可用宿主原生 `/goal`（headless `--target`）跨回合承载同一目标，
   但只能由用户发起，验收仍以 Copilot 状态与 G1–G3 为准。
 - **Goal 模式（可选，仅用户发起）**：它**不是默认机制**——普通任务继续用 `drive` + Stop
@@ -533,16 +535,11 @@ G1–G3、不形成正式裁决，也不替代正式 REVIEW。
   `source` 取 `explicit-on`/`explicit-off`/`intent-executional`/`intent-request`/`none`；
   显式 `--review-opt` 强制、`--no-review-opt` 关闭识别；结果显示在 `start`、
   `review-admission`、`cognition-schedule`、`cognition-stats` 的 `review_optimization`。
-- **自然语言入口**：强制义务只在 Copilot 任务内由调度器落地，主代理若只做一次临时自查就
-  不会有义务可核销。UserPromptSubmit 钩子对当轮原话跑同一套识别（复用
-  `review_policy.review_optimization`，与 `start`/`plan` 同一口径），命中即注入
-  `<copilot-review-opt>` 入口提示并写 `.copilot-tasks/.review-opt-pending/<session>.json`。
-  **控制流真的接通**：Stop 在该标记仍在、且本会话没有已核销 `require_primary_model` 义务时
-  exit 2 机械提醒**至多 3 次**（用尽后放行但保留标记，已核销即清除），提醒文本不含“可直接
-  结束回合”的等价出口，并写明识别口径是权威、该调用属机制自身任务成本、只写 Git 忽略的
-  治理元数据。**用户控制权优先**：原话是明确的取消/停止（去掉取消词后残余 ≤4 字符）时立即
-  清除标记并放行，未核销义务按既有状态留档，不用重复阻断迫使授权。钩子不建任务、不写状态、
-  不调用模型，异常一律放行；识别口径不因钩子而改变。
+- **自然语言入口**：识别口径只在 Copilot 任务内由 `start`/`plan` 对原始意图（`--intent`）应用，
+  命中即打开 `require_primary_model` 义务。**UserPromptSubmit/Stop 钩子不再做自动注入或多次
+  提醒**（本次精简移除，避免“提到评审/机制”等无关表述被误触发而强行拉 SOL）。钩子不建任务、
+  不写状态、不调用模型；识别口径不因钩子而改变，用户明确取消、或用普通 `cognition-review`
+  做真实 REVIEW，都不会产生冲突提醒。
 - **强制口径**：符合条件的任务强制打开 A 窗口（T0 原本 0 调用也打开），义务带
   `require_primary_model=true`；只有 `requested_model == actual_model`、`fallback_used`
   为假且已完成的调用才算满足。**Astra 兜底成功也如实记为降级**（`degraded`、
@@ -838,10 +835,10 @@ REVIEW 输出契约：总体结论 `verdict=pass|partial|blocked`；`findings` �
   目录，并打印 `candidate_write.py` 命令；工具本身不写 Vault 与原生 Memory。
 
 接线：UserPromptSubmit 对工程任务首轮自动召回（Memory 3 + Vault 2 条、≤1,400 字符、
-会话内去重与 60 s 冷却，失败不阻断）；SessionStart(startup|resume|compact) 快照/指针追加
-项目现场/Memory 可用性与上述命令，resume/compact 重放已召回摘要；Stop 在任务收口或真实
-阻塞后要求一次 Capture 评估并写幂等回执（`capture-ack`），不改任务状态。历史线索与现场
-冲突时以现场为准，并在报告中写出卡路径、差异与核验时间。详见 `docs/CONTEXT-ENGINE.md`。
+会话内去重与 60 s 冷却，失败不阻断）；SessionStart(startup|resume|compact) 快照/指针只给
+任务恢复信息与续接命令（本次精简起不再扫描项目现场/Memory，也不注入认知判断），resume/compact
+重放已召回摘要；Stop 在 CLOSED 任务 Capture 未评估时要求一次 `capture-ack`，不改任务状态。
+历史线索与现场冲突时以现场为准，并在报告中写出卡路径、差异与核验时间。详见 `docs/CONTEXT-ENGINE.md`。
 
 ### 只读效能观测（`scripts/efficiency_report.py`）
 
@@ -1019,7 +1016,7 @@ PASS    → POST_PASS_REVIEW（Dot 目标完成度/遗漏/必须修复/Git 建�
 
 ### 跨回合续接（同一任务）
 
-跨回合（用满自动续跑、用户新开会话、进程重启）继续同一任务时：
+跨回合（用户新开会话、进程重启、宿主续跑上限用尽）继续同一任务时：
 
 1. **复用同一 `--state`**：不新建任务、不改 `task_id`，续接点就是原 `state.json`。
 2. **先核实再动手**：`status --json` 看阶段、`continuation`、ready/stalled、门禁缺口；

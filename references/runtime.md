@@ -165,11 +165,12 @@
 - **等待不是阻塞**：具体缺口都被其它会话领取时，本会话 `continuation.action=wait`
   （`required=false`），`drive` 退出 11；这不是整体 BLOCKED，也不需要用户授权。
 
-**Stop 续跑守卫（`copilot_stop_guard.py`）**：退出码 10 只在调用方读取时才有效；模型可以直接
-结束回合。守卫把同一判定接到 ZCode `Stop` 钩子：stdin 读事件 JSON（`session_id`、`cwd`、
-`stop_hook_active`），取 `cwd` 向上 4 层找 `.copilot-tasks`，对每个 state 求 `continuation`；
-任一 `required=true` 就向 stderr 写续跑理由并以退出码 2 阻止结束（ZCode 取 stderr 作为
-`decision=block` 的 reason，截断 4000 字符）。守卫只读，不写入 state 与绑定文件。
+**Stop 安全守卫（`copilot_stop_guard.py`）**：本次精简后任务推进与收口由 Dot 负责，Stop 钩子
+**不再强制续跑**。它只在安全兜底场景以退出码 2 阻止结束（ZCode 取 stderr 作为 `decision=block`
+的 reason，截断 4000 字符）：绑定任务存在可处置用户输入、状态/绑定损坏（fail-closed）、CLOSED
+任务的 Capture 未评估。其余情况（含仍有 `continuation.required=true` 的绑定任务）一律放行。
+stdin 读事件 JSON（`session_id`、`cwd`），取 `cwd` 向上 4 层找 `.copilot-tasks`。守卫只读，
+不写入 state 与绑定文件。
 
 会话绑定只在实际推进成功后写入（失败的命令、只读命令与 `--list`/`--show` 子动作都不写），
 并且先判归属再读 state：不属于本会话的任务即使 state 损坏也不会误拦当前会话。向上查找
@@ -180,10 +181,9 @@ SessionStart（`startup|resume|compact`）对绑定当前会话且 `continuation
 本会话任务自己的 state/绑定损坏时仍给出修复提示（不静默丢掉待续跑任务），其它任务的异常
 不进入本会话上下文。
 
-注入理由固定包含：3 次上限说明、归属、下一步动作、下一条命令、**可原样粘贴的续接命令**
-（`python3 -B <runtime>/scripts/copilot_auto.py drive --state <绝对路径>`）、一次拦截只做
-一个最小可验证工作单元、结束前必须落盘（进展/证据/未完成项/原因）、不得把 PARTIAL 改写成
-BLOCKED/PASS 规避上限、以及新回合先 `status --json` 核实再继续。守卫不持久化计数器。
+`status` 的任务摘要会给出：阶段与原因、下一步动作、下一条命令、**可直接粘贴的续接命令**
+（`python3 -B <runtime>/scripts/copilot_auto.py drive --state <绝对路径>`）、未闭合条件与阻塞
+原因；它不再作为 Stop 强制续跑原因，仅供人查看或交接使用。守卫不持久化计数器。
 
 **用户输入落地（`.user-inputs.jsonl`，v9.13.0）**：用户回合的原文由钩子确定性记录，
 再从状态侧处置——不依赖模型“记得”用户在上一条消息里批准了什么。
@@ -212,9 +212,8 @@ BLOCKED/PASS 规避上限、以及新回合先 `status --json` 核实再继续�
 `SessionStart` 与 `status` 都读同一事实，而不是重新推断对话上下文。
 
 **单回合上限（`xmc=3`）**：ZCode 每回合最多接受 3 次 Stop 自动续跑（发行版硬编码，无配置项，
-钩子拿不到已用/剩余次数）；第 4 次及以后的退出码 2 被宿主忽略，`stop_hook_active` 只能说明
-"本回合已被续跑过"，不能推出剩余次数——因此守卫与文档都不声明"还剩几次"或"这是最后一次"。
-用满 3 次仍未完成时，同一 `--state` 就是续接点，由用户在新回合粘贴续接命令继续。
+钩子拿不到已用/剩余次数）。本次精简后守卫不再强制续跑，这个上限只在宿主层面成立；任务推进由
+Dot 决定。跨回合续接仍用同一 `--state`：它就是续接点，由用户在新回合粘贴续接命令继续。
 
 **归属**：Copilot CLI 会改写状态的命令把 `ZCODE_SESSION_ID` 追加到任务目录 `session.json`
 （最多保留 20 个会话，只读命令不写）。守卫只拦截本会话绑定过的任务；其它会话、其它工作区、
@@ -235,14 +234,13 @@ BLOCKED/PASS 规避上限、以及新回合先 `status --json` 核实再继续�
 事件：
 
 - `resume|compact` 且任务绑定本会话：输出完整只读快照（任务 id、阶段与原因、未闭合条件、
-  阻塞原因/`needs`、下一条命令、可粘贴续接命令、项目现场与 Memory 可用性），提示先核实
-  现场、复用已完成工作与已登记证据。
+  阻塞原因/`needs`、下一条命令、可粘贴续接命令），提示先核实现场、复用已完成工作与已登记证据。
 - `startup` 或没有任何任务绑定本会话：只输出**只读指针**（任务阶段、可执行项、阻塞
   原因/需要、归属标注），不披露状态路径与续接命令，不绑定、不接管、不强制续跑。这样
   重启后会话标识变化仍能发现现场，但不会把无关会话引向旧任务。已绑定会话的 `startup`
   不注入，避免启动重复噪音。
-- `resume|compact` 快照另附最近一次已完成 CONSULT/PLAN 的判断（≤200 字）与 ≤2 条认知
-  议程，标注“可能已过时，按现场核对”；快照上限 1600 字符，附加召回块 ≤700，指针上限 1200。
+- 快照上限 1600 字符，附加召回块 ≤700，指针上限 1200；不再扫描 git/Memory/Vault 项目现场，
+  也不注入认知判断/议程（本次精简移除，避免每次恢复重复旧治理提示）。
 - 它不写 state/session、不消费 Stop 次数；无未闭合任务、文件损坏或输入非法时一律静默
   退出 0（fail-open），不阻断会话启动。
 

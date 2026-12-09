@@ -133,46 +133,28 @@ class StopGuardBase(unittest.TestCase):
 
 
 class ContinuationGateTests(StopGuardBase):
-    def test_bound_partial_blocks_stop(self):
+    def test_bound_partial_task_does_not_block(self):
+        # 本次 Hook 精简后任务推进/收口由 Dot 负责：Stop 守卫不再对“仍有必续工作”的绑定
+        # 任务强制续跑，只做安全兜底（输入落地 / 损坏 fail-closed / Capture）。
         proc = self.run_guard()
-        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        self.assertIn("COPILOT 续跑守卫", proc.stderr)
-        self.assertIn("t1", proc.stderr)
-        self.assertIn("drive", proc.stderr)
-        # 退出码 2 时 stdout 必须保持非 JSON 文本，否则宿主会按 JSON 解析。
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stderr.strip(), "")
         self.assertEqual(proc.stdout.strip(), "")
 
-    def test_reason_is_actionable_and_within_host_limit(self):
-        proc = self.run_guard()
-        text = proc.stderr.strip()
-        self.assertTrue(text, "退出码 2 必须带非空原因，否则宿主不会续跑")
-        self.assertLessEqual(len(text), 4000, "宿主把 stderr 截断到 4000 字符")
-        self.assertIn("领取工作项", text)
-        self.assertIn("AUTO-REPLAN", text)
-        self.assertIn("disable", text)
-
-    def test_stop_hook_active_mentions_continuation_cap(self):
-        self.run_guard()
-        proc = self.run_guard(payload={"cwd": self.workspace,
-                                       "session_id": SESSION,
-                                       "stop_hook_active": True})
-        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        self.assertIn("强制续跑", proc.stderr)
-        self.assertIn("3 次", proc.stderr)
-
-    def test_derive_only_task_blocks_stop(self):
+    def test_derive_only_task_does_not_block(self):
+        # “只差派生 AUTO-C” 之类推进信号不再触发强制续跑。
         G.record_action(self.state_path, "A1", "done", result="完成")
         G.record_action(self.state_path, "A2", "done", result="完成")
         proc = self.run_guard()
-        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        self.assertIn("AUTO-C", proc.stderr)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
-    def test_single_item_blocked_still_blocks(self):
+    def test_single_item_blocked_does_not_block(self):
+        # 单项阻塞曾用“其余工作仍续跑”证明不冻结；守卫不再续跑后一律放行，
+        # 是否继续由 Dot 与用户决定。
         G.add_block(self.state_path, "A2 需要真机授权", "用户启用设备工具",
                     work_items=["A2"], criteria=["C2"])
         proc = self.run_guard()
-        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        self.assertIn("A1", proc.stderr, "单项阻塞不能冻结其余可执行工作")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def capture_ack(self, *, task_dir: str | None = None, status: str = "done"):
         return self.run_guard(args=["capture-ack", "--task-dir", task_dir or self.task_dir,
@@ -241,13 +223,13 @@ class ContinuationGateTests(StopGuardBase):
         proc = self.run_guard()
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
-    def test_stale_timestamp_alone_does_not_release(self):
-        # 没有时间上限：只要本会话负责且仍有工作，多旧的更新时间都要继续。
+    def test_stale_timestamp_does_not_block(self):
+        # 守卫不再按更新时间判断是否续跑：陈旧任务同样放行（推进由 Dot 负责）。
         state = self.state()
         state["updated"] = "2020-01-01T00:00:00+00:00"
         self.save(state)
         proc = self.run_guard()
-        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_no_session_identity_with_multiple_tasks_does_not_pick_one(self):
         # 无会话标识且存在多个候选任务：不得按“最近更新”替某个会话做续跑决定，
@@ -264,12 +246,11 @@ class ContinuationGateTests(StopGuardBase):
         self.assertEqual(proc.stderr.strip(), "")
         self.assertEqual(proc.stdout.strip(), "")
 
-    def test_no_session_identity_with_single_task_still_enforces(self):
-        # 只有一个候选任务时归属无歧义：保留强制续跑能力，不因缺标识放行。
+    def test_no_session_identity_with_single_task_does_not_force(self):
+        # 无会话标识且只有一个候选：不再据“唯一候选”强制续跑，安全兜底之外一律放行。
         proc = self.run_guard(session=None, payload={"cwd": self.workspace})
-        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        self.assertIn("COPILOT 续跑守卫", proc.stderr)
-        self.assertIn(self.state()["task_id"], proc.stderr)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stderr.strip(), "")
 
     def test_no_session_identity_with_anomaly_fails_closed(self):
         # 多任务且无标识时虽不选任务，但状态异常仍 fail-closed（不静默放行）。
@@ -329,7 +310,8 @@ class ContinuationGateTests(StopGuardBase):
         self.assertEqual(self.run_guard().returncode, 0)
         proc = self.run_guard(args=["enable", "--state", self.state_path])
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertEqual(self.run_guard().returncode, 2)
+        # enable 移除任务级放行标记；守卫本身仍以退出码 0 放行（不再强制续跑）。
+        self.assertFalse(os.path.isfile(marker))
 
     def test_disable_requires_reason(self):
         proc = self.run_guard(args=["disable", "--state", self.state_path])
@@ -368,8 +350,15 @@ class ContinuationGateTests(StopGuardBase):
     def test_nested_cwd_finds_workspace_root(self):
         nested = os.path.join(self.workspace, "src", "feature")
         os.makedirs(nested, exist_ok=True)
-        proc = self.run_guard(payload={"cwd": nested, "session_id": SESSION})
-        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        log = os.path.join(self.workspace, "guard.log")
+        proc = self.run_guard(payload={"cwd": nested, "session_id": SESSION},
+                              env={"COPILOT_STOP_GUARD_LOG": log})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        # 日志里应看到改从嵌套目录找到的 workspace 任务（note 以 allow 开头），
+        # 而不是“no-tasks-dir”式的放行。
+        with open(log, encoding="utf-8") as fh:
+            note = json.loads([l for l in fh if l.strip()][-1])["note"]
+        self.assertTrue(note.startswith("allow"), note)
 
     def test_no_tasks_dir_allows_stop(self):
         empty = tempfile.TemporaryDirectory()
@@ -388,13 +377,12 @@ class ContinuationGateTests(StopGuardBase):
     def test_optional_log_records_decision(self):
         log = os.path.join(self.workspace, "guard.log")
         proc = self.run_guard(env={"COPILOT_STOP_GUARD_LOG": log})
-        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         with open(log, encoding="utf-8") as fh:
             rows = [json.loads(line) for line in fh if line.strip()]
-        self.assertEqual(rows[-1]["exit"], 2)
-        self.assertEqual(rows[-1]["task_id"], self.state()["task_id"])
+        self.assertEqual(rows[-1]["exit"], 0)
         self.assertEqual(rows[-1]["session"], SESSION)
-        self.assertIn("RUNNING/execute", rows[-1]["note"])
+        self.assertTrue(rows[-1]["note"].startswith("allow"), rows[-1]["note"])
 
     def test_guard_is_read_only(self):
         before = read_bytes(self.state_path)
@@ -423,8 +411,8 @@ class SessionBindingTests(StopGuardBase):
         with open(os.path.join(self.task_dir, "session.json"), encoding="utf-8") as fh:
             data = json.load(fh)
         self.assertIn(SESSION, [row["session_id"] for row in data["sessions"]])
-        # 绑定后 Stop 钩子就会认出这是本会话负责的任务。
-        self.assertEqual(self.run_guard().returncode, 2)
+        # 绑定后 Stop 钩子就会认出这是本会话负责的任务；本次精简后不再强制续跑。
+        self.assertEqual(self.run_guard().returncode, 0)
 
     def test_read_only_command_does_not_write_binding(self):
         # 只读命令的契约是“只看不改”（handoff 回归覆盖写工作区），同一口径。
@@ -501,8 +489,12 @@ class SessionBindingTests(StopGuardBase):
         with open(os.path.join(self.task_dir, "session.json"), encoding="utf-8") as fh:
             ids = [row["session_id"] for row in json.load(fh)["sessions"]]
         self.assertEqual(ids, [SESSION, OTHER_SESSION])
-        # 父会话与子代理会话都算“本任务负责方”。
-        self.assertEqual(self.run_guard(session=OTHER_SESSION).returncode, 2)
+        # 父会话与子代理会话都算“本任务负责方”。旧判定用“是否拦截”体现，现在
+        # 守卫不再强制续跑，改为确认 OTHER_SESSION 已被识别为负责方（绑定保留）。
+        self.assertEqual(self.run_guard(session=OTHER_SESSION).returncode, 0)
+        with open(os.path.join(self.task_dir, "session.json"), encoding="utf-8") as fh:
+            ids = [row["session_id"] for row in json.load(fh)["sessions"]]
+        self.assertIn(OTHER_SESSION, ids)
 
 
 class HookInstallTests(unittest.TestCase):
@@ -1130,355 +1122,6 @@ class ScopedFallbackUnitTests(unittest.TestCase):
             {"bound": 1, "bound_closed": 1, "corrupt": 1}))
 
 
-class ReviewOptPromptHookTests(StopGuardBase):
-    """UserPromptSubmit：自然语言的「评审优化」必须接进 Copilot 治理入口。
-
-    v9.17.0 的强制真实主模型义务只在任务内由调度器落地。如果用户用自然语言提出
-    “评审优化”，而钩子不给出任何入口提示，主代理可能直接做一次临时自查——义务
-    根本没被创建，强制规则等于不存在（真实 GUI 会话就这样漏过）。这里锁定：
-    命中时注入入口提示，未命中/无提示词/无任务目录都不改变原有行为。
-    """
-
-    GUI_PROMPT = (
-        "请对当前 Copilot v9.17.0 的评审优化强制 SOL 调用机制做一次轻量评审，"
-        "检查自然语言触发、T0–T3 调度、SOL/Astra 模型身份和正式 REVIEW 边界，"
-        "指出最值得改进的问题及建议。只评审，不修改任何文件。"
-    )
-
-    def run_prompt(self, *, payload: dict | None = None,
-                   text: str | None = None, env: dict | None = None,
-                   session: str | None = SESSION):
-        return self.run_guard(args=["user-prompt"], payload=payload,
-                              text=text, env=env, session=session)
-
-    def injected(self, proc) -> str:
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        data = json.loads(proc.stdout)
-        out = data["hookSpecificOutput"]
-        self.assertEqual(out["hookEventName"], "UserPromptSubmit")
-        return out["additionalContext"]
-
-    def test_natural_language_review_opt_injects_governance_entry(self):
-        text = self.injected(self.run_prompt(
-            payload={"cwd": self.workspace, "session_id": SESSION,
-                     "prompt": self.GUI_PROMPT}))
-        self.assertIn("<copilot-review-opt>", text)
-        self.assertIn("评审优化", text)
-        # 入口提示必须说清三件事，否则模型还是会绕过
-        self.assertIn("start --state", text)
-        self.assertIn("--intent", text)
-        self.assertIn("主模型", text)
-        self.assertIn("Astra", text)
-        self.assertIn("正式 REVIEW", text)
-        # 同一回合既有的任务指针不能被挤掉
-        self.assertIn("<copilot-task-pointer>", text)
-
-    def test_review_opt_entry_works_without_any_task_dir(self):
-        # 关键回归：没有 .copilot-tasks 时旧实现在这里整块静默（真实 GUI 漏因）。
-        outside = tempfile.TemporaryDirectory()
-        self.addCleanup(outside.cleanup)
-        subprocess.run(["git", "init", "-q"], cwd=outside.name, check=True,
-                       capture_output=True)
-        text = self.injected(self.run_prompt(
-            payload={"cwd": outside.name, "session_id": SESSION,
-                     "prompt": self.GUI_PROMPT}))
-        self.assertIn("<copilot-review-opt>", text)
-        self.assertNotIn("<copilot-task-pointer>", text)
-        self.assertEqual(os.listdir(outside.name), [".git"],
-                         "评审优化入口提示不得创建任务目录")
-
-    def test_plain_optimization_is_not_review_opt(self):
-        text = self.injected(self.run_prompt(
-            payload={"cwd": self.workspace, "session_id": SESSION,
-                     "prompt": "优化启动速度"}))
-        self.assertNotIn("<copilot-review-opt>", text)
-        self.assertIn("<copilot-task-pointer>", text)
-
-    def test_missing_prompt_does_not_inject_review_opt(self):
-        text = self.injected(self.run_prompt(
-            payload={"cwd": self.workspace, "session_id": SESSION}))
-        self.assertNotIn("<copilot-review-opt>", text)
-        self.assertIn("<copilot-task-pointer>", text)
-
-    def test_review_opt_hint_is_read_only(self):
-        tracked = [self.state_path, os.path.join(self.task_dir, "session.json")]
-        before = {path: read_bytes(path) for path in tracked}
-        self.run_prompt(payload={"cwd": self.workspace, "session_id": SESSION,
-                                 "prompt": self.GUI_PROMPT})
-        self.assertEqual(before, {path: read_bytes(path) for path in tracked},
-                         "评审优化入口提示不得写状态或绑定文件")
-
-    def test_review_opt_block_degrades_when_policy_module_missing(self):
-        with unittest.mock.patch.dict(sys.modules, {"review_policy": None}):
-            text, note = GUARD_MODULE._review_opt_block({"prompt": self.GUI_PROMPT})
-        self.assertEqual(text, "")
-        self.assertEqual(note, "module-missing")
-
-    def test_mechanism_named_task_is_not_review_opt(self):
-        # P1-B：原话是在“实现/修复/介绍该机制”时不命中，钩子跟随同一口径。
-        for text in ("实现 Copilot 评审优化强制 SOL 功能",
-                     "修复 review-opt 调度机制",
-                     "介绍评审优化能力",
-                     "讨论如何设计评审优化系统",
-                     "更新评审优化相关文档",
-                     "优化 Copilot 启动速度"):
-            with self.subTest(text=text):
-                out = self.injected(self.run_prompt(
-                    payload={"cwd": self.workspace, "session_id": SESSION,
-                             "prompt": text}))
-                self.assertNotIn("<copilot-review-opt>", out)
-
-    def test_review_opt_block_identifies_explicit_flag_source(self):
-        # 显式 --review-opt / --no-review-opt 的语义仍由 review_policy 决定，
-        # 钩子只对自然语言文本做识别，不替用户打开/关闭标志。
-        text, note = GUARD_MODULE._review_opt_block({"prompt": "优化启动速度"})
-        self.assertEqual(text, "")
-        self.assertEqual(note, "no-hit")
-
-
-class ReviewOptStopWiringTests(StopGuardBase):
-    """评审优化接线：提示词不够，Stop 必须反复机械阻断直到义务核销。
-
-    真实 GUI 实测（2026-11-30，两次）：钩子注入 `<copilot-review-opt>` 后，主代理仍以
-    “用户只要求评审、不要改文件”或“这只是评审优化机制的名字、真实模型调用需单独授权”
-    为由直接做临时自查，从不建任务；只提醒一次时，模型把它当建议并按提示自带的
-    “直接结束回合”出口退场。控制流必须真的接通（AGENTS §5），这里锁定：
-    命中后未核销 → 每次 Stop 都 exit 2（上限 3 次）；用尽后放行并保留标记；
-    已核销则清除标记；全程不改任务状态。
-    """
-
-    GUI_PROMPT = ReviewOptPromptHookTests.GUI_PROMPT
-
-    def marker_path(self, session: str = SESSION) -> str:
-        return os.path.join(self.workspace, ".copilot-tasks",
-                            ".review-opt-pending", f"{session}.json")
-
-    def prompt(self, text: str = GUI_PROMPT) -> None:
-        proc = self.run_guard(args=["user-prompt"],
-                              payload={"cwd": self.workspace,
-                                       "session_id": SESSION, "prompt": text})
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-
-    def satisfy_obligation(self, opened_at=None, closed_at=None, *,
-                           reopened_at=None, contract_sha256=None) -> None:
-        state = self.state()
-        obligation = {"id": "SO1", "obligation_id": "SO1",
-                      "event": "start", "stage": "understanding",
-                      "mode": "consult", "status": "satisfied",
-                      "require_primary_model": True,
-                      "review_optimization": True,
-                      "opened_at": (G.now_iso() if opened_at is None
-                                    else opened_at),
-                      "closed_at": (G.now_iso() if closed_at is None
-                                    else closed_at)}
-        if reopened_at is not None:
-            obligation["reopened_at"] = reopened_at
-        if contract_sha256 is not None:
-            obligation["contract_sha256"] = contract_sha256
-        state["cognition_schedule"] = {
-            "schema": "copilot-cognition-schedule/v1", "next_id": 2,
-            "obligations": [obligation],
-        }
-        self.save(state)
-
-    def marker(self) -> dict:
-        with open(self.marker_path(), encoding="utf-8") as fh:
-            return json.load(fh)
-
-    def test_unsettled_hit_blocks_every_stop_up_to_cap(self):
-        self.prompt()
-        self.assertTrue(os.path.isfile(self.marker_path()), "命中后应留下待核销标记")
-        self.assertEqual(self.marker()["nudges"], 0)
-        before = read_bytes(self.state_path)
-        for attempt in (1, 2, 3):
-            proc = self.run_guard()
-            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-            self.assertIn("评审优化接线", proc.stderr)
-            self.assertIn("start --state", proc.stderr)
-            self.assertIn(f"第 {attempt}/3 次机械提醒", proc.stderr)
-            self.assertEqual(read_bytes(self.state_path), before,
-                             "机械提醒不得改写任务状态")
-        self.assertEqual(self.marker()["nudges"], 3)
-        # 用尽后放行，但标记保留供审计（不重复提醒，也不假装已核销）
-        after = self.run_guard()
-        self.assertNotIn("评审优化接线", after.stderr)
-        self.assertTrue(os.path.exists(self.marker_path()), "用尽提醒不得清除标记")
-
-    def test_nudge_text_offers_no_self_exemption(self):
-        self.prompt()
-        proc = self.run_guard()
-        self.assertEqual(proc.returncode, 2, proc.stderr)
-        self.assertNotIn("直接结束回合", proc.stderr,
-                         "不得提供“直接结束回合即可”的等价出口")
-        self.assertIn("确定性", proc.stderr, "必须写明识别口径是权威")
-        self.assertIn("任务成本", proc.stderr, "必须解除“需要单独授权”的顾虑")
-        self.assertIn("不冲突", proc.stderr, "必须说明不违反只评审不改文件")
-
-    def test_satisfied_obligation_clears_marker_without_nudge(self):
-        self.prompt()
-        self.satisfy_obligation()
-        proc = self.run_guard()
-        self.assertNotIn("评审优化接线", proc.stderr)
-        self.assertFalse(os.path.exists(self.marker_path()))
-
-    def test_earlier_satisfied_obligation_does_not_clear_new_request(self):
-        # 2026-12-02 评审：同一会话再次提出评审请求时，上一次请求已核销的义务
-        # 不能替这一次结清——否则标记被静默清掉，新请求可能从未建立义务。
-        self.prompt()
-        self.satisfy_obligation(opened_at="2026-01-01T00:00:00Z",
-                                closed_at="2026-01-01T00:01:00Z")
-        proc = self.run_guard()
-        self.assertEqual(proc.returncode, 2, proc.stderr)
-        self.assertIn("评审优化接线", proc.stderr)
-        self.assertTrue(os.path.exists(self.marker_path()),
-                        "早于本次请求的核销事实不得清除标记")
-
-    def test_late_completion_of_old_obligation_does_not_clear_marker(self):
-        # 交错反例（v9.20.0 收口认知 P0）：旧义务在请求之前打开、调用迟到在请求
-        # 之后才完成——完成时间晚于标记，但它不是本请求的义务。
-        self.prompt()
-        self.satisfy_obligation(opened_at="2026-01-01T00:00:00Z")
-        proc = self.run_guard()
-        self.assertEqual(proc.returncode, 2, proc.stderr)
-        self.assertIn("评审优化接线", proc.stderr)
-        self.assertTrue(os.path.exists(self.marker_path()))
-
-    def test_reopened_obligation_satisfied_after_request_clears_marker(self):
-        # 重开义务保留原始 opened_at；只要本轮重开时间在请求之后且已由主模型
-        # 答复，就必须清标记，不能因为 opened_at 早于请求而永久误拦。
-        self.prompt()
-        self.satisfy_obligation(opened_at="2026-01-01T00:00:00Z",
-                                reopened_at=G.now_iso())
-        proc = self.run_guard()
-        self.assertNotIn("评审优化接线", proc.stderr)
-        self.assertFalse(os.path.exists(self.marker_path()))
-
-    def test_obligation_from_previous_contract_does_not_clear_marker(self):
-        # 同一任务改过合同后，旧合同下的 satisfied 不能替当前请求结清。
-        self.prompt()
-        self.satisfy_obligation(contract_sha256="0" * 64)
-        proc = self.run_guard()
-        self.assertEqual(proc.returncode, 2, proc.stderr)
-        self.assertIn("评审优化接线", proc.stderr)
-        self.assertTrue(os.path.exists(self.marker_path()))
-
-    def test_satisfied_obligation_without_opened_at_does_not_clear(self):
-        # 历史记录可能缺 opened_at：无法证明窗口在本次请求之后打开，按未核销处理。
-        self.prompt()
-        self.satisfy_obligation(opened_at="")
-        proc = self.run_guard()
-        self.assertEqual(proc.returncode, 2, proc.stderr)
-        self.assertIn("评审优化接线", proc.stderr)
-        self.assertTrue(os.path.exists(self.marker_path()))
-
-    def close_task(self) -> None:
-        state = self.state()
-        state["closure"] = {
-            "closed": True, "closed_at": G.now_iso(), "closed_by": "zcode",
-            "verdict": "pass", "final_verification_digest": "d" * 16,
-        }
-        self.save(state)
-
-    def test_settled_closed_task_clears_marker_without_nudge(self):
-        # 真实 GUI 缺陷回归（2026-11-30）：任务收口后 collect() 不再返回该任务，
-        # 旧的 settled 判定只扫 rows，于是已核销的会话仍被错误提醒 1–3 次。
-        self.prompt()
-        self.satisfy_obligation()
-        self.close_task()
-        proc = self.run_guard()
-        self.assertNotIn("评审优化接线", proc.stderr,
-                         "已核销的义务不得再触发机械提醒")
-        self.assertIn("copilot-capture-required", proc.stderr,
-                      "收口后的 Stop 停点是 Capture 评估，不是评审优化提醒")
-        self.assertFalse(os.path.exists(self.marker_path()),
-                         "已收口且已核销的任务必须清除标记")
-
-    def test_closed_task_of_other_session_does_not_clear_marker(self):
-        self.satisfy_obligation()
-        self.close_task()
-        self.bind(OTHER_SESSION)
-        self.prompt()  # 本会话命中并留下标记
-        proc = self.run_guard()
-        self.assertEqual(proc.returncode, 2, proc.stderr)
-        self.assertIn("评审优化接线", proc.stderr)
-        self.assertTrue(os.path.exists(self.marker_path()),
-                        "其它会话的核销事实不得清除本会话标记")
-
-    def test_new_user_prompt_rearms_counter(self):
-        self.prompt()
-        for _ in range(3):
-            self.run_guard()
-        self.assertEqual(self.marker()["nudges"], 3)
-        self.prompt()  # 新一轮用户原话命中：重新计数
-        self.assertEqual(self.marker()["nudges"], 0)
-        proc = self.run_guard()
-        self.assertEqual(proc.returncode, 2, proc.stderr)
-
-    def test_user_cancel_clears_marker_and_passes(self):
-        # 用户明确取消时立即放行：机械提醒不能盖过用户控制权。
-        self.prompt()
-        self.assertTrue(os.path.exists(self.marker_path()))
-        self.prompt("取消，不用了")
-        self.assertFalse(os.path.exists(self.marker_path()))
-        proc = self.run_guard()
-        self.assertNotIn("评审优化接线", proc.stderr)
-
-    def test_cancel_clears_marker_without_touching_task_state(self):
-        self.prompt()
-        before = read_bytes(self.state_path)
-        self.prompt("停止任务")
-        self.assertFalse(os.path.exists(self.marker_path()))
-        self.assertEqual(read_bytes(self.state_path), before,
-                         "清除提醒标记不得改写任务状态")
-
-    def test_cancel_detection_requires_bare_cancel_semantics(self):
-        self.assertTrue(GUARD_MODULE._review_opt_cancel_prompt("取消"))
-        self.assertTrue(GUARD_MODULE._review_opt_cancel_prompt("放弃吧，不用了"))
-        self.assertTrue(GUARD_MODULE._review_opt_cancel_prompt("stop"))
-        self.assertFalse(GUARD_MODULE._review_opt_cancel_prompt(
-            "评审并优化，然后停止服务"))
-        self.assertFalse(GUARD_MODULE._review_opt_cancel_prompt("请评审这份实现"))
-
-    def test_non_review_prompt_writes_no_marker(self):
-        self.prompt("优化启动速度")
-        self.assertFalse(os.path.exists(self.marker_path()))
-        proc = self.run_guard()
-        self.assertIn("COPILOT 续跑守卫", proc.stderr)
-        self.assertNotIn("评审优化接线", proc.stderr)
-
-    def test_other_session_does_not_read_this_session_marker(self):
-        # D 组：标记按会话隔离；别的会话不得替本会话继续阻断。
-        self.prompt()
-        self.assertTrue(os.path.exists(self.marker_path()))
-        other = self.run_guard(session="another-session")
-        self.assertNotIn("评审优化接线", other.stderr)
-        self.assertTrue(os.path.exists(self.marker_path()),
-                        "其它会话不得清除本会话标记")
-
-    def test_marker_paths_are_per_session(self):
-        self.prompt()
-        self.prompt_for("another-session")
-        base = os.path.join(self.workspace, ".copilot-tasks",
-                            ".review-opt-pending")
-        self.assertEqual(sorted(os.listdir(base)),
-                         sorted([f"{SESSION}.json", "another-session.json"]))
-
-    def prompt_for(self, session: str, text: str = GUI_PROMPT) -> None:
-        proc = self.run_guard(args=["user-prompt"],
-                              payload={"cwd": self.workspace,
-                                       "session_id": session, "prompt": text})
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-
-    def test_marker_lives_in_governance_dir_only(self):
-        self.prompt()
-        base = os.path.join(self.workspace, ".copilot-tasks")
-        self.assertEqual(sorted(os.listdir(base)),
-                         [".review-opt-pending", "t1"],
-                         "标记只能写 .copilot-tasks/ 治理目录，不能创建任务")
-        self.assertFalse([name for name in os.listdir(os.path.join(base, "t1"))
-                          if "review-opt" in name], "标记不得混入任务目录")
-
-
 class HookTextBudgetTests(StopGuardBase):
     """注入文本预算：任务行可以压缩，行动指引不能被挤掉。
 
@@ -1590,25 +1233,17 @@ class SessionStartCognitionBriefTests(StopGuardBase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         return json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"]
 
-    def test_latest_judgment_and_agenda_are_injected(self):
+    def test_cognition_brief_is_not_injected(self):
+        # 本次精简（Dot 主导）后 SessionStart 不再注入“最近认知判断/认知议程”这类
+        # Copilot 治理提示：认知是执行期的 advisory，不应在恢复快照里反复出现。
         self.record_cognition()
         text = self.resume_text()
-        self.assertIn("最近认知判断", text)
-        self.assertIn("先验证并发写入再合并", text)
-        self.assertIn("CONSULT/development", text)
-        self.assertIn("待核对事项 0", text)
-        self.assertIn("advisory，不是工作项", text)
-        # 必须标明可能过时：恢复的人要按现场重新核对，不能直接照抄结论。
-        self.assertIn("可能已过时", text)
-        self.assertIn("采纳 accepted", text)
-
-    def test_agenda_is_bounded_and_long_judgment_is_shortened(self):
-        self.record_cognition(judgment="长" * 500, agenda=6)
-        text = self.resume_text()
-        self.assertNotIn("长" * 300, text)
-        self.assertIn("…", text)
-        self.assertLessEqual(text.count("待核对事项"), 2)
-        self.assertLessEqual(len(text), 1600)
+        self.assertNotIn("最近认知判断", text)
+        self.assertNotIn("先验证并发写入再合并", text)
+        self.assertNotIn("待核对事项", text)
+        # 但必要的恢复要素仍在：任务现场 + 续接入口。
+        self.assertIn("先核对现场", text)
+        self.assertIn("可粘贴续接命令", text)
 
     def test_no_cognition_history_means_no_brief(self):
         text = self.resume_text()

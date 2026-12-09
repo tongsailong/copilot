@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
-"""Copilot Stop 续跑守卫：把本地续跑判定接到 ZCode 的 Stop 钩子上。
+"""Copilot Hook 入口：Stop 工程安全兜底 + SessionStart 只读恢复 + UserPromptSubmit 召回。
 
-ZCode 的 Stop 钩子返回退出码 2 会让宿主继续当前回合（单回合最多自动续跑 3 次）。
-Copilot 的 `EXIT_CONTINUE=10` 只是命令退出码，模型可以忽略它并直接结束回合；
-本守卫补上这一层机械约束：Stop 时读取工作区 `.copilot-tasks/*/state.json`，
-只要仍有 `continuation.required=true` 的任务，就以退出码 2 要求继续。
+任务推进与收口统一由 Dot 负责（本次 Hook 精简后）；本守卫不再承担任务续跑、强制收口或认知
+提醒，只在 Stop 时做三类**工程安全兜底**，任一命中才以退出码 2 要求先处理：
+
+* 用户刚给出的批准/授权/条件（actionable inputs）先落地，避免“用户说继续 → 回合
+  结束 → 授权丢失”；
+* 绑定本会话的任务状态/绑定文件损坏时 fail-closed，不静默放行，也不伪造 PASS；
+* 终态任务要求一次 Capture 评估，避免证据沉淀被静默跳过。
+
+其余情况一律退出码 0 放行：不因工作项未闭合、没有认知答复或关键词命中阻断回合，
+也不重复 Dot 的任务状态管理。ZCode 的 Stop 退出码 2 会让宿主继续当前回合（单回合
+最多 3 次），该机制只作为上面三类安全兜底的执行通道。
 
 绑定关系（避免“该拦不拦”与“永久误拦”两种相反风险）：
 
@@ -22,12 +29,13 @@ Copilot 的 `EXIT_CONTINUE=10` 只是命令退出码，模型可以忽略它并�
 异常（state 损坏、绑定文件损坏、任务目录不可读、钩子输入非法）不做静默放行，
 也不伪造 PASS：一律以退出码 2 给出可恢复的处理命令（修复或 `disable`）。
 
-只读任务状态、不调用模型。退出码：0 放行，2 要求续跑。
+只读任务状态、不调用模型。退出码：0 放行，2 要求先处理安全兜底项。
 
 恢复注入（SessionStart）区分两类事件：`source=resume|compact` 给绑定本会话且仍有可执行
 工作的任务一段只读快照（阶段、未闭合条件、可粘贴的续接命令）；`source=startup` 或会话
 尚未绑定任何任务时只给“存在未闭合任务”的只读指针（含阻塞原因/所需条件），不注入任务正文、
-不绑定、不写状态、不消费 Stop 次数。任何异常一律退出 0 且不注入，不阻断会话启动。
+不绑定、不写状态。快照不扫描 git/Memory/Vault，也不注入认知判断；任何异常一律退出 0
+且不注入，不阻断会话启动。
 
 用法：
   copilot_stop_guard.py                     # Stop 钩子模式（stdin 读事件 JSON）
@@ -75,18 +83,10 @@ def _governance():
 
 TASKS_DIR = ".copilot-tasks"
 OFF_MARKER = ".stop-guard-off"
-# 评审优化接线标记：UserPromptSubmit 记录、Stop 反复提醒到上限（只写治理元数据）。
-# 上限取 3：宿主的续跑预算也是 3，用尽即放行并保留标记，避免无限阻断。
-REVIEW_OPT_PENDING_DIR = ".review-opt-pending"
-REVIEW_OPT_PENDING_SCHEMA = "copilot-review-opt-pending/v1"
-REVIEW_OPT_NUDGE_MAX = 3
 SESSION_FILE = "session.json"
 USER_CONFIG_ENV = "ZCODE_USER_CONFIG"
 TRUTHY_OFF = {"0", "off", "false", "no", "disabled"}
 SESSION_ENV_KEYS = ("ZCODE_SESSION_ID", "CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID")
-# 宿主单回合最多自动续跑 3 次（zcode.cjs: xmc=3，硬编码、不可配置）；守卫拿不到
-# 已用/剩余次数，只在注入文本里陈述上限，不推测剩余次数，也不持久化计数器。
-MAX_CONTINUATIONS = 3
 # 宿主把 stderr 截断到 4000 字符作为继续原因。
 REASON_LIMIT = 3900
 # SessionStart 只在这些事件注入恢复快照：resume/compact 是上下文真正丢失的时点。
@@ -100,7 +100,6 @@ SESSION_START_MATCHER = "startup|resume|compact"
 POINTER_SOURCES = ("startup", "resume", "compact")
 SESSION_START_LIMIT = 1600
 POINTER_LIMIT = 1200
-CONTEXT_HINT_MAX = 720
 SESSION_START_MAX_TASKS = 2
 # 注入文本里单条任务行与单条阻塞的展示上限：真实任务的阻塞原因常常是一次事故的
 # 全文（实测单条 600+ 字），直接拼进指针会把后面的行动指引挤出预算，让会话只看到
@@ -619,7 +618,6 @@ def collect(root: str, *, session: str = "",
             "unattributed_criteria": list(cont.get("unattributed_criteria") or []),
             "unmet_criteria": _unmet_criteria(state),
             "blocks": _open_blocks(state),
-            "cognition": _cognition_brief(state),
             "pending_inputs": pending_inputs,
             "actionable_inputs": actionable_inputs,
             "next_command": cont.get("next_command") or "",
@@ -631,18 +629,8 @@ def collect(root: str, *, session: str = "",
     return rows, anomalies
 
 
-def _binding_note(row: dict) -> str:
-    if row["binding"] == "bound":
-        return "本会话"
-    if row["binding"] == "corrupt":
-        return "绑定文件损坏，无法核对归属（fail-closed 拦截）；修好或 disable 后重试"
-    if row["binding"] == "unknown-session":
-        return "会话标识不可用，无法核对归属（仅唯一候选任务时按本会话处理）"
-    return "未绑定"
-
-
 def _resume_command(row: dict) -> str:
-    """可原样粘贴的续接命令：用满自动续跑后由用户在新回合执行。"""
+    """可原样粘贴的续接命令：由用户在新回合（或新会话）继续同一任务。"""
     script = os.path.join(HERE, "copilot_auto.py")
     return (f"python3 -B {shlex.quote(script)} drive --state "
             f"{shlex.quote(row['state_path'])}")
@@ -689,42 +677,40 @@ def _input_block_text(row: dict) -> str:
     return _fit_lines(lines, REASON_LIMIT, "- 处置后用 drive 继续。")
 
 
-def render(row: dict, *, total: int = 1, anomalies: list[dict] | None = None,
-           continued: bool = False) -> str:
+def render(row: dict, *, total: int = 1, anomalies: list[dict] | None = None) -> str:
+    """`status` 的任务现场摘要（只读、有界；不再作为 Stop 强制续跑原因）。
+
+    本次精简后任务推进与收口由 Dot 负责，Stop 守卫不再强制续跑；这里只呈现现状，
+    供人查看或交接使用。
+    """
     lines = [
-        f"[COPILOT 续跑守卫] 任务 {row['task_id']} 仍在 {row['phase']}："
-        f"{row['reason'] or '仍有必须继续的工作'}",
-        f"- 归属：{_binding_note(row)} · 宿主每回合最多接受 {MAX_CONTINUATIONS} 次自动"
-        "续跑（硬编码、不可配置）；守卫拿不到已用/剩余次数，不声明“还剩几次”，也不"
-        "断言这是最后一次。",
+        f"[COPILOT 任务] {row['task_id']} · 阶段 {row['phase']}："
+        f"{row['reason'] or '仍有未完成工作'}",
     ]
     detail = []
     if row["executable"]:
         detail.append("可执行：" + "、".join(row["executable"]))
     if row["derivable"]:
         detail.append("可派生：" + "、".join(row["derivable"]))
-    if detail:
+    if detail and row["action"]:
         lines.append(f"- 下一步动作：{row['action']}（" + "；".join(detail) + "）")
     if row["unattributed_criteria"]:
         lines.append("- 未归属完成条件：" + "、".join(row["unattributed_criteria"])
                      + "；若确由已阻塞工作项承载，先用 block --work-item ... "
                        "--criterion ... 归属")
     for block in row.get("blocks") or []:
-        # 续跑原因是单次注入（不是逐回合），可以给更长的正文；但仍封顶，
-        # 避免一条超长事故描述把后面的停止条件挤出宿主 4000 字上限。
         lines.append("- " + _block_line(block, reason_limit=600, needs_limit=200))
     if row.get("actionable_inputs"):
         lines.append("- 另有未处置的用户输入："
                      + "、".join(str(item.get("input_id") or "")
                                 for item in row["actionable_inputs"])
-                     + "；若它满足某条阻塞的解除条件，先用 `input --consume` 落地再继续。")
+                     + "；先用 input --consume/--dismiss 处置。")
     if row["next_command"]:
         lines.append("- 下一步命令：" + row["next_command"].replace(
             "<state>", row["state_path"]))
-    lines.append("- 可原样粘贴的续接命令：" + _resume_command(row)
-                 + "（自动续跑用满后由用户在新回合执行）")
+    lines.append("- 续接命令：" + _resume_command(row))
     if total > 1:
-        lines.append(f"- 本工作区还有 {total - 1} 个任务同时要求续跑；先处理最近更新的这个。")
+        lines.append(f"- 本工作区还有 {total - 1} 个未闭合任务。")
     if anomalies:
         lines.append(f"- 另有 {len(anomalies)} 处状态异常；先按 fix 提示处理，"
                      "不得忽略，也不得伪造 PASS。")
@@ -734,25 +720,6 @@ def render(row: dict, *, total: int = 1, anomalies: list[dict] | None = None,
         if where:
             lines.append(f"  fix：检查/恢复 {where}；该任务已废弃则执行 "
                          f"disable --state {where} --reason \"<原因>\"")
-    lines.append("- 现在就用工具执行，优先完成一个最小可验证工作单元（一个工作项或一条"
-                 "完成条件）：领取 → 实施改动 → 跑定向测试 → 登记证据并 criterion met "
-                 "→ 再跑 drive 重新求值。不要用只读核对、重复计划或长篇说明代替实际进展。")
-    lines.append("- 每次续跑结束前必须落盘：进展与结论用 record/report 写入，证据先 "
-                 "evidence --add 再引用，未完成工作项保留 pending/blocked 并写明原因；"
-                 "新回合先 status --json 核实，只继续真正未完成的部分，不重做已完成工作、"
-                 "不覆盖既有证据。")
-    lines.append("- 阶段报告、计划、只给命令不执行、单个工具失败、子代理返回 PARTIAL "
-                 "都不是终点；工具失败先分析原因并换一条合法路径，无进展按 AUTO-REPLAN "
-                 "换路线，不得降低验收标准。")
-    lines.append("- 停下来的条件只有两个：PASS 收口，或剩余工作全部真实 BLOCKED（每条有 "
-                 "reason/needs）。不得为结束回合把 PARTIAL 改写成 BLOCKED 或 PASS 来规避"
-                 "续跑上限：改状态规避等同于伪造结论，PASS 只在 G1–G3 通过后由收口产生；"
-                 "需要用户授权/决策时先 block 该工作项再 drive。")
-    if continued:
-        lines.append("- 本回合 Stop 已被强制续跑过至少一次；剩余次数未知，不要假设还有"
-                     "机会，也不要假设这就是最后一次。请立即执行，不要重复输出计划。")
-    lines.append("- 用户明确要求停止或紧急退出：先执行 disable（--state/--workspace 加 "
-                 "--reason \"用户原话\"）再如实报告；守卫不应覆盖用户的明确决定。")
     text = "\n".join(lines)
     return text if len(text) <= REASON_LIMIT else text[:REASON_LIMIT - 20] + "\n...（已截断）"
 
@@ -829,7 +796,6 @@ def _check() -> int:
             "- 临时退出：COPILOT_STOP_GUARD=0 或创建 .copilot-tasks/.stop-guard-off"
         )
     session = _session_from(payload)
-    continued = bool(payload.get("stop_hook_active"))
     start = _cwd_from_payload(payload)
     root = find_tasks_root(start)
     if not root:
@@ -841,150 +807,43 @@ def _check() -> int:
         return 0
     rows, anomalies = collect(root, session=session, include_pending=True)
 
-    # 评审优化接线：提示词里的“必须”接通不了控制流，这里把它接到 Stop 上。
-    # 未核销就反复阻断（上限 REVIEW_OPT_NUDGE_MAX）；已由真实主模型义务核销则清除。
-    pending = _review_opt_pending(root, session) if session else None
-    if pending:
-        if _review_opt_settled(root, rows, session,
-                               not_before=_review_opt_ts(pending.get("at"))):
-            _review_opt_clear(root, session)
-        else:
-            nudges = int(pending.get("nudges") or 0)
-            if nudges < REVIEW_OPT_NUDGE_MAX:
-                pending["nudges"] = nudges + 1
-                try:
-                    with open(_review_opt_pending_path(root, session), "w",
-                              encoding="utf-8") as fh:
-                        json.dump(pending, fh, ensure_ascii=False, indent=2)
-                except OSError:
-                    pass
-                _log(2, root, note="review-opt-nudge", session=session)
-                return _block(_review_opt_nudge_text(pending))
-            # 提醒用尽：放行但保留标记，事实留给审计；下一次用户原话命中会重新计数。
-
+    # Dot 主导（本次精简起）：Stop 守卫只做**工程安全兜底**，不再承担任务续跑/强制收口
+    # ——推进与收口统一由 Dot 负责。保留三类必要检查：用户刚给出的授权/条件先落地、
+    # 状态损坏时 fail-closed、终态任务要求一次 Capture 评估；其余一律放行，避免与
+    # Dot 重复拦截、也不再用关键词/义务反复阻断回合。
     if session:
         enforced = [row for row in rows if row["binding"] in ("bound", "corrupt")]
         input_rows = [row for row in enforced if row.get("actionable_inputs")]
-        cont_rows = [row for row in enforced if row.get("required")]
         if input_rows:
-            # 用户刚给出批准/授权/条件：先把原话落地，再判断是否续跑。这是把
-            # “用户说继续 → 回合结束 → 授权丢失”接通的机械环节。
+            # 用户刚给出批准/授权/条件：先把原话落地。这是把“用户说继续 → 回合
+            # 结束 → 授权丢失”接通的机械环节，与 Dot 的推进职责不冲突。
             _log(2, root, task_id=input_rows[0]["task_id"], session=session,
                  note=f"input-pending:{len(input_rows)}")
             return _block(_input_block_text(input_rows[0]))
-        if not cont_rows:
-            # 没有本会话负责的续跑任务：不拦截。其它会话/旧任务的责任不转嫁给
-            # 当前会话，否则旧任务会永久堵住工作区。
-            if anomalies:
-                _log(2, root, note="anomaly", session=session)
-                return _block(_anomaly_reason(anomalies))
-            targets = _capture_targets(root, session)
-            if targets:
-                _log(2, root, task_id=targets[0]["task_id"], session=session,
-                     note=f"capture-required:{targets[0]['phase']}:{len(targets)}")
-                return _block(_capture_text(targets[0], root=root,
-                                            total=len(targets)))
-            _log(0, root, note=f"out-of-scope:{len(rows)}", session=session)
-            return 0
-        enforced = cont_rows
-    else:
-        # 手工调用或宿主未提供会话标识：无法判定归属。只有“恰好一个候选任务”时才
-        # 安全回退；多个任务时不替任一会话选人——按“最近更新”选等于替别人的任务
-        # 强制续跑，也不把别人的状态异常当成本会话的责任。
-        input_rows = [row for row in rows if row.get("actionable_inputs")]
-        if len(rows) > 1:
-            note = f"ambiguous-no-session:{len(rows)}:anomalies={len(anomalies)}"
-            if anomalies:
-                # 不选任务，但状态异常本身无法归给某个会话，仍 fail-closed。
-                _log(2, root, note=note, session="")
-                return _block(_anomaly_reason(anomalies))
-            if len(input_rows) == 1:
-                _log(2, root, task_id=input_rows[0]["task_id"], session="",
-                     note="input-pending")
-                return _block(_input_block_text(input_rows[0]))
-            _log(0, root, note=note, session="")
-            return 0
-        enforced = rows[:1]
-        if not enforced:
-            if anomalies:
-                _log(2, root, note="anomaly", session="")
-                return _block(_anomaly_reason(anomalies))
-            _log(0, root, note="no-continuation", session="")
-            return 0
-        if enforced[0].get("actionable_inputs") and not enforced[0].get("required"):
-            _log(2, root, task_id=enforced[0]["task_id"], session="",
-                 note="input-pending")
-            return _block(_input_block_text(enforced[0]))
-        _log(2, root, task_id=enforced[0]["task_id"], session="",
-             note=f"{enforced[0]['phase']}/{enforced[0]['action']}"
-                  f"/{enforced[0]['binding']}")
-        return _block(render(enforced[0], total=len(rows), anomalies=anomalies,
-                             continued=continued))
-    _log(2, root, task_id=enforced[0]["task_id"], session=session,
-         note=f"{enforced[0]['phase']}/{enforced[0]['action']}"
-              f"/{enforced[0]['binding']}")
-    return _block(render(enforced[0], total=len(enforced), anomalies=anomalies,
-                         continued=continued))
-
-
-def _project_context(root: str, row: dict) -> list[str]:
-    """恢复快照里的项目现场片段：只读、确定、可失败省略。
-
-    原生 Memory 每轮注入只发生在主会话启动时；compaction/resume 之后会话容易只剩
-    任务状态而丢失“这是哪个项目、基线是什么、记忆在哪”。这里用 Context Engine 的
-    只读定位补齐这三点，并给出召回/交接命令。任何异常都返回空列表：恢复注入的
-    可用性优先于附加信息，不得因为缺少上下文模块而阻断会话启动。
-    """
-    try:
-        import context_engine as CE  # 同目录模块，惰性导入
-    except Exception:  # noqa: BLE001 - 可选能力
-        return []
-    try:
-        # SessionStart 钩子有 10s 超时：单次 git 调用收紧到 1s，最坏 4s 仍留足余量。
-        info = CE.resolve(root, cwd=root, git_timeout=1.0)
-    except Exception:  # noqa: BLE001 - 可选能力
-        return []
-    lines: list[str] = []
-    git = info.get("git") or {}
-    if git.get("available"):
-        head = (git.get("head") or "")[:12] or "未知"
-        dirty, untracked = git.get("dirty"), git.get("untracked")
-        if dirty is None or untracked is None:
-            state = "未知"  # git status 失败不是 clean
-        else:
-            state = "clean" if not dirty and not untracked else f"已修改 {dirty} · 未跟踪 {untracked}"
-        lines.append(f"- 项目现场：{info['project']['root']} · "
-                     f"{git.get('branch') or '未知'}@{head} · 工作区 {state}")
-    entries = [m for m in info.get("memory") or [] if m.get("role") == "root"]
-    memory = next((m for m in entries if m.get("stable")), {})
-    if memory.get("status") == "available":
-        mem_text = (f"available（索引 {memory.get('index_lines') or 0} 行 / "
-                    f"{memory.get('index_pointers') or 0} 条指针）")
-    elif memory.get("status"):
-        mem_text = f"{memory.get('status')}（不是零命中）"
-    elif any(m.get("status") == "unreadable" for m in entries):
-        mem_text = "unreadable（不是 absent）"
-    else:
-        mem_text = "absent（不是零命中）"
-    vault_text = (info.get("vault") or {}).get("status") or "未知"
-    lines.append(f"- 原生 Memory：{mem_text} · Vault：{vault_text}")
-    engine = os.path.join(HERE, "context_engine.py")
-    state_path = shlex.quote(row["state_path"])
-    lines.append("- 历史召回（确定性）：python3 -B " + shlex.quote(engine)
-                 + f" recall --workspace {shlex.quote(info['project']['root'])}"
-                 " --keywords '词1|词2' --state " + state_path)
-    lines.append("- 子 Agent 交接包：python3 -B " + shlex.quote(engine)
-                 + " pack --state " + state_path
-                 + " --target subagent --out "
-                 + shlex.quote(os.path.join(row["task_dir"], "context", "subagent-pack.md")))
-    kept: list[str] = []
-    used = 0
-    for line in lines:
-        if used + len(line) + 1 > CONTEXT_HINT_MAX:
-            break
-        kept.append(line)
-        used += len(line) + 1
-    return kept
+        bound_anomalies = [item for item in anomalies
+                           if item.get("binding") in ("bound", "corrupt")]
+        if bound_anomalies:
+            _log(2, root, note="anomaly", session=session)
+            return _block(_anomaly_reason(bound_anomalies))
+        targets = _capture_targets(root, session)
+        if targets:
+            _log(2, root, task_id=targets[0]["task_id"], session=session,
+                 note=f"capture-required:{targets[0]['phase']}:{len(targets)}")
+            return _block(_capture_text(targets[0], root=root, total=len(targets)))
+        _log(0, root, note=f"allow:{len(enforced)}", session=session)
+        return 0
+    # 无会话标识：无法判定归属。只做与归属无关的安全兜底（状态异常 fail-closed、
+    # 恰好一个可处置输入先落地），不替任一会话强制续跑。
+    if anomalies:
+        _log(2, root, note=f"anomaly:{len(anomalies)}", session="")
+        return _block(_anomaly_reason(anomalies))
+    input_rows = [row for row in rows if row.get("actionable_inputs")]
+    if len(input_rows) == 1:
+        _log(2, root, task_id=input_rows[0]["task_id"], session="",
+             note="input-pending")
+        return _block(_input_block_text(input_rows[0]))
+    _log(0, root, note=f"no-session-allow:{len(rows)}", session="")
+    return 0
 
 
 def _shorten(text: object, limit: int) -> str:
@@ -993,48 +852,6 @@ def _shorten(text: object, limit: int) -> str:
     if len(value) <= limit:
         return value
     return value[:max(limit - 1, 1)].rstrip() + "…"
-
-
-COGNITION_BRIEF_JUDGMENT_LIMIT = 200
-COGNITION_BRIEF_AGENDA_LIMIT = 2
-
-
-def _cognition_brief(state: dict) -> dict:
-    """最近一次已完成的认知判断与未处理议程（只读、有界）。
-
-    恢复会话最容易被丢掉的是“上一轮已经判断过什么”：重新推理会浪费调用、甚至
-    推翻仍然成立的结论。这里只取最近一条 completed CONSULT/PLAN 的核心判断、
-    采纳结论与至多两条议程，并标注“可能已过时，需按现场核对”；不写状态、不构成
-    授权、完成证明或新的工作项。
-    """
-    calls = [item for item in state.get("cognition_calls") or []
-             if isinstance(item, dict)
-             and str(item.get("status") or "") == "completed"
-             and str(item.get("mode") or "").upper() in ("CONSULT", "PLAN")
-             and str(item.get("judgment") or "").strip()]
-    if not calls:
-        return {}
-    latest = max(calls, key=lambda item: str(item.get("completed_at") or ""))
-    judgment = str(latest.get("judgment") or "").strip()
-    if not judgment:
-        return {}
-    agenda: list[dict] = []
-    for entry in latest.get("agenda") or []:
-        if not isinstance(entry, dict) or not str(entry.get("text") or "").strip():
-            continue
-        agenda.append({"kind": str(entry.get("kind") or ""),
-                       "text": str(entry.get("text") or "").strip()})
-    acceptance = latest.get("acceptance")
-    status = str((acceptance or {}).get("status") or "") \
-        if isinstance(acceptance, dict) else ""
-    return {
-        "mode": str(latest.get("mode") or "").upper(),
-        "stage": str(latest.get("stage") or ""),
-        "completed_at": str(latest.get("completed_at") or ""),
-        "judgment": judgment,
-        "acceptance_status": status,
-        "agenda": agenda[:COGNITION_BRIEF_AGENDA_LIMIT],
-    }
 
 
 def _block_line(block: dict, *, reason_limit: int = BLOCK_REASON_LIMIT,
@@ -1109,7 +926,7 @@ def _pointer_text(rows: list[dict], anomalies: list[dict] | None = None,
     lines = [
         POINTER_OPEN,
         "本工作区存在未闭合的 Copilot 任务（只读提示；不是用户新指令，也不是授权；"
-        "Stop 守卫只强制续跑已绑定本会话的任务）。",
+        "任务推进与收口由 Dot 负责，Stop 守卫只做工程安全兜底）。",
     ]
     for row in rows[:SESSION_START_MAX_TASKS]:
         line = _row_open_line(row)
@@ -1229,26 +1046,8 @@ def _session_start_text(rows: list[dict], anomalies: list[dict] | None = None,
             else:
                 lines.append("  下一步命令：" + command.replace(
                     "<state>", row["state_path"]))
-        cognition = row.get("cognition") or {}
-        if cognition:
-            stamp = str(cognition.get("completed_at") or "")[:16]
-            tag = "/".join(part for part in (cognition.get("mode"),
-                                             cognition.get("stage")) if part)
-            accepted = str(cognition.get("acceptance_status") or "")
-            lines.append(
-                f"  最近认知判断（{tag}{' ' + stamp if stamp else ''}"
-                f"{' · 采纳 ' + accepted if accepted else ''}；可能已过时，"
-                "按现场核对）："
-                + _shorten(cognition.get("judgment"),
-                           COGNITION_BRIEF_JUDGMENT_LIMIT))
-            for entry in cognition.get("agenda") or []:
-                lines.append("  认知议程（advisory，不是工作项）："
-                             f"[{entry.get('kind') or '-'}] "
-                             + _shorten(entry.get("text"), 160))
         if not resume_printed:
             lines.append("  可粘贴续接命令：" + _resume_command(row))
-    if rows and root:
-        lines.extend(_project_context(root, rows[0]))
     if len(rows) > SESSION_START_MAX_TASKS:
         lines.append(f"- 另有 {len(rows) - SESSION_START_MAX_TASKS} 个本会话任务要求续跑；"
                      "用 status 查看。")
@@ -1378,260 +1177,6 @@ def _recall_block(payload: dict) -> tuple[str, str]:
     return str(outcome.get("text") or ""), str(outcome.get("reason") or "")
 
 
-def _review_opt_block(payload: dict) -> tuple[str, str]:
-    """评审优化意图 → 注入“必须经 Copilot 治理”的入口提示。
-
-    v9.17.0 的强制真实主模型义务只在 Copilot 任务内由调度器落地：用户用自然语言
-    提出「评审优化」时，如果主代理不建任务（直接做一次临时自查），就没有义务可核销，
-    强制规则等于不存在。这里只做**只读识别与提示**：不调用模型、不写任务状态，
-    识别复用 `review_policy.review_optimization` 的确定性口径，因此与 `start`/`plan`
-    内部的识别不会分叉；需要落盘的只有一个“待核销”标记（见 `_review_opt_mark`），
-    由 Stop 侧用一次机械提醒接通控制流。
-    """
-    text = str(payload.get("prompt") or "").strip()
-    if not text:
-        return "", "no-prompt"
-    try:
-        import review_policy as RP
-    except Exception:  # noqa: BLE001 - 识别不是守卫的必需依赖
-        return "", "module-missing"
-    try:
-        outcome = RP.review_optimization({"intent": text})
-    except Exception as exc:  # noqa: BLE001 - 识别失败不得影响用户回合
-        return "", f"error:{type(exc).__name__}"
-    if not outcome.get("hit"):
-        return "", "no-hit"
-    phrases = "、".join(outcome.get("phrases") or []) or str(
-        outcome.get("source") or "")
-    block = "\n".join([
-        "<copilot-review-opt>",
-        f"本机 Copilot 接线（机械要求，不是建议）：本轮用户原话是一次评审请求"
-        f"（规则证据：{phrases}），必须经 Copilot 治理，不能只做一次性临时自查。",
-        "它与“只评审、不修改文件”不冲突：Copilot 只把治理元数据写到 .copilot-tasks/"
-        "（Git 忽略），工程文件保持不动。",
-        "识别口径是确定性的且只读用户原始意图：机制名称（评审优化/review-opt）与"
-        "“实现/修复/介绍/更新该机制”的任务都不会命中；命中说明原话里有“评审 <对象>”"
-        "或“评审并优化”的动作语义。已配置 Provider 内的正常 API 调用属于任务运行"
-        "成本，不需要逐次请示。",
-        "1) 立即建任务：python3 -B ~/.zcode/skills/copilot/scripts/copilot_dispatch.py "
-        "start --state .copilot-tasks/<task-id>/state.json --goal \"<一句话目标>\" "
-        "--intent \"<用户原话>\"（不要用 --review-opt 显式标志代替自然语言识别）。",
-        "2) 在同一任务上完成至少一次真实主模型 CONSULT；Astra 兜底或降级不计入、"
-        "不核销，也不得当作真实 SOL 评审。",
-        "3) 若用户只要这一次评审，A 窗口满足后用 cognition-policy --policy advise "
-        "关闭后续自动窗口（需写原因，会进审计），避免 B/E 额外付费。",
-        "4) 认知结论只是 advisory：不写 Finding 台账、不改 G1–G3；正式 REVIEW 仍须"
-        "用户明确要求。",
-        "</copilot-review-opt>",
-    ])
-    return block, f"hit:{outcome.get('source') or ''}"
-
-
-REVIEW_OPT_CANCEL_TERMS = (
-    "取消", "停止", "终止", "放弃", "中断", "算了", "不用了", "不要再", "别继续",
-    "先停", "不要了", "stop", "cancel", "abort", "never mind", "nevermind",
-)
-REVIEW_OPT_CANCEL_MAX_CHARS = 40
-REVIEW_OPT_CANCEL_RESIDUAL_MAX = 4
-
-
-def _review_opt_cancel_prompt(text: str) -> bool:
-    """用户原话是否是一次显式的取消/停止（只读判定）。
-
-    Stop 的机械提醒不能盖过用户控制权：用户明确取消、叫停或放弃时，标记立即清除，
-    不再提醒。判定要求“几乎只有取消语义”（去掉取消词与标点后残余 ≤ 4 个字符），
-    避免把“评审批次并优化，然后停止服务”这类正常请求误判成取消。
-    清除标记只影响提醒，不影响任务状态：未核销的义务仍以既有状态留档。
-    """
-    t = str(text or "").strip()
-    if not t or len(t) > REVIEW_OPT_CANCEL_MAX_CHARS:
-        return False
-    low = t.lower()
-    if not any(term in low for term in REVIEW_OPT_CANCEL_TERMS):
-        return False
-    residual = low
-    for term in REVIEW_OPT_CANCEL_TERMS:
-        residual = residual.replace(term, "")
-    residual = re.sub(r"[\s\W_]+", "", residual, flags=re.UNICODE)
-    return len(residual) <= REVIEW_OPT_CANCEL_RESIDUAL_MAX
-
-
-def _review_opt_pending_path(root: str, session: str) -> str:
-    safe = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in session)
-    return os.path.join(root, TASKS_DIR, REVIEW_OPT_PENDING_DIR,
-                        (safe or "unknown") + ".json")
-
-
-def _review_opt_mark(root: str, session: str, text: str, source: str) -> str:
-    """记录“本轮命中评审优化、真实认知义务尚未核销”。
-
-    只写治理元数据（`.copilot-tasks/` 内、Git 忽略），不写任务状态、不调用模型。
-    没有工作区任务根或没有会话标识时无法判定归属，直接放弃，不影响用户回合。
-    """
-    if not root:
-        return "no-root"
-    if not session:
-        return "no-session"
-    try:
-        path = _review_opt_pending_path(root, session)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        payload = {
-            "schema": REVIEW_OPT_PENDING_SCHEMA,
-            "session": session,
-            "source": source,
-            "prompt": text[:400],
-            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "nudges": 0,
-        }
-        with open(path, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2)
-        return "marked"
-    except OSError:
-        return "error:OSError"
-
-
-def _review_opt_pending(root: str, session: str) -> dict | None:
-    if not root or not session:
-        return None
-    try:
-        with open(_review_opt_pending_path(root, session), encoding="utf-8") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def _review_opt_clear(root: str, session: str) -> None:
-    try:
-        os.unlink(_review_opt_pending_path(root, session))
-    except OSError:
-        pass
-
-
-def _review_opt_ts(value: object):
-    """解析义务时间戳；无法解析返回 None（不猜测）。"""
-    text = str(value or "").strip()
-    if not text:
-        return None
-    try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-
-
-def _review_opt_obligation_opened_at(item: dict):
-    """义务窗口的**本轮**打开时点；缺时间戳返回 None。
-
-    “本请求建立的新义务”只能由窗口打开时间证明：一次在请求**之前**就已打开、
-    却因调用迟到而在请求之后才完成的旧义务，不能替新请求结清（2026-12-02 评审
-    指出的交错反例）。重开义务保留原始 `opened_at`，但 `reopened_at` 才是当前
-    这一轮等待的起点；取两者较晚值，既保留 `opened_at` 语义，也不会让重开后
-    的真实主模型答复一直被判定为“早于请求”。缺时间戳按关联不明处理，不清标记。
-    """
-    points = []
-    for key in ("opened_at", "window_opened_at", "created_at", "reopened_at"):
-        parsed = _review_opt_ts(item.get(key))
-        if parsed is not None:
-            points.append(parsed)
-    return max(points) if points else None
-
-
-def _review_opt_settled(root: str, rows: list[dict], session: str,
-                        not_before=None) -> bool:
-    """本会话是否有**本次请求之后**由真实主模型答复核销的评审优化义务（只读）。
-
-    不能只看 `collect()` 的行：已收口任务（`continuation.required=false`、无阻塞、
-    无待处置输入）不进 rows，但它的义务核销事实同样成立。真实 GUI 实测（2026-11-30）
-    因此在收口后仍被机械提醒，且提醒文本与事实不符。这里按会话绑定直接扫描任务目录，
-    与 Stop 的拦截口径分开。
-
-    `not_before` 是待核销标记的写入时间：只认**窗口在该时点之后打开**并已满足的
-    义务。同一会话里上一次评审请求留下的义务，不能替这一次请求清标记——否则第二次
-    请求会被静默放行、义务从未建立；一次早于请求打开、却因调用迟到而在其后完成的
-    旧义务同样不算（2026-12-02 评审发现的两个交错反例）。打开时间缺失时按“关联
-    不明”处理，不凭旧证据清标记；代价只是多提醒几次（上限仍是 3 次），不会伪造核销。
-    """
-    G = _governance()
-    paths: list[str] = [str(row.get("state_path") or "") for row in rows
-                        if session and session in (row.get("sessions") or [])]
-    base = os.path.join(root, TASKS_DIR) if root else ""
-    if base and os.path.isdir(base):
-        try:
-            names = sorted(os.listdir(base))
-        except OSError:
-            names = []
-        for name in names:
-            task_dir = os.path.join(base, name)
-            if name.startswith(".") or not os.path.isdir(task_dir):
-                continue
-            state_path = os.path.join(task_dir, "state.json")
-            if not os.path.isfile(state_path):
-                continue
-            ids, bind_error = _recorded_sessions(task_dir)
-            if bind_error or not ids or session not in ids:
-                continue
-            paths.append(state_path)
-
-    for path in dict.fromkeys(item for item in paths if item):
-        try:
-            state = G.load_state(path)
-        except Exception:  # noqa: BLE001 - 读不到不等于已核销
-            continue
-        schedule = state.get("cognition_schedule")
-        items = (schedule or {}).get("obligations") if isinstance(schedule, dict) else None
-        for item in items or []:
-            if not isinstance(item, dict) or not item.get("require_primary_model"):
-                continue
-            if str(item.get("status") or "").lower() != "satisfied":
-                continue
-            # 收口只认当前合同的强制义务；同一任务改过合同后，旧合同下的 satisfied
-            # 不能替这次请求清标记（两侧都有值时严格比对，缺失值不猜测）。
-            current_contract = str(state.get("contract_sha256") or "")
-            recorded_contract = str(item.get("contract_sha256") or "")
-            if (current_contract and recorded_contract
-                    and recorded_contract != current_contract):
-                continue
-            if not_before is None:
-                return True
-            opened_at = _review_opt_obligation_opened_at(item)
-            if opened_at is None or opened_at < not_before:
-                continue
-            return True
-    return False
-
-
-def _review_opt_nudge_text(marker: dict) -> str:
-    """Stop 的机械提醒：提示词里的“必须”不足以接通控制流（见 AGENTS §5）。
-
-    真实 GUI 实测（2026-11-30）：只提醒一次时，主代理会以“这是评审优化机制的名字、
-    不是评审优化请求”为由自行豁免，并把“需要单独授权真实模型调用”当作拒绝理由。
-    因此这里明确三点：确定性识别口径是权威、本次调用属于机制自身任务成本、
-    只写 Git 忽略的治理元数据。不设“直接结束回合”的等价出口。
-    """
-    source = str(marker.get("source") or "").strip() or "自然语言"
-    attempt = int(marker.get("nudges") or 1)
-    return "\n".join([
-        "[COPILOT 评审优化接线] 本轮用户原话是一次评审请求"
-        f"（{source}），但本会话还没有任何 Copilot 任务由真实主模型认知核销该义务。",
-        f"第 {attempt}/{REVIEW_OPT_NUDGE_MAX} 次机械提醒（不是建议，不能由执行模型自行豁免）：",
-        "- 识别口径是确定性的，与 start/plan 共用同一规则，且只读用户原始意图；"
-        "机制名称与“实现/修复/介绍/更新该机制”的任务不会命中，所以命中不是误判。",
-        "- 只写 .copilot-tasks/ 治理元数据（Git 忽略），工程文件保持不动，"
-        "因此与「只评审、不修改文件」不冲突。",
-        "- 这次认知调用是 Copilot 机制自身的任务成本（已配置 Provider 内的正常调用），"
-        "不属于需要每次调用单独请示的情形。",
-        "- 建任务：python3 -B ~/.zcode/skills/copilot/scripts/copilot_dispatch.py "
-        "start --state .copilot-tasks/<task-id>/state.json "
-        "--goal \"<一句话目标>\" --intent \"<用户原话>\"",
-        "- 再在同一任务上执行一次真实主模型 CONSULT；Astra 兜底或降级不计入、不核销。",
-        "- 若只要这一次评审，A 窗口满足后用 cognition-policy --policy advise 关闭"
-        "后续自动窗口（需写原因，会进审计）。",
-        f"- 未核销将持续提醒回合结束，至多 {REVIEW_OPT_NUDGE_MAX} 次；"
-        "用尽后放行并保留标记供审计。用户明确取消/停止时立即放行。",
-    ])
-
-
 def _record_prompt(root: str, session: str, payload: dict,
                    rows: list[dict], has_binding: bool = False) -> str:
     """把本回合用户原话落到候选任务的收件箱（只记录，不推断授权）。
@@ -1744,19 +1289,6 @@ def cmd_user_prompt() -> int:
             _log(0, root, note="user-prompt-marker-off", session=session)
             return 0
         recall_text, recall_note = _recall_block(payload)
-        if _review_opt_cancel_prompt(payload.get("prompt")):
-            # 用户明确取消/停止：先清标记再继续，任何后续提醒都不能压过用户控制权。
-            if root and session:
-                _review_opt_clear(root, session)
-            review_text, review_note = "", "cancelled"
-        else:
-            review_text, review_note = _review_opt_block(payload)
-        if review_text:
-            review_note = "/".join(filter(None, [
-                review_note,
-                _review_opt_mark(root, session,
-                                 str(payload.get("prompt") or "").strip(),
-                                 review_note)]))
         task_text = ""
         tasks_n = 0
         input_note = "none"
@@ -1806,16 +1338,15 @@ def cmd_user_prompt() -> int:
                     session=session, scoped=bool(stats),
                     hidden_others=bool(stats.get("others")))
                 tasks_n = len(mine)
-        if not task_text and not recall_text and not review_text:
+        if not task_text and not recall_text:
             _log(0, root or start, session=session,
                  note=f"user-prompt-skip:tasks={tasks_n}:recall={recall_note}"
-                      f":review={review_note}:input={input_note}")
+                      f":input={input_note}")
             return 0
-        text = "\n".join(part for part in (review_text, task_text, recall_text)
-                         if part)
+        text = "\n".join(part for part in (task_text, recall_text) if part)
         _log(0, root or start, task_id="", session=session,
              note=f"user-prompt-inject:tasks={tasks_n}:recall={recall_note}"
-                  f":review={review_note}:input={input_note}")
+                  f":input={input_note}")
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": USER_PROMPT_EVENT,
             "additionalContext": text,
