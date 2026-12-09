@@ -56,7 +56,7 @@ import model_inference as MI  # noqa: E402
 # `agent_policy` 只服务 `agent-policy` 子命令，且不参与 `build_parser` 的默认值，
 # 因此在命令内部按需导入（其余三个模块被 argparse 默认值引用，顶层导入无法省）。
 
-__version__ = "9.28.1"
+__version__ = "9.29.0"
 
 
 class CLIError(Exception):
@@ -1047,7 +1047,8 @@ def cmd_start(args) -> int:
         intent=intent,
         # 评审优化标记：True 强制、False 关闭、None 按用户原始意图自动识别。
         review_opt=getattr(args, "review_opt", None),
-        # 任务级认知策略：`start --cognition` 是唯一创建入口（省略落默认 auto）。
+        # 任务级认知策略：`start --cognition` 是唯一创建入口（v9.29 起省略落默认
+        # `advise`：只物化并打印命令、不自动付费；`auto` 才自动调用）。
         # 这是持久化动作，与后续命令的 `--cognition` 单次覆盖语义不同。
         cognition_policy=str(args.cognition or ""))
     print(f"任务已创建：{state['task_id']}")

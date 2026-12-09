@@ -196,9 +196,14 @@ class ContentComplexityTests(AutoDispatchBase):
 # ── B：策略随任务生效，不需要每条命令传开关 ───────────────────────────────
 class TaskScopedPolicyTests(AutoDispatchBase):
     def test_dispatch_commands_inherit_task_policy_without_flags(self):
-        """start 记录的 auto 策略由 plan / record 继承：全程不传 --cognition。"""
+        """start 显式记录的 auto 策略由 plan / record 继承：后续命令不再传 --cognition。
+
+        v9.29 起默认策略是 advise（不自动付费），本用例改为在 `start` 显式登记
+        auto，继续验证“任务级策略随生命周期命令生效、不靠逐条开关”这一机制；
+        默认值是 advise 的行为由 `DefaultPolicyTests` 覆盖。
+        """
         with self.channel(auto="off"):
-            code, _out, _err = self.start_cli()
+            code, _out, _err = self.start_cli("--cognition", "auto")
         self.assertEqual(code, 0)
         snapshot = SCH.policy_snapshot(SCH.schedule_view(self.state()), 1)
         self.assertEqual(snapshot.get("value"), "auto")
@@ -354,8 +359,9 @@ class LifecycleObservabilityTests(AutoDispatchBase):
 # ── 失败只记录，不阻断工程 ─────────────────────────────────────────────────
 class FailureDoesNotBlockTests(AutoDispatchBase):
     def test_failed_startup_call_is_recorded_and_drive_continues(self):
+        # 显式 auto：本用例验证“自动执行失败只记录不阻断”，需要真实触发一次调用。
         with self.channel(auto="off"):
-            self.start_cli()
+            self.start_cli("--cognition", "auto")
         with self.channel(error=CC.CognitionQuotaError("cognition_quota", "429")):
             code = CA.main(["drive", "--state", self.state_path])
         self.assertIn(code, (0, 10))
@@ -366,6 +372,33 @@ class FailureDoesNotBlockTests(AutoDispatchBase):
         self.assertEqual(row["status"], "failed")
         self.assertEqual(self.state().get("blocks") or [], [])
         self.assertIn(G.evaluate(self.state())["phase"], ("RUNNING", "PARTIAL"))
+
+
+# ── v9.29：默认 advise，禁止自动触发 SOL PLAN / SOL CONSULT ─────────────────
+class DefaultPolicyTests(AutoDispatchBase):
+    def test_default_policy_is_advise_and_does_not_auto_call(self):
+        """没有显式策略时，生命周期命令只物化义务、不自动发起普通认知调用。"""
+        self.assertEqual(SCH.DEFAULT_POLICY, "advise")
+        with self.channel(auto="on"):
+            code, _out, _err = self.start_cli()
+            self.assertEqual(code, 0)
+            snapshot = SCH.policy_snapshot(SCH.schedule_view(self.state()), 1)
+            self.assertEqual(snapshot.get("value"), "advise")
+            self.assertEqual(self.obligations("A")[0]["status"], "due")
+            self.assertEqual(self.calls(), [])
+            # plan / record 是调度点：已有的 A 窗口保持 due，但在 advise 下不自动付费。
+            self.write_plan(1)
+            code, _out, _err = self.run_cli(
+                ["plan", "--state", self.state_path, "--plan", self.plan_path])
+            self.assertIn(code, (0, 10))
+            self.assertEqual(self.obligations("A")[0]["status"], "due")
+            self.assertEqual(self.calls(), [])
+            code, _out, _err = self.run_cli(
+                ["record", "--state", self.state_path, "--id", "A1",
+                 "--status", "done", "--result", "已完成"])
+            self.assertIn(code, (0, 10))
+            self.assertEqual(self.obligations("A")[0]["status"], "due")
+            self.assertEqual(self.calls(), [])
 
 
 if __name__ == "__main__":

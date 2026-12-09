@@ -45,7 +45,8 @@ python3 -B scripts/copilot_dispatch.py <子命令> --state <state.json> [参数]
 `closure`）与 `copilot_auto.py drive` 接受 `--cognition auto|advise|off`：做一次有界调度步，
 `auto` 下**自动发出真实请求**，最多执行 1 条义务、1 次请求；`optional` 级只提示；读命令永不
 执行。**省略 `--cognition` 时策略随任务生效**：命令行显式 > `COPILOT_COGNITION` > 任务快照
-（`start` 写入，默认 `auto`）> 命令默认，因此 `start` 之后无需逐条重复 `--cognition auto`，
+（`start` 写入，v9.29 起默认 `advise`，只有显式 `auto` 才自动调用）> 命令默认，因此 `start`
+之后无需逐条重复 `--cognition auto`，
 `start --cognition off` 会让整条任务（含 `drive`）保持离线。纯记录/报告/合同命令（`judgment` /
 `evidence` / `report` / `accept` / `decide` / `block` / `finding` / `contract`）默认 `advise`：
 回填后只物化义务、给出可粘贴命令，不隐式调用模型；确需顺带执行时必须在该条命令上显式写

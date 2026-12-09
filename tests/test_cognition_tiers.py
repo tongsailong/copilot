@@ -304,7 +304,7 @@ class AutoExecutionTests(TierBase):
             code, out, err = self.run_cli([
                 "start", "--state", self.state_path, "--goal", "交付可复核结果",
                 "--contract-file", self.contract_path, "--task-kind", "feature",
-                "--trigger", "core-logic", "--workspace", self.dir])
+                "--trigger", "core-logic", "--cognition", "auto", "--workspace", self.dir])
         self.assertEqual(code, 0, err)
         self.assertEqual(calls["count"], 1)
         self.assertIn("已执行义务", out)
@@ -587,7 +587,7 @@ class StatsOutputTests(TierBase):
             code, _out, err = self.run_cli([
                 "start", "--state", self.state_path, "--goal", "交付可复核结果",
                 "--contract-file", self.contract_path,
-                "--task-kind", "architecture", "--intent", GOVERNANCE_INTENT,
+                "--task-kind", "architecture", "--intent", GOVERNANCE_INTENT, "--cognition", "auto",
                 "--workspace", self.dir])
         self.assertEqual(code, 0, err)
         self.assertEqual(channel["count"], 1)
