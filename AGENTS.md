@@ -6,15 +6,26 @@
 
 ## 1. 项目定位
 
-Copilot 是运行于 ZCode 内的**轻量协作治理 Skill**：负责任务承接、合同与完成条件、状态机、
-证据桥接、审计、PARTIAL 持续推进与 G1–G3 收口。ZCode 原生 Agent 是唯一的工程执行与技术
-决策主体；用户侧 ChatGPT 负责需求与产品层目标、交接与验收；认知（CONSULT / PLAN）按生命周期
-提供整体判断，用户明确要求时执行一次独立复核（REVIEW），默认由 `gpt-6.2-sol` 零工具单轮调用
-完成（`gpt-6.2-astra` 可经 `COPILOT_COGNITION_MODEL` 显式选择，也是默认模型发生**可明确
-归因**的模型级/传输级故障时唯一的单次兜底目标）。没有第二认知通道、没有 `--model` 切换；
-兜底只有一次、同一认知对象、不写默认模型、不切 Provider、不产生第三次尝试。
+Copilot 是运行于 ZCode 内的**轻量协作治理 Skill**。v9.29.0 起默认路由是 **Dot 主导**：由外部
+长期 Agent Dot 负责任务生命周期（计划、跟踪、责任、PARTIAL 续跑、PASS 复盘、BLOCKED 升级、
+最终 CLOSED/PASS 宣告），Copilot 仅保留 ZCode 工程现场 REVIEW——用户明确要求时按需调用指定
+SOL 主模型做一次工程现场独立审查，并核验 `requested_model`/`actual_model`/`fallback` 与原始
+结果。治理引擎（任务承接、合同与完成条件、状态机、证据桥接、审计、PARTIAL 持续推进、
+G1–G3 收口）作为可选工具保留，用户显式要求 Copilot 参与治理时才启用；不重建第二套系统。
+ZCode 原生 Agent 是唯一的工程执行与技术决策主体；用户侧 ChatGPT 负责需求与产品层目标、交接
+与验收；认知（CONSULT / PLAN）默认策略为 `advise`（v9.29 起由 `auto` 收紧），不自动触发
+SOL PLAN/CONSULT；REVIEW 只在用户明确要求时由 `gpt-6.2-sol` 零工具单轮调用完成
+（`gpt-6.2-astra` 可经 `COPILOT_COGNITION_MODEL` 显式选择，也是默认模型发生**可明确归因**的
+模型级/传输级故障时唯一的单次兜底目标）。没有第二认知通道、没有 `--model` 切换；兜底只有
+一次、同一认知对象、不写默认模型、不切 Provider、不产生第三次尝试。
 
-当前基线 **v9.28.0**（Dot 目标推进与自动交付闭环）：
+当前基线 **v9.29.0**（Dot 主导，Copilot 仅 REVIEW）：
+
+- **默认路由与认知策略**：任务默认由 Dot 主导推进与收口，Dot 可直接宣告 CLOSED/PASS，无需
+  Copilot 二次治理收口；Copilot 保留 ZCode 工程现场 REVIEW（用户明确要求时、按需、指定
+  SOL 主模型）。`cognition_schedule.DEFAULT_POLICY = "advise"`：生命周期 A/B/E 普通
+  CONSULT/PLAN 只物化义务并打印命令、不自动付费；评审优化强制主模型义务仍自动执行；
+  `--cognition auto` 或 `cognition-policy` 可显式恢复自动认知；常量不写回既有任务策略。
 
 - **Dot 自动接管**：`dot_control.py configure --workspace … --dot-id … --chat-id … --tab-id …`
   登记 Dot 身份后，`drive` 对 PASS/PARTIAL/BLOCKED 自动建/更新责任并生成交接，无需手工
@@ -89,9 +100,11 @@ Copilot 是运行于 ZCode 内的**轻量协作治理 Skill**：负责任务承�
   策略、快照或后续 A/B/C/E 调度；任务级策略只由 `start --cognition` 与
   `cognition-policy --policy … --reason …`（持久化：操作者/时间/原值/原因，写
   `state["cognition_policy"]` 与历史）写入。求值优先级：命令行显式 > 环境变量 > 任务级策略
-  > （历史任务）周期快照 > 命令默认。**调度点**为生命周期命令（`start`/`plan`/`record`/
-  `rerun`/`criterion`/`unblock`/`reopen`/`closure`/`drive`）：省略 `--cognition` 时按任务策略
-  **自动发出真实请求**；纯记录命令（`judgment`/`evidence`/`report`/`accept`/`decide`/`block`/
+  > （历史任务）周期快照 > 命令默认（v9.29 起为 `advise`：**没有更高优先级策略时**回落到
+  `advise`，只打印命令、不自动发请求；任务级 `auto`、显式 `--cognition auto` 或环境变量
+  `COPILOT_COGNITION=auto` 才自动付费）。**调度点**为生命周期命令
+  （`start`/`plan`/`record`/`rerun`/`criterion`/`unblock`/`reopen`/`closure`/`drive`）：省略
+  `--cognition` 时按任务策略执行；纯记录命令（`judgment`/`evidence`/`report`/`accept`/`decide`/`block`/
   `finding`/`contract`）只物化窗口并打印命令，不隐式付费，显式 `--cognition auto` 才执行。
   调用记录带 `tier` / `dispatch`（`auto-obligation` / `manual-obligation` / `manual`）/
   `cognition_family`。同模型、

@@ -79,7 +79,14 @@ POLICY_ALIASES = {
     "advise": "advise", "advisory": "advise", "suggest": "advise",
     "off": "off", "disable": "off", "disabled": "off", "none": "off",
 }
-DEFAULT_POLICY = "auto"
+# v9.29（Dot 主导）：默认从 `auto` 收紧为 `advise`。任务未显式声明策略时，
+# 生命周期 A/B/E 的普通 CONSULT/PLAN 义务**只给可直接执行的命令，不再自动发起
+# 真实模型调用**——这正是“禁止自动触发 SOL PLAN、SOL CONSULT”的确定性落点。
+# 评审优化强制义务（`require_primary_model`）仍按用户明确的复核请求自动执行，
+# 因为那是“Copilot 仅保留的 ZCode 工程现场 REVIEW”。需要旧行为时用显式
+# `--cognition auto` 或 `start --cognition auto` 逐任务开启，本常量不改写任何
+# 既有任务级策略。
+DEFAULT_POLICY = "advise"
 # 纯登记/报告/查询命令的默认：只物化义务并给建议，绝不隐式发起付费调用。
 REGISTRATION_POLICY = "advise"
 # 命令级覆盖审计环长度：只用于解释“某条命令为什么没有调用”，不是策略来源。

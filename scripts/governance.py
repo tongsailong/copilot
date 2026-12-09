@@ -1067,7 +1067,8 @@ def start_state(path: str, goal: str, *, contract: str = "", criteria: object = 
             "source": "start",
             "set_by": "zcode",
             "set_at": now_iso(),
-            "reason": "任务创建时声明的任务级认知调度策略（--cognition；省略为 auto）",
+            "reason": (f"任务创建时声明的任务级认知调度策略"
+                       f"（--cognition；省略时回落默认 {policy_value}）"),
             "previous": "",
         },
     })

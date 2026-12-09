@@ -1,6 +1,6 @@
 ---
 name: copilot
-description: "Copilot v9.28.1 轻量协作治理：任务承接、合同与完成条件、状态与证据登记、用户输入落地（`input --consume`）、PARTIAL 强制续跑、认知咨询与 G1–G3 收口。用于多步骤工程任务、跨会话续跑、需要证据与审计绑定、用户明确要求独立复核（REVIEW）或评审优化的场景；单步小改与纯问答不进入。只做治理，不实施工程、不替代技术决策；ZCode 原生 Agent 才是执行与技术决策主体。用户批准/授权/解除阻塞必须落到原任务，钩子只记录不推断授权。PARTIAL 不是终点：仍有授权内可执行工作就继续；阻塞按工作项成立，单项缺授权不冻结整个任务。认知默认 gpt-6.2-sol（Astra 可显式选择且是唯一单次兜底；high、零工具单轮），为 advisory：按 T0–T3 与用户原始意图决定窗口，评审优化任务强制一次真实主模型 CONSULT（兜底不算、未兑现则收口失败关闭）；命令行 --cognition 只影响当次调用，任务级策略由 start/cognition-policy 持久化。REVIEW 仅在用户明确要求时执行。不新增第二套规则系统，不修改 Provider、模型路由与凭据。G4 已退役。另含模型推理幂等与未知结果边界、只读能力评测入口、召回过期/冲突标记与沉淀质量检查、建议-验证分离与逐条验证失败关闭、Finding 来源追踪（不推断历史来源）、评测基线逐文件校验、能力评测三态独立复核。另含外部长期 Agent Dot 的 Activity 观察、责任治理、Chrome Bridge 单次发送与 UPDATE 反馈；PARTIAL 经 GUIDANCE 循环持续推进，PASS 自动进入 POST_PASS_REVIEW 并生成绑定最终候选的 Git 交付指令，commit/push 按分别校验的授权执行（未授权只给指令、分支保护拒绝即停、不建 PR）；BLOCKED 同一阻塞只提醒一次。v9.28 起 configure 启用自动接管：PASS/PARTIAL/BLOCKED 自动交接且每次自带完整合同，责任按 Task ID 自动 upsert，本地活动账本与 progress-dispatch 巡检可跨会话恢复，GitHub 交付按十二步逐项授权（未授权即停、不直推保护分支）。"
+description: "Copilot v9.29.0（Dot 主导的轻量协作治理）。默认由外部长期 Agent Dot 负责任务推进与最终收口：计划、跟踪、责任登记、PARTIAL 续跑、PASS 复盘、BLOCKED 升级、CLOSED/PASS 宣告。Copilot 仅保留 ZCode 工程现场 REVIEW——用户明确要求时按需调用指定 SOL 主模型（默认 gpt-6.2-sol，Astra 显式可选且唯一单次兜底，high、零工具单轮），并核验 requested_model/actual_model/fallback 与原始结果。禁止自动触发 SOL PLAN / SOL CONSULT：生命周期认知默认 advise，不自动付费；评审优化强制主模型义务仍自动执行。治理引擎（合同、状态机、证据、G1–G3、收口）作为可选工具保留，用户显式要求治理时使用，不新增第二套系统。保留证据真实性、用户授权、commit/push 隔离与提交纪律；不修改 Provider、模型路由与凭据。G4 已退役。"
 when_to_use: >
   需要把多步骤工程任务纳入可追踪治理时：合同/完成条件需要固定、证据与审计需要绑定、
   长任务需要 PARTIAL 持续推进与上下文恢复、存在真实认知价值信号（架构取舍、多方案
@@ -8,7 +8,7 @@ when_to_use: >
   或只读查看历史调用与台账。简单、单步、低风险任务直接由 ZCode 原生完成，不进入本 Skill。
 ---
 
-# copilot：轻量协作治理（v9.28.1）
+# copilot：轻量协作治理（v9.29.0）
 
 Copilot 是运行在 ZCode 内的**协作治理层**，不是决策模型，也不是执行体。它负责把任务变成可
 追踪的合同、状态、证据与收口条件，并在任务没有真正完成时继续推进。
@@ -50,7 +50,32 @@ Copilot 是运行在 ZCode 内的**协作治理层**，不是决策模型，也�
 `reply_protocol.py` 实现存档在 `legacy/`，历史调用记录、G4 记录、REVIEW 裁决、任务台账、
 证据与 SHA-256 仍可通过 `copilot_dispatch.py legacy-status` 只读查看。
 
+## 默认路由（v9.29.0）：Dot 主导，Copilot 仅 REVIEW
+
+v9.29.0 起，默认协作模型是**任务由外部长期 Agent Dot 主导**，Copilot 不是默认的任务承接方。
+
+- **Dot 负责任务生命周期**：计划、跟踪、责任、PARTIAL 续跑、PASS 复盘、BLOCKED 升级与
+  最终 CLOSED/PASS 宣告。Dot 可直接宣告收口，不需要 Copilot 二次治理收口。
+- **Copilot 仅保留 ZCode 工程现场 REVIEW**：只在用户明确要求时，按需调用指定 SOL 主模型
+  做一次工程现场独立审查，并核验 `requested_model`/`actual_model`/`fallback` 状态与原始
+  结果。不是每个任务都需要 REVIEW。
+- **禁止自动触发 SOL PLAN / SOL CONSULT**：生命周期认知调度默认策略为 `advise`（v9.29
+  起，原为 `auto`），只物化义务并打印命令，不自动发起普通认知调用。**评审优化任务**的
+  强制主模型义务（`require_primary_model`）仍自动执行，但其调用类型是 **CONSULT**（保留的
+  例外），**不是** C3 的独立 REVIEW。**REVIEW** 始终只在用户明确要求时由 `cognition-review`
+  触发；强制 CONSULT 与独立 REVIEW 不可互相冒充或抵扣。
+- **治理引擎是可选工具**：合同与完成条件、状态机、证据登记、G1–G3 收口等仍完整可用，
+  但只在用户显式要求 Copilot 参与治理时启用；可用 `start --cognition auto` 或
+  `cognition-policy` 恢复自动认知。不重建第二套治理系统，不替代 Dot 的推进与收口。
+- **证据真实性、用户授权、commit/push 隔离与提交纪律完全保留**：Dot 宣告收口不改变证据
+  校验、G2 绑定与 Git 交付授权分离。以下各节描述的是这些**可选**治理能力的完整语义。
+
 ## 何时使用
+
+v9.29.0 起，**普通多步骤工程任务默认由 Dot 负责**，不自动进入 Copilot 治理。以下信号描述
+的是**可选治理能力**的适用面：只有当用户显式要求 Copilot 参与治理，或 Dot 明确把某个任务
+交给 Copilot 做独立 REVIEW 时，才按对应能力进入；单凭“任务多步骤/跨会话”不再自动构成
+Copilot 入口。
 
 进入本 Skill 的信号：
 
@@ -97,7 +122,8 @@ Stop 守卫优先要求处置输入而不是继续 drive。
 
 `cognition-consult` / `cognition-plan` / `cognition-review` 是显式模型调用入口；**生命周期命令**
 （`start` / `plan` / `record` / `rerun` / `criterion` / `unblock` / `reopen` / `closure` / `drive`）
-按任务有效策略（默认 `auto`）顺带执行**至多 1 条**义务（1 次请求，失败只记录、不阻断）；
+按任务有效策略（无更高优先级策略时默认 `advise`：只物化并打印命令；`auto` 才实际发起）
+顺带执行**至多 1 条**义务（1 次请求，失败只记录、不阻断）；
 **纯记录命令**（`judgment` / `evidence` / `report` / `accept` / `decide` / `block` / `finding` /
 `contract`）只物化义务并给命令，**绝不隐式付费**，只有显式 `--cognition auto` 才执行；读命令
 与 `unittest` 进程永不自动调用。`evidence --capture-cmd` 会执行调用方给出的本地命令，`handoff`
@@ -1026,13 +1052,15 @@ PASS    → POST_PASS_REVIEW（Dot 目标完成度/遗漏/必须修复/Git 建�
 
 ## 版本
 
-当前 **v9.28.1**（交接可靠性与独立复核闭环：业务授权与单次传输许可分离、`send_ready` 统一
-“能否发送”口径、PAUSED 只能重建或转对账、SEND_UNKNOWN 只读 A/B/C 对账与显式重签、
-复核须引用材料证据才记完成、恢复扫描与单进程推进锁；延续 v9.28.0 的 Dot 目标推进与自动
-交付闭环：`configure` 自动接管、责任按 Task ID 自动
-upsert、本地活动账本、完整合同交接、`progress-dispatch` 巡检与跨会话恢复、BLOCKED 五类
-归因、GitHub 十二步逐项授权交付与交付包；延续 GUIDANCE 循环、POST_PASS_REVIEW、
-BLOCKED 单次提醒、UPDATE 反馈与 Chrome Bridge）。逐版本变更、设计理由与
+当前 **v9.29.0**（Dot 主导：默认由外部长期 Agent Dot 负责任务推进与最终收口，Copilot 仅保留
+ZCode 工程现场 REVIEW；生命周期认知调度默认策略由 `auto` 收紧为 `advise`，不再自动触发
+SOL PLAN/CONSULT，评审优化强制主模型义务仍自动执行；延续 v9.28.1 的交接可靠性与独立复核
+闭环：业务授权与单次传输许可分离、`send_ready` 统一口径、PAUSED 只重建或转对账、
+SEND_UNKNOWN 只读 A/B/C 对账与显式重签、复核须引用材料证据才记完成、恢复扫描与单进程
+推进锁；延续 v9.28.0 的 Dot 目标推进与自动交付闭环：`configure` 自动接管、责任按 Task ID
+自动 upsert、本地活动账本、完整合同交接、`progress-dispatch` 巡检与跨会话恢复、BLOCKED
+五类归因、GitHub 十二步逐项授权交付与交付包、GUIDANCE 循环、POST_PASS_REVIEW、BLOCKED
+单次提醒、UPDATE 反馈与 Chrome Bridge）。逐版本变更、设计理由与
 实测数据见 `references/history.md`；本文件只保留当前规则，不复述历史。
 
 - **能力评测三态**：独立复核分 `verified`/`plausible`/`failed`，`plausible` 单列，只有
