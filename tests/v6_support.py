@@ -60,6 +60,23 @@ def init_git_workspace(directory: str) -> str:
     return directory
 
 
+def allow_cognition(state_path: str, *modes: str, count: int = 100,
+                    by: str = "test",
+                    quote: str = "测试夹具：用户已明确授权本轮模型调用") -> dict:
+    """为测试夹具登记显式调用授权（v9.30.1 调用边界）。
+
+    调用边界要求“用户原话授权”或“操作者登记的显式授权”，缺一即拒。绝大多数
+    认知/调度用例验证的不是授权本身，而是调度、兜底、记录与收口行为，因此由
+    夹具代替用户登记一份足够次数的授权；授权拒绝本身只在新授权专项用例里断言。
+    """
+    state = G.load_state(state_path)
+    for mode in modes or ("CONSULT", "PLAN", "REVIEW"):
+        G.grant_cognition_authorization(state, mode, count=count, by=by,
+                                        quote=quote)
+    G.save_state(state_path, state)
+    return state
+
+
 class BridgeBase(unittest.TestCase):
     """构造一个 native 后端高风险任务，并提供合法信封/宿主记录。"""
 

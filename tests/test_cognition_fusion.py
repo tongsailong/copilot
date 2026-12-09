@@ -85,6 +85,7 @@ class FusionBase(unittest.TestCase):
                       contract=CONTRACT, risk="high", task_id="fusion-task",
                       workspace=self.dir,
                       test_policy={"required": False})
+        F.allow_cognition(self.state_path)
 
     def evidence(self, name: str = "evidence.txt", body: str = "结果\n") -> str:
         path = os.path.join(self.dir, name)

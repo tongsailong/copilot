@@ -488,6 +488,404 @@ def _compound_action_evidence(text: str) -> tuple[bool, str]:
     return False, ""
 
 
+# ── 调用授权识别（v9.30.1）──────────────────────────────────────────────
+# 识别是“需求判断”，授权是“是否允许真的发起一次 Provider 请求”。两者必须分开：
+# 用户原话里出现 REVIEW/评审 只说明他在谈评审，**不说明他允许一次付费调用**。
+# v9.30.0 的真实故障正是把“不授权：…新增 SOL PLAN/CONSULT/REVIEW…”识别成
+# `review·object`（动作词是清单里的模式名，对象词是后面的“配置”），随后又把它
+# 当成调用许可，自动发起了一次 CONSULT。
+#
+# 这里只做确定性结构判断：按子句切分 → 看“否定语在被否定动作之前”还是“明确请求/
+# 授权语” → 支持“除…外”的例外。没有明确请求也没有明确禁止时返回 `unknown`：
+# **自动调度在 unknown 下不得发起调用**（失败关闭），手动调用由操作者显式发起。
+CALL_AUTHORIZATION_SCHEMA = "copilot-cognition-authorization/v1"
+CALL_MODES = ("REVIEW", "CONSULT", "PLAN")
+# 子句分隔：句号/分号/叹问号/换行/逗号。冒号与顿号**不是**分隔符——
+# “不授权：A、B、新增 SOL PLAN/CONSULT/REVIEW”是一个否定范围，按冒号拆开会把
+# 否定语与它的宾语分开，反而制造误判。
+_CALL_CLAUSE_SPLIT = re.compile(r"[。；;！!？?\n，,]")
+# 否定/禁止/取消语。只在与调用相关动作同子句、且位于该动作之前时才生效。
+# 后置总括禁令：动作词之后出现“均/都/一律/全部/皆 + 不授权/禁止/不允许”。
+_POST_NEGATION_RE = re.compile(
+    r"(调用|review|consult|plan|评审|审查|审阅|审核|检视|复核|咨询|规划|认知)[^，,；;。\n]{0,10}"
+    r"(均|都|一律|全部|皆)[^，,；;。\n]{0,3}"
+    r"(不授权|未授权|不允许|禁止|严禁|不得|no\s+authorization)")
+
+CALL_NEGATORS = (
+    "不授权", "未授权", "没有授权", "禁止", "严禁", "不得", "不允许", "不许",
+    "请勿", "切勿", "勿", "不要", "不用", "不能", "无需", "不必", "不新增",
+    "不重复", "不再", "不做", "不发起", "不调用", "停止", "避免", "免于",
+    "don't", "do not", "must not", "not authorized", "no new", "no additional",
+    "forbid", "without", "never",
+)
+# 与“模型调用”有关的动作/对象词：否定语只有和它们同子句才算禁止调用。
+CALL_ACTION_TERMS = (
+    "review", "consult", "plan", "sol", "评审", "审查", "审阅", "审核",
+    "检视", "复核", "模型调用", "调用模型", "外部模型", "认知", "cognition",
+    # 裸“调用”也算调用对象：否则“不新增调用”“不要发起调用”这类明语禁令
+    # 找不到被否定对象，反而让同句前半的提及变成授权。
+    "调用",
+)
+CALL_MODE_TERMS = {
+    "REVIEW": ("review", "评审", "审查", "审阅", "审核", "检视", "复核"),
+    "CONSULT": ("consult", "咨询", "认知咨询", "认知判断"),
+    "PLAN": ("plan", "方案规划", "规划"),
+}
+# “除这一次正式 REVIEW 外 / except for the review” → 该模式不受否定语约束。
+_CALL_EXCEPTION_RE = re.compile(
+    r"除(?:了)?([^，,；;。]{0,24}?)(?:以|之)?外"
+    r"|except(?: for)?([^,;.]{0,32}?)(?:[,;.]|$)")
+# 明确授权语：与模式词同子句即视为“允许该模式的一次调用”。
+_CALL_AUTHORIZE_RE = re.compile(
+    r"(授权|允许|准许|批准|同意|permit|allow|authori[sz]e|approve)")
+# 显式写明的次数（“授权一次 REVIEW”“两次”“3 times”）。没写次数就是本次任务的
+# 标准授权（不按一次消费）；写了次数就按次数消费，用尽即止。
+_CALL_COUNT_RE = re.compile(
+    r"(?<![第上])(\d{1,2})\s*次"
+    r"|(?<![第上])([一二两三四五六七八九])\s*次"
+    r"|(?<![第上])(\d{1,2})\s*times?\b"
+    r"|\bonce\b|\btwice\b")
+_CALL_CN_NUM = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+                "六": 6, "七": 7, "八": 8, "九": 9}
+# 授权指令的主体/副词：授权语前紧邻它们才算“用户在本轮授权”，否则是在谈论
+# 授权机制（“不构成授权”“授权保护”“按当前授权执行”）。
+_AUTHORIZE_SUBJECTS = ("明确", "用户", "我", "本轮", "已", "正式", "操作者",
+                       "please", "i ", "we ")
+# 全大写模式名（SOL/PLAN/CONSULT/REVIEW）在清单里是**名词**，不是动作词：
+# `PLAN/CONSULT/REVIEW` 里的 `review` 不能被当成“要求评审”。只按词边界匹配，
+# 且保留原大小写判断（识别前会 lower，因此先在原文上取位置）。
+_CALL_MODE_NAME_RE = re.compile(r"(?<![A-Za-z0-9])(SOL|PLAN|CONSULT|REVIEW)(?![A-Za-z0-9])")
+# 引用/回顾/讨论语境：这些词引导的子句是在**谈论**评审或一段历史结论，不是要求
+# 本轮执行一次评审。只放参考框架词，不放“实现/修复”这类机制开发词——后者已由
+# 机制名中性化与元前缀规则处理，放进这里会把“请实现评审后修复”这类真实执行语也
+# 一并挡掉。位置判据见 `_clause_reference_frame`。
+CALL_REFERENCE_FRAMES = (
+    "总结", "回顾", "复述", "引用", "转述", "上文", "上一条", "上一轮", "上一版",
+    "上次", "之前", "此前", "曾经", "历史", "原文", "示例", "例如", "举例",
+    "讨论", "研究", "分析", "介绍", "说明", "解释", "梳理", "文档里", "文档中",
+    "文档提到", "报告里", "记录中",
+    "summarize", "summary of", "recap", "quote", "previous", "earlier",
+    "historically", "historical", "discuss", "introduce", "explain",
+    "documented", "in the docs",
+)
+# 明确的请求语气（比 `REVIEW_REQUEST_TERMS` 更严）：只有这些词能证明用户在
+# **要求本轮执行**，而“一次/一下/进行”这类量词也可能出现在“总结一次评审”里。
+CALL_MODE_REQUEST_TERMS = (
+    "帮我", "麻烦", "劳驾", "please", "do a", "perform a", "run a",
+)
+# “请”按词判：裸子串会把“请求/申请/邀请/提请/请示”这类名词当成请求语气，
+# 实测把“明确评审请求而外部调用受限”这种场景枚举判成了授权。
+# 机制修改类动词把模式名当成**宾语**（“请修复 REVIEW 授权边界”“调整评审优化
+# 机制”）：这是在改机制，不是在要求本轮的评审调用。授权解析与需求识别都要挡住。
+_MODE_AS_OBJECT_RE = re.compile(
+    r"(修复|修改|调整|实现|开发|重构|新增|删除|移除|优化|改进|设计|定义|讨论|研究|"
+    r"介绍|说明|解释|梳理|整理|撰写|编写|记录|fix|modify|adjust|implement|develop|"
+    r"refactor|add|remove|design|discuss|explain|introduce)"
+    r"[^，,；;。\n]{0,12}(review|consult|plan|评审|审查|审阅|审核|检视|复核|咨询|规划)",
+    re.IGNORECASE)
+
+
+_MODE_REQUEST_RE = re.compile(
+    r"(?:^|[^申提邀恳敬])请(?!求|示|假|柬|教|问)"
+    r"|帮我|麻烦|劳驾|\bplease\b|\bdo a\b|\bperform a\b|\brun a\b")
+
+
+def _call_clauses(text: str) -> list[str]:
+    return [seg.strip() for seg in _CALL_CLAUSE_SPLIT.split(text or "")
+            if seg.strip()]
+
+
+def _clause_modes(clause: str) -> set[str]:
+    modes: set[str] = set()
+    for mode, terms in CALL_MODE_TERMS.items():
+        if any(term in clause for term in terms):
+            modes.add(mode)
+    return modes
+
+
+def _clause_exception_modes(clause: str) -> set[str]:
+    modes: set[str] = set()
+    for match in _CALL_EXCEPTION_RE.finditer(clause):
+        span = (match.group(1) or "") + " " + (match.group(2) or "")
+        modes |= _clause_modes(span)
+    return modes
+
+
+def _clause_negated(clause: str) -> bool:
+    """否定语是否作用在**调用动作**上（只认动作之前的否定语）。
+
+    位置判据是必要的：“评审后不要立即修改”里否定语在动作之后，约束的是修改，
+    不是评审本身；“不要遗漏，请评审代码”经逗号切分后已分到不同子句。
+    """
+    positions = [clause.find(term) for term in CALL_ACTION_TERMS
+                 if clause.find(term) >= 0]
+    if not positions:
+        return False
+    first = min(positions)
+    for negator in CALL_NEGATORS:
+        at = clause.find(negator)
+        while at >= 0:
+            if at <= first:
+                return True
+            at = clause.find(negator, at + len(negator))
+    # 后置总体禁令：“外部模型调用均不授权”“所有认知调用一律禁止”。只认带
+    # 总括副词的写法，避免把“评审后不要立即修改”里的普通否定误当禁令。
+    if _POST_NEGATION_RE.search(clause):
+        return True
+    return False
+
+
+def _clause_reference_frame(clause: str) -> str:
+    """子句是否处在“引用/回顾/讨论”框架里（返回命中的框架词，无则空串）。
+
+    判据是位置：框架词必须出现在该子句第一次提到调用模式词**之前**，并且为该
+    子句的开头或紧邻调用词之前。这样“请评审上次的改动”仍是请求（框架词在动作
+    词之后），而“总结历史上一次 SOL REVIEW 的结论”是回顾，不是授权。
+    """
+    text = clause or ""
+    mode_positions = [text.find(term) for terms in CALL_MODE_TERMS.values()
+                      for term in terms if text.find(term) >= 0]
+    if not mode_positions:
+        return ""
+    first_mode = min(mode_positions)
+    head = text[:first_mode]
+    for frame in CALL_REFERENCE_FRAMES:
+        at = head.find(frame)
+        if at < 0:
+            continue
+        # 框架词后面到调用词之间最多几个字：再远就是两个独立分句的意思了。
+        if first_mode - (at + len(frame)) <= 16:
+            return frame
+    return ""
+
+
+def _mode_request_tone(prefix: str) -> bool:
+    """全大写模式名前的请求语气（严格版：量词不算请求；“请”按词判）。"""
+    return bool(_MODE_REQUEST_RE.search(prefix or ""))
+
+
+def _intent_reference_only(intent: str) -> bool:
+    """整段意图是否只是在回顾/引用/讨论一次评审（没有本轮请求或授权语）。
+
+    只用于**需求识别**：回顾历史结论、引用旧评审、讨论机制写法都不是本轮要执行
+    的评审优化任务，不能因此建立强制义务。判定失败关闭：有明确请求/授权语时一律
+    不按“纯引用”处理；没有框架词时也照常走原有动作识别。
+    """
+    text = (_text(intent) or "").lower()
+    if not text:
+        return False
+    if _CALL_AUTHORIZE_RE.search(text) or _mode_request_tone(text):
+        return False
+    return any(frame in text for frame in CALL_REFERENCE_FRAMES)
+
+
+# 上限子句：没有模式名，但对已授权调用给出上限（“最多一次”“不超过两次”）。
+_CAP_CLAUSE_RE = re.compile(r"最多|至多|不超过|上限|仅限|只允许|no more than|at most")
+
+# 含糊量词（“若干次”“多次”“几次”“some/several”）：无法核实额度时按最保守的
+# 一次计，不能退化成“不限次”（v9.30.1 正式 REVIEW 的 F6）。
+_VAGUE_COUNT_RE = re.compile(
+    r"若干|多次|几次|数次|任意|随便|\b(?:some|several|multiple|a few)\b"
+    r"|\bany number\b")
+
+
+def _clause_count(clause: str) -> int | None:
+    """子句里显式写明的调用次数；`None` 表示没写次数（任务级标准授权）。
+
+    同一子句出现多个次数写法时取**最严格**（最小）值：“两次……最多一次”＝1 次。
+    含糊量词无法核实额度，按 1 次计，不退化成不限次。显式写 0 次是“不授权”，
+    由调用方转成拒绝，不能被当成“没写次数”的持续授权。
+    """
+    text = clause or ""
+    counts: list[int] = []
+    for match in _CALL_COUNT_RE.finditer(text):
+        if match.group(1):
+            counts.append(int(match.group(1)))
+        elif match.group(2):
+            counts.append(_CALL_CN_NUM[match.group(2)])
+        elif match.group(3):
+            counts.append(int(match.group(3)))
+        else:
+            counts.append(1 if match.group(0).lower() == "once" else 2)
+    if counts:
+        return min(counts)
+    if _VAGUE_COUNT_RE.search(text):
+        return 1
+    return None
+
+
+def _authorize_directive(clause: str, match: re.Match) -> bool:
+    """授权语是否真的是**本轮授权指令**，而不是在谈论授权本身。
+
+    “出现 REVIEW 字样不构成授权”“授权保护：…”“按当前授权执行”都在描述机制，
+    不是用户授权一次调用。判据是授权语的位置：子句开头，或前面紧邻授权主体/
+    副词（明确、用户、我、本轮、已、正式、操作者、please…）。
+    """
+    head = clause[:match.start()]
+    if match.start() <= 1 or not head.strip():
+        return True
+    window = head[-6:]
+    return any(term in window for term in _AUTHORIZE_SUBJECTS)
+
+
+def _clause_grant(clause: str, modes: set[str] | None = None) -> set[str]:
+    """子句是否**明确请求或授权**一次模型调用；返回覆盖的模式集合。
+
+    授权不同于识别：只在同一子句里出现**授权指令**或**明确的请求语气**时才成立。
+    仅仅出现 REVIEW/SOL/评审/配置，或“授权保护/授权边界/不构成授权”这类机制
+    描述，都不构成一次付费调用的授权（v9.30.1 验证发现：历史回顾句靠量词“一次”
+    被当成请求；“出现…不构成授权”又被当成授权）。
+    """
+    if modes is None:
+        modes = _clause_modes(clause)
+    if not modes:
+        return set()
+    if _clause_reference_frame(clause):
+        # 回顾/引用/讨论里出现“一次”“授权”“请求”只是描述（“回顾历史记录：用户已
+        # 授权一次 REVIEW”），不是本轮的调用许可。引用框架必须先于授权动词判定，
+        # 否则历史引述会直接被当成许可（v9.30.1 正式 REVIEW 的 F2）。
+        return set()
+    if _MODE_AS_OBJECT_RE.search(clause):
+        # 模式名是“修复/调整/讨论”的宾语：改机制不是调用许可。
+        return set()
+    for match in _CALL_AUTHORIZE_RE.finditer(clause):
+        if _authorize_directive(clause, match):
+            return set(modes)
+    for phrase in REVIEW_OPT_EXECUTIONAL_PHRASES:
+        if phrase.lower() in clause:
+            return {"REVIEW"}
+    if _mode_request_tone(clause):
+        return set(modes)
+    return set()
+
+
+def _mode_name_requests(original: str) -> list[str]:
+    """全大写 REVIEW + 请求语气 = 显式要求一次独立评审（“请做一次 REVIEW”）。
+
+    只认 REVIEW：CONSULT/PLAN 是 Dot 与生命周期自己的判断入口，用户要求一次
+    CONSULT 不等于要求“评审并优化”，把这两者混同会多开一条强制评审义务。
+    """
+    found: list[str] = []
+    for match in _CALL_MODE_NAME_RE.finditer(original or ""):
+        if match.group(1).upper() != "REVIEW":
+            continue
+        prefix = original[max(0, match.start() - REVIEW_PREFIX_WINDOW):match.start()]
+        # 严格请求语气：量词“一次/一下”在“总结一次 REVIEW”里也出现，不能当作
+        # 用户在要求本轮执行；“请/帮我/麻烦/please”才是真的请求框架。
+        if not _mode_request_tone(prefix.lower()):
+            continue
+        if any(frame in prefix.lower() for frame in CALL_REFERENCE_FRAMES):
+            # “总结历史上…请…REVIEW”这类回顾框架里，请求语是在复述旧要求。
+            continue
+        if _MODE_AS_OBJECT_RE.search(original[max(0, match.start() - 16):match.end()]):
+            # “请修复 REVIEW 授权边界”：模式名是修改动词的宾语，是在改机制。
+            continue
+        found.append("REVIEW")
+    return found
+
+
+def _neutralize_mode_names(original: str, lowered: str) -> str:
+    """把全大写模式名（SOL/PLAN/CONSULT/REVIEW）从动作词扫描里抹掉。
+
+    `需要执行的清单` 里列出 "SOL PLAN/CONSULT/REVIEW" 是名词，不是“要求评审”。
+    只抹全大写形式：`review the diff` 这类真正的动作词不受影响。
+    """
+    if not original or len(original) != len(lowered):
+        return lowered
+    chars = list(lowered)
+    for match in _CALL_MODE_NAME_RE.finditer(original):
+        for index in range(match.start(), match.end()):
+            chars[index] = " "
+    return "".join(chars)
+
+
+def call_authorization(state: dict) -> dict:
+    """解析用户原始意图里对**模型调用**的授权方向（只读、确定性、不调用模型）。
+
+    返回每个模式的 `granted` / `denied` / `unknown`，以及可复核的引用片段。
+    只读取 `state.intent`：目标、合同与机制说明都不能把普通任务判成“已授权调用”。
+
+    保守口径：同一模式既有请求又有禁止时判 `denied`（不拿矛盾原话去换一次付费
+    调用）；没有任何明确表述就是 `unknown`，自动调度必须停下，手动调用由操作者
+    显式发起并留痕。
+    """
+    intent = _text((state or {}).get("intent"))
+    grants: list[dict] = []
+    denials: list[dict] = []
+    # “除这一次正式 REVIEW 外，全部新增调用均不授权”这类跨子句例外：例外清单与
+    # 禁令常被逗号/冒号切开，必须把前一个子句的例外带到后一个禁令子句里，否则
+    # 唯一被授权的那一次也会被后置总括禁令一起否掉。
+    pending_exception: set[str] = set()
+    caps: list[dict] = []
+    for clause in _call_clauses(intent.lower()):
+        modes = _clause_modes(clause)
+        exceptions = _clause_exception_modes(clause)
+        if exceptions:
+            pending_exception |= exceptions
+        if _clause_negated(clause):
+            targets = (modes or set(CALL_MODES)) - exceptions - pending_exception
+            if targets:
+                denials.append({"modes": sorted(targets),
+                                "quote": clause[:120]})
+            pending_exception = set()
+            continue
+        granted = _clause_grant(clause, modes)
+        if granted:
+            count = _clause_count(clause)
+            if count == 0:
+                # “授权 REVIEW 0 次”是显式不授权：不能落成“没写次数”的持续授权。
+                denials.append({"modes": sorted(granted),
+                                "quote": clause[:120]})
+            else:
+                grants.append({"modes": sorted(granted),
+                               "count": count,
+                               "quote": clause[:120]})
+                pending_exception -= granted
+        elif _CAP_CLAUSE_RE.search(clause):
+            # “最多一次”“至多两次”“不超过一次”：没有模式名，但这是对已授权调用
+            # 的上限约束，必须按最严格值参与预算（宽松子句不能把它扩大掉）。
+            cap = _clause_count(clause)
+            if cap is not None:
+                caps.append({"count": cap, "quote": clause[:120]})
+    modes: dict[str, str] = {}
+    budgets: dict[str, int] = {}
+    zero_cap = any(int(row.get("count") or 0) == 0 for row in caps)
+    for mode in CALL_MODES:
+        rows = [row for row in grants if mode in row["modes"]]
+        granted = bool(rows)
+        denied = any(mode in row["modes"] for row in denials) \
+            or (granted and zero_cap)
+        modes[mode] = "denied" if denied else ("granted" if granted else "unknown")
+        # 没写次数（None）＝本次任务的标准授权，不按次消费。写了次数就按最严格的
+        # 次数消费（多处写法冲突时取最小值；宽松子句不能把严格次数扩大掉）。
+        counted = [int(row["count"]) for row in rows
+                   if row.get("count") is not None and int(row["count"]) > 0]
+        if rows:
+            counted.extend(int(row["count"]) for row in caps
+                           if int(row.get("count") or 0) > 0)
+        budgets[mode] = min(counted) if counted else 0
+    # 汇总状态只表示“意图里有没有明确授权/禁令”，不替代逐模式判定：一个模式被
+    # 明确授权、另一个被明确禁止时（如 Dot 主导下授权一次 REVIEW、禁止自动
+    # PLAN/CONSULT）汇总成 `denied` 会把有效的一次 REVIEW 报成“全部拒绝”，
+    # 治理统计与人工核对都会失真。真实调用一律按 `modes[<mode>]` 逐模式判定。
+    if any(value == "granted" for value in modes.values()):
+        status = "granted"
+    elif any(value == "denied" for value in modes.values()):
+        status = "denied"
+    else:
+        status = "unknown"
+    return {
+        "schema": CALL_AUTHORIZATION_SCHEMA,
+        "status": status,
+        "modes": modes,
+        "budgets": budgets,
+        "grants": grants,
+        "denials": denials,
+        "intent_chars": len(intent),
+        "source": "intent" if intent else "none",
+    }
+
+
 def review_optimization(state: dict) -> dict:
     """确定性识别“评审优化任务”，并给出强制认知口径（只读、不调用模型）。
 
@@ -507,15 +905,35 @@ def review_optimization(state: dict) -> dict:
     """
     explicit = state.get("review_opt")
     intent = _text(state.get("intent"))
+    authorization = call_authorization(state)
     # 引号引用/转述的评审请求不算本轮要求（先剥离，再做机制名中性化与动作判定）。
     text_intent = _neutralize_quoted_references(intent.lower())
+    # 全大写模式名（SOL/PLAN/CONSULT/REVIEW）是清单里的名词，不是动作词；
+    # 但“请做一次 REVIEW”这类带请求语气的模式名仍是明确请求。
+    mode_requests = _mode_name_requests(intent)
+    text_intent = _neutralize_mode_names(intent, text_intent)
     hit = False
     source = "none"
     matched: list[str] = []
+    # 明确禁止/不授权模型调用时，识别不得把它当成“要求评审并优化”：需求判断
+    # 不能从一句禁令里推导出一个付费任务（v9.30.0 的真实误触发）。
+    # 只有“不授权 REVIEW 本身”才取消本轮评审需求；禁止 CONSULT/PLAN 是别模式的
+    # 禁令，不能把同句里合法的评审要求一起否掉（v9.30.1 正式 REVIEW 的 F8）。
+    denied_calls = ["REVIEW"] if authorization["modes"].get("REVIEW") == "denied" else []
     if explicit is True:
         hit, source = True, "explicit-on"
     elif explicit is False:
         hit, source = False, "explicit-off"
+    elif denied_calls:
+        hit, source = False, "intent-negated"
+        quote = (authorization["denials"][0].get("quote") if authorization["denials"]
+                 else "")
+        matched.append("negated:" + (quote or "、".join(denied_calls)))
+    elif _intent_reference_only(intent):
+        # 只是在回顾/复述/讨论一次评审（例如“总结历史上一次 SOL REVIEW 的结论”），
+        # 不是本轮任务要求：识别不得据此建立强制评审义务。
+        hit, source = False, "intent-reference"
+        matched.append("reference")
     elif intent:
         for phrase in REVIEW_OPT_EXECUTIONAL_PHRASES:
             low = phrase.lower()
@@ -523,6 +941,9 @@ def review_optimization(state: dict) -> dict:
                 matched.append(phrase)
         if matched:
             hit, source = True, "intent-executional"
+        elif mode_requests:
+            hit, source = True, "intent-request"
+            matched.extend(f"{mode}·请求" for mode in mode_requests)
         else:
             found, evidence = _compound_action_evidence(text_intent)
             if found:
@@ -542,6 +963,9 @@ def review_optimization(state: dict) -> dict:
         "source": source,
         "phrases": matched,
         "intent_chars": len(intent),
+        # 授权方向与识别结果分开记录：识别命中只说明“用户要求评审”，是否允许
+        # 真实发起请求由 `cognition_authorization` 在调用边界判定。
+        "authorization": authorization,
         # 具体的规范模型标识由建议/调度层经 `cognition_call.primary_model_identity()`
         # 注入（模型常量只在唯一网络通道里定义）；这里只声明“是否要求主模型”。
         "required_model": "",
@@ -2009,8 +2433,15 @@ def cognition_advice(state: dict, *, calls: list[dict] | None = None,
                      "task_id": _text(state.get("task_id"))}
     genuine_consult_calls = [item for item in consult_calls
                              if obligation_answer_is_primary(primary_probe, item)]
-    consult_covered_ok = covered["CONSULT"] and (
-        not review_opt_hit or bool(genuine_consult_calls))
+    # v9.30.1：评审优化要求的“独立评审”由 REVIEW 兑现（CONSULT/PLAN 归 Dot 的
+    # 生命周期判断，Copilot 不自动派生）。历史任务已由**真实主模型 CONSULT** 满足
+    # 的，仍然算覆盖（只读兼容，不再重复付费），但不作为新任务的默认路径。
+    genuine_review_calls = [item for item in review_calls
+                            if obligation_answer_is_primary(primary_probe, item)]
+    review_opt_covered = bool(genuine_review_calls or genuine_consult_calls)
+    # A 窗口是否已被满足：评审优化任务由独立 REVIEW（或历史主模型 CONSULT）满足，
+    # 普通任务由 CONSULT 满足。两者不能互相顶替，否则会多付一次调用。
+    a_window_covered = review_opt_covered if review_opt_hit else covered["CONSULT"]
     # 兼容旧输出：历史 THINK 记录视为 CONSULT 已覆盖。
     covered["THINK"] = covered["CONSULT"]
     # CLI 的 single_round_decision 按“同模式是否有任何已完成记录”要求 --force，
@@ -2101,7 +2532,7 @@ def cognition_advice(state: dict, *, calls: list[dict] | None = None,
         # 强制义务必须固化的规范模型标识（评审优化任务非空）；调度层原样写入
         # 义务，核销时与该身份逐字比对。
         "required_model": primary_model if review_opt_hit else "",
-        "reuse_primary_ok": (not review_opt_hit) or bool(genuine_consult_calls),
+        "reuse_primary_ok": (not review_opt_hit) or review_opt_covered,
         "covered": covered,
         "new_signals": new_codes,
         "new_events": new_events,
@@ -2177,26 +2608,30 @@ def cognition_advice(state: dict, *, calls: list[dict] | None = None,
     # 就替代了“必须完成的 A”。这里把 A 提到 E/C 之前作为唯一不变量：只要 A 还没
     # 被真实主模型答复覆盖，就先返回 A；C/B/E 会在 A 满足后的后续评估中照常出现。
     # 用户明确要求的正式 REVIEW 不受影响（上面的 review_requested 分支已返回）。
-    if review_opt_hit and not consult_covered_ok:
-        stage = "understanding" if not understood else "development"
-        if attempted["CONSULT"]:
+    # v9.30.1：评审优化要求的是**独立评审**，义务模式因此是 REVIEW 而不是 CONSULT
+    # ——CONSULT/PLAN 属于 Dot 的生命周期判断，Copilot 不再替 Dot 派生。是否真的
+    # 允许发起这次 REVIEW，由调用边界的授权判定决定（本建议层不产生授权）。
+    if review_opt_hit and not review_opt_covered:
+        stage = "review"
+        if attempted["REVIEW"]:
             trigger = "user-request" if user_request else "scope-changed"
         else:
             trigger = ""
-        base["second_round"] = attempted["CONSULT"]
+        base["second_round"] = attempted["REVIEW"]
         base["trigger"] = trigger
         base.update({
-            "action": "consult", "recommended_action": "recommended",
-            "mode": "CONSULT", "phase": stage, "stage": stage,
+            "action": "review", "recommended_action": "recommended",
+            "mode": "REVIEW", "phase": "review", "stage": stage,
             "family": "A", "event": "startup", "level": "recommended",
             "instance": sha256_text(canonical_json(
                 [snapshot["contract_sha256"], "startup"]))[:16],
             "question": question_for("startup", base),
             "reason": ("评审优化任务（来源：" + str(review_opt.get("source") or "intent")
-                       + "）：A 窗口尚未得到真实主模型答复，先建立/补齐这条强制"
-                       "义务（兜底降级、替代模型与复用降级都不算）；结论仍是 "
-                       "advisory，不进入 Finding 台账、不改 G1–G3。"),
-            "command": command_for("CONSULT", stage, trigger),
+                       + "）：A 窗口尚未得到真实主模型的独立评审，先建立/补齐这条"
+                       "强制义务（兜底降级、替代模型与复用降级都不算）；是否允许"
+                       "发起由调用边界按用户授权判定。结论仍是 advisory，不进入 "
+                       "Finding 台账、不改 G1–G3。"),
+            "command": command_for("REVIEW", stage, trigger),
             "review_optimization_required": True,
             "require_primary_model": True,
             "required_model": primary_model,
@@ -2246,7 +2681,7 @@ def cognition_advice(state: dict, *, calls: list[dict] | None = None,
     # 启动变成范围变化，问题也应问“哪些旧结论仍成立”而不是“重新理解任务”）。
     # 没有中/高价值信号（level=low）时不会走到这里：普通局部修复不因“任务未声明
     # 为简单类型”就自动产生启动义务。
-    if not consult_covered_ok and not events and tier != "T0":
+    if not a_window_covered and not events and tier != "T0":
         stage = "understanding" if not understood else "development"
         if attempted["CONSULT"]:
             trigger = "user-request" if user_request else "scope-changed"

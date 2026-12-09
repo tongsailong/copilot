@@ -1,6 +1,6 @@
 ---
 name: copilot
-description: "Copilot v9.30.0（Dot 主导）。看请求：①委托 Dot 承接/统筹/跟踪/续跑/收口，或多阶段协调、跨会话恢复/PARTIAL 续跑、交付协调→加载；②要求 Copilot/SOL 独立 REVIEW，或要求评审优化→加载，只走复核/评审优化，不新增治理，评审优化≠正式 REVIEW；③简单修复、单步问答、普通 UI→不加载。优先级：委托 Dot、要求 REVIEW/评审优化、或恢复/续跑未指定方→加载，规模不否决；指定 ZCode 直接执行且无上述请求，或仅提及历史→不加载。"
+description: "Copilot v9.30.1（Dot 主导）。看请求：①委托 Dot 承接/统筹/跟踪/续跑/收口，或多阶段协调、跨会话恢复/PARTIAL 续跑、交付协调→加载；②要求 Copilot/SOL 独立 REVIEW，或要求评审优化→加载，只走复核/评审优化，不新增治理，评审优化≠正式 REVIEW；③简单修复、单步问答、普通 UI→不加载。优先级：委托 Dot、要求 REVIEW/评审优化、或恢复/续跑未指定方→加载，规模不否决；指定 ZCode 直接执行且无上述请求，或仅提及历史→不加载。"
 when_to_use: >
   分三类判断，只看当前请求本身，不看任务规模或历史提及：
   ①委托 Dot 承接/统筹/跟踪/续跑/收口，或多阶段协调、跨会话恢复、PARTIAL 续跑、
@@ -18,7 +18,7 @@ when_to_use: >
   仍按单步问答处理。
 ---
 
-# copilot：轻量协作治理（v9.30.0）
+# copilot：轻量协作治理（v9.30.1）
 
 Copilot 是运行在 ZCode 内的**协作治理层**，不是决策模型，也不是执行体。它负责把任务变成可
 追踪的合同、状态、证据与收口条件，并在任务没有真正完成时继续推进。
@@ -1102,8 +1102,16 @@ PASS    → POST_PASS_REVIEW（Dot 目标完成度/遗漏/必须修复/Git 建�
 
 ## 版本
 
-当前 **v9.30.0**（Dot 主导：默认由外部长期 Agent Dot 负责任务推进与最终收口，Copilot 仅保留
-ZCode 工程现场 REVIEW；v9.30.0 修正协作可靠性与版本一致性：Bridge 回复契约自动写入外发正文
+当前 **v9.30.1**（Dot 主导：默认由外部长期 Agent Dot 负责任务推进与最终收口，Copilot 仅保留
+ZCode 工程现场 REVIEW；v9.30.1 收紧授权安全与治理准确性：`REVIEW`/`SOL`/`评审`/`配置` 的出现
+不再等于授权——否定与禁止、历史回顾、机制讨论、普通交付只作为候选识别，真实调用在唯一闸门
+`authorize_cognition_call` 前按用户原始意图的 `granted`/`denied`/`unknown` 与一次性授权台账
+决定，未授权（`unknown`）一律不发请求，拒绝事实入账（不是调用、不是成功）；一次授权按模式与
+次数消费，不跨模式，不被重试、续跑、强制义务或默认策略扩大；评审优化强制义务以 REVIEW 模式
+物化（不再借 CONSULT 冒充独立评审），`cognition-review --obligation` 补齐材料并结算该义务；
+收口新增 `pass_with_accepted_deviation` 偏差结论（`closure.deviation` 记录内容、接受主体、用户
+原话与范围；缺失字段不补 `None`、不推定为无偏差；接受偏差不改写历史授权事实）。
+v9.30.0 修正协作可靠性与版本一致性：Bridge 回复契约自动写入外发正文
 并由 `prepare` 前置校验（消除“章节只写进契约、报告正文却没有”导致必然拒收）、`verify_reply`
 保留章节门禁；`sync_runtime --check/--apply` 打印源身份（HEAD/分支/版本/脏状态）与运行时版本，
 `--apply` 对版本降级、脏工作区、版本不可判定默认拒绝（`--allow-downgrade`/`--allow-dirty`/
@@ -1131,7 +1139,7 @@ SEND_UNKNOWN 只读 A/B/C 对账与显式重签、复核须引用材料证据才
   误归属。
 - v9.24.0 两项导入前置判断（召回、评审动词）经实测无收益，已回退。
 
-**跨版本不变量**：评审优化任务强制一次真实主模型 CONSULT（兜底降级不算、不冒充 SOL）与
+**跨版本不变量**：评审优化任务强制一次真实主模型独立 REVIEW（兜底降级不算、不冒充 SOL）与
 G1–G3 收口 fail-closed、`closure_readiness` 收口准入、PARTIAL 强制续跑、认知 advisory
 （CONSULT / PLAN / REVIEW 都不是门禁）、REVIEW 仅用户明确要求、G4 原生只读复核已正式退役、
 零工具单轮与默认模型 `gpt-6.2-sol`（`gpt-6.2-astra` 可显式选择，也是唯一单次兜底目标，最多

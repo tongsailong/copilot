@@ -77,6 +77,7 @@ class SchedulingBase(unittest.TestCase):
             risk=risk, task_id="cognition-schedule", workspace=self.dir,
             task_kind=kind, triggers=triggers,
             test_policy={"required": False} if risk == "high" else None)
+        F.allow_cognition(self.state_path)
 
     def state(self) -> dict:
         return G.load_state(self.state_path)
@@ -268,7 +269,9 @@ class StartupTests(SchedulingBase):
                             "--goal", "交付可复核结果",
                             "--criteria-file", criteria,
                             "--task-kind", "architecture", "--risk", "medium",
-                            "--workspace", self.dir, "--cognition", policy])
+                            "--workspace", self.dir, "--cognition", policy,
+                            "--intent", "用户已授权一次 CONSULT 认知咨询调用，"
+                                        "用于验证启动阶段调度。"])
         return code, out.getvalue()
 
     def test_start_command_itself_executes_startup_consult(self):
@@ -1172,6 +1175,7 @@ class ClosureAdmissionTests(SchedulingBase):
             task_kind="feature", triggers=["architecture"],
             test_policy={"required": True,
                          "commands": ["python3 -m unittest"]})
+        F.allow_cognition(self.state_path)
 
     def covered(self) -> None:
         """A/B 两个上游窗口已由真实记录覆盖，只留 E 待判断。"""

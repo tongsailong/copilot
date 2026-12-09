@@ -742,6 +742,7 @@ class CliTests(unittest.TestCase):
             fh.write("VALUE = 1\n")
         G.start_state(self.state, goal="目标", contract=F.CONTRACT,
                       risk="medium", task_id="sol-cli")
+        F.allow_cognition(self.state)
         with open(self.materials, "w", encoding="utf-8") as fh:
             fh.write("## 变更\n- VALUE = 1\n+ VALUE = 2\n")
 

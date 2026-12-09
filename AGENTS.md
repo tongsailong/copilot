@@ -19,7 +19,17 @@ SOL PLAN/CONSULT；REVIEW 只在用户明确要求时由 `gpt-6.2-sol` 零工具
 模型级/传输级故障时唯一的单次兜底目标）。没有第二认知通道、没有 `--model` 切换；兜底只有
 一次、同一认知对象、不写默认模型、不切 Provider、不产生第三次尝试。
 
-当前基线 **v9.30.0**（Dot 主导，Copilot 仅 REVIEW）：
+当前基线 **v9.30.1**（Dot 主导，Copilot 仅 REVIEW）：
+
+- **授权闸门（v9.30.1）**：识别不等于授权。`review_policy.call_authorization` 只从用户原始
+  意图解析各模式的 `granted`/`denied`/`unknown`（否定/禁止、历史回顾、机制讨论、普通交付
+  都不构成授权）；所有 Provider 调用在唯一写闸门 `governance.authorize_cognition_call`
+  前判定，`unknown` 一律不发请求（`not-authorized` 终态，拒绝入账但不记成调用或成功）。
+  显式授权按模式与次数登记（`authorize-cognition --mode … --count … --quote …`），一次
+  消费后不因重试、续跑、强制义务或默认策略复位，也不跨模式扩大。评审优化强制义务以
+  REVIEW 模式物化，`cognition-review --obligation` 走同一闸门；收口支持
+  `pass_with_accepted_deviation`（`closure.deviation`），缺失偏差字段不补 `None`、不推定
+  为无偏差，接受偏差不改写历史授权事实。
 
 - **默认路由与认知策略**：任务默认由 Dot 主导推进与收口，Dot 可直接宣告 CLOSED/PASS，无需
   Copilot 二次治理收口；Copilot 保留 ZCode 工程现场 REVIEW（用户明确要求时、按需、指定
@@ -56,7 +66,8 @@ SOL PLAN/CONSULT；REVIEW 只在用户明确要求时由 `gpt-6.2-sol` 零工具
 - **不变量**：单次发送许可点击前消耗且失败不复位；`SEND_UNKNOWN` 只对账永不重发；
   `PAUSED` 不可回 `PREPARED`；写租约心跳过期须显式 `break_stale_write` 人工接管；
   `CONTEXT_UPDATED` 必须有独立原生变化，Dot 自述只能到 `ACKNOWLEDGED`。
-- **历史基线**：v9.26.0 Dot 驱动持续推进与 PASS 收口；v9.25.0 Dot 长期协作
+- **历史基线**：v9.30.0 Bridge 回复契约与同步防降级；v9.28.1 Dot 交接可靠性；
+  v9.26.0 Dot 驱动持续推进与 PASS 收口；v9.25.0 Dot 长期协作
   （Activity/责任/Bridge/UPDATE）；v9.24.0 能力评测三态独立复核、已收口会话不回退
   全量扫描。逐版本细节见 `references/history.md`。
 

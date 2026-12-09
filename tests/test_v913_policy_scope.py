@@ -102,7 +102,9 @@ class PolicyScopeBase(unittest.TestCase):
         return self.run_cli([
             "start", "--state", self.state_path, "--goal", "交付可复核结果",
             "--contract-file", self.contract_path, "--task-kind", kind,
-            "--risk", risk, "--workspace", self.dir, *extra])
+            "--risk", risk, "--workspace", self.dir,
+            "--intent", "用户已授权 CONSULT 认知咨询与 PLAN 方案规划调用，"
+                        "用于策略作用域验证。", *extra])
 
     def write_plan(self, actions: int = 1) -> None:
         items = [{"id": f"A{index}", "title": f"工作{index}",

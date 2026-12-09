@@ -45,7 +45,11 @@ MISSED_STATUSES = ("due", "claimed")
 # 合同取代。这些跳过不由调度层重新打开（否则收口同步会把用户的放弃改写成漏调，
 # 或用一次普通刷新让强制要求静默消失）。
 PRIMARY_SKIP_SOURCES = ("user-waived", "external-block", "superseded-by-newer",
-                        "contract-amended")
+                        "contract-amended",
+                        # v9.30.1：用户原始意图明确禁止该模式时，强制义务不可能被
+                        # 补做满足；按“未授权”结算既保留拒绝事实，又不制造永远
+                        # 无法收口的死结（不是漏调、不是成功）。
+                        "not-authorized")
 # 终态处置：窗口关闭后每个义务都必须落到一个可复核的结果。处置是**派生的观察
 # 事实**，不是完成证明、不是门禁：completed 只说“窗口有结论”，covered/skipped
 # 只说“不需要独立调用”并带可查理由，not-executed 只说“关闭时仍未执行”。
@@ -276,7 +280,8 @@ def _refresh(obligation: dict, advice: dict, *, now: str) -> bool:
     """
     changed = False
     for field, source in (("question", "question"), ("reason", "reason"),
-                          ("level", "level"), ("mode", "mode")):
+                          ("level", "level"), ("mode", "mode"),
+                          ("stage", "stage")):
         value = _text(advice.get(source))
         if value and obligation.get(field) != value:
             obligation[field] = value
@@ -407,11 +412,14 @@ def _primary_model_advice(state: dict, required_model: str) -> dict:
     instance = RP.sha256_text(RP.canonical_json([contract, "startup"]))[:16]
     return {
         "family": "A", "event": "startup", "instance": instance,
-        "mode": "CONSULT", "stage": "understanding", "level": "recommended",
+        # v9.30.1：评审优化要求的独立评审由 REVIEW 兑现（不再是 CONSULT——
+        # CONSULT/PLAN 是 Dot 的生命周期判断，Copilot 不替 Dot 派生）。
+        "mode": "REVIEW", "stage": "review", "level": "recommended",
         "question": RP.question_for("startup"),
-        "reason": ("评审优化任务：A 窗口必须由真实主模型答复。该义务由调度层在"
-                   "事件入口（B/C/E 或手动路径）统一补齐，避免绕过启动义务；"
-                   "结论仍是 advisory，不进入 Finding 台账、不改 G1–G3。"),
+        "reason": ("评审优化任务：A 窗口必须由真实主模型的独立 REVIEW 答复。该义务"
+                   "由调度层在事件入口（B/C/E 或手动路径）统一补齐，避免绕过启动"
+                   "义务；是否允许发起由调用边界按用户授权判定。结论仍是 advisory，"
+                   "不进入 Finding 台账、不改 G1–G3。"),
         "review_optimization_required": True,
         "require_primary_model": True,
         "required_model": required_model,
@@ -486,7 +494,9 @@ def due_obligations(state: dict, *, recommended_only: bool = True) -> list[dict]
             if isinstance(item, dict)
             and item.get("window") == "open"
             and _text(item.get("status")) == "due"
-            and _text(item.get("mode")) in ("CONSULT", "PLAN")]
+            # 评审优化的强制义务以 REVIEW 模式物化（v9.30.1 起不再借用 CONSULT
+            # 通道冒充独立评审），因此 REVIEW 也是可执行义务的模式。
+            and _text(item.get("mode")) in ("CONSULT", "PLAN", "REVIEW")]
     if recommended_only:
         rows = [item for item in rows
                 if _text(item.get("level")) == "recommended"]
@@ -1129,7 +1139,8 @@ def sync(schedule: dict, state: dict, advice: dict, *, now: str,
     # 建议层若能自己给出 A 窗口（评审优化强制路径），就走常规创建路径，保留它的
     # 问题与理由；其余事件入口（B/C/E、复用、手动材料）由调度层兜底保证 A 义务
     # 存在——两条路径最终落到同一套义务契约，不存在“某个入口可以绕过 A”。
-    advice_is_primary_window = (action in ("consult", "plan") and family == "A"
+    advice_is_primary_window = (action in ("consult", "plan", "review")
+                               and family == "A"
                                and bool(advice.get("require_primary_model")))
     primary_change = ""
     if required and not advice_is_primary_window:
@@ -1156,7 +1167,8 @@ def sync(schedule: dict, state: dict, advice: dict, *, now: str,
     # 义务：它必须由主模型真实答复，不受生命周期归属影响。
     dot_led = _text(state.get("lifecycle_owner")).lower() == "dot"
     dot_led_suppresses = dot_led and not (required and family == "A")
-    if action in ("consult", "plan") and family in RP.COGNITION_FAMILIES \
+    if action in ("consult", "plan", "review") \
+            and family in RP.COGNITION_FAMILIES \
             and event and not suppress_advice_window \
             and not dot_led_suppresses:
         existing = find_obligation(state, family=family, event=event,
@@ -1288,8 +1300,31 @@ def sync(schedule: dict, state: dict, advice: dict, *, now: str,
         # 没有执行”，不写任务级策略与快照。
         closing_value = normalize_policy(command_policy) or normalize_policy(task_value)
         closing_source = _text(command_source)
+        # 用户原始意图的授权方向：明确禁止的模式不可能被“补做”满足，收口时按
+        # not-authorized 结算（终态、不算漏调、不阻断收口），拒绝原话一并留档。
+        intent_auth = RP.call_authorization(state)
         for item in schedule["obligations"]:
             if not isinstance(item, dict) or item.get("window") != "open":
+                continue
+            if obligation_requires_primary(item) \
+                    and str((intent_auth.get("modes") or {}).get(
+                        _text(item.get("mode")) or "CONSULT") or "") == "denied":
+                quotes = [str(row.get("quote") or "")
+                          for row in intent_auth.get("denials") or []
+                          if (_text(item.get("mode")) or "CONSULT")
+                          in (row.get("modes") or [])]
+                item["status"] = "skipped"
+                item["skip_by"] = "not-authorized"
+                item["skip_reason"] = (
+                    "用户原始意图明确不授权该模式的模型调用"
+                    + (f"（{quotes[0][:160]}）" if quotes else "")
+                    + "：义务不可能被补做满足，收口按用户禁令结算")
+                item["finished_at"] = now
+                _close(schedule, item, now=now, reason="not-authorized",
+                       closing_policy=closing_value,
+                       closing_source=closing_source)
+                changes.append(
+                    f"义务 {item['obligation_id']} 未授权（用户禁止），收口时跳过")
                 continue
             if dot_led and not obligation_requires_primary(item) \
                     and _text(_policy_at_open(item, schedule).get("value")) \

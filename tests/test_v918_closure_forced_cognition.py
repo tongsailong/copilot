@@ -66,10 +66,12 @@ class ClosureBase(unittest.TestCase):
     def start(self, *, intent: str = "", goal: str = PLAIN_GOAL,
               task_kind: str = "mechanical",
               test_policy: dict | None = None) -> dict:
-        return G.start_state(
+        state = G.start_state(
             self.state_path, goal=goal, contract=CONTRACT, risk="low",
             task_id="v918-task", workspace=self.dir, task_kind=task_kind,
             intent=intent, test_policy=test_policy or {"required": False})
+        F.allow_cognition(self.state_path)
+        return state
 
     def state(self) -> dict:
         return G.load_state(self.state_path)
@@ -208,7 +210,7 @@ class ClosureBehaviourTests(ClosureBase):
         message = str(ctx.exception)
         self.assertIn("强制主模型认知义务尚未完成", message)
         self.assertIn("SO1", message)
-        self.assertIn("cognition-consult", message)
+        self.assertIn("cognition-review", message)
         self.assertIn("cognition-skip", message)
         # 失败收口不能把任务写成 CLOSED。
         self.assertFalse(bool((self.state().get("closure") or {}).get("closed")))

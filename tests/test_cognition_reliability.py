@@ -500,6 +500,7 @@ class BackoffDispatchTests(unittest.TestCase):
                       # 方案类任务＝真实认知价值信号：本组测试需要一个可调度义务；
                       # 默认 standard + risk=medium 不再产生义务。
                       task_kind="architecture")
+        F.allow_cognition(self.state_path)
         self.materials = os.path.join(self.dir, "materials.md")
         with open(self.materials, "w", encoding="utf-8") as fh:
             fh.write("材料正文\n")
@@ -665,6 +666,7 @@ class RecoveryTests(unittest.TestCase):
                       # 方案类任务＝真实认知价值信号：本组测试需要一个可调度义务；
                       # 默认 standard + risk=medium 不再产生义务。
                       task_kind="architecture")
+        F.allow_cognition(self.state_path)
         self.materials = os.path.join(self.dir, "materials.md")
         with open(self.materials, "w", encoding="utf-8") as fh:
             fh.write("材料正文\n")
@@ -771,6 +773,7 @@ class StreamTimeoutCrossStageTests(unittest.TestCase):
                       contract=F.CONTRACT, risk="medium",
                       task_id="stream-timeout", workspace=self.dir,
                       task_kind="architecture")
+        F.allow_cognition(self.state_path)
         self.materials = os.path.join(self.dir, "materials.md")
         with open(self.materials, "w", encoding="utf-8") as fh:
             fh.write("材料正文\n")
