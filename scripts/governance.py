@@ -8258,14 +8258,71 @@ def normalize_deviation(deviation: dict | None) -> dict:
     }
 
 
+def _validate_dot_ruling(state: dict, *, by: str,
+                         ruling: dict | None) -> dict | None:
+    """校验 Dot 收口裁定绑定（v10.0）。
+
+    `--by dot` 曾经只写一个来源字符串，本地执行方可以自行把任意结论写成
+    “Dot 裁定”，而任务里没有任何可核对的回执。现在必须给出同任务、已
+    DISPOSED 且 disposition=accepted 的 Bridge 请求及其回执摘要；绑定信息
+    一起写进 closure 记录，事后可逐项复核。
+    """
+    subject = str(by or "").strip()
+    if subject != "dot":
+        if ruling:
+            raise GovernanceError(
+                "dot_ruling 只能用于收口主体 dot；其他主体不接受 Dot 裁定绑定")
+        return None
+    record = dict(ruling or {})
+    problems: list[str] = []
+    if not str(record.get("request_id") or "").strip():
+        problems.append("缺少 Dot 裁定请求 id（--dot-request）")
+    kind = str(record.get("kind") or "")
+    if kind != "POST_PASS_REVIEW":
+        # 一个被本地受理的 UPDATE 回执只能证明“Dot 回过消息”，不能证明
+        # “Dot 对当前收口结论作出裁定”（REVIEW F1）。
+        problems.append(
+            f"裁定请求类型不是 POST_PASS_REVIEW（{kind or '缺失'}）")
+    if str(record.get("task_id") or "") != str(state.get("task_id") or ""):
+        problems.append("裁定请求不属于本任务")
+    if str(record.get("state") or "") != "DISPOSED":
+        problems.append(f"裁定请求未处置（state={record.get('state') or '缺失'}）")
+    disposition = str(record.get("disposition") or "")
+    if disposition != "accepted":
+        problems.append(f"裁定处置不是 accepted（{disposition or '缺失'}）")
+    reply_sha = str(record.get("reply_sha256") or "").strip()
+    if len(reply_sha) != 64:
+        problems.append("缺少可核对回执摘要")
+    if not record.get("reply_verified"):
+        detail = "；".join(str(item) for item in
+                          (record.get("reply_problems") or []))
+        problems.append("回执原文摘要未复核通过"
+                        + (f"（{detail}）" if detail else ""))
+    binding_level = str(record.get("reply_binding_level") or "")
+    if binding_level != "request-marker":
+        problems.append(
+            f"回执未在首行回显本次请求标识（binding={binding_level or '缺失'}）")
+    if problems:
+        raise GovernanceError(
+            "收口主体 dot 缺少可核对绑定：" + "；".join(problems)
+            + "。先让 Dot 在同一任务上走完 Bridge 往返（DISPOSED/accepted），"
+              "再用 --dot-request 绑定；不能只写一个来源字符串。")
+    return record
+
+
 def close_task(path: str, *, by: str = "zcode-native", cognition_entry: str = "",
                cache: dict | None = None, cognition_policy: str = "",
                cognition_auto: bool | None = None,
                command_policy: str = "", command_source: str = "",
-               deviation: dict | None = None) -> dict:
+               deviation: dict | None = None,
+               dot_ruling: dict | None = None) -> dict:
     if cache is None:
         cache = {}
     state = load_state(path)
+    # 收口主体必须可核对（v10.0）：写 `by dot` 不是来源字符串，而是“Dot 已就
+    # 同一任务作出裁定”的事实，必须有同任务、已处置且 accepted 的回执摘要
+    # 绑定。只写一个来源名等于让执行方自证；缺绑定直接失败关闭。
+    dot_ruling = _validate_dot_ruling(state, by=by, ruling=dot_ruling)
     if bool((state.get("closure") or {}).get("closed")):
         return state["closure"]
     # 最终验收只算一次（`final_acceptance(deep=True)`）：G1–G3、证据摘要、PWW 质量
@@ -8374,6 +8431,8 @@ def close_task(path: str, *, by: str = "zcode-native", cognition_entry: str = ""
     state["closure"].update({
         "closed": True,
         "closed_by": by,
+        # Dot 裁定的可核对绑定（其他主体为 None）：请求 id、回执摘要、处置。
+        "dot_ruling": dot_ruling,
         "cognition_entry": str(cognition_entry or "unspecified"),
         "cognition_schedule": schedule_snapshot,
         "verdict": verdict,
@@ -8391,6 +8450,7 @@ def close_task(path: str, *, by: str = "zcode-native", cognition_entry: str = ""
         "verdict": verdict, "quality_verdict": quality.get("verdict"),
         "report_id": quality.get("report_id") or "",
         "accepted_ids": closure_quality["accepted_ids"], "by": by,
+        "dot_request": (dot_ruling or {}).get("request_id") or "",
         "deviation": ({"text": accepted_deviation.get("text"),
                        "accepted_by": accepted_deviation.get("accepted_by")}
                       if accepted_deviation else None)})

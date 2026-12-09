@@ -212,3 +212,73 @@ class QueueTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RenderFidelityTests(unittest.TestCase):
+    """渲染投影保真（v10.0）：单星号/下划线强调会被浏览器吃掉，代码必须按同一
+    规则折叠，且不能顺手抹掉代码片段、代码块、通配符和字面下划线。
+
+    DRQ-20261209-mrg1 的 message_mismatch 根因就是 `scripts/*.py` 被当强调渲染，
+    回读少了星号；修法必须是“按渲染规则折叠”，不是继续放宽发送证明。
+    """
+
+    def test_paired_stars_in_paths_fold_like_browser(self):
+        self.assertEqual(S.render_message("见 scripts/*.py 与 tests/*.py"),
+                         "见 scripts/.py 与 tests/.py")
+
+    def test_unpaired_star_survives(self):
+        self.assertEqual(S.render_message("一个星号 * 保留"), "一个星号 * 保留")
+
+    def test_spaced_stars_are_not_emphasis(self):
+        self.assertEqual(S.render_message("a * b * c"), "a * b * c")
+
+    def test_identifiers_keep_underscores(self):
+        self.assertEqual(S.render_message("dot_bridge.py 与 snake_case_name"),
+                         "dot_bridge.py 与 snake_case_name")
+
+    def test_bold_emphasis_and_underscore_emphasis_fold(self):
+        self.assertEqual(S.render_message("**粗体** *斜体* _强调_"),
+                         "粗体 斜体 强调")
+
+    def test_inline_code_content_is_preserved(self):
+        self.assertEqual(S.render_message("`scripts/*.py` 与 `**粗体**`"),
+                         "scripts/*.py 与 **粗体**")
+
+    def test_fenced_block_content_is_preserved(self):
+        text = "```\nscripts/*.py\nsnake_case_name\n```\n正文 *x*"
+        self.assertEqual(S.render_message(text),
+                         "scripts/*.py\nsnake_case_name\n正文 x")
+
+    def test_unpaired_double_marker_survives(self):
+        # 落单的 `**` / `__` 不是强调：旧实现无条件删双标记会伪造匹配。
+        self.assertEqual(S.render_message("路径 scripts/** 与 a__b__"),
+                         "路径 scripts/** 与 a__b__")
+        self.assertEqual(S.render_message("**未成对的粗体标记"),
+                         "**未成对的粗体标记")
+
+    def test_code_span_needs_equal_backtick_run(self):
+        # 单反引号不能关闭双反引号游程；代码内容里的星号原样保留。
+        self.assertEqual(S.render_message("`` a`*b* ``"),
+                         "a`*b*")
+        self.assertEqual(S.render_message("在 `a` 与 ``b`c`` 之间 *x*"),
+                         "在 a 与 b`c 之间 x")
+
+    def test_fence_content_keeps_indentation(self):
+        text = "```\n    indented  *literal*\n```\n后文"
+        self.assertEqual(S.render_message(text),
+                         "    indented  *literal*\n后文")
+
+    def test_other_fence_char_does_not_close(self):
+        text = "```\n~~~\nstill *code*\n```\n尾"
+        self.assertEqual(S.render_message(text), "~~~\nstill *code*\n尾")
+
+    def test_short_fence_does_not_close(self):
+        text = "````\n```\nstill code\n````\n尾"
+        self.assertEqual(S.render_message(text), "```\nstill code\n尾")
+
+    def test_render_hazards_list_content_lost_markers(self):
+        hazards = S.render_hazards("见 scripts/*.py 与 tests/*.py 以及 `a*b*`")
+        self.assertEqual(hazards, ["*.py 与 tests/*"])
+        self.assertEqual(S.render_hazards("**粗体**"), ["**粗体**"])
+        self.assertEqual(S.render_hazards("单星 * 与 dot_bridge.py"), [])
+        self.assertEqual(S.render_hazards("```\n**代码块**\n```"), [])

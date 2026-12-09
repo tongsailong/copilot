@@ -164,7 +164,121 @@ _ATX_HEADING = re.compile(r"^#{1,6}\s+")
 _ORDERED_ITEM = re.compile(r"^\d+[.)]\s+")
 _UNORDERED_ITEM = re.compile(r"^[-*+]\s+")
 _HORIZONTAL_RULE = re.compile(r"^([-*_]\s*){3,}$")
-_INLINE_MARKS = ("`", "**", "__")
+_FENCE_OPEN = re.compile(r"^( {0,3})(`{3,}|~{3,})(.*)$")
+_EMPHASIS = (
+    # 成对的双星号（粗体）：开闭两侧都紧邻非空白。
+    re.compile(r"(?<!\*)\*\*(?!\s)(.+?)(?<!\s)\*\*(?!\*)"),
+    # 成对的双下划线：CommonMark 不接受词内 `__` 粗体，要求外侧词边界。
+    re.compile(r"(?<![0-9A-Za-z_])__(?!\s)(.+?)(?<!\s)__(?![0-9A-Za-z_])"),
+    # 成对的单星号（斜体）。
+    re.compile(r"(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)"),
+    # 成对的单下划线：词内下划线不是强调（`dot_bridge.py` 保持原样）。
+    re.compile(r"(?<![0-9A-Za-z_])_(?!\s)(.+?)(?<!\s)_(?![0-9A-Za-z_])"),
+)
+
+
+def _fold_prose(text: str) -> str:
+    """按渲染规则折叠行内强调标记：成对才折叠，落单的保留。
+
+    旧实现无条件 `replace("**", "")`，未配对的 `**`/`__` 也会被抹掉——
+    投影“看起来匹配”却丢掉字面内容。这里只折叠成对强调；落单标记原样
+    保留。`scripts/*.py` 与 `tests/*.py` 这种两两配对的通配符仍按浏览器
+    的强调规则折叠（它们确实会被吃掉，见 DRQ-20261209-mrg1）。
+    """
+    for pattern in _EMPHASIS:
+        text = pattern.sub(lambda match: match.group(1), text)
+    return text
+
+
+def _code_spans(line: str) -> list[tuple[str, str]]:
+    """把一行拆成 (kind, 片段) 序列，代码片段按 CommonMark 游程配对。
+
+    反引号游程必须等长配对（```` ``a`b`` ```` 里的单反引号不是关闭标记），
+    未配对的开标记按字面保留；内容两端各有空格时按规范去掉一个空格。
+    """
+    out: list[tuple[str, str]] = []
+    cursor = 0
+    index = 0
+    while index < len(line):
+        if line[index] != "`":
+            index += 1
+            continue
+        start = index
+        while index < len(line) and line[index] == "`":
+            index += 1
+        width = index - start
+        probe = index
+        close = -1
+        while probe < len(line):
+            if line[probe] != "`":
+                probe += 1
+                continue
+            run_end = probe
+            while run_end < len(line) and line[run_end] == "`":
+                run_end += 1
+            if run_end - probe == width:
+                close = probe
+                break
+            probe = run_end
+        if close < 0:
+            if start > cursor:
+                out.append(("prose", line[cursor:start]))
+            out.append(("literal", line[start:index]))
+            cursor = index
+            continue
+        content = line[index:close]
+        if (len(content) >= 2 and content.startswith(" ")
+                and content.endswith(" ") and content.strip()):
+            content = content[1:-1]
+        if start > cursor:
+            out.append(("prose", line[cursor:start]))
+        out.append(("code", content))
+        cursor = close + width
+        index = cursor
+    if cursor < len(line):
+        out.append(("prose", line[cursor:]))
+    return out
+
+
+def _fold_inline(line: str) -> str:
+    """折叠行内标记；代码片段（反引号内）只去掉反引号，内容原样保留。"""
+    parts = []
+    for kind, chunk in _code_spans(line):
+        parts.append(_fold_prose(chunk) if kind == "prose" else chunk)
+    return "".join(parts)
+
+
+def render_hazards(text: str) -> list[str]:
+    """列出“渲染会吃掉的字面标记”（代码之外成对出现的强调标记）。
+
+    只做披露，不改写正文：业务内容是否改用反引号包裹由调用方决定；
+    发送证明仍按实际级别（多为 `rendered`）如实记录，不因命中而过期。
+    """
+    hazards: list[str] = []
+    fenced = False
+    fence_mark = ""
+    for raw in str(text or "").replace("\r\n", "\n").split("\n"):
+        line = raw.strip()
+        opening = _FENCE_OPEN.match(raw)
+        if fenced:
+            if opening and opening.group(2)[0] == fence_mark \
+                    and len(opening.group(2)) >= 3 \
+                    and not opening.group(3).strip():
+                fenced = False
+            continue
+        if opening:
+            fenced = True
+            fence_mark = opening.group(2)[0]
+            continue
+        for kind, chunk in _code_spans(line):
+            if kind != "prose":
+                continue
+            rest = chunk
+            for pattern in _EMPHASIS:
+                hazards.extend(match.group(0)
+                               for match in pattern.finditer(rest))
+                rest = pattern.sub(lambda match: match.group(1), rest)
+    return hazards
 
 
 def render_message(text: str) -> str:
@@ -179,11 +293,27 @@ def render_message(text: str) -> str:
     保留，任何内容变化都会改变折叠结果。局限：它不能证明 Markdown 标记
     本身被正确传递（本来也不属于消息内容），也不能区分仅标记不同的两条
     消息；这类事实在 `sent_proof.level` 里如实记为 `rendered`，不与
-    `strict` / `equivalence` 混为一谈。
+    `strict` / `equivalence` 混为一谈。代码块内按原文保留（含缩进），
+    围栏只由同类且不短于开围栏的结束行关闭。
     """
     lines: list[str] = []
+    fence = ""
     for raw in str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         line = raw.strip()
+        opening = _FENCE_OPEN.match(raw)
+        if fence:
+            if opening and opening.group(2)[0] == fence[0] \
+                    and len(opening.group(2)) >= len(fence) \
+                    and not opening.group(3).strip():
+                fence = ""
+                continue
+            # 代码块内不折叠、不 strip：渲染后原样保留（含缩进、星号、
+            # 下划线、反引号）。
+            lines.append(raw)
+            continue
+        if opening:
+            fence = opening.group(2)
+            continue
         if _TABLE_SEPARATOR.match(line) and line.count("-") >= 3:
             continue
         match = _TABLE_ROW.match(line)
@@ -199,9 +329,7 @@ def render_message(text: str) -> str:
         line = _UNORDERED_ITEM.sub("", line)
         if _HORIZONTAL_RULE.match(line):
             continue
-        for mark in _INLINE_MARKS:
-            line = line.replace(mark, "")
-        lines.append(line)
+        lines.append(_fold_inline(line))
     return "\n".join(lines)
 
 

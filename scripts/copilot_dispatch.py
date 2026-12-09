@@ -56,7 +56,7 @@ import model_inference as MI  # noqa: E402
 # `agent_policy` 只服务 `agent-policy` 子命令，且不参与 `build_parser` 的默认值，
 # 因此在命令内部按需导入（其余三个模块被 argparse 默认值引用，顶层导入无法省）。
 
-__version__ = "9.30.1"
+__version__ = "10.0.0"
 
 
 class CLIError(Exception):
@@ -3631,6 +3631,69 @@ def cmd_agent_policy(args) -> int:
     return 0
 
 
+def _dot_ruling_binding(state: dict, request_id: str) -> dict:
+    """把 Dot 裁定请求读成可核对的绑定（v10.0）。
+
+    只做读取与事实提取，判定在 `governance._validate_dot_ruling` 里统一执行；
+    读不到请求就当作“无法核对”，不降级成只看来源字符串。
+
+    只读请求记录里的摘要还不够：记录是本地可写的，摘要本身不能证明回执
+    确实存在过。这里重新读取已保存的回执原文并重算摘要（REVIEW F1），
+    核对结果写进 `reply_verified`；核对不了就如实记为 False，由
+    governance 失败关闭，不做“摘要看起来是 64 位”的降级判断。
+    """
+    request_id = str(request_id or "").strip()
+    if not request_id:
+        raise CLIError("--by dot 必须同时给出 --dot-request（Dot 裁定所在的 "
+                       "Bridge 请求 id）")
+    import dot_bridge as BRIDGE
+    import dot_store as STORE
+    root = STORE.dot_root(str(state.get("workspace") or "") or None)
+    try:
+        request = BRIDGE.load_request(root, request_id)
+    except Exception as exc:  # noqa: BLE001 - 统一转成绑定缺失
+        raise CLIError(f"找不到 Dot 裁定请求 {request_id}：{exc}") from exc
+    recorded = request.get("recorded") or {}
+    disposed = request.get("disposed") or {}
+    reply = request.get("reply") or {}
+    stored_sha = str(reply.get("sha256") or "")
+    reply_path = str(reply.get("path") or "")
+    reply_binding = reply.get("binding") or {}
+    if reply_path and not os.path.isabs(reply_path):
+        reply_path = os.path.join(BRIDGE.results_dir(root), reply_path)
+    actual_sha = ""
+    reply_problems: list[str] = []
+    if not reply_path:
+        reply_problems.append("请求没有保存回执原文路径")
+    elif not os.path.exists(reply_path):
+        reply_problems.append("回执原文已不存在")
+    else:
+        try:
+            actual_sha = STORE.sha256_file(reply_path)
+        except OSError as exc:
+            reply_problems.append(f"回执原文读取失败：{exc}")
+    if not reply_problems and actual_sha != stored_sha:
+        reply_problems.append(
+            f"回执原文摘要与记录不符（{actual_sha[:12]}… != {stored_sha[:12]}…）")
+    return {
+        "request_id": str(request.get("request_id") or ""),
+        "kind": str(request.get("kind") or ""),
+        "task_id": str(request.get("task_id") or ""),
+        "state": str(request.get("state") or ""),
+        "disposition": str(disposed.get("disposition")
+                           or recorded.get("disposition") or ""),
+        "reply_sha256": stored_sha,
+        "reply_length": int(reply.get("length") or 0),
+        "reply_path": reply_path,
+        "reply_verified": not reply_problems,
+        "reply_problems": reply_problems,
+        "reply_binding_level": str(reply_binding.get("level") or ""),
+        "recorded_at": str(recorded.get("at") or ""),
+        "disposed_at": str(disposed.get("at") or ""),
+        "source": "copilot-dot-request",
+    }
+
+
 def cmd_closure(args) -> int:
     path = _state_path(args)
     if not args.close:
@@ -3703,7 +3766,11 @@ def cmd_closure(args) -> int:
             raise CLIError("、".join(stray) + " 必须与 --deviation 同时使用："
                            "没有偏差说明就不存在偏差事实；只给附属字段会被"
                            "静默收口成无保留 PASS，因此拒绝。")
+    dot_ruling = None
+    if str(getattr(args, "dot_request", "") or "").strip():
+        dot_ruling = _dot_ruling_binding(state, args.dot_request)
     closure = G.close_task(path, by=args.by, cache=cache,
+                           dot_ruling=dot_ruling,
                            cognition_entry="closure-command",
                            # 任务级策略（不是本次命令的覆盖）：收口快照要解释
                            # “为什么这个窗口没被自动执行”，不能把单次 off 写进去。
@@ -4653,6 +4720,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--close", action="store_true")
     p.add_argument("--json", action="store_true")
     p.add_argument("--by", default="zcode-native")
+    p.add_argument("--dot-request", default="",
+                   help="--by dot 必填：Dot 裁定所在的 Bridge 请求 id"
+                        "（必须同任务、已 DISPOSED 且 accepted）")
     p.add_argument("--deviation", default="",
                    help="已接受偏差的内容：收口结论记为 pass_with_accepted_deviation（非无保留 PASS）")
     p.add_argument("--deviation-accepted-by", default="",

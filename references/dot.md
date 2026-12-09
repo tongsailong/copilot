@@ -529,3 +529,30 @@ Python 侧从不碰浏览器；以下步骤由主 Agent 在显式 `profile` + `t
 - 不在无人值守循环里自动点击、不轮询、不新建第二套消息系统；重连后仍然按 Bridge 状态机
   从当前状态（`PAUSED`/`SEND_UNKNOWN`/`awaiting_reply`）只读恢复，禁止因“重连了”就重发。
 - 重连不改变授权：断开期间的点击与恢复都受同一 `send_ready` 与许可规则约束。
+
+## 连接与往返命令（v10.0）
+
+```bash
+# 一次给出连接事实（身份、活动请求、可选任务阶段）；不触发认知、不碰浏览器
+dot_control.py attach --workspace <ws> [--task-id <id> --state <state.json>]
+
+# 准备信封 + 发送前核对清单；不消耗许可
+dot_control.py bridge-open --kind UPDATE --task-id <id> --message-file <f> \
+    --dot-id <dot> --chat-id <chat> --tab-id <tab> --section <标题>
+
+# 点击前单独消耗单次许可（不可复位）
+dot_control.py bridge-permit --id <request> --holder <token>
+
+# 吸收结果信封（可多个文件，按顺序，任一被拒即停）
+dot_control.py bridge-ingest --result-file sent.json --result-file received.json
+
+# RECEIVED 入账并关闭；只走 RECEIVED→RECORDED→DISPOSED
+dot_control.py bridge-close --id <request> --disposition accepted --note <说明>
+```
+
+`bridge-list` 默认紧凑（不打印正文），需要完整信封用 `--full` 或 `bridge-show`。
+`attach` 只做本地预检：读 `config.json` 与本地请求目录（`--limit` 决定扫描窗口），
+输出 `connection=local-precheck`、`browser_verified=false`——它不代表浏览器会话已
+验证；`active_count` 与 `attention` 都是该窗口内的统计，不是全量台账。`attach` 只写
+`.dot/session.json` 连接缓存：身份每次从 `config.json` 重读，缓存缺失、为空或损坏都
+不影响连接，缓存写入失败也不阻断预检；缓存不是授权、身份或任务状态凭证。

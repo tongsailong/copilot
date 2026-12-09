@@ -55,6 +55,7 @@ from dot_store import (
     normalize_message,
     now_iso,
     parse_iso,
+    render_hazards,
     rendered_sha256,
     scan_sensitive,
     sha256_file,
@@ -553,6 +554,16 @@ def prepare(root: str | None = None, *, kind: str, dot_id: str, chat_id: str,
         raise DotError("出站消息命中敏感模式，拒绝创建请求："
                        + ", ".join(kinds))
     text = f"{marker}\n{body}"
+    lines = body.split("\n")
+    while lines and not lines[0].strip():
+        # 前导空行会让“正文自带标识”落到第二行；外发第一行必须是标识，
+        # 否则按钮上的首行绑定会失效（REVIEW F9）。
+        lines.pop(0)
+    if lines and lines[0].strip() == marker:
+        # 调用方正文第一行**恰好**是本请求标识：不再重复前置一行（v10.0）。
+        # 只接受精确相等，`[COPILOT-REQ:...] 附言` 这类前缀仍按正文处理并补规范首行
+        # （REVIEW F9）；标识本身由本函数生成，调用方不能借他用标识伪造。
+        text = "\n".join(lines)
     if not _contract_in_message(
             text, section_list, str(end_marker or ""), marker):
         # 发送前拦截不完整契约：正文没有声明 verify_reply 会强制的章节/结束标记/
@@ -641,6 +652,9 @@ def prepare(root: str | None = None, *, kind: str, dot_id: str, chat_id: str,
             "rendered_sha256": rendered_sha256(text),
             "rendered_differs": (rendered_sha256(text)
                                  != equivalent_sha256(text)),
+            # 只披露、不改写：渲染会吃掉的字面强调标记在发送前列出，避免
+            # “投影匹配”掩盖 Dot 实际看到的字符变少（v10.0 REVIEW F3）。
+            "render_hazards": render_hazards(text),
             "min_reply_chars": int(min_reply_chars),
         },
         "await": {
@@ -974,22 +988,43 @@ def prove_sent_message(request: dict, result: dict, base_dir: str) -> dict:
 
 def foreign_binding_markers(root: str | None = None,
                             request_id: str = "") -> list[str]:
-    """其他请求的绑定标记（请求标识 + 结束标记）。
+    """属于其他请求的绑定标记（请求标识 + 唯一结束标记）。
 
-    回复里出现别的请求的绑定标记，说明它是迟到/串台/复用的回执，不能推进
-    本请求的接收状态（F6）。这些标记来自磁盘上的请求信封，不是调用方声明。
+    回复里出现别的请求的标记，说明它是迟到/串台/复用的回执，不能推进本请求
+    的接收状态（F6）。这些标记来自磁盘上的请求信封，不是调用方声明。
+
+    两类标记按不同规则处理（v10.0，REVIEW F2）：
+
+    * **请求标识**按构造唯一（`[COPILOT-REQ:<id>]`），只要不属于本请求就是外来
+      标记——它不能被“共享”豁免，否则真正的串台会被放过；
+    * **结束标记**可能是任务级 ACK 这类被多个请求共享的字符串。只有“唯一属于
+      另一个请求”的结束标记才算外来；共享结束标记既不是串台证据，也不是归属
+      凭证，归属仍只由本请求自己的独立证据（首行请求标识、回复原文摘要）决定。
+
+    同名冲突（某请求的结束标记正好等于另一请求的请求标识）按请求标识处理：
+    身份标记优先判定为外来。
     """
-    markers: list[str] = []
+    own: set[str] = set()
+    foreign_ids: set[str] = set()
+    end_counts: dict[str, int] = {}
     for other in list_requests(root):
         other_id = str(other.get("request_id") or "")
-        if not other_id or other_id == request_id:
-            continue
-        markers.append(str(other.get("request_marker")
-                           or f"[COPILOT-REQ:{other_id}]"))
+        marker = (str(other.get("request_marker") or "") or
+                  (f"[COPILOT-REQ:{other_id}]" if other_id else ""))
         end = str(other.get("end_marker") or "").strip()
+        if other_id == request_id:
+            if marker:
+                own.add(marker)
+            if end:
+                own.add(end)
+            continue
+        if marker:
+            foreign_ids.add(marker)
         if end:
-            markers.append(end)
-    return markers
+            end_counts[end] = end_counts.get(end, 0) + 1
+    foreign_ends = {marker for marker, count in end_counts.items()
+                    if count == 1 and marker not in own}
+    return sorted((foreign_ids | foreign_ends) - own)
 
 
 def _first_line_marker(text: str, marker: str) -> bool:
