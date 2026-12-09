@@ -4,9 +4,10 @@
 语义（阶段判定、派生规则、门禁细节）见 `runtime.md`、`review.md`、`agent-bridge.md`。
 `cognition-consult` / `cognition-plan` / `cognition-review` 是显式模型调用入口；生命周期命令
 （`start` / `plan` / `record` / `rerun` / `criterion` / `unblock` / `reopen` / `closure` /
-`drive`）在有效策略为 `auto` 时会顺带执行至多 1 条 recommended 调度义务（1 次请求），
-策略默认随任务生效（`start` 写入 `auto`，`--cognition off` 可让整条任务离线）。纯记录/报告/
-合同命令默认 `advise`：只物化义务并打印命令，只有命令行显式 `auto` 才付费执行——所以
+`drive`）在有效策略为 `auto` 时会顺带执行至多 1 条 recommended 调度义务（1 次请求）。
+v9.29 起默认策略为 `advise`：只物化义务并打印命令，不自动付费；任务级 `start --cognition auto`
+或命令行显式 `--cognition auto` 才自动执行，`off` 仍打印待办计数但不执行。纯记录/报告/
+合同命令同样默认 `advise`：只物化义务并打印命令，只有命令行显式 `auto` 才付费执行——所以
 “不调用模型”对读命令、纯记录命令默认行为与测试进程成立。其余工作只读写本地任务状态文件。
 每次认知调用最多两次请求（默认模型一次 + 可归因故障时 Astra 接管一次），不自动重试、
 不自动二审；CONSULT / PLAN 失败只记录并降级，不阻断工程推进。认知材料默认附带**确定性工程
@@ -55,7 +56,7 @@ python3 -B scripts/copilot_dispatch.py <子命令> --state <state.json> [参数]
 
 | 子命令 | 用途 | 关键参数 |
 |---|---|---|
-| `start` | 创建任务合同 | `--goal`、`--intent` / `--intent-file`（用户原始任务意图，认知分级的第一输入；省略时按目标与合同分类，无法可靠分类至少 T1）、`--review-opt` / `--no-review-opt`（评审优化任务显式强制/关闭识别；省略时按原始意图与目标确定性识别）、`--contract-file`、`--criteria-file`、`--task-kind <kind>`（默认 `standard`，简单类型见 `trivial`/`mechanical`/`docs`/`format`）、`--trigger <name>`（可重复，声明 security/permissions/core-logic/...）、`--test-policy`/`--test-policy-file`（JSON：`required`/`commands`/`report`/`artifacts`/`require_*`）、`--risk low\|medium\|high`（历史 `normal` 等价 `medium`）、`--backend legacy\|native`、`--task-id`、`--mode`、`--note`、`--workspace`（省略取状态文件所在目录的 git 根）；输出认知等级 T0–T3 与窗口；`risk=high` 不再强制 native |
+| `start` | 创建任务合同 | `--goal`、`--intent` / `--intent-file`（用户原始任务意图，认知分级的第一输入；省略时按目标与合同分类，无法可靠分类至少 T1）、`--review-opt` / `--no-review-opt`（评审优化任务显式强制/关闭识别；省略时按原始意图与目标确定性识别）、`--contract-file`、`--criteria-file`、`--task-kind <kind>`（默认 `standard`，简单类型见 `trivial`/`mechanical`/`docs`/`format`）、`--trigger <name>`（可重复，声明 security/permissions/core-logic/...）、`--test-policy`/`--test-policy-file`（JSON：`required`/`commands`/`report`/`artifacts`/`require_*`）、`--risk low\|medium\|high`（历史 `normal` 等价 `medium`）、`--backend legacy\|native`、`--task-id`、`--mode`、`--note`、`--lifecycle-owner dot\|zcode`（任务生命周期归属；`dot` 时机制不再派生 SOL PLAN/CONSULT 义务）、`--workspace`（省略取状态文件所在目录的 git 根）；输出认知等级 T0–T3 与窗口；`risk=high` 不再强制 native |
 | `intent` | 补录/更正用户原始任务意图（默认拒绝覆盖，`--replace` 才重写并留 history）；输出按新意图计算的等级与窗口；中途补录评审优化意图时，下一次调度评估按同一规则打开强制义务 | `--text` 或 `--file`、`--replace` |
 | `plan` | 登记 ZCode 本地计划 | `--plan <plan.json>`（或 stdin）、`--source` |
 | `status` / `next` | 查看阶段、工作项、门禁、下一步与认知建议 | `--json` |
@@ -79,6 +80,7 @@ python3 -B scripts/copilot_dispatch.py <子命令> --state <state.json> [参数]
 | `cognition-advice` | 只读查看可行动建议与逐条处置（冻结回答派生，不写状态） | `--call-id SC...`（省略列出全部 CONSULT/PLAN 建议）、`--json` |
 | `advice-tracking` | 查看或为在建任务启用逐条建议处置（可审计状态变更） | `--enable --reason "..." [--by zcode\|user\|agent]`、`--json` |
 | `cognition-policy` | **任务级**认知策略的唯一持久化入口：`--policy off\|advise\|auto` 必须配 `--reason`，记录操作者/时间/原值/原因并写历史；省略 `--policy` 为只读查看（不迁移历史任务）。命令行 `--cognition` 只影响当次命令 | `--state`、`--policy`、`--reason`、`--by`、`--json` |
+| `lifecycle-owner` | **任务生命周期归属**的受控入口：`--owner dot\|zcode` 必须配 `--reason` 并写历史（`lifecycle_owner_set`）；`dot` 表示任务判断与收口由 Dot 负责，机制不再派生 SOL PLAN/CONSULT 义务，收口时已打开的普通窗口按 `skipped`/`not-applicable` 结算（不计漏调），评审优化强制主模型义务不受影响；省略 `--owner` 为只读查看，收口后拒绝变更 | `--state`、`--owner`、`--reason`、`--by`、`--json` |
 | `cognition-schedule` | 认知生命周期调度视图（只读）：义务清单、漏调、终态处置与所属周期、下一条可执行项与可直接粘贴的命令；`--execute` 时有界执行 1 条 `recommended` 义务（1 次请求，失败只记录）；同时显示当前上游退避窗口（窗口内不发起新请求） | `--state`、`--execute`、`--json`、`--cognition auto\|advise\|off`；不带 `--execute` 不写状态 |
 | `cognition-stats` | 认知调度观测（显式分母）：`expected`/`triggered`/`invoked`/`succeeded`/`failed`/`reused`/`deferred`/`skipped`/`missed` 分开统计并区分 auto/manual，成功率/漏调率用显式分母（`success_rate`、`missed_rate`，分母 0 记 null），含 T0–T3 等级、A/B/C/E 窗口（`by_window`）与 CONSULT/PLAN/REVIEW 模式（`by_mode`）分布、任务类型覆盖（`totals.task_kind_tasks`）、事件分布、采纳分布、义务终态处置与周期分布、tokens（输入/输出/reasoning/总）与延迟、`by_model`（请求数/完成/失败/Token/p50/p95/重复调用）与 `reuse`（命中数、按模型）；`invoked` 只认带 `call_id` 的真实请求 | `--state` 或 `--workspace <根>`（聚合 `.copilot-tasks/*/state.json`）、`--json` |
 | `cognition-audit` | 只读义务审计：逐条输出 `obligation_id`/`family`/`event`/`stage`/`cycle`/`status`/`window`/`opened_at`/`opened_by`/`closed_at`/`closed_reason`/`finished_at`/`disposition`/`disposition_reason`/`disposition_basis`/`policy_at_open`/`responsible`/`resolution_condition`/`missed`/`call_id`/`failure`/`skip_by`/`skip_reason`，并汇总 `total`/`open`/`unexecuted`/`dangling`/`missed`/`missing_audit`；不改状态、不是门禁 | `--state`、`--obligation-id SO1`（可重复）、`--json` |
@@ -355,10 +357,12 @@ python3 -B scripts/copilot_dispatch.py input --state T/state.json \
 - `start` 对同一 `task_id` 拒绝建立重复任务，并指向已有 `state.json`；不要在用户回合
   重新 `start` 一条“同类任务”。
 
-收口顺序是**最终工程验证 → 收口 CONSULT（如建议）→ G1–G3 收口**：`drive` 在 PASS 但验证
+收口顺序是**最终工程验证 → 收口 CONSULT（按策略：`advise` 只物化并打印命令，`auto`/强制
+主模型才执行）→ G1–G3 收口**：`drive` 在 PASS 但验证
 有缺口（例如合同 `test_policy.required=true` 却没有 `--capture-cmd` 证据）时打印缺口并
-返回 10，不执行认知、不收口；补齐测试与证据后再 `drive`（或 `closure --close`）即自动执行
-一次收口 CONSULT（任务为 T2/T3 且有实质进展时），随后直接收口。`cognition-accept` 只是可选的
+返回 10，不执行认知、不收口；补齐测试与证据后再 `drive`（或 `closure --close`），在 `auto`
+下自动执行一次收口 CONSULT（任务为 T2/T3 且有实质进展时），随后直接收口；默认 `advise`
+只打印该命令。`cognition-accept` 只是可选的
 采纳审计记录：不登记、甚至明确 rejected，都不阻止收口。手动
 `cognition-consult --stage closure` 同样被缺口与“摘要不符”拒绝。
 

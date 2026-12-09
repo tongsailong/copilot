@@ -400,6 +400,78 @@ def _quote_around(text: str, match, *, width: int = 120) -> str:
     return text[start:end].replace("\n", " ").strip()
 
 
+def section_plain(heading: str) -> str:
+    """章节标题的渲染态（去掉 Markdown 前缀），与 verify_reply 口径一致。"""
+    return str(heading).lstrip("#").strip()
+
+
+REPLY_CONTRACT_HEADING = "回复要求（机器校验）"
+
+
+def _reply_contract_block(sections, end_marker: str = "",
+                          request_marker: str = "") -> str:
+    """把“回复结构要求”显式写进外发正文。
+
+    `sections_expected` 是 verify_reply 实际强制的回复结构；如果请求正文没有
+    要求 Dot 使用这些标题，Dot 会用自己的标题组织回复，导致有效回复被章节门禁
+    拒收（BRIDGE-SECTIONS-SEMANTICS）。此块让“请求正文 / 回复要求 / 回复校验”
+    使用同一份契约，且明确区分：上文是请求方报告内容，本节是回复结构要求。
+
+    `request_marker`（`[COPILOT-REQ:<request_id>]`）是请求信封里本来就唯一的
+    标识：要求 Dot 在回复首行原样回显它，verify_reply 才能从回复内容独立推导
+    “这条回复属于哪次请求”，不再只依赖调用方的 `marker_match` 断言（F6）。
+    复用既有唯一标记，不引入新的标识协议。
+    """
+    lines = ["", "---", "## " + REPLY_CONTRACT_HEADING, "",
+             "上文是请求方的报告内容；本节才是本条回复必须满足的结构要求。", ""]
+    marker = str(request_marker or "").strip()
+    if marker:
+        lines.append("回复第一行请原样输出本次请求标识（用于请求/回复绑定核验）：")
+        lines.append(marker)
+        lines.append("引用历史材料时不要原样复述其他请求的标识或结束标记"
+                     "（会命中串台保护而被拒收）。")
+        lines.append("")
+    for heading in sections:
+        lines.append("## " + section_plain(heading))
+    if sections:
+        lines.append("")
+        lines.append("以上标题请逐字使用，不要改用其他标题。")
+    marker = str(end_marker or "").strip()
+    if marker:
+        lines.append("")
+        lines.append("回复最后单独一行输出结束标记：" + marker)
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _contract_in_message(text: str, sections, end_marker: str = "",
+                         request_marker: str = "") -> bool:
+    """外发正文是否已含同一份机器校验要求块。
+
+    只认显式要求块，不认正文里恰好同名的标题：请求正文自身就是一份报告，
+    报告小标题命中章节名不等于已经向 Dot 声明回复结构（否则 Dot 看不到要求，
+    有效回复仍会被 verify_reply 拒收）。精确块文本比较同时保证重复 prepare
+    不会叠加第二份要求。
+    """
+    block = _reply_contract_block(sections, end_marker, request_marker).strip()
+    return bool(block) and block in text
+
+
+def _strip_reply_contract(text: str) -> str:
+    """去掉正文末尾的机器校验要求块（历史信封只保存了追加后的正文）。
+
+    契约块含旧请求标识；后续信封必须用原始正文重新生成自己的契约，否则会把
+    旧请求的绑定标记带进新请求。
+    """
+    raw = str(text or "")
+    for needle in ("---\n## " + REPLY_CONTRACT_HEADING,
+                   "## " + REPLY_CONTRACT_HEADING):
+        idx = raw.find(needle)
+        if idx >= 0:
+            return raw[:idx].rstrip()
+    return raw
+
+
 def prepare(root: str | None = None, *, kind: str, dot_id: str, chat_id: str,
             display_name: str = "", profile: str = "google-chrome",
             tab_id: int | str = "", message: str,
@@ -425,11 +497,6 @@ def prepare(root: str | None = None, *, kind: str, dot_id: str, chat_id: str,
     body = normalize_message(message)
     if not body:
         raise DotError("消息不能为空")
-    findings = scan_sensitive(body)
-    if findings:
-        kinds = sorted({item["kind"] for item in findings})
-        raise DotError("出站消息命中敏感模式，拒绝创建请求："
-                       + ", ".join(kinds))
     request_id = request_id or new_request_id()
     if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{5,80}$", request_id):
         raise DotError("request_id 格式不合法")
@@ -452,9 +519,50 @@ def prepare(root: str | None = None, *, kind: str, dot_id: str, chat_id: str,
     if os.path.exists(path):
         raise DotConflict(f"request_id 已存在：{request_id}")
     marker = f"[COPILOT-REQ:{request_id}]"
-    if marker in body:
-        raise DotError("消息正文不得预先包含 marker")
+    # 正文里出现请求标识不构成绑定风险：外发首行始终是本请求的唯一标识，
+    # 回复验收按内容推导（必须回显本请求标识，且不得含其他请求的绑定标记），
+    # 被引用进材料的历史回复标识只会让回复被拒收而不是被误收（F6）。仅登记
+    # 供审计，不回显、不阻断（材料里引用旧回复是正常现象）。
+    body_markers = sorted(set(re.findall(r"\[COPILOT-REQ:[^\]\s]+\]",
+                                         _strip_reply_contract(body))))
+    original_body = body
+    section_list = [str(item).strip() for item in (sections or [])
+                    if str(item).strip()]
+    reply_contract = {"sections": section_list,
+                      "end_marker": str(end_marker or "").strip(),
+                      # 每个请求都期待回复：请求标识回显是回复身份绑定的
+                      # 独立凭据，写进契约后 verify_reply 可从回复内容推导。
+                      "request_marker": marker,
+                      "request_marker_echo": True,
+                      "body_markers": body_markers,
+                      "appended_to_message": False,
+                      # 正文是否自带同一份机器校验要求块（不是“正文里恰好提到
+                      # 同名标题”）：False 表示由 prepare 追加，出站正文因此变化。
+                      "message_shared_sections": True}
+    if not _contract_in_message(
+            body, section_list, str(end_marker or ""), marker):
+        # 请求正文没有声明回复结构：把契约写进外发正文，避免 Dot 用别的标题
+        # 组织回复后被 verify_reply 拒收。这是发送前的一致性修复，不放松门禁。
+        body = body.rstrip() + "\n" + _reply_contract_block(
+            section_list, str(end_marker or ""), marker)
+        reply_contract["appended_to_message"] = True
+        reply_contract["message_shared_sections"] = False
+    findings = scan_sensitive(body)
+    if findings:
+        kinds = sorted({item["kind"] for item in findings})
+        raise DotError("出站消息命中敏感模式，拒绝创建请求："
+                       + ", ".join(kinds))
     text = f"{marker}\n{body}"
+    if not _contract_in_message(
+            text, section_list, str(end_marker or ""), marker):
+        # 发送前拦截不完整契约：正文没有声明 verify_reply 会强制的章节/结束标记/
+        # 请求标识回显，有效回复会被误拒（BRIDGE-SECTIONS-SEMANTICS）。
+        raise DotError(
+            "回复契约不完整：外发正文未包含机器校验要求块"
+            "（章节：" + "、".join(section_plain(item) for item in section_list)
+            + "；结束标记：" + (str(end_marker or "").strip() or "无")
+            + "；请求标识：" + marker
+            + "）；请由 --section/--end-marker 自动写入")
     payload_sha = sha256_text(normalize_message(text))
     auth_required = _business_authorization_required(kind)
     business = normalize_business_authorization(
@@ -492,8 +600,9 @@ def prepare(root: str | None = None, *, kind: str, dot_id: str, chat_id: str,
         "dot_id": dot_id,
         "chat_id": chat_id,
         # 意图摘要只用正文，不含随机 request_id/marker；否则新 request_id
-        # 就能绕过“同一意图未终结”检查。
-        "body_sha256": sha256_text(normalize_message(body)),
+        # 就能绕过“同一意图未终结”检查。用追加契约块之前的正文：新契约块
+        # 含请求标识，若并入摘要就会让每次 prepare 都变成不同意图（F6 回归）。
+        "body_sha256": sha256_text(normalize_message(original_body)),
         "update_id": update_id,
     }))
     for existing in list_requests(root):
@@ -522,6 +631,9 @@ def prepare(root: str | None = None, *, kind: str, dot_id: str, chat_id: str,
         "message": {
             "text": text,
             "body": body,
+            # 追加契约块之前的正文：后续信封（prepare_successor）必须复用原始
+            # 正文，否则会把旧请求的契约块连同旧请求标识一起带进新请求。
+            "body_original": original_body,
             "marker": marker,
             "sha256": payload_sha,
             "normalized_sha256": payload_sha,
@@ -537,9 +649,10 @@ def prepare(root: str | None = None, *, kind: str, dot_id: str, chat_id: str,
             "stability_window_s": float(stability_window_s),
             "min_reads": int(min_reads),
         },
-        "sections_expected": [str(item) for item in (sections or [])
-                              if str(item).strip()],
+        "sections_expected": section_list,
+        "reply_contract": reply_contract,
         "end_marker": str(end_marker or ""),
+        "request_marker": marker,
         "outbound": {
             "policy": policy,
             "sensitive_scan": "passed",
@@ -859,13 +972,59 @@ def prove_sent_message(request: dict, result: dict, base_dir: str) -> dict:
         "发送结果既没有会话原文，摘要也与请求不一致；无法证明同一条消息")
 
 
+def foreign_binding_markers(root: str | None = None,
+                            request_id: str = "") -> list[str]:
+    """其他请求的绑定标记（请求标识 + 结束标记）。
+
+    回复里出现别的请求的绑定标记，说明它是迟到/串台/复用的回执，不能推进
+    本请求的接收状态（F6）。这些标记来自磁盘上的请求信封，不是调用方声明。
+    """
+    markers: list[str] = []
+    for other in list_requests(root):
+        other_id = str(other.get("request_id") or "")
+        if not other_id or other_id == request_id:
+            continue
+        markers.append(str(other.get("request_marker")
+                           or f"[COPILOT-REQ:{other_id}]"))
+        end = str(other.get("end_marker") or "").strip()
+        if end:
+            markers.append(end)
+    return markers
+
+
+def _first_line_marker(text: str, marker: str) -> bool:
+    """回复第一行（跳过空行）是否以本请求标识开头。
+
+    只认第一行，避免“正文引用了请求原文里的标识”被当成回显（F1）。允许
+    Markdown 装饰（加粗、引用、标题、列表符号）包住标识——那是排版，不是
+    位置变化；标识本身的唯一性仍由请求信封保证。
+    """
+    if not marker:
+        return False
+    for line in str(text or "").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        normalized = stripped.strip("*_`>#-• \t")
+        return normalized.startswith(str(marker))
+    return False
+
+
 def verify_reply(reply: dict, base_dir: str, *, await_spec: dict,
                  message: dict, sections_expected=None,
-                 end_marker: str = "", require_capture: bool = False) -> dict:
-    """校验长回复：文件/SHA/长度/稳定性/停止控件/截断/重复/章节。
+                 end_marker: str = "", require_capture: bool = False,
+                 request_marker: str = "",
+                 require_request_marker: bool = False,
+                 foreign_markers=None) -> dict:
+    """校验长回复：文件/SHA/长度/稳定性/停止控件/截断/重复/章节/身份绑定。
 
     `capture=dom-innertext-backfill` 表示“事后从页面补录”：允许缺少多次稳定
     读取，但必须带 `captured_at`，且调用方还要提供截图证据（见 ingest）。
+
+    身份绑定（F6）：调用方的 `marker_match` 只是“抓取的是紧邻消息”的观测声明，
+    不能单独证明回复属于本请求。这里再从**回复内容**推导：请求标识回显
+    （`[COPILOT-REQ:<request_id>]`，新请求由契约强制）、结束标记、以及是否
+    混入其他请求的绑定标记；旧请求（无 `request_marker_echo`）保持原口径。
     """
     problems: list[str] = []
     capture = str(reply.get("capture") or "")
@@ -900,8 +1059,46 @@ def verify_reply(reply: dict, base_dir: str, *, await_spec: dict,
             problems.append("停止生成控件仍存在")
         if not stability.get("typing_absent"):
             problems.append("正在输入指示仍存在")
-    if not reply.get("marker_match"):
+    caller_marker_match = bool(reply.get("marker_match"))
+    if not caller_marker_match:
         problems.append("回复未绑定本次请求 marker")
+    marker = str(request_marker or "")
+    first_line_marker = _first_line_marker(text, marker)
+    binding = {
+        "caller_marker_match": caller_marker_match,
+        "request_marker": marker,
+        # 审计字段：回复文本任意位置出现本请求标识（可能只是引用请求正文）。
+        "request_marker_echoed": bool(marker) and marker in text,
+        # 绑定字段：标识必须出现在回复第一行（F1：仅正文引用不构成回显）。
+        "request_marker_first_line": first_line_marker,
+        "end_marker": str(end_marker or ""),
+        "end_marker_present": bool(end_marker) and str(end_marker) in text,
+        "require_request_marker": bool(require_request_marker),
+        "foreign_markers": sorted({str(item) for item in (foreign_markers or [])
+                                   if item and str(item) in text}),
+    }
+    if require_request_marker:
+        if not binding["request_marker"]:
+            problems.append("请求信封缺少唯一请求标识，无法独立核验回复归属")
+        elif not binding["request_marker_first_line"]:
+            if binding["request_marker_echoed"]:
+                problems.append(
+                    "回复只在正文引用了本次请求标识，未在第一行回显："
+                    f"{binding['request_marker']}")
+            else:
+                problems.append(
+                    f"回复未在第一行回显本次请求标识：{binding['request_marker']}")
+    if binding["foreign_markers"]:
+        problems.append("回复包含其他请求的绑定标记："
+                        + "、".join(binding["foreign_markers"]))
+    if binding["request_marker_first_line"]:
+        binding["level"] = "request-marker"
+    elif binding["request_marker_echoed"]:
+        binding["level"] = "request-marker-body"
+    elif binding["end_marker_present"]:
+        binding["level"] = "end-marker"
+    else:
+        binding["level"] = "caller-only"
     min_chars = int(message.get("min_reply_chars") or 0)
     if min_chars and len(text.strip()) < min_chars:
         problems.append(f"回复长度 {len(text.strip())} < {min_chars}")
@@ -933,6 +1130,7 @@ def verify_reply(reply: dict, base_dir: str, *, await_spec: dict,
         "path": path,
         "capture": capture or "unspecified",
         "verification_level": "backfill" if backfill else "strict",
+        "binding": binding,
     }
 
 
@@ -982,14 +1180,33 @@ def ingest_result(root: str | None = None, *, result_path: str = "",
                 "level": proof["level"]}
     if target == "RECEIVED":
         reply = result.get("reply") or {}
+        expected_sections = [str(item)
+                             for item in (request.get("sections_expected") or [])]
+        expected_end = str(request.get("end_marker") or "")
+        # 结果不得覆盖请求契约：旧实现允许 result.sections_expected/end_marker
+        # 覆盖请求信封，调用方据此可以绕过章节/结束标记门禁（F6）。
+        declared_sections = result.get("sections_expected")
+        if declared_sections and [str(item) for item in declared_sections] != (
+                expected_sections):
+            raise DotError(
+                "结果声明的回复章节与请求信封不一致；不得用结果覆盖请求契约")
+        declared_end = str(result.get("end_marker") or "")
+        if declared_end and declared_end != expected_end:
+            raise DotError(
+                "结果声明的结束标记与请求信封不一致；不得用结果覆盖请求契约")
+        request_marker = str(request.get("request_marker")
+                             or f"[COPILOT-REQ:{request_id}]")
+        require_echo = bool((request.get("reply_contract") or {}).get(
+            "request_marker_echo"))
         verification = verify_reply(
             reply, base_dir, await_spec=request.get("await") or {},
             message=request.get("message") or {},
-            sections_expected=(result.get("sections_expected")
-                               or request.get("sections_expected") or []),
-            end_marker=str(result.get("end_marker")
-                           or request.get("end_marker") or ""),
-            require_capture=(request.get("kind") == "POST_PASS_REVIEW"))
+            sections_expected=expected_sections,
+            end_marker=expected_end,
+            require_capture=(request.get("kind") == "POST_PASS_REVIEW"),
+            request_marker=request_marker,
+            require_request_marker=require_echo,
+            foreign_markers=foreign_binding_markers(root, request_id))
         if not verification["ok"]:
             raise DotError("回复不完整或无法证实，拒绝 RECEIVED："
                            + "；".join(verification["problems"]))
@@ -1005,6 +1222,8 @@ def ingest_result(root: str | None = None, *, result_path: str = "",
             "stability": reply.get("stability") or {},
             "capture": verification["capture"],
             "verification_level": verification["verification_level"],
+            # 身份绑定由回复内容独立推导（F6）：不再只记录调用方断言。
+            "binding": verification["binding"],
             "recovered": bool(before in ("SEND_UNKNOWN", "SENT")),
             "problems": [],
         }
@@ -1127,7 +1346,13 @@ def reconcile(root: str | None = None, *, request_id: str, verdict: str,
                     message=request.get("message") or {},
                     sections_expected=(request.get("sections_expected") or []),
                     end_marker=str(request.get("end_marker") or ""),
-                    require_capture=(request.get("kind") == "POST_PASS_REVIEW"))
+                    require_capture=(request.get("kind") == "POST_PASS_REVIEW"),
+                    request_marker=str(request.get("request_marker")
+                                       or f"[COPILOT-REQ:{request_id}]"),
+                    require_request_marker=bool(
+                        (request.get("reply_contract") or {}).get(
+                            "request_marker_echo")),
+                    foreign_markers=foreign_binding_markers(root, request_id))
                 if not verification["ok"]:
                     raise DotError("对账回执不完整，不能推进 RECEIVED："
                                    + "；".join(verification["problems"]))
@@ -1158,6 +1383,7 @@ def reconcile(root: str | None = None, *, request_id: str, verdict: str,
                     "verified_at": now_iso(),
                     "capture": verification["capture"],
                     "verification_level": verification["verification_level"],
+                    "binding": verification["binding"],
                     "recovered": True,
                     "problems": [],
                 }
@@ -1509,7 +1735,9 @@ def prepare_successor(root: str | None = None, *, request_id: str,
         display_name=str((old.get("dot_identity") or {}).get("display_name")
                          or ""),
         profile=identity["profile"], tab_id=identity["tab_id"],
-        message=str((old.get("message") or {}).get("body") or ""),
+        message=_strip_reply_contract(
+            str((old.get("message") or {}).get("body_original")
+                or (old.get("message") or {}).get("body") or "")),
         responsibility_id=str(old.get("responsibility_id") or ""),
         task_id=str(old.get("task_id") or ""),
         policy=str(outbound.get("policy") or "foreground-authorized"),

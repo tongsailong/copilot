@@ -965,7 +965,8 @@ def start_state(path: str, goal: str, *, contract: str = "", criteria: object = 
                 test_policy: dict | None = None,
                 task_kind: str = "", triggers: object = None,
                 intent: str = "", cognition_policy: str = "",
-                review_opt: bool | None = None) -> dict:
+                review_opt: bool | None = None,
+                lifecycle_owner: str = "") -> dict:
     if os.path.exists(path):
         raise GovernanceError(f"任务状态已存在：{path}；续跑请直接使用，勿重建。")
     goal = (goal or "").strip()
@@ -1022,13 +1023,20 @@ def start_state(path: str, goal: str, *, contract: str = "", criteria: object = 
         raise GovernanceError(f"任务工作区不存在：{workspace_value}")
     intent_text = (intent or "").strip()
     # 任务级认知策略：`start --cognition` 是任务策略的唯一创建入口（后续变更走
-    # `cognition-policy`）。省略时落默认 auto；非法值直接拒绝，不静默改写。
+    # `cognition-policy`）。省略时落默认 advise；非法值直接拒绝，不静默改写。
     policy_value = SCH.normalize_policy(cognition_policy) or ""
     if str(cognition_policy or "").strip() and not policy_value:
         raise GovernanceError(
             f"认知策略 {cognition_policy!r} 非法；只能是 "
             f"{' / '.join(SCH.POLICIES)}。")
     policy_value = policy_value or SCH.DEFAULT_POLICY
+    # 生命周期归属：`dot` 表示任务生命周期（计划、推进、收口判断）由外部 Dot
+    # 负责，SOL PLAN/CONSULT 窗口在架构上不适用，调度器不再物化这类义务；
+    # 空值/`zcode` 保持原行为（历史状态没有该字段，一律按 zcode 处理）。
+    owner_value = str(lifecycle_owner or "").strip().lower()
+    if owner_value not in ("", "dot", "zcode"):
+        raise GovernanceError(
+            f"lifecycle_owner={lifecycle_owner!r} 非法；只能是 dot / zcode。")
     # 评审优化任务（含文本自动识别）在创建时固化逐条建议处置标记：摘要与收口
     # 语义不能因为义务晚一点创建而前后不一致。
     review_probe = RP.review_optimization({
@@ -1055,6 +1063,9 @@ def start_state(path: str, goal: str, *, contract: str = "", criteria: object = 
         "mode": (mode or "").strip().upper(),
         "note": (note or "").strip(),
         "risk": risk,
+        # 生命周期归属（v9.30）：dot = 任务治理由 Dot 负责，SOL PLAN/CONSULT
+        # 窗口不适用；空 = zcode/默认。历史状态缺省视为 zcode。
+        "lifecycle_owner": owner_value,
         "task_kind": kind,
         "task_kind_source": kind_source,
         "admission_triggers": admission_triggers,
@@ -1159,6 +1170,38 @@ def set_cognition_policy(path: str, *, policy: str, reason: str = "",
         "value": value,
         "set_by": effective["set_by"],
         "reason": effective["reason"],
+        "contract_sha256": state.get("contract_sha256"),
+    })
+    save_state(path, state)
+    return state
+
+
+def set_lifecycle_owner(path: str, *, owner: str, reason: str = "",
+                        by: str = "zcode") -> dict:
+    """设置任务的生命周期归属（`dot` / `zcode`）。
+
+    `dot` 表示任务计划、推进与收口判断由外部 Dot 负责：SOL PLAN/CONSULT 窗口
+    在架构上不适用，调度器不再物化这类义务，已打开的义务在收口时按“不适用”
+    结算（不计漏调）。用户明确要求的评审优化强制主模型义务不受影响。
+    历史状态没有该字段时按 `zcode` 处理，行为与 v9.29 完全一致。
+    """
+    value = str(owner or "").strip().lower()
+    if value not in ("dot", "zcode"):
+        raise GovernanceError(
+            f"lifecycle_owner={owner!r} 非法；只能是 dot / zcode。")
+    reason_text = (reason or "").strip()
+    if not reason_text:
+        raise GovernanceError("设置生命周期归属必须给出原因（--reason）。")
+    state = load_state(path)
+    _assert_open(state, "设置生命周期归属")
+    previous = str(state.get("lifecycle_owner") or "") or "zcode"
+    state["lifecycle_owner"] = value
+    _history(state, "lifecycle_owner_set", {
+        "task_id": state.get("task_id"),
+        "previous": previous,
+        "value": value,
+        "set_by": (by or "zcode").strip() or "zcode",
+        "reason": reason_text[:500],
         "contract_sha256": state.get("contract_sha256"),
     })
     save_state(path, state)
@@ -4222,6 +4265,40 @@ def _resolve_evidence_path(raw: str, state: dict, task_dir: str = "") -> dict:
             "relative": os.path.relpath(joined, base)}
 
 
+def _publish_evidence_copy(src: str, dest_dir: str, eid: str,
+                           suffix: str) -> tuple[str, bool]:
+    """把临时证据发布到 <task>/evidence，绝不覆盖既有文件。
+
+    证据文件一旦被条目摘要绑定，覆写就破坏了历史证据，因此这里不做无条件
+    copyfile：目标不存在时以独占方式发布（先写同目录临时文件，再 hardlink
+    到目标，目标已存在即失败）；目标已存在且内容与来源一致则复用；内容不同
+    则改用唯一名字。返回 (最终路径, 是否复用既有文件)。
+    """
+    import shutil
+    os.makedirs(dest_dir, exist_ok=True)
+    digest = _sha256_file(src)
+    for index in range(1, 100):
+        name = eid + suffix if index == 1 else f"{eid}-{index}{suffix}"
+        dest = os.path.join(dest_dir, name)
+        if os.path.exists(dest):
+            if _sha256_file(dest) == digest:
+                return dest, True
+            continue
+        tmp = dest + f".tmp{os.getpid()}"
+        try:
+            shutil.copyfile(src, tmp)
+            os.link(tmp, dest)
+            return dest, False
+        except FileExistsError:
+            pass
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    raise GovernanceError(
+        f"证据落盘失败：{dest_dir} 下 {eid} 的 100 个候选名均被占用且内容不同；"
+        "请先清理或换证据 id。")
+
+
 def register_evidence(state: dict, eid: str, *, kind: str = "",
                       text: str | None = None, file_path: str | None = None,
                       note: str = "", capture_cmd: str = "",
@@ -4239,6 +4316,9 @@ def register_evidence(state: dict, eid: str, *, kind: str = "",
             f"capture_cmd 过长（{len(capture_text)} 字符 > {CAPTURE_CMD_MAX}）："
             "不会被静默截断。请缩短为可核对的命令（长脚本放进脚本文件，命令里"
             "只调用脚本），否则无法与合同 test_policy.commands 对应。")
+    persisted_from = ""
+    persisted_reused = False
+    durability_warning = ""
     if file_path:
         resolved = _resolve_evidence_path(file_path, state, task_dir=task_dir)
         path = resolved["path"]
@@ -4246,8 +4326,32 @@ def register_evidence(state: dict, eid: str, *, kind: str = "",
             raise GovernanceError(f"证据文件不存在或不是普通文件：{path}")
         digest = _sha256_file(path)
         size = os.path.getsize(path)
+        if (task_dir and os.path.isabs(path)
+                and path.startswith(_TEMP_EVIDENCE_PREFIXES)):
+            # 临时目录证据登记即落盘：复制进 <task>/evidence，避免 /var/tmp、/tmp
+            # 被清理后证据文件消失、收口时误报 evidence_file_missing。摘要按内容
+            # 计算，复制不改身份；仅把 path_hint 指向副本，原路径记入 persisted_from。
+            # 目标已存在时不覆盖：内容相同则复用，不同则换唯一名字（证据文件一旦
+            # 被旧条目摘要绑定，覆写等于破坏历史证据）。
+            suffix = os.path.splitext(path)[1][:16]
+            dest_dir = os.path.join(task_dir, "evidence")
+            base_dest = os.path.join(dest_dir, eid + suffix)
+            if os.path.abspath(base_dest) != os.path.abspath(path):
+                dest, persisted_reused = _publish_evidence_copy(
+                    path, dest_dir, eid, suffix)
+                if _sha256_file(dest) != digest:
+                    raise GovernanceError(
+                        f"证据副本摘要与来源不一致：{dest}；拒绝登记被改写的副本。")
+                persisted_from = path
+                path = dest
+        if task_dir and path.startswith(_TEMP_EVIDENCE_PREFIXES):
+            durability_warning = (
+                "任务目录位于临时路径，证据副本仍可能被清理；任务结束后请归档到持久目录")
         hint = path
         path_meta = resolved
+        if persisted_from:
+            path_meta = dict(resolved)
+            path_meta["persisted_from"] = persisted_from
     else:
         raw = text or ""
         digest = _sha256_text(raw)
@@ -4277,7 +4381,11 @@ def register_evidence(state: dict, eid: str, *, kind: str = "",
             other_hint = str(other.get("path_hint") or "")
             if not other_hint or other_hint == "<inline>":
                 continue
-            if (os.path.basename(other_hint) == basename
+            # 临时证据落盘后 path_hint 被改成 <id><suffix>，原始 basename 存进
+            # source_basename；用它比较，避免“同名不同内容”因重命名而漏报。
+            other_name = str(other.get("source_basename")
+                             or os.path.basename(other_hint))
+            if (other_name == basename
                     and str(other.get("sha256") or "") != digest):
                 name_collisions.append(str(other.get("id") or ""))
     entry = {
@@ -4304,6 +4412,18 @@ def register_evidence(state: dict, eid: str, *, kind: str = "",
         # POST_PASS_REVIEW 自己的请求/回复记录：是审查产物，不是工作进展。
         # 参与材料绑定会让“登记审查证据”直接作废刚完成的审查。
         entry["review_artifact"] = True
+    if persisted_from:
+        # 证据由临时目录复制而来：记录来源，便于解释 path_hint 与原始路径的关系。
+        entry["persisted_from"] = persisted_from
+        entry["persisted_at"] = now_iso()
+        if persisted_reused:
+            entry["persisted_reused"] = True
+    if basename and persisted_from:
+        # 仅落盘改名时 path_hint 与原始文件名不同，需保留原 basename 供碰撞检测；
+        # 正常证据的 path_hint basename 即原名，无需额外字段。
+        entry["source_basename"] = basename
+    if durability_warning:
+        entry["durability_warning"] = durability_warning
     if name_collisions:
         # 同名不是身份：只记录事实，不按文件名合并/覆盖任何证据。
         entry["name_collision_with"] = name_collisions
@@ -7198,6 +7318,8 @@ def evidence_warnings(state: dict, *, task_dir: str = "") -> list[str]:
     by_sha: dict[str, list[str]] = {}
     for entry in live:
         eid = str(entry.get("id") or "")
+        if entry.get("durability_warning"):
+            warnings.append(f"{eid}：{entry['durability_warning']}")
         hint = str(entry.get("path_hint") or "")
         if hint and hint != "<inline>":
             by_path.setdefault(hint, []).append(eid)

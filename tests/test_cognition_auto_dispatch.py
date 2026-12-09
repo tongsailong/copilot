@@ -327,19 +327,20 @@ class LifecycleObservabilityTests(AutoDispatchBase):
 
     def test_missed_window_is_attributed_to_its_origin(self):
         self.start_state(kind="architecture")
-        self.sync(policy="advise", origin="start")
+        # 任务级策略 auto：机制被授权自动执行，未执行的窗口按事实记漏调。
+        self.sync(policy="auto", auto=True, origin="start")
         # 后一个窗口已满足 → 更早仍未执行的窗口按事实记为漏调（不是消失）。
         later = {"action": "plan", "family": "B", "event": "plan-needed",
                  "mode": "PLAN", "instance": "plan-1", "level": "recommended",
                  "stage": "planning"}
-        self.sync(policy="advise", origin="plan", advice=later)
+        self.sync(policy="auto", auto=True, origin="plan", advice=later)
         state = self.state()
         row = [item for item in SCH.obligations(state)
                if str(item.get("family")) == "B"][0]
         SCH.settle(row, status="satisfied", now=G.now_iso(),
                    reason="executed", schedule=SCH.schedule_view(state))
         G.save_state(self.state_path, state)
-        self.sync(policy="advise", origin="plan")
+        self.sync(policy="auto", auto=True, origin="plan")
         stats = SCH.task_stats(self.state())
         self.assertEqual(stats["lifecycle"]["missed"], 1)
         self.assertEqual(stats["lifecycle"]["missed_by_origin"], {"start": 1})

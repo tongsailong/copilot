@@ -1,6 +1,6 @@
 ---
 name: copilot
-description: "Copilot v9.29.0（Dot 主导）。看请求：①委托 Dot 承接/统筹/跟踪/续跑/收口，或多阶段协调、跨会话恢复/PARTIAL 续跑、交付协调→加载；②要求 Copilot/SOL 独立 REVIEW，或要求评审优化→加载，只走复核/评审优化，不新增治理，评审优化≠正式 REVIEW；③简单修复、单步问答、普通 UI→不加载。优先级：委托 Dot、要求 REVIEW/评审优化、或恢复/续跑未指定方→加载，规模不否决；指定 ZCode 直接执行且无上述请求，或仅提及历史→不加载。"
+description: "Copilot v9.30.0（Dot 主导）。看请求：①委托 Dot 承接/统筹/跟踪/续跑/收口，或多阶段协调、跨会话恢复/PARTIAL 续跑、交付协调→加载；②要求 Copilot/SOL 独立 REVIEW，或要求评审优化→加载，只走复核/评审优化，不新增治理，评审优化≠正式 REVIEW；③简单修复、单步问答、普通 UI→不加载。优先级：委托 Dot、要求 REVIEW/评审优化、或恢复/续跑未指定方→加载，规模不否决；指定 ZCode 直接执行且无上述请求，或仅提及历史→不加载。"
 when_to_use: >
   分三类判断，只看当前请求本身，不看任务规模或历史提及：
   ①委托 Dot 承接/统筹/跟踪/续跑/收口，或多阶段协调、跨会话恢复、PARTIAL 续跑、
@@ -18,7 +18,7 @@ when_to_use: >
   仍按单步问答处理。
 ---
 
-# copilot：轻量协作治理（v9.29.0）
+# copilot：轻量协作治理（v9.30.0）
 
 Copilot 是运行在 ZCode 内的**协作治理层**，不是决策模型，也不是执行体。它负责把任务变成可
 追踪的合同、状态、证据与收口条件，并在任务没有真正完成时继续推进。
@@ -645,7 +645,10 @@ G1–G3、不形成正式裁决，也不替代正式 REVIEW。
 - 其余类型（`standard` / `feature` / `bugfix`）：默认没有中/高信号时按 T1 给一次启动
   判断；是否升级到 T2/T3 由下面的真实信号与高影响范围决定。
 
-### 生命周期（默认调用，不是门禁）
+### 生命周期（默认 advise：物化义务并打印命令，不是门禁）
+
+> 默认策略 `advise`：下表窗口**只物化义务并打印可执行命令，不自动发起请求**；只有任务级/
+> 命令级策略为 `auto`，或义务为 `require_primary_model`（评审优化）时才真实调用。
 
 | 阶段 | 默认行为 | 入口 |
 |---|---|---|
@@ -701,7 +704,8 @@ G1–G3、不形成正式裁决，也不替代正式 REVIEW。
 - 已覆盖且没有升级型新信号 → `reuse`；只有升级型信号（`risk-high` / `replan-history` /
   `reopened`）新出现或合同被修订（合同指纹变化＝新范围）才允许追加，证据目录与工作项增减
   不算新的认知对象。
-- `drive` 命中 PASS 时按固定顺序推进：最终验证 → 收口 CONSULT（如建议）→ G1–G3 收口。
+- `drive` 命中 PASS 时按固定顺序推进：最终验证 → 收口 CONSULT（按策略：`advise` 只物化并
+  打印命令，`auto`/强制主模型才执行）→ G1–G3 收口。
   `cognition-accept` 只是可选采纳记录，**不登记采纳不影响收口**；验证有缺口时 `drive`
   直接返回 `EXIT_EXECUTE`，不执行认知、不收口。等级与窗口都不是门禁，不影响阶段与 G1–G3。
 
@@ -711,7 +715,8 @@ G1–G3、不形成正式裁决，也不替代正式 REVIEW。
 （`copilot-cognition-obligation/v1`，`family` A/B/C/E ＋ `event` ＋ `instance` ＋ 合同指纹），
 写入 `state.cognition_schedule`。D 阶段已退役，普通进度推进不生成窗口。
 
-- **有界执行**：每条命令最多 1 条义务、1 次请求；`drive` 在 RUNNING 阶段消费一次，PASS
+- **有界执行**：每条命令最多 1 条义务、1 次请求（仅 `auto` 或强制主模型真的发出请求；
+  `advise` 只物化并打印命令）；`drive` 在 RUNNING 阶段消费一次，PASS
   分支的 E 窗口单独一次。不循环、不重试，失败只记录。
 - **策略**（模型无关）：`--cognition auto|advise|off`（或 `COPILOT_COGNITION`）。优先级为
   **命令行显式 > 环境变量 > 任务级策略 > 历史周期快照 > 命令默认**。生命周期命令是调度点；
@@ -728,8 +733,14 @@ G1–G3、不形成正式裁决，也不替代正式 REVIEW。
   A/B/C/E（v9.13.0 曾把一次 `evidence --cognition off` 写进周期快照，整条任务静默）。
 - **要关掉整条任务**：`cognition-policy --state <state> --policy off --reason "<原因>"`
   （必填原因，记录操作者/时间/原值/原因并写历史；省略 `--policy` 为只读查看）。
-- **漏调口径按任务级策略**：任务级 `off` 下窗口关闭记 `not-executed` + `missed=false`；
-  任务级 `auto` 下的一次性命令级 `off` 不豁免漏调。
+- **漏调口径按窗口打开时的策略（v9.30 收紧）**：只有任务级 `auto`（机制被授权自动执行）
+  或强制主模型义务（评审优化）的未执行计漏调；任务级 `off`（未被要求执行）与 `advise`
+  （机制只物化命令、不自动付费）下关闭的窗口记 `not-executed` + `missed=false`。
+  命令级 `off` 不改变任务级策略；任务级 `auto` 下的一次性命令级 `off` 仍不豁免漏调。
+- **Dot 主导任务**：`start --lifecycle-owner dot` 或
+  `lifecycle-owner --owner dot --reason "<原因>"`（省略 `--owner` 为只读）表示任务判断与
+  收口由 Dot 负责——机制不再派生 SOL PLAN/CONSULT 义务，收口时已打开的普通窗口按
+  `skipped`/`not-applicable` 结算（不计漏调）；评审优化强制主模型义务不受影响。
 - **结算**：成功 `source=executed`＋`call_id`；同一认知对象已有有效结论时 `source=reuse`
   （不重复付费）；失败 `status=failed`＋真实原因，工程继续；合同修订后旧义务记
   `skipped/contract-amended`，不进入新分母。
@@ -924,7 +935,8 @@ python3 -B scripts/efficiency_report.py --workspace <ws> [--workspace <ws2>] \
   直接复用已有结论。`review-metrics --state …` 输出复核计数、verdict/finding 分布、准入与
   台账计数（历史 G4 只作计数并标记 `g4.retired`）。
 
-收敛顺序：**充分自检 → 稳定最终执行结果与证据 → 按生命周期做一次收口 CONSULT（如建议）→
+收敛顺序：**充分自检 → 稳定最终执行结果与证据 → 按生命周期做一次收口 CONSULT（按策略：
+`advise` 只物化并打印命令，`auto`/强制主模型才执行）→
 集中修复 → 定向验证 → 收口**。认知不是收口前提：主代理判断材料是否具备、意见是否有增量价值。
 目标 1–2 轮收敛是性能目标，不是硬上限；不得为减少轮次而漏报或降低标准。
 
@@ -1090,8 +1102,16 @@ PASS    → POST_PASS_REVIEW（Dot 目标完成度/遗漏/必须修复/Git 建�
 
 ## 版本
 
-当前 **v9.29.0**（Dot 主导：默认由外部长期 Agent Dot 负责任务推进与最终收口，Copilot 仅保留
-ZCode 工程现场 REVIEW；生命周期认知调度默认策略由 `auto` 收紧为 `advise`，不再自动触发
+当前 **v9.30.0**（Dot 主导：默认由外部长期 Agent Dot 负责任务推进与最终收口，Copilot 仅保留
+ZCode 工程现场 REVIEW；v9.30.0 修正协作可靠性与版本一致性：Bridge 回复契约自动写入外发正文
+并由 `prepare` 前置校验（消除“章节只写进契约、报告正文却没有”导致必然拒收）、`verify_reply`
+保留章节门禁；`sync_runtime --check/--apply` 打印源身份（HEAD/分支/版本/脏状态）与运行时版本，
+`--apply` 对版本降级、脏工作区、版本不可判定默认拒绝（`--allow-downgrade`/`--allow-dirty`/
+`--allow-unknown-version` 分别显式放行，互不豁免），`--baseline` 重建 manifest、`--verify-baseline`
+只读校验（两者只打印源身份，不读运行时版本），版本号与 `SKILL.md`/`AGENTS.md` 统一到同一来源；Bridge
+回复身份绑定改为从回复内容独立推导（首行请求标识/自身结束标记，含他请求标记即拒收，结果不能覆盖
+请求契约）；认知漏调口径收紧为“本应执行而未执行”（`advise`/`off`/Dot 主导不适用不计漏调，
+`auto` 与评审优化强制主模型义务仍计漏调，`lifecycle-owner` 受控变更归属）；生命周期认知调度默认策略由 `auto` 收紧为 `advise`，不再自动触发
 SOL PLAN/CONSULT，评审优化强制主模型义务仍自动执行；延续 v9.28.1 的交接可靠性与独立复核
 闭环：业务授权与单次传输许可分离、`send_ready` 统一口径、PAUSED 只重建或转对账、
 SEND_UNKNOWN 只读 A/B/C 对账与显式重签、复核须引用材料证据才记完成、恢复扫描与单进程

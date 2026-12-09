@@ -12,8 +12,9 @@
   G1–G3。认知调用失败只登记真实原因，不产生阻塞或派生工作项。
 - **认知由生命周期调度，不靠文案提醒**：v9.6 起 CONSULT / PLAN 按阶段物化为**调度义务**
   并持久化在 `state.cognition_schedule`；生命周期命令在自身事务内**有界执行**（每条命令最多
-  1 个义务、1 次请求），而不是只打印命令等主代理记得执行。义务执行与否都不改变阶段、
-  门禁、BLOCKED 判定或 `continuation`，详见 §5。
+  1 个义务、1 次请求）。v9.29 起默认策略为 `advise`：只物化义务并打印可执行命令，**不自动
+  发出请求**；`auto` 或义务为 `require_primary_model`（评审优化）时才真实调用。义务执行与否
+  都不改变阶段、门禁、BLOCKED 判定或 `continuation`，详见 §5。
 - **PARTIAL 不是终点**：PARTIAL 表示还有工作可做，运行时必须派生下一步，而不是停止或
   等待外部判断。
 - **无人工上限**：没有轮次上限、Token 预算、费用阈值或评审次数限制。唯一的循环保护是
@@ -336,9 +337,10 @@ instance、`contract_sha256`、`level`、`status`、`window`。`status` 取值 `
   打开窗口在下一次同步时同样收敛成一条）；`in_flight` 不被取代，避免把一条认知对象
   堆成多条漏调。
 - **E 是 T2/T3 的 recommended**：收口综合判断对 T2/T3 且有进展的任务是必需窗口；
-  `due_obligations()` 只取 recommended，标成 optional 会让它结构性无法自动执行
-  （`drive` / `closure` 永远取不到）。历史 `optional` 义务在收口时按 `skipped` +
-  `skip_by=not-required` 结算为合理跳过，`missed` 只统计确实应执行而未执行的窗口。
+  `due_obligations()` 只取 recommended，标成 optional 会让它在 `auto` 下结构性无法执行
+  （`drive` / `closure` 永远取不到）。默认 `advise` 下该窗口仍物化并打印命令、不自动调用。
+  历史 `optional` 义务在收口时按 `skipped` + `skip_by=not-required` 结算为合理跳过，
+  `missed` 只统计确实应执行而未执行的窗口。
 - **历史 D 窗口只读结算**：当前版本不再创建里程碑窗口；旧状态里残留的 D 义务在收口时
   按 `skipped` + `skip_by=closure-covered`（同周期 E 已满足）或 `superseded` 结算，
   不计漏调、不重新打开。
@@ -375,8 +377,9 @@ instance、`contract_sha256`、`level`、`status`、`window`。`status` 取值 `
 
 - **调度点（v9.11/v9.12）**：`start` / `plan` / `record` / `rerun` / `criterion` / `unblock` /
   `reopen` / `closure` 与 `drive` 的调度步（`_cognition_schedule_step`）属于生命周期命令，
-  省略 `--cognition` 时按任务策略判定并**自动发出真实请求**（至多 1 条到期义务）；只打印
-  命令或生成建议不算调用。
+  省略 `--cognition` 时按有效策略判定：`auto` 才**自动发出真实请求**（至多 1 条到期义务）；
+  默认 `advise` 只物化义务并打印命令，`off` 仍物化并打印待办计数/id。只打印命令或生成建议
+  不算调用。
 - **纯记录命令不隐式付费**：`judgment` / `evidence` / `report` / `accept` / `decide` /
   `block` / `finding` / `contract` 仍会物化窗口并打印可执行命令，但只有命令行显式
   `--cognition auto` 才真的调用模型；环境变量或任务策略的 `auto` 不使这些命令付费。
@@ -386,16 +389,21 @@ instance、`contract_sha256`、`level`、`status`、`window`。`status` 取值 `
   `COPILOT_COGNITION`，只决定**当次调用**，不一致时追加一条 `policy_overrides`
   （`value`/`task_policy`/`command`/`source`/`at`，环 20 条）。`sync()` 只把
   **任务级**策略写周期快照与义务 `policy_at_open`；命令级覆盖永远不写快照。
-  求值顺序：命令行显式 > 环境变量 > 任务级策略 > 历史周期快照 > 命令默认（生命周期命令
-  `auto`，其余 `advise`）。v9.13.0 的缺陷正是一次 `evidence --cognition off` 把 `off` 写进
-  快照，从而静默整条任务的后续 A/B/C/E。
+  求值顺序：命令行显式 > 环境变量 > 任务级策略 > 历史周期快照 > 命令默认（v9.29 起默认
+  `advise`；无任务级策略时只打印命令，任务级或命令行 `auto` 才自动付费执行）。v9.13.0 的
+  缺陷正是一次 `evidence --cognition off` 把 `off` 写进快照，从而静默整条任务的后续 A/B/C/E。
 - **任务级开关要走受控入口**：`cognition-policy`（`--policy` 省略时严格只读、不迁移历史
   任务）要求 `--reason`，写入 `previous` 与历史事件 `cognition_policy_set`；收口后拒绝。
-  任务级 `off` 使窗口按策略关闭（`not-executed` + `missed=false`），命令级 `off` 不豁免漏调。
+  任务级 `off` 或 `advise` 下未执行的窗口按策略关闭（`not-executed` + `missed=false`），
+  只有任务级 `auto`（或强制主模型义务）的未执行计漏调；命令级 `off` 不改变任务级策略。
+- **生命周期归属同样走受控入口**：`lifecycle-owner`（`--owner` 省略时严格只读）要求
+  `--reason`，写入历史事件 `lifecycle_owner_set`；`dot` 表示任务判断由 Dot 负责，机制
+  不再派生 SOL PLAN/CONSULT 义务。收口后拒绝变更。
 - **上限 1 个义务 / 1 次请求 per 命令**：不存在每任务固定次数上限，也不自动重试；剩余
   窗口留给下一条命令（`continuation` 仍要求继续，因此驱动链会自然走到）。
 - `--cognition auto|advise|off`：`auto` 直接经既有认知通道执行到期义务；`advise` 只打印
-  可直接执行的命令与义务 id；`off` 静默。环境变量 `COPILOT_COGNITION_AUTO` 只控制
+  可直接执行的命令与义务 id；`off` 不执行但**仍打印待办义务计数与 id**（并单列强制主模型
+  义务），不再静默。环境变量 `COPILOT_COGNITION_AUTO` 只控制
   **是否允许执行**（`off` 强制离线、`on` 允许），不改变策略级别；测试进程（`unittest`
   已加载）默认不执行，只有显式 `on` 的调度测试才走真实通道。
 - **只读命令永不执行**：`next` / `status` / `cognition-schedule` / `cognition-stats` / `closure-check`
@@ -495,12 +503,20 @@ triggered（条件成立）/ invoked（真正发起请求，只认带 `call_id` 
   `disposition=not-executed` + `disposition_basis`（`window-closed`），
   并补 `responsible`（默认 `zcode`）与 `resolution_condition`；这是**可审计的未执行**，
   不是“已解决”，也不阻断收口或 G1–G3。
-- **漏调口径只看窗口打开时的策略**：`missed=true` 只在“窗口打开时策略允许自动执行
-  （`auto`）”时写入。窗口打开时策略已是 `off`（显式关闭自动认知，例如整条任务都用
-  `--cognition off`）时仍如实关闭窗口、写 `not-executed` 与 `disposition_basis`
-  （含“策略为 off，义务未被要求执行，不计漏调”），但 `missed=false`：调用方主动关闭
-  认知不是 agent 漏做，记漏调会污染 `missed_rate` 与收口报告。这些窗口仍会出现在收口
-  提醒（`cognition_schedule_warnings`）与 `cognition-audit` 里，不会从报告里消失。
+- **漏调口径只看窗口打开时的策略（v9.30 收紧）**：`missed=true` 只在窗口打开时策略为
+  `auto`（机制被授权自动执行，未执行就是漏做）或义务是强制主模型义务
+  （`require_primary_model`，评审优化）且关闭时仍未执行时写入。窗口打开时策略已是
+  `off`（显式关闭自动认知）或 `advise`（机制只物化义务并打印命令、不自动付费）时，
+  仍如实关闭窗口、写 `not-executed` 与 `disposition_basis`（含“策略为 off/advise，
+  未要求执行，不计漏调”），但 `missed=false`：调用方主动关闭认知、或机制本就不自动
+  执行，不是 agent 漏做，记漏调会污染 `missed_rate` 与收口报告。这些窗口仍会出现在
+  收口提醒（`cognition_schedule_warnings`）与 `cognition-audit` 里，不会从报告里消失。
+- **生命周期归属（v9.30）**：`lifecycle_owner=dot`（`start --lifecycle-owner dot` 或
+  `lifecycle-owner --owner dot --reason …`）表示任务计划、推进与收口判断由 Dot 负责：
+  SOL PLAN/CONSULT 窗口在架构上不适用，调度器不再物化这类义务；收口时已打开的普通
+  A/B/C/E 义务按 `skipped` / `not-applicable` 结算（`missed=false`）。用户明确要求的
+  评审优化强制主模型义务不受影响，仍未执行照常计漏调；已关闭的历史义务不被改写。
+  历史状态没有该字段时按 `zcode` 处理，行为与 v9.29 一致。
 - **合法终态**：`completed` / `covered`（完成或复用）、`skipped/user-waived`（用户明确
   放弃，`cognition-skip --kind waiver --by user --quote`）、`skipped/external-block`
   （真实外部阻塞）、`skipped/superseded-by-newer` 或 `contract-amended`（被新计划/新合同

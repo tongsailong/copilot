@@ -172,6 +172,11 @@ class Base(unittest.TestCase):
 
     def deliver_post_pass(self, request, text):
         rid = request["request_id"]
+        # 回复契约要求首行回显请求标识；夹具与真实 Dot 回复保持一致，
+        # 否则新的身份绑定门禁会（正确地）拒收。
+        marker = str((request.get("message") or {}).get("marker") or "")
+        if marker and marker not in text:
+            text = f"{marker}\n{text}"
         B.enable_foreground(self.root, rid)
         B.consume_permit(self.root, rid, "h1")
         B.ingest_result(self.root, result={
@@ -359,7 +364,8 @@ class SendProofTests(Base):
                 "| path | sha256 |\n|---|---|\n| scripts/a.py | 131c3e4bd06e |\n\n"
                 "1. 有序项 **粗体**\n"
                 "结尾 [COPILOT-POST-PASS-END:t]")
-        request = self.prepare(kind="POST_PASS_REVIEW", auth=AUTH, message=body)
+        request = self.prepare(kind="POST_PASS_REVIEW", auth=AUTH, message=body,
+                               sections=[], end_marker="")
         self.assertTrue(request["message"]["rendered_differs"])
         rid = request["request_id"]
         B.enable_foreground(self.root, rid)
@@ -369,7 +375,15 @@ class SendProofTests(Base):
         rendered = ("[COPILOT-REQ:%s]\n\nCopilot → Dot｜复核\n\n0 边界\n\n"
                     "任务 lean-perf：基线 Ran 1862 tests；\n\n"
                     "表格：\n\npath\tsha256\nscripts/a.py\t131c3e4bd06e\n\n"
-                    "有序项 粗体\n结尾 [COPILOT-POST-PASS-END:t]") % rid
+                    "有序项 粗体\n结尾 [COPILOT-POST-PASS-END:t]\n\n"
+                    # prepare 追加的机器校验契约块在渲染后同样只剩文字：
+                    # 分隔线消失，标题去掉 #（F6 起契约块含请求标识回显要求）。
+                    "回复要求（机器校验）\n\n"
+                    "上文是请求方的报告内容；本节才是本条回复必须满足的结构要求。\n\n"
+                    "回复第一行请原样输出本次请求标识（用于请求/回复绑定核验）：\n\n"
+                    "[COPILOT-REQ:%s]\n\n"
+                    "引用历史材料时不要原样复述其他请求的标识或结束标记"
+                    "（会命中串台保护而被拒收）。") % (rid, rid)
         B.ingest_result(self.root, result={
             "schema": B.RESULT_SCHEMA, "request_id": rid, "result_id": "R1",
             "state": "SENT", "observed_dot_id": "dot1",
@@ -414,11 +428,16 @@ class SendProofTests(Base):
                             "text": "标题 内容"}})
 
     def test_plain_text_message_is_not_rendered_differs(self):
+        # 正文是纯文本；外发文本额外带机器校验契约块（标题/分隔线），所以
+        # rendered_differs 为 True 是契约块的预期结果，不是正文被改写。
         request = self.prepare(kind="POST_PASS_REVIEW", auth=AUTH,
-                               message="纯文本消息，没有标记")
-        self.assertFalse(request["message"]["rendered_differs"])
-        self.assertEqual(request["message"]["rendered_sha256"],
-                         request["message"]["sha256_equivalent"])
+                               message="纯文本消息，没有标记", sections=[],
+                               end_marker="")
+        self.assertIn("回复要求（机器校验）", request["message"]["body"])
+        self.assertTrue(request["message"]["rendered_differs"])
+        plain = B._strip_reply_contract(request["message"]["text"])
+        self.assertEqual(B.rendered_sha256(plain),
+                         B.equivalent_sha256(plain))
 
     def test_send_unknown_requires_screenshot(self):
         request = self.sent()
@@ -465,6 +484,9 @@ class ReconcileTests(Base):
         self.reply_seq += 1
         reply_path = os.path.join(self.ws, "found-reply.txt")
         reply_text = "材料已核对，结论完整。" * 20
+        marker = str((request.get("message") or {}).get("marker") or "")
+        if marker:
+            reply_text = f"{marker}\n{reply_text}"
         with open(reply_path, "w", encoding="utf-8") as fh:
             fh.write(reply_text)
         result = B.reconcile(

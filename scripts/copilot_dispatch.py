@@ -56,7 +56,7 @@ import model_inference as MI  # noqa: E402
 # `agent_policy` 只服务 `agent-policy` 子命令，且不参与 `build_parser` 的默认值，
 # 因此在命令内部按需导入（其余三个模块被 argparse 默认值引用，顶层导入无法省）。
 
-__version__ = "9.29.0"
+__version__ = "9.30.0"
 
 
 class CLIError(Exception):
@@ -446,6 +446,9 @@ def _is_read_only(args) -> bool:
     if command == "cognition-policy":
         # 只查看任务级策略是纯读取；`--policy` 才是持久化写入。
         return not str(getattr(args, "policy", "") or "").strip()
+    if command == "lifecycle-owner":
+        # 只查看生命周期归属是纯读取；`--owner` 才是可审计的状态变更。
+        return not str(getattr(args, "owner", "") or "").strip()
     if command == "advice-tracking":
         # 只查看是纯读取；`--enable` 才是可审计的状态变更。
         return not getattr(args, "enable", False)
@@ -466,7 +469,8 @@ POLICIES = SCH.POLICIES
 POLICY_ALIASES = SCH.POLICY_ALIASES
 DEFAULT_POLICY = SCH.DEFAULT_POLICY
 # 纯登记/报告/查询命令的默认：只物化义务并给建议，绝不隐式发起付费调用。
-# 生命周期命令（start / drive / plan / closure / cognition-schedule --execute）仍默认 auto。
+# v9.29 起生命周期命令（start / drive / plan / closure / cognition-schedule --execute）
+# 也默认 advise：只物化并打印命令，任务级或命令行 auto 才自动执行。
 REGISTRATION_POLICY = SCH.REGISTRATION_POLICY
 # 可以在本命令内真正消费一条义务的命令：它们都改变任务的生命周期事实（计划登记、
 # 工作项回填、条件核销、重试、解除阻塞、重开、收口、驱动）。纯记录命令
@@ -1050,7 +1054,10 @@ def cmd_start(args) -> int:
         # 任务级认知策略：`start --cognition` 是唯一创建入口（v9.29 起省略落默认
         # `advise`：只物化并打印命令、不自动付费；`auto` 才自动调用）。
         # 这是持久化动作，与后续命令的 `--cognition` 单次覆盖语义不同。
-        cognition_policy=str(args.cognition or ""))
+        cognition_policy=str(args.cognition or ""),
+        # 生命周期归属：`dot` 表示任务判断与推进由 Dot 负责，机制据此不再自动
+        # 派生 SOL PLAN/CONSULT 义务（架构上不适用），也不把这些窗口计为漏调。
+        lifecycle_owner=str(getattr(args, "lifecycle_owner", "") or ""))
     print(f"任务已创建：{state['task_id']}")
     print(f"状态文件：{os.path.abspath(state_path)}")
     if not _under_tasks_dir(state_path):
@@ -3208,6 +3215,46 @@ def cmd_cognition_policy(args) -> int:
     return 0
 
 
+def cmd_lifecycle_owner(args) -> int:
+    """查看或设置任务的生命周期归属（`dot` / `zcode`）。
+
+    `dot` 表示任务计划、推进与收口判断由 Dot 负责：机制不再自动派生 SOL
+    PLAN/CONSULT 义务（这类窗口在架构上不适用），已打开的义务在收口时按
+    “不适用”结算，不计漏调。用户明确要求的评审优化强制主模型义务不受影响。
+    设置是持久化动作，必须给出 `--reason` 并写入历史；省略 `--owner` 只查看。
+    """
+    path = _state_path(args)
+    if args.owner:
+        state = G.set_lifecycle_owner(
+            path, owner=args.owner, reason=args.reason,
+            by=str(args.by or "zcode"))
+        print(f"生命周期归属已更新：{args.owner}")
+        # 归属变更后同步一次调度快照（只结算义务状态，不发起认知调用）：
+        # dot 主导时已打开的 SOL PLAN/CONSULT 义务按“不适用”关闭。
+        synced = G.sync_cognition_schedule(
+            state, policy=str(SCH.task_policy_value(state) or ""),
+            auto_execution=_auto_execution_allowed(), origin="lifecycle-owner")
+        if synced.get("changes"):
+            G.save_state(path, state)
+        for change in synced.get("changes") or []:
+            print(f"调度：{change}")
+    else:
+        state = G.load_state(path)
+    owner = str(state.get("lifecycle_owner") or "") or "zcode（缺省）"
+    if args.json:
+        _print({"schema": "copilot-lifecycle-owner/v1",
+                "task_id": state.get("task_id"),
+                "lifecycle_owner": owner,
+                "summary": SCH.summary(state)})
+        return 0
+    print(f"生命周期归属：{owner}")
+    summary = SCH.summary(state)
+    print(f"调度义务：{summary['total']} 个（未闭合 {summary['pending']}，"
+          f"漏调 {summary['missed']}）")
+    print("说明：dot 表示任务判断与推进由 Dot 负责，机制不再派生 SOL PLAN/CONSULT 义务。")
+    return 0
+
+
 def cmd_cognition_schedule(args) -> int:
     """认知生命周期调度：显示（或执行）当前应做的认知窗口。"""
     path = _state_path(args)
@@ -3869,7 +3916,7 @@ def cmd_model_infer(args) -> int:
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="copilot_dispatch.py",
-        description="Copilot 本地任务治理（认知调度默认 auto：每条命令最多 1 次建议性调用）")
+        description="Copilot 本地任务治理（认知调度默认 advise：只物化并打印命令，auto 才自动调用；每条命令最多 1 次建议性调用）")
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = ap.add_subparsers(dest="command", required=True)
 
@@ -3929,6 +3976,10 @@ def build_parser() -> argparse.ArgumentParser:
                      help="显式关闭评审优化识别（压掉文本误判）")
     p.add_argument("--mode", default="")
     p.add_argument("--note", default="")
+    p.add_argument("--lifecycle-owner", dest="lifecycle_owner", default="",
+                   choices=["", "dot", "zcode"],
+                   help="任务生命周期归属：dot 表示任务判断与推进由 Dot 负责，"
+                        "机制不再自动派生 SOL PLAN/CONSULT 义务；省略为 zcode/无归属")
     p.add_argument("--workspace", default="",
                    help="任务实际 git 工作区；省略时取状态文件所在目录的 git 根")
     p.set_defaults(func=cmd_start)
@@ -4408,6 +4459,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--by", default="zcode", help="操作者标记（默认 zcode）")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_cognition_policy)
+
+    p = sub.add_parser("lifecycle-owner",
+                       help="查看或设置任务生命周期归属（dot / zcode）：dot 不派生 SOL PLAN/CONSULT 义务")
+    p.add_argument("--state", required=True)
+    p.add_argument("--owner", default="",
+                   help="dot / zcode；省略时只查看")
+    p.add_argument("--reason", default="",
+                   help="变更原因（--owner 必填）：写入任务状态的审计记录")
+    p.add_argument("--by", default="zcode", help="操作者标记（默认 zcode）")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_lifecycle_owner)
 
     p = sub.add_parser("cognition-stats",
                        help="认知调度覆盖率：应调用/执行/复用/跳过/失败/漏调（显式分母）")

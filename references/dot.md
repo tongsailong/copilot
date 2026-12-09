@@ -91,8 +91,16 @@ PREPARED → SENT → WAITING → RECEIVED → RECORDED → DISPOSED
 5. 六类错误：`PLATFORM`（唯一可重试）/ `QUOTA` / `POLICY` / `AUTH` /
    `CONCURRENCY` / `UNKNOWN`；`PLATFORM` 也只标记 `retryable`，不自动重试。
 6. 长回复必须同时满足：文件 + SHA-256 + 长度、稳定读窗口与最小读数、停止键
-   消失、无输入中状态、marker 匹配、最小字数、截断启发、结束标记、无重复段落、
+   消失、无输入中状态、最小字数、截断启发、结束标记、无重复段落、
    必需章节齐全。任一不满足拒绝，且不推进状态。
+7. **请求/回复身份绑定由回复内容独立推导（v9.30，F6）**：调用方的
+   `marker_match` 只记录“抓到的是紧邻消息”，不单独构成绑定。新信封在契约里
+   要求 Dot 在**回复第一行**回显 `[COPILOT-REQ:<request_id>]`（复用既有唯一
+   标记），`verify_reply` 按首行位置核验，并拒收含**其他请求**请求标识或结束
+   标记的回复（迟到/串台/复用回执）；旧信封无回显要求，仍按自身结束标记独立
+   核验。接收/对账只使用**请求信封**的章节与结束标记，结果不能覆盖请求契约；
+   绑定级别 `request-marker` > `end-marker` > `caller-only` 写入回复记录。
+   绑定是请求归属核验，不是发送者身份认证。
 
 租约：键 `profile + controlled tabId`；flock 只保护短临界区。`write_in_flight`
 期间心跳新鲜一律冲突；心跳过期也需显式 `break_stale_write=True` **且**
@@ -463,7 +471,7 @@ CLEANUP → REPORT
 | `PREPARED` | 信封已建、未点击 | 起草完成 ≠ 可发送（还要两层授权） |
 | `SENT` | 已消耗许可 **且** 有会话原文证明（`strict`/`equivalence`/`rendered`） | 函数返回、自报摘要（POST_PASS 不接受 `claimed`） |
 | `SEND_UNKNOWN` | 许可已消费 + 保留现场截图 | 超时、断连 |
-| `RECEIVED` | 回执通过稳定性/长度/SHA/marker/章节/结束标记全部校验 | 只看到一条新消息；`backfill` 还必须有截图 |
+| `RECEIVED` | 回执通过稳定性/长度/SHA/章节/结束标记，且身份绑定由回复内容独立推导（首行请求标识或自身结束标记；含他请求绑定标记即拒收），不依赖调用方 `marker_match` 断言 | 只看到一条新消息；`backfill` 还必须有截图 |
 | `REVIEW_STARTED` | `progress-post-pass` 的 `review_check` 判为 `verified` | 请求已创建、回执已收到 |
 | `COPILOT_REVIEW_COMPLETED` | 复核结论已解析（verdict/must_fix 落盘） | Dot 回复了文字、章节齐全但没引用材料证据 |
 | `HANDOFF_RECEIVED` | Bridge 回复已吸收（`RECEIVED`/`RECORDED`/`DISPOSED`） | 发送成功、Activity 条目 |

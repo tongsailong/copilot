@@ -307,5 +307,136 @@ class HandoffTests(unittest.TestCase):
         self.assertIn("不是可用 git 仓库", proc.stdout)
 
 
+class TransientEvidencePersistTests(unittest.TestCase):
+    """临时目录证据在登记时复制进任务 evidence/，避免被系统清理后误报缺失。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = self.tmp.name
+        self.state_path = os.path.join(self.dir, "state.json")
+        G.start_state(self.state_path, goal="目标", contract=CONTRACT)
+
+    def test_transient_file_persisted_into_task_evidence(self):
+        src_dir = os.path.join(self.dir, "transient")
+        os.makedirs(src_dir)
+        src = os.path.join(src_dir, "run.log")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write("ok\n")
+        state = G.load_state(self.state_path)
+        with mock.patch.object(G, "_TEMP_EVIDENCE_PREFIXES", (src_dir + os.sep,)):
+            entry = G.register_evidence(state, "E1", file_path=src,
+                                        task_dir=self.dir)
+            warnings = G.evidence_warnings(state, task_dir=self.dir)
+        dest = os.path.join(self.dir, "evidence", "E1.log")
+        self.assertTrue(os.path.isfile(dest), "临时证据应复制进任务 evidence/")
+        self.assertEqual(entry["path_hint"], dest)
+        self.assertEqual(entry["persisted_from"], src)
+        self.assertEqual(entry["sha256"], G._sha256_file(dest))
+        self.assertFalse(any("临时目录" in w for w in warnings), warnings)
+
+    def test_transient_task_dir_keeps_durability_warning(self):
+        src = os.path.join(self.dir, "run.log")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write("ok\n")
+        state = G.load_state(self.state_path)
+        with mock.patch.object(G, "_TEMP_EVIDENCE_PREFIXES", (self.dir + os.sep,)):
+            entry = G.register_evidence(state, "E1", file_path=src,
+                                        task_dir=self.dir)
+        self.assertIn("durability_warning", entry)
+        warnings = G.evidence_warnings(state, task_dir=self.dir)
+        self.assertTrue(any("durability" in w or "临时路径" in w for w in warnings),
+                        warnings)
+
+    def test_normal_file_not_copied(self):
+        src = os.path.join(self.dir, "run.log")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write("ok\n")
+        state = G.load_state(self.state_path)
+        with mock.patch.object(G, "_TEMP_EVIDENCE_PREFIXES", ()):
+            entry = G.register_evidence(state, "E1", file_path=src,
+                                        task_dir=self.dir)
+        self.assertEqual(entry["path_hint"], src)
+        self.assertNotIn("persisted_from", entry)
+        self.assertFalse(os.path.isdir(os.path.join(self.dir, "evidence"))
+                         and os.listdir(os.path.join(self.dir, "evidence")))
+
+    def _transient_src(self, content: str) -> tuple[str, str]:
+        src_dir = os.path.join(self.dir, "transient")
+        os.makedirs(src_dir, exist_ok=True)
+        src = os.path.join(src_dir, "run.log")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        return src, src_dir
+
+    def test_existing_different_file_not_overwritten(self):
+        # 目标已被旧证据副本占用：不能覆写（旧条目还绑定它的摘要），改唯一名字落盘。
+        dest_dir = os.path.join(self.dir, "evidence")
+        os.makedirs(dest_dir, exist_ok=True)
+        occupied = os.path.join(dest_dir, "E1.log")
+        with open(occupied, "w", encoding="utf-8") as fh:
+            fh.write("OLD\n")
+        src, src_dir = self._transient_src("NEW\n")
+        state = G.load_state(self.state_path)
+        with mock.patch.object(G, "_TEMP_EVIDENCE_PREFIXES", (src_dir + os.sep,)):
+            entry = G.register_evidence(state, "E1", file_path=src,
+                                        task_dir=self.dir)
+        with open(occupied, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "OLD\n", "既有证据副本不得被覆写")
+        self.assertNotEqual(entry["path_hint"], occupied)
+        self.assertEqual(entry["sha256"], G._sha256_file(entry["path_hint"]))
+        self.assertEqual(entry["persisted_from"], src)
+
+    def test_existing_identical_file_reused(self):
+        dest_dir = os.path.join(self.dir, "evidence")
+        os.makedirs(dest_dir, exist_ok=True)
+        occupied = os.path.join(dest_dir, "E1.log")
+        with open(occupied, "w", encoding="utf-8") as fh:
+            fh.write("SAME\n")
+        src, src_dir = self._transient_src("SAME\n")
+        state = G.load_state(self.state_path)
+        with mock.patch.object(G, "_TEMP_EVIDENCE_PREFIXES", (src_dir + os.sep,)):
+            entry = G.register_evidence(state, "E1", file_path=src,
+                                        task_dir=self.dir)
+        self.assertEqual(entry["path_hint"], occupied)
+        self.assertTrue(entry.get("persisted_reused"))
+        self.assertEqual(sorted(os.listdir(dest_dir)), ["E1.log"])
+
+    def test_original_deleted_copy_still_verifiable(self):
+        src, src_dir = self._transient_src("ok\n")
+        state = G.load_state(self.state_path)
+        with mock.patch.object(G, "_TEMP_EVIDENCE_PREFIXES", (src_dir + os.sep,)):
+            entry = G.register_evidence(state, "E1", file_path=src,
+                                        task_dir=self.dir)
+        os.unlink(src)
+        reasons: list[dict] = []
+        G._verify_evidence_refs({"E1": entry}, entry["task_id"], "C1", ["E1"],
+                                {}, reasons)
+        self.assertEqual(reasons, [], f"副本存在时不应报缺失/篡改：{reasons}")
+
+    def test_tampered_copy_reported(self):
+        src, src_dir = self._transient_src("ok\n")
+        state = G.load_state(self.state_path)
+        with mock.patch.object(G, "_TEMP_EVIDENCE_PREFIXES", (src_dir + os.sep,)):
+            entry = G.register_evidence(state, "E1", file_path=src,
+                                        task_dir=self.dir)
+        with open(entry["path_hint"], "a", encoding="utf-8") as fh:
+            fh.write("tampered\n")
+        reasons: list[dict] = []
+        G._verify_evidence_refs({"E1": entry}, "", "C1", ["E1"], {}, reasons)
+        self.assertIn("evidence_tampered", [r["code"] for r in reasons])
+
+    def test_deleted_copy_reported(self):
+        src, src_dir = self._transient_src("ok\n")
+        state = G.load_state(self.state_path)
+        with mock.patch.object(G, "_TEMP_EVIDENCE_PREFIXES", (src_dir + os.sep,)):
+            entry = G.register_evidence(state, "E1", file_path=src,
+                                        task_dir=self.dir)
+        os.unlink(entry["path_hint"])
+        reasons: list[dict] = []
+        G._verify_evidence_refs({"E1": entry}, "", "C1", ["E1"], {}, reasons)
+        self.assertIn("evidence_file_missing", [r["code"] for r in reasons])
+
+
 if __name__ == "__main__":
     unittest.main()

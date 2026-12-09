@@ -284,8 +284,10 @@ class CrashWindowTests(BridgeBase):
         self.sent(request)
         B.ingest_result(self.root, result=self.result(
             request, state="WAITING", result_id="R2"))
-        payload = self.reply_result(request, text="结论明确，已完成。",
-                                    result_id="R-REPLY")
+        payload = self.reply_result(
+            request,
+            text=f"{request['message']['marker']}\n结论明确，已完成。",
+            result_id="R-REPLY")
         first = B.ingest_result(self.root, result=self.result(request,
                                                               **payload))
         self.assertEqual(first["state"], "RECEIVED")
@@ -305,7 +307,11 @@ class BackgroundPolicyTests(BridgeBase):
     """AUTO 与后台授权：草稿不可发送，授权必须逐项绑定。"""
 
     def payload_sha(self, request_id, body):
-        text = f"[COPILOT-REQ:{request_id}]\n{body}"
+        # 后台授权绑定的是完整外发载荷：prepare 总会追加含请求标识的契约块，
+        # 因此载荷摘要必须按同一构造计算，否则真实发送会被误拒。
+        marker = f"[COPILOT-REQ:{request_id}]"
+        contract = B._reply_contract_block([], "", marker)
+        text = f"{marker}\n" + body.rstrip() + "\n" + contract
         return B.sha256_text(B.normalize_message(text))
 
     def authorize(self, payload_sha, **kwargs):
@@ -475,6 +481,278 @@ class ReplyVerificationTests(BridgeBase):
         disposed = B.dispose(self.root, request_id=request["request_id"],
                              disposition="accepted")
         self.assertEqual(disposed["request"]["state"], "DISPOSED")
+
+
+class ReplyContractTests(BridgeBase):
+    """BRIDGE-SECTIONS-SEMANTICS：sections_expected 必须同时写进外发正文。
+
+    v9.30 交付请求把“报告大纲”当成回复章节却没有在正文要求 Dot 使用，Dot 用
+    自己的标题组织有效裁定后被章节门禁拒收。修复后 prepare 会把回复契约写进
+    正文，且仍保留章节门禁：回复缺章节依旧拒绝。
+    """
+
+    def wait(self, request):
+        self.consume(request["request_id"])
+        self.sent(request)
+        B.ingest_result(self.root, result=self.result(
+            request, state="WAITING", result_id="R2"))
+
+    def test_contract_appended_when_message_lacks_sections(self):
+        request = self.prepare(message="请对交付做结论。",
+                               sections=["交付结论", "证据索引"],
+                               end_marker="END")["request"]
+        body = request["message"]["body"]
+        self.assertIn("交付结论", body)
+        self.assertIn("证据索引", body)
+        self.assertIn("回复要求", body)
+        self.assertTrue(request["reply_contract"]["appended_to_message"])
+        self.assertFalse(request["reply_contract"]["message_shared_sections"])
+        # 使用请求章节的回复被接受
+        self.wait(request)
+        text = (f"{request['message']['marker']}\n交付结论\n已通过。\n\n"
+                "证据索引\nE1。\n\nEND")
+        result = B.ingest_result(self.root, result=self.result(
+            request, **self.reply_result(
+                request, text=text, sections=["交付结论", "证据索引"],
+                end_marker="END")))
+        self.assertEqual(result["state"], "RECEIVED")
+
+    def test_report_heading_does_not_suppress_contract(self):
+        # 报告正文里恰好出现同名标题，不等于已经向 Dot 声明回复结构：
+        # 只认显式要求块，否则 Dot 看不到要求，有效回复仍会被门禁拒收（F1）。
+        request = self.prepare(message="## 报告\n\n## 结论\n上一轮已通过。",
+                               sections=["## 结论", "## 风险"])["request"]
+        body = request["message"]["body"]
+        self.assertTrue(request["reply_contract"]["appended_to_message"])
+        self.assertIn("回复要求（机器校验）", body)
+        self.assertIn("本节才是本条回复必须满足的结构要求", body)
+
+    def test_report_mentions_all_sections_still_appends(self):
+        # 正文包含全部章节名子串（旧判据会因此跳过追加）也必须追加。
+        request = self.prepare(
+            message="报告提到 结论 与 风险 两个字眼，但不是结构要求。",
+            sections=["结论", "风险"])["request"]
+        self.assertTrue(request["reply_contract"]["appended_to_message"])
+        self.assertEqual(
+            request["message"]["body"].count("回复要求（机器校验）"), 1)
+
+    def test_existing_contract_block_not_duplicated(self):
+        sections = ["交付结论", "证据索引"]
+        request_id = "DRQ-TEST-CONTRACT-1"
+        marker = f"[COPILOT-REQ:{request_id}]"
+        block = B._reply_contract_block(sections, "END", marker)
+        request = self.prepare(message="请对交付做结论。\n" + block,
+                               sections=sections, end_marker="END",
+                               request_id=request_id)["request"]
+        self.assertFalse(request["reply_contract"]["appended_to_message"])
+        self.assertTrue(request["reply_contract"]["message_shared_sections"])
+        self.assertEqual(
+            request["message"]["body"].count("回复要求（机器校验）"), 1)
+
+    def test_end_marker_only_contract_appended(self):
+        # 只声明结束标记时同样必须写进外发正文（旧实现只在有章节时追加）。
+        request = self.prepare(message="请回复。", end_marker="END")["request"]
+        body = request["message"]["body"]
+        self.assertTrue(request["reply_contract"]["appended_to_message"])
+        self.assertIn("回复最后单独一行输出结束标记：END", body)
+        self.wait(request)
+        with self.assertRaises(S.DotError):
+            B.ingest_result(self.root, result=self.result(
+                request, **self.reply_result(
+                    request, text=f"{request['message']['marker']}\n已完成。",
+                    sections=[], end_marker="END")))
+
+    def test_gate_retained_valid_reply_missing_section_rejected(self):
+        request = self.prepare(message="请做结论。", sections=["交付结论"],
+                               end_marker="END")["request"]
+        self.wait(request)
+        with self.assertRaises(S.DotError):
+            B.ingest_result(self.root, result=self.result(
+                request, **self.reply_result(
+                    request, text=f"{request['message']['marker']}\n随便写。END",
+                    sections=["交付结论"], end_marker="END")))
+
+    def test_history_request_without_contract_still_readable(self):
+        # 历史请求没有 reply_contract 字段也必须可读；verify 仍按 sections_expected。
+        request = self.prepare(message="旧请求", sections=["交付结论"])["request"]
+        request.pop("reply_contract", None)
+        B.save_request(self.root, request)
+        shown = B.show(self.root, request["request_id"])
+        self.assertEqual(shown["sections_expected"], ["交付结论"])
+
+
+class ReplyBindingTests(BridgeBase):
+    """F6：回复身份绑定必须由回复内容独立推导。
+
+    `marker_match` 只是调用方“抓到的是紧邻消息”的观测声明；真正的绑定凭据
+    是请求信封里唯一的 `[COPILOT-REQ:<request_id>]`（契约要求 Dot 首行回显）
+    和请求自己的结束标记。错配、缺绑定、他请求的旧回复都不能推进 RECEIVED。
+    """
+
+    def setup_sent(self, request):
+        self.consume(request["request_id"])
+        self.sent(request)
+        B.ingest_result(self.root, result=self.result(
+            request, state="WAITING", result_id="R2"))
+
+    def ingest(self, request, text, *, marker_match=True,
+               result_id="R-REPLY", **extra):
+        return B.ingest_result(self.root, result=self.result(
+            request, **self.reply_result(
+                request, text=text, marker_match=marker_match,
+                result_id=result_id, **extra)))
+
+    def test_correct_binding_advances_and_is_derived_from_content(self):
+        request = self.prepare(message="请回复。", end_marker="[END-A]")["request"]
+        self.assertTrue(request["reply_contract"]["request_marker_echo"])
+        self.assertEqual(request["request_marker"],
+                         request["message"]["marker"])
+        self.setup_sent(request)
+        result = self.ingest(
+            request, f"{request['message']['marker']}\n结论：已核对。\n[END-A]")
+        self.assertEqual(result["state"], "RECEIVED")
+        binding = B.load_request(
+            self.root, request["request_id"])["reply"]["binding"]
+        self.assertTrue(binding["request_marker_echoed"])
+        self.assertTrue(binding["end_marker_present"])
+        self.assertEqual(binding["level"], "request-marker")
+
+    def test_contract_warns_against_echoing_foreign_markers(self):
+        # F3：契约明确告知如何引用历史材料——不要原样复述其他请求的绑定标记，
+        # 既保住串台拒收规则，也不让正确绑定的回复因引用旧证据被误拒。
+        request = self.prepare(message="请回复。", end_marker="[END-A]")["request"]
+        text = request["message"]["text"]
+        self.assertIn("不要原样复述其他请求的标识或结束标记", text)
+
+    def test_missing_request_marker_echo_is_rejected(self):
+        # 调用方断言 marker_match=true 也不行：回复没有回显本请求标识。
+        request = self.prepare(message="请回复。", end_marker="[END-A]")["request"]
+        self.setup_sent(request)
+        with self.assertRaises(S.DotError) as ctx:
+            self.ingest(request, "结论：已核对。\n[END-A]", marker_match=True)
+        self.assertIn("未在第一行回显本次请求标识", str(ctx.exception))
+        self.assertEqual(B.load_request(
+            self.root, request["request_id"])["state"], "WAITING")
+
+    def test_marker_only_quoted_in_body_is_not_an_echo(self):
+        # F1：标识只出现在正文引用里（例如复述请求原文）不构成首行回显；
+        # 绑定必须位置敏感，否则引用即可冒充绑定。
+        request = self.prepare(message="请回复。", end_marker="[END-A]")["request"]
+        self.setup_sent(request)
+        marker = request["message"]["marker"]
+        with self.assertRaises(S.DotError) as ctx:
+            self.ingest(request,
+                        f"结论：已核对。\n你上次的请求 {marker} 已处理。\n[END-A]")
+        self.assertIn("只在正文引用", str(ctx.exception))
+        self.assertEqual(B.load_request(
+            self.root, request["request_id"])["state"], "WAITING")
+
+    def test_first_line_marker_with_markdown_decoration_is_accepted(self):
+        # 首行回显允许排版装饰（加粗/引用符），位置不变即成立。
+        request = self.prepare(message="请回复。", end_marker="[END-A]")["request"]
+        self.setup_sent(request)
+        marker = request["message"]["marker"]
+        result = self.ingest(request, f"**{marker}**\n结论：已核对。\n[END-A]")
+        self.assertEqual(result["state"], "RECEIVED")
+        binding = B.load_request(
+            self.root, request["request_id"])["reply"]["binding"]
+        self.assertTrue(binding["request_marker_first_line"])
+        self.assertEqual(binding["level"], "request-marker")
+
+    def test_foreign_request_marker_is_rejected(self):
+        other = self.prepare(message="另一个请求", end_marker="[END-B]",
+                             request_id="DRQ-TEST-OTHER-1")["request"]
+        request = self.prepare(message="请回复。", end_marker="[END-A]")["request"]
+        self.setup_sent(request)
+        text = (f"{request['message']['marker']}\n结论：已核对。\n"
+                f"{other['message']['marker']}\n[END-A]")
+        with self.assertRaises(S.DotError) as ctx:
+            self.ingest(request, text)
+        self.assertIn("其他请求的绑定标记", str(ctx.exception))
+
+    def test_reused_historical_reply_cannot_advance_new_request(self):
+        old = self.prepare(message="旧请求正文", end_marker="[END-OLD]",
+                           request_id="DRQ-TEST-OLD-1")["request"]
+        self.setup_sent(old)
+        old_reply = f"{old['message']['marker']}\n旧结论。\n[END-OLD]"
+        self.assertEqual(self.ingest(old, old_reply)["state"], "RECEIVED")
+        request = self.prepare(message="新请求正文", end_marker="[END-NEW]",
+                               request_id="DRQ-TEST-NEW-1")["request"]
+        self.setup_sent(request)
+        with self.assertRaises(S.DotError):
+            self.ingest(request, old_reply, marker_match=True)
+        self.assertEqual(B.load_request(
+            self.root, request["request_id"])["state"], "WAITING")
+
+    def test_caller_assertion_false_is_still_rejected(self):
+        request = self.prepare(message="请回复。", end_marker="[END-A]")["request"]
+        self.setup_sent(request)
+        with self.assertRaises(S.DotError) as ctx:
+            self.ingest(request,
+                        f"{request['message']['marker']}\n结论。\n[END-A]",
+                        marker_match=False)
+        self.assertIn("未绑定本次请求 marker", str(ctx.exception))
+
+    def test_duplicate_reply_does_not_advance_twice(self):
+        request = self.prepare(message="请回复。", end_marker="[END-A]")["request"]
+        self.setup_sent(request)
+        text = f"{request['message']['marker']}\n结论。\n[END-A]"
+        self.assertEqual(self.ingest(request, text)["state"], "RECEIVED")
+        replay = B.ingest_result(self.root, result=self.result(
+            request, **self.reply_result(request, text=text,
+                                         result_id="R-REPLY")))
+        self.assertFalse(replay["accepted"])
+        self.assertEqual(replay["reason"], "duplicate_result")
+        self.assertEqual(B.load_request(
+            self.root, request["request_id"])["state"], "RECEIVED")
+
+    def test_result_cannot_override_request_contract(self):
+        request = self.prepare(message="请回复。", end_marker="[END-A]",
+                               sections=["结论"])["request"]
+        self.setup_sent(request)
+        text = f"{request['message']['marker']}\n结论\n已核对。\n[END-A]"
+        with self.assertRaises(S.DotError) as ctx:
+            self.ingest(request, text, end_marker="[END-OTHER]",
+                        sections=["结论"])
+        self.assertIn("结束标记与请求信封不一致", str(ctx.exception))
+        with self.assertRaises(S.DotError) as ctx:
+            self.ingest(request, text, end_marker="[END-A]",
+                        sections=["别的章节"])
+        self.assertIn("回复章节与请求信封不一致", str(ctx.exception))
+
+    def test_legacy_request_without_contract_uses_end_marker(self):
+        # 历史信封（无 reply_contract/request_marker）不要求回显，但仍按请求
+        # 自己的结束标记独立校验，并记录绑定级别。
+        request = self.prepare(message="旧请求正文", end_marker="[END-A]",
+                               request_id="DRQ-TEST-LEGACY-1")["request"]
+        stored = B.load_request(self.root, request["request_id"])
+        stored.pop("reply_contract", None)
+        stored.pop("request_marker", None)
+        B.save_request(self.root, stored)
+        self.setup_sent(request)
+        result = self.ingest(request, "结论：已核对。\n[END-A]")
+        self.assertEqual(result["state"], "RECEIVED")
+        binding = B.load_request(
+            self.root, request["request_id"])["reply"]["binding"]
+        self.assertFalse(binding["require_request_marker"])
+        self.assertEqual(binding["level"], "end-marker")
+
+    def test_legacy_request_without_any_binding_keeps_caller_assertion(self):
+        # 既无契约也无结束标记的历史信封只能沿用调用方断言，但绑定级别如实
+        # 记为 caller-only，不与内容推导混为一谈。
+        request = self.prepare(message="旧请求正文",
+                               request_id="DRQ-TEST-LEGACY-2")["request"]
+        stored = B.load_request(self.root, request["request_id"])
+        stored.pop("reply_contract", None)
+        stored.pop("request_marker", None)
+        stored["end_marker"] = ""
+        B.save_request(self.root, stored)
+        self.setup_sent(request)
+        result = self.ingest(request, "结论：已核对。")
+        self.assertEqual(result["state"], "RECEIVED")
+        binding = B.load_request(
+            self.root, request["request_id"])["reply"]["binding"]
+        self.assertEqual(binding["level"], "caller-only")
 
 
 if __name__ == "__main__":
