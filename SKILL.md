@@ -1,6 +1,6 @@
 ---
 name: copilot
-description: "Copilot v10.2.0（Dot 主导）。①委托 Dot 承接/统筹/跟踪/续跑/收口、多阶段协调、跨会话恢复/PARTIAL 续跑、交付协调→加载；②要求 Copilot/SOL 独立 REVIEW，或要求评审优化→加载，只走复核/评审优化，不新增治理，评审优化≠正式 REVIEW；③简单修复、单步问答、普通 UI→不加载。优先级：委托 Dot、要求 REVIEW/评审优化、或恢复/续跑未指定方→加载，规模不否决；指定 ZCode 直接执行且无上述请求，或仅提及历史→不加载。"
+description: "Copilot v10.3.0（Dot 主导）。①委托 Dot 承接/统筹/跟踪/续跑/收口、多阶段协调、跨会话恢复/PARTIAL 续跑、交付协调→加载；②要求 Copilot/SOL 独立 REVIEW，或要求评审优化→加载，只走复核/评审优化，不新增治理，评审优化≠正式 REVIEW；③简单修复、单步问答、普通 UI→不加载。优先级：委托 Dot、要求 REVIEW/评审优化、或恢复/续跑未指定方→加载，规模不否决；指定 ZCode 直接执行且无上述请求，或仅提及历史→不加载。"
 when_to_use: >
   只看当前请求本身，不看任务规模或历史提及。①委托 Dot 承接/统筹/跟踪/续跑/收口，或多阶段
   协调、跨会话恢复、PARTIAL 续跑、交付协调 → 加载并走 Dot 链路；②明确要求 Copilot/SOL
@@ -11,7 +11,7 @@ when_to_use: >
   状态但未指定执行方 → 按 Dot 链路；请求指定 ZCode 直接执行且无上述请求 → 不加载（即使请求涉及跨会话或 PARTIAL 续跑）。只是讨论 PARTIAL/跨会话概念、不请求恢复或续跑，按单步问答处理。
 ---
 
-# copilot：轻量 Dot 通信层（v10.2.0）
+# copilot：轻量 Dot 通信层（v10.3.0）
 
 Copilot 是运行在 ZCode 内的**轻量 Dot 通信基础设施**：消息准备、单次发送许可、收发回执、
 状态与恢复，外加用户明确要求时的一次工程现场 REVIEW。**任务治理归 Dot**——承接、计划、
@@ -49,16 +49,21 @@ G4 只读复核与原生 Reviewer 均已正式退役（v8.0.0）：历史记录�
   REVIEW**。不是每个任务都需要 REVIEW。THINK 保留为只读别名（v8.4–v8.5 旧名称），读取
   时归一为 CONSULT。
 - **禁止自动触发 SOL PLAN / CONSULT**：生命周期认知调度默认策略为 `advise`（只物化义务并
-  打印命令，不自动发起普通认知调用）。
-  评审优化任务的强制主模型义务仍自动执行，但那是 CONSULT，**不是**独立 REVIEW。
+  打印命令，不自动发起普通认知调用）。评审优化识别出的强制主模型义务仍自动执行，但那是
+  CONSULT/Advisory，**不是**正式 REVIEW 登记；**Dot 的 PLAN/CONSULT 治理动作不会被机械转换成
+  SOL 调用**，也不得冒充正式 REVIEW。
 - **REVIEW 只在用户明确要求时**由 `cognition-review` 触发；强制 CONSULT 与独立 REVIEW
-  不可互相冒充或抵扣。
+  不可互相冒充或抵扣。本句只约束**触发方式**，**不豁免义务**：用户级规则要求对重大架构、
+  核心数据模型/接口/状态机、权限与安全、消息可靠性/持久化、协作治理规则变更做一次正式
+  REVIEW 的，按该规则在任务内执行并登记；Copilot 不据此自动派生，也不得据此宣称免于 REVIEW。
 - **授权闸门（v9.30.1）**：识别出请求 ≠ 已授权。`review_policy.call_authorization` 只从用户
   原始意图解析各模式 `granted`/`denied`/`unknown`；所有 Provider 调用都在
   `governance.authorize_cognition_call` 前判定，`unknown` 一律不发请求（记 `not-authorized`，
   既不是调用也不是成功）。一次授权按模式与次数消费，不被重试、续跑、义务或默认策略扩大。
 - **治理引擎是可选工具**：合同与完成条件、状态机、证据、G1–G3 仍完整可用，但只在用户显式
-  要求 Copilot 参与治理时启用；Dot 主导的任务只用通信与 REVIEW，不建第二套治理。
+  要求 Copilot 参与治理时启用；Dot 主导的任务只用通信与 REVIEW，不建第二套治理。启用时
+  Copilot 也只**记录与传输**：`lifecycle_owner=dot` 的任务不自行生成 PASS/CLOSED、PARTIAL
+  续跑或优先级结论，收口一律按 Dot 裁定执行。
 - 证据真实性、用户授权、commit/push 隔离与提交纪律完全保留；Dot 宣告收口不改变它们。
 
 ## 何时使用
@@ -102,8 +107,21 @@ REVIEW、评审优化时，**任务规模不构成否决**；请求确在恢复�
 ## 连接与通信（主路径）
 
 入口是 `scripts/dot_control.py`：本地确定性脚本，不联网、不启动浏览器、不调用模型。协议细则
-见 `references/dot.md`。Chrome 动作（读会话、点击发送、长回复落盘）由主 Agent 用
+见 `references/dot.md`。Chrome 动作（读会话、点击发送、长回复落地）由主 Agent 用
 `mcp__huashu-chrome__*` 在指定 `profile` + `tabId` 执行，再写回结果信封。
+
+**浏览器单实例**：同一 Dot 会话固定复用一个窗口与一个标签。动作前先
+`dot_control.py tab-plan --tabs-json <标签列表>` 拿确定性判定：`reuse`（已绑定标签仍在）
+> `rebind`（标签换了但会话唯一）> `create`（会话完全不存在才允许新建恰好一个）；
+`ambiguous` 只报告、不挑也不新建。之后每次浏览器调用都**显式带 `tabId`**，不调用 `tabs new`、
+不省略 `tabId`（省略会用本会话的新受控标签，等于新建）。发送、接收、ACK、轮询、重试都不新建
+标签。
+
+**通信文本落地**：`sent`/`reply`/`final` 文本只写任务作用域目录
+`<workspace>/.copilot-tasks/.dot/bridge/capture/`，由 `scripts/dot_capture.py` 完成
+（`serve` 一次性 loopback 接收端 / `store` 已有文本 / `verify` 规范化 SHA / `prune` 清理）。
+**禁止**用页面 `Blob` 下载到浏览器默认下载目录（本机即桌面），也禁止每次捕获新开空白标签；
+捕获文本不得作为交付物，任务合同与证据仍存现有任务存储。
 
 ### 一次往返
 
@@ -170,6 +188,21 @@ dot_control.py bridge-close --id <request> --disposition accepted --note <说明
 - `--root` 与 `--workspace` 等价；两者指向不同目录直接报错，不按 cwd 兜底。
 - `doctor` 对缺失注册表不再假失败，并检查 `identity`/`round-trip`。
 
+### 浏览器复用与捕获目录（v10.3，C11/C12）
+
+- `tab-plan --tabs-json <标签列表>`：只读给出 `action` 与 `instruction`（`reuse` / `rebind` /
+  `create` / `ambiguous` / `discover`），不改 `config.json`、不碰浏览器。**只有 `create` 才允许
+  新建一个标签**，且随后 `bind-session --confirm`；其余动作一律复用现有标签。
+- 队列里的请求、重试、对账、回传同样走已绑定标签；标签丢失先 `reconnect`/`bridge-rebind`，
+  不因“找不到”就新开。
+- `dot_capture.py serve --port <p> --max-captures 1 --idle-timeout <s>`：一次性 loopback
+  接收端，写盘后按页面声明 SHA 校验即退出，非常驻服务；`store`/`verify` 用于已有文本；
+  `prune [--apply]` 只删已 `DISPOSED` 且 SHA 与台账一致的捕获文件（不一致保留供核对）；
+  摘要按正文类型绑定台账字段（`sent` 比发送摘要、`reply` 比回执摘要，`final`/`other` 无
+  摘要槽一律保留），同请求其他类型正文的 SHA 相同也不清理。
+- 表单 POST 会把 `\\n` 变 `\\r\\n`：两侧统一 `dot_capture.normalize_text` 后再算 SHA。
+- 不修改浏览器全局下载设置，也不必改；正常收发不再产生下载。
+
 ### 不可逆约束
 
 1. 单次发送许可点击前消耗，失败不复位；并发只有一个 holder 成功。
@@ -225,7 +258,7 @@ dot_control.py bridge-close --id <request> --disposition accepted --note <说明
   台账的读改写都在 flock 内重读（锁外旧副本回写会丢已发布轮次）。不新增第二套 Dispatcher、
   无高频轮询、无无人值守点击。
 
-## 独立 REVIEW（仅用户明确要求）
+## 独立 REVIEW（用户明确要求时；不豁免用户级 REVIEW 义务）
 
 - 一次 `cognition-review`：零工具、单轮。材料必须包含目标与完成条件、相关项目规则/关键决策、
   完整 diff、必要关键文件内容、关键调用链与数据流、已执行测试及结果、未解决事项、需重点
@@ -252,23 +285,32 @@ dot_control.py bridge-close --id <request> --disposition accepted --note <说明
 
 合同、完成条件、状态机、证据登记、G1–G3 收口保持完整语义；本节只给入口与硬约束，细则见
 `references/runtime.md`（阶段机/驱动/认知调度）与 `references/workflow.md`（命令矩阵）。
+**治理裁决权仍归 Dot**：Copilot 只记录、存储与传输；`lifecycle_owner=dot` 的任务里，
+Copilot 不生成 PASS/CLOSED、PARTIAL 续跑或优先级结论，只执行 Dot 的裁定
+（`closure --by dot` 必须绑定同任务 DISPOSED/accepted 的 POST_PASS_REVIEW 回执）。
 
 ## 核心循环
 
+ZCode 自主执行是默认路径：理解目标、自行调查、自行决定工程计划与技术路线，然后实施与验证。
+`start` 只是可选的治理记录（合同、完成条件、证据、门禁），不是工程开工审批；**没有登记、
+没有 Dot 回复、没有 PLAN 都不阻止用户已授权的工程工作**。
+
 ```
-start（合同 + 完成条件 + 风险 + 任务类型 + 原始意图；同 task_id 拒绝重复建任务）
-  → 分级 T0–T3（用户原始意图是第一输入；文件类型/默认风险值不能单独决定不调用）
-  → 评审优化任务（T0–T3 均可）：强制一次真实主模型 CONSULT，兜底降级如实标记、不核销
-  → [T1/T2/T3，启动] cognition-consult A（understanding：目标理解/问题/风险/调查方向；默认 advise，仅物化义务并打印命令）
-  → plan（ZCode 本地计划）或 PARTIAL 自动派生工作项
-  → [T2/T3，调查后] cognition-plan B（方案比较/优先级/阶段目标；默认 advise）
-  → drive（本地求值：PASS 收口 / BLOCKED 停下 / 工作单）
-  → ZCode 执行 → ingest / record / criterion 回填（--file/--text/--capture-cmd 内联登记）
-  → [重大事件] cognition-consult C 动态追加（默认 advise，仅打印命令）；主代理自主采纳/调整/否决
-  → [T2/T3，最终工程验证完成后、收口前] cognition-consult E（综合判断；默认 advise）
-  → 用户回合 → input --consume → drive 继续
+ZCode 自主：理解 → 调查 → 计划（本地，技术决策）→ 实施 → 测试/验证
+  → [可选] start：登记合同/完成条件/风险/原始意图（治理记录，不是审批；同 task_id 拒绝重复）
+  → [可选] 需要 Copilot 治理时：drive（求值/工作单）→ 回填 evidence/record/criterion
+  → PARTIAL：启用治理引擎的任务继续派生；Dot 主导任务由 Dot 决定续跑
+  → PASS：lifecycle_owner=dot → 请求 Dot POST_PASS_REVIEW → Dot 裁定后用 --by dot 收口
+           zcode 主导（用户显式要求 Copilot 治理）→ G1–G3 通过后本地收口
 ```
 
+- **PLAN 不是默认前置**：`plan` 只在 ZCode 主动登记本地计划、用户明确要求、或 Dot 提出
+  跨阶段协调需要时使用；Copilot 从不以“缺少计划”阻止执行、派生或收口。
+- **认知窗口是可选建议**：引擎仍按 T0–T3 物化 A/B/C/E 窗口并打印命令，默认策略 `advise`
+  只给建议、不付费；`lifecycle_owner=dot` 时普通窗口不物化（评审优化的强制主模型义务是
+  唯一的例外，且仍需授权闸门放行）。窗口不是阶段、不是门禁，也不构成“必须先咨询”。
+- **评审优化不是正式 REVIEW**：识别到评审优化任务时建立一次真实主模型 CONSULT 义务，
+  兜底降级如实标记、不核销；正式 REVIEW 仍只在用户明确要求时执行。
 - **用户回合必须落地到状态**：Stop/UserPromptSubmit 把用户原文写入任务目录 `.user-inputs.jsonl`
   （`U<n>`，只记录、不解释、不推断授权）；主代理用 `input --consume <U> --block-id <B>
   --reason ...` 写成 decision 并只解除**对应**阻塞，或 `--dismiss` 说明为何不构成任务事实。
@@ -290,16 +332,21 @@ start（合同 + 完成条件 + 风险 + 任务类型 + 原始意图；同 task_
 | 阶段 | 含义 | 驱动行为 |
 |---|---|---|
 | RUNNING | 存在可领取工作项 | 工作单，退出码 10 |
-| PARTIAL | 条件未闭合 / 停摆 / 门禁缺口，但仍有可执行或可派生工作 | 派生后继续 |
-| PASS | 条件与 G1–G3 全过 | 收口为 CLOSED |
+| PARTIAL | 条件未闭合 / 停摆 / 门禁缺口，但仍有可执行或可派生工作 | 派生后继续（dot-led 由 Dot 决定续跑） |
+| PASS | 条件与 G1–G3 全过 | dot-led：移交 Dot POST_PASS_REVIEW/收口；zcode 主导：收口为 CLOSED |
 | BLOCKED | 所有剩余工作真实阻塞 | 退出码 11 |
 | CLOSED | 已收口 | 退出码 0；重开需用户授权 |
 
-- **PARTIAL 不是任务终点**：必须派生 `AUTO-C<n>`（未闭合条件）/`AUTO-R-<id>`（停摆或失败项）/
-  `AUTO-FIX-<F>`/`AUTO-VERIFY-<F>`/`AUTO-REPLAN`/`AUTO-NEXT` 并继续；G4 退役后不再派生
-  `AUTO-G4*`；
-  `continuation.required=true` 时不得以阶段报告收束回合。同一缺口已有 pending/running 项时
-  不再派生第二条；无进展时派生 `AUTO-REPLAN` 并要求实质不同的替代路线。
+- **PARTIAL 不是任务终点**：启用治理引擎的任务必须派生 `AUTO-C<n>`（未闭合条件）/
+  `AUTO-R-<id>`（停摆或失败项）/`AUTO-FIX-<F>`/`AUTO-VERIFY-<F>`/`AUTO-REPLAN`/`AUTO-NEXT`
+  并继续；G4 退役后不再派生 `AUTO-G4*`；`continuation.required=true` 时不得以阶段报告收束
+  回合。同一缺口已有 pending/running 项时不再派生第二条；无进展时派生 `AUTO-REPLAN` 并要求
+  实质不同的替代路线。**`lifecycle_owner=dot` 时续跑与收口由 Dot 裁定**：Copilot 记录事实与
+  证据，不替 Dot 判 PARTIAL 续跑、PASS 复盘或 CLOSED。
+- **dot-led 收口绑定**：`close_task` 对 `lifecycle_owner=dot` 的任务拒绝本地
+  `by != dot` 收口；`--by dot` 必须绑定同任务、`DISPOSED`、`disposition=accepted` 且首行回显
+  请求标识的 POST_PASS_REVIEW 回执。`drive` 在 dot-led 任务 PASS 后不再自动 CLOSED，而是
+  打印交给 Dot 的下一步并结束本轮。
 - **阻塞按工作项成立**：`block --work-item A2 [--criterion C2]` 只冻结该项及下游，单项缺授权
   不冻结其余工作；`block --scope task` 只在整体不可推进时使用。被阻塞项既无 `--criterion`
   也无自动归属时，求值列进 `unattributed_criteria` 并给出补齐命令，避免任务永远到不了真实
@@ -358,6 +405,11 @@ G1–G3 是基础事实检查，不等于要求普通任务执行高风险流程
 最终工程验证 → 收口 CONSULT（按策略）→ ZCode 独立验收 → G1–G3 收口；工作项关闭或 G1–G3
 通过都不代表验证完成。
 
+**治理主体（v10.3）**：G1–G3 是工程事实检查，不是治理裁决。`lifecycle_owner=dot` 的任务
+即使 G1–G3 全过，本地也不会自动 CLOSED：先走 POST_PASS_REVIEW 取得 Dot 裁定，再用
+`closure --close --by dot --dot-request <id>` 收口；`by=zcode-native` 会被拒绝。只有这样
+“Dot 是唯一任务治理主体”才落在可执行路径上，而不是一句文档承诺。
+
 **强制主模型义务**：收口同步之后另查 `require_primary_model=true` 的义务缺口——未由真实
 主模型答复、也无 `user-waived`/`external-block`/`superseded-by-newer`/`contract-amended`
 终态时失败关闭并打印补救命令；收口时补建的义务同样阻断。非强制义务未执行只提醒。
@@ -388,11 +440,14 @@ G1–G3 是基础事实检查，不等于要求普通任务执行高风险流程
 - 窗口：A 启动 CONSULT、B 调查后 PLAN、C 升级型事件 CONSULT、E 最终验证完成后的收口
   CONSULT（D 已退役，不得恢复）。默认 `advise` 只物化义务并打印命令；`auto` 才实际请求。
   等级不是门禁；义务保存打开时的等级快照，后续变化不回写。
+- 显式入口：`cognition-consult` / `cognition-plan` / `cognition-review`；采纳用
+  `cognition-accept` 登记（可选审计事实，不因代码已改、测试通过或 PASS 推断采纳）。
 - **没有硬性调用次数或 Token 上限**，但每次须有明确问题与决策价值；同一认知对象
   （合同＋材料＋问题＋阶段＋提示词版本）复用已有结论，不重复付费；再次调用须
   `--force --trigger <原因类型> --reason …` 并换新材料或阶段；只有升级型新信号
   （`risk-high`/`replan-history`/`reopened`）或合同实质修订才允许追加。
-- **评审优化任务强制一次真实主模型 CONSULT**：无论等级（含 T0）都打开 A 窗口，义务带
+- **评审优化任务强制一次真实主模型 Advisory（REVIEW 模式义务，不等于正式 REVIEW）**：
+  无论等级（含 T0）都打开 A 窗口，义务带
   `require_primary_model=true`；只有 `requested_model == actual_model`、`fallback_used=false`
   且已完成的调用才算满足。Astra 兜底成功如实记 `degraded`/`primary_model_confirmed=false`，
   结算 `failed`，不冒充真实 SOL 评审，不核销。识别只读用户原始意图（`start --intent`），
@@ -533,9 +588,24 @@ G1–G3 是基础事实检查，不等于要求普通任务执行高风险流程
 
 ## 版本
 
-当前 **v10.2.0**（Dot 会话连接与工作区绑定可靠性）：在 v10.1.0 的连接恢复与加载成本之上，
-补齐**会话发现与绑定、整机互斥发送、跨工作区隔离**。
+当前 **v10.3.0**（协作架构对齐）：把“Dot 是唯一任务治理主体”落到可执行路径，取消默认
+PLAN/CONSULT 前置，保留 v10.2.0 全部连接与可靠性能力。
 
+- **治理主体边界（v10.3）**：`lifecycle_owner=dot` 的任务，`continuation` 在工程 PASS 后返回
+  “等待 Dot 裁定”（`required=false`），`drive` 不再自动 CLOSED，而是打印 POST_PASS_REVIEW
+  交接并结束本轮；`close_task` 拒绝 `by != dot` 的本地收口，`--by dot` 仍必须绑定同任务
+  DISPOSED/accepted 的回执。工程 PASS、G1–G3 与治理 CLOSED 不再被混为一谈。
+- **取消默认 PLAN/认知前置（v10.3）**：核心循环改为 ZCode 自主执行；`plan` 与 A/B/C/E 窗口
+  只作可选建议（默认 `advise`），不再被文档写成必经步骤；dot-led 任务不物化普通窗口。
+- **修复（v10.3）**：`dot_progress.on_pass` 先判 `SKIPPED` 再要求 Dot 身份，跳过审查不再被
+  “缺身份”卡死（旧顺序让提示中的跳过出口失效）。
+- **单标签复用与捕获目录（v10.3，C11/C12）**：新增 `dot_link.plan_tabs` 与
+  `dot_control.py tab-plan`，浏览器动作前确定性判定 `reuse`/`rebind`/`create`/`ambiguous`/
+  `discover`，只有会话在浏览器中完全不存在才允许新建一个标签；所有浏览器调用必须显式带
+  `tabId`（省略等于用本会话的新受控标签，是标签增长的直接原因）。新增
+  `scripts/dot_capture.py`（`serve`/`store`/`verify`/`prune`）：通信文本只写
+  `<dot_root>/bridge/capture/`，一次性 loopback 接收端按页面 SHA 对账后退出；不再用
+  `Blob` 下载到桌面，也不再用 `target="_blank"` 每次开新标签。
 - **会话发现与绑定（v10.2）**：新增 `dot_session.py`（`discover`/`bind-session`/`verify`/
   `round_trip`/`tab_claims`），工作区 `.dot` 注册表按工作区与任务记录 Dot 身份、会话与标签；
   共享单会话下 `bound_elsewhere` 只提示，只有他工作区**在途请求或未释放租约**才阻断；
@@ -562,7 +632,8 @@ G1–G3 是基础事实检查，不等于要求普通任务执行高风险流程
 
 逐版本变更、设计理由与实测数据见 `references/history.md`；本文件只保留当前规则。
 
-**跨版本不变量**：G1–G3 收口 fail-closed、`closure_readiness` 收口准入、PARTIAL 强制续跑、
-认知 advisory（都不构成门禁）、REVIEW 仅用户明确要求、G4 已退役、零工具单轮与默认模型
-`gpt-6.2-sol`（Astra 可显式选择且是唯一单次兜底，最多两次尝试）+ `effort=high`、
-Provider/模型/凭据与授权边界不变、Dot 是唯一任务治理主体。
+**跨版本不变量**：G1–G3 收口 fail-closed、`closure_readiness` 收口准入、认知 advisory
+（都不构成门禁）、REVIEW 仅用户明确要求、G4 已退役、零工具单轮与默认模型 `gpt-6.2-sol`
+（Astra 可显式选择且是唯一单次兜底，最多两次尝试）+ `effort=high`、Provider/模型/凭据与
+授权边界不变、Dot 是唯一任务治理主体。**启用治理引擎时**，PARTIAL 仍不得静默停摆
+（dot-led 由 Dot 裁定续跑），dot-led 收口必须绑定 Dot 的 POST_PASS_REVIEW 回执。

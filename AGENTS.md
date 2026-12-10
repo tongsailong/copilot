@@ -19,8 +19,19 @@ SOL PLAN/CONSULT；REVIEW 只在用户明确要求时由 `gpt-6.2-sol` 零工具
 模型级/传输级故障时唯一的单次兜底目标）。没有第二认知通道、没有 `--model` 切换；兜底只有
 一次、同一认知对象、不写默认模型、不切 Provider、不产生第三次尝试。
 
-当前基线 **v10.2.0**（Dot 主导，Copilot 仅通信与 REVIEW）：
+当前基线 **v10.3.0**（Dot 主导，Copilot 仅通信与 REVIEW）：
 
+- **治理主体边界（v10.3）**：`lifecycle_owner=dot` 的任务，工程 PASS 后 `continuation` 返回
+  `required=false`（等待 Dot 裁定），`drive` 不再自动 CLOSED；`close_task` 拒绝
+  `by != dot` 的本地收口，`--by dot` 仍必须绑定同任务 DISPOSED/accepted 的
+  POST_PASS_REVIEW 回执。工程 PASS、G1–G3 与治理 CLOSED 保持区分；Copilot 只记录、
+  存储与传输 Dot 的决定。核心循环改为 ZCode 自主执行：`plan` 与 A/B/C/E 窗口是可选建议
+  （默认 `advise`），不是默认前置；dot-led 任务不物化普通窗口。
+- **浏览器单实例与捕获目录（v10.3，C11/C12）**：浏览器动作前先
+  `dot_control.py tab-plan`（`reuse` > `rebind` > 只有会话不存在才 `create`），所有
+  `mcp__huashu-chrome__*` 调用显式带 `tabId`，不调用 `tabs new`；通信文本只落
+  `<workspace>/.copilot-tasks/.dot/bridge/capture/`（`scripts/dot_capture.py`
+  的 `serve`/`store`/`verify`/`prune`），禁止 Blob 下载到桌面或每次捕获新开标签。
 - **会话绑定与整机互斥（v10.2）**：新增 `scripts/dot_session.py`（`discover`/`bind-session`/
   `verify`/`round_trip`/`tab_claims`），工作区 `.dot` 注册表按工作区与任务登记 Dot 身份、
   会话与标签；共享单会话下 `bound_elsewhere` 只提示，只有他工作区在途请求或未释放租约才阻断。
@@ -106,8 +117,10 @@ SOL PLAN/CONSULT；REVIEW 只在用户明确要求时由 `gpt-6.2-sol` 零工具
 与版本号无关、长期有效的
 关键约束：
 
-- **执行与续跑**：任务必须经 `start` / `drive` 进入状态机；PARTIAL 不是终点，
-  `continuation.required=true` 时必须继续派生/执行；阻塞按工作项成立，单项缺授权不冻结
+- **执行与续跑**：**启用治理引擎**时任务经 `start` / `drive` 进入状态机（`start` 是治理
+  记录，不是工程审批；用户已授权的工程工作不因未登记/未收到 Dot 回复/无计划而停）；PARTIAL
+  不是静默终点，`continuation.required=true` 时必须继续派生/执行；`lifecycle_owner=dot` 时
+  续跑与收口由 Dot 裁定，Copilot 只记录事实与证据。阻塞按工作项成立，单项缺授权不冻结
   其余工作；`drive` 用 `claims`（短租约）避免并发重复，回填/阻塞自动释放。
 - **用户回合必须落地**：用户批准/授权/解除阻塞先由钩子写入任务目录 `.user-inputs.jsonl`
   （`U<n>`，只记录不推断授权），再由 `input --consume U --block-id B --reason`（或

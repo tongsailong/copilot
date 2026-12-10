@@ -134,20 +134,23 @@ class SkillEntryTests(unittest.TestCase):
         self.assertIn("不把未履行的义务记为已核销", self.doc)
         # F7/F9：直接执行 + 评审优化必须归入评审优化链路；元数据与正文对义务范围一致。
         self.assertIn("没有要求评审优化", self.doc)
-        self.assertIn("评审优化在已登记任务内建立真实主模型 CONSULT", self.doc)
         self.assertIn("生命周期认知调度默认策略为 `advise`", self.doc)
-        self.assertIn("评审优化在已登记任务内建立真实主模型 CONSULT", wtu)
-        # 核心循环不得把日常 PLAN/CONSULT 写成自动执行（默认 advise）。
-        self.assertNotIn("动态追加；主代理自主采纳", self.doc)
-        for macro in ("cognition-consult A（understanding", "cognition-plan B（方案比较",
-                      "cognition-consult C 动态追加", "cognition-consult E（综合判断"):
-            self.assertIn(macro, self.doc)
+        # v10.3：ZCode 自主执行是默认路径，PLAN/认知窗口不是必经前置。
         loop = self.doc.split("## 核心循环", 1)[1].split("**用户回合必须落地到状态**", 1)[0]
-        for label in ("cognition-consult A", "cognition-plan B",
-                      "cognition-consult C", "cognition-consult E"):
-            line = next(l for l in loop.splitlines() if label in l)
-            self.assertIn("advise", line, f"{label} 未标注默认 advise：{line.strip()}")
-        self.assertIn("评审优化任务（T0–T3 均可）：强制一次真实主模型 CONSULT", loop)
+        self.assertIn("ZCode 自主", loop)
+        self.assertIn("plan` 只在", self.doc)
+        self.assertNotIn("→ plan（ZCode 本地计划）或 PARTIAL 自动派生工作项", self.doc)
+        # 认知窗口仍记录在引擎内，但只是可选建议，不得写成默认执行。
+        for macro in ("A 启动 CONSULT", "B 调查后 PLAN",
+                      "C 升级型事件 CONSULT", "E 最终验证完成后的收口"):
+            self.assertIn(macro, self.doc)
+        self.assertIn("窗口不是阶段、不是门禁", loop)
+        self.assertNotIn("评审优化任务（T0–T3 均可）：强制一次真实主模型 CONSULT", self.doc)
+        # dot-led 的收口边界必须写进正文（不是只写在 references）。
+        self.assertIn("lifecycle_owner=dot", loop)
+        self.assertIn("请求 Dot POST_PASS_REVIEW", loop)
+        self.assertIn("close_task", self.doc)
+        self.assertIn("by != dot", self.doc)
 
     def test_version_and_cognition_call_only(self):
         version = current_version()

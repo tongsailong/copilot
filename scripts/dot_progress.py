@@ -2417,13 +2417,9 @@ def on_pass(root: str | None, *, state_path: str, state: dict | None = None,
         })
         _log(loop, "post_pass_stale", superseded=old_id)
         save_progress(root, loop)
-    if not (loop.get("dot_identity") or {}).get("dot_id"):
-        loop["status"] = STATUS_CONTINUATION
-        save_progress(root, loop)
-        raise STORE.DotNeedsUser(
-            "任务已 PASS，但推进循环没有登记 Dot 身份，无法进入 POST_PASS_REVIEW；"
-            "请先 progress-init --dot-id/--chat-id 或显式跳过审查。")
     if post.get("state") == "SKIPPED":
+        # 显式跳过审查不需要 Dot 身份：审查已决定不做，不能再用“缺身份”卡住，
+        # 否则错误提示里给的跳过出口就是无效的（旧顺序先查身份）。
         if not post.get("delivery_plan"):
             save_progress(root, loop)
             return {"action": "awaiting_delivery", "phase": "PASS",
@@ -2431,6 +2427,12 @@ def on_pass(root: str | None, *, state_path: str, state: dict | None = None,
                     "command": f"dot_control.py progress-delivery --state {state_path}"}
         save_progress(root, loop)
         return {"action": "ready", "phase": "PASS", "status": loop["status"]}
+    if not (loop.get("dot_identity") or {}).get("dot_id"):
+        loop["status"] = STATUS_CONTINUATION
+        save_progress(root, loop)
+        raise STORE.DotNeedsUser(
+            "任务已 PASS，但推进循环没有登记 Dot 身份，无法进入 POST_PASS_REVIEW；"
+            "请先 progress-init --dot-id/--chat-id 或显式跳过审查。")
     if post.get("state") in ("REVIEWED", "DELIVERY_READY"):
         stale = str(post.get("progress_digest") or "") != snapshot["progress_digest"]
         if stale:

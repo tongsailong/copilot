@@ -164,6 +164,66 @@ def reconnect(root: str | None = None, *, tabs, reason: str = "",
                 detail="config.tab_id 已按 URL 会话身份重绑（身份未变）")
 
 
+def plan_tabs(root: str | None = None, *, tabs) -> dict:
+    """浏览器动作前的确定性计划（v10.3，C11）：复用 > 重绑 > 新开（仅当不存在）。
+
+    只回答“该用哪个标签、什么条件下才允许新建”，不操作浏览器、不改任何状态。
+    新建是最后手段，且只在**同一个 Dot 会话在浏览器里完全不存在**时给出。
+    """
+    root = root or STORE.dot_root()
+    config = PROGRESS.load_config(root)
+    dot_id, chat_id = _identity_of(config)
+    rows = normalize_tabs(tabs)
+    bound_tab = str(config.get("tab_id") or "")
+    base = {
+        "schema": "copilot-dot-tab-plan/v1",
+        "dot_id": dot_id,
+        "chat_id": chat_id,
+        "profile": str(config.get("profile") or ""),
+        "bound_tab_id": bound_tab,
+        "observed_tabs": len(rows),
+        "dot_tabs": [],
+    }
+    if not dot_id or not chat_id:
+        return dict(base, action="discover", tab_id="",
+                    reason="config.json 缺少 Dot 身份：先只读列标签并显式 bind-session",
+                    instruction=("mcp__huashu-chrome__tabs action=list → "
+                                 "dot_control.py discover --tabs-file <f> → "
+                                 "dot_control.py bind-session --tab-id <tab> --confirm；"
+                                 "不要为了“先打开”而新建标签"))
+    matched, others = _match_tabs(rows, dot_id, chat_id)
+    base["dot_tabs"] = [{"tab_id": item["tab_id"], "url": item["url"]}
+                        for item in matched]
+    base["other_sessions"] = [
+        {"tab_id": item["tab_id"],
+         "dot_id": item["identity"]["dot_id"],
+         "chat_id": item["identity"]["chat_id"]} for item in others]
+    if not matched:
+        return dict(base, action="create", tab_id="",
+                    reason="浏览器中不存在该 Dot 会话标签：允许新建恰好一个",
+                    instruction=("按原会话 URL "
+                                 f"https://chatgpt.com/dots/{dot_id}~{chat_id} "
+                                 "新建恰好一个标签并 bind-session --confirm；"
+                                 "之后所有操作都显式带该 tabId"))
+    unique = sorted({item["tab_id"] for item in matched})
+    if len(unique) > 1:
+        return dict(base, action="ambiguous", tab_id="",
+                    reason="同一 Dot 会话出现在多个标签里：不替调用方挑，也不新建",
+                    instruction=("人工选定一个标签保留，其余按安全规则关闭；"
+                                 "选定后 bind-session --confirm"))
+    tab = matched[0]
+    tab_id = str(tab["tab_id"])
+    if tab_id == bound_tab:
+        return dict(base, action="reuse", tab_id=tab_id,
+                    reason="已绑定标签仍在浏览器中：直接复用",
+                    instruction=(f"本次所有浏览器操作都显式带 tabId={tab_id}；"
+                                 "不要调用 tabs new，也不要省略 tabId"))
+    return dict(base, action="rebind", tab_id=tab_id,
+                reason="该会话标签存在但 config.tab_id 指向旧标签",
+                instruction=("先 dot_control.py reconnect --tabs-json <列表> "
+                             "改绑，再用新 tabId 操作；不新建标签"))
+
+
 def _request_link_records(request: dict) -> list[dict]:
     rows = request.get("rebind_history")
     return [row for row in rows if isinstance(row, dict)] if isinstance(
