@@ -1,6 +1,6 @@
 ---
 name: copilot
-description: "Copilot v10.1.0（Dot 主导）。①委托 Dot 承接/统筹/跟踪/续跑/收口、多阶段协调、跨会话恢复/PARTIAL 续跑、交付协调→加载；②要求 Copilot/SOL 独立 REVIEW，或要求评审优化→加载，只走复核/评审优化，不新增治理，评审优化≠正式 REVIEW；③简单修复、单步问答、普通 UI→不加载。优先级：委托 Dot、要求 REVIEW/评审优化、或恢复/续跑未指定方→加载，规模不否决；指定 ZCode 直接执行且无上述请求，或仅提及历史→不加载。"
+description: "Copilot v10.2.0（Dot 主导）。①委托 Dot 承接/统筹/跟踪/续跑/收口、多阶段协调、跨会话恢复/PARTIAL 续跑、交付协调→加载；②要求 Copilot/SOL 独立 REVIEW，或要求评审优化→加载，只走复核/评审优化，不新增治理，评审优化≠正式 REVIEW；③简单修复、单步问答、普通 UI→不加载。优先级：委托 Dot、要求 REVIEW/评审优化、或恢复/续跑未指定方→加载，规模不否决；指定 ZCode 直接执行且无上述请求，或仅提及历史→不加载。"
 when_to_use: >
   只看当前请求本身，不看任务规模或历史提及。①委托 Dot 承接/统筹/跟踪/续跑/收口，或多阶段
   协调、跨会话恢复、PARTIAL 续跑、交付协调 → 加载并走 Dot 链路；②明确要求 Copilot/SOL
@@ -11,7 +11,7 @@ when_to_use: >
   状态但未指定执行方 → 按 Dot 链路；请求指定 ZCode 直接执行且无上述请求 → 不加载（即使请求涉及跨会话或 PARTIAL 续跑）。只是讨论 PARTIAL/跨会话概念、不请求恢复或续跑，按单步问答处理。
 ---
 
-# copilot：轻量 Dot 通信层（v10.1.0）
+# copilot：轻量 Dot 通信层（v10.2.0）
 
 Copilot 是运行在 ZCode 内的**轻量 Dot 通信基础设施**：消息准备、单次发送许可、收发回执、
 状态与恢复，外加用户明确要求时的一次工程现场 REVIEW。**任务治理归 Dot**——承接、计划、
@@ -144,6 +144,31 @@ dot_control.py bridge-close --id <request> --disposition accepted --note <说明
   `identity_verified=false` 的历史标签不算数，dot/chat 与请求标记绑定照常校验。换标签不放宽
   任何身份判定（`wrong_tab`/`wrong_dot` 语义不变），也不构成对“跨会话回复”的接受。
 - 拿不到可信标签列表时停在当前状态并报告，**不猜**。
+
+### 会话发现与工作区绑定（v10.2）
+
+身份只能从 URL 解析；没有已登记身份时不要手抄、不要拿其他工作区的 config：
+
+- `discover --tabs-json <标签列表> [--peer-workspace <ws>]`：只读列出 Dot 会话、标签与
+  占用（`available`/`bound_here`/`in_use_task`/`in_use_peer`/`ambiguous`）。
+- `bind-session --tab-id <标签> --confirm [--task-id <id>] [--rebind]`：显式绑定本工作区
+  （或任务）到单个会话。身份取自该标签 URL；缺 `--confirm` 不写。**本机只有一个 Dot
+  会话时共用它**：其他工作区的静态绑定只报 `bound_elsewhere`、不阻止绑定；只有对端
+  **在途请求或未释放租约**才拒绝（本工作区其他任务的在途请求照旧拒绝）。换身份必须
+  `--rebind`；换标签时 `link_history.from_tab_id` 记旧标签。`auto_send` 不变。
+- `verify [--tabs-json ...] [--task-id <id>]`：核验身份、标签、占用、任务归属与**真实
+  往返**（`DISPOSED` + accepted + 有 `strict/equivalence/rendered` 发送证明；`claimed`
+  不算）。`ready` 才表示连接可用。
+- **整机会话锁**（跨工作区互斥，发送前一刻强制）：`bridge-permit` 消耗许可前取写锁，
+  被其他工作区持有时退出码 4 且许可仍未消费；`bridge-close`/`FAILED`/`lease-release`
+  释放。写锁过期需 `--break-stale-write` + `--old-executor-confirmed-stopped` 人工接管。
+  只读查看用 `session-lock-status`，手工操作用 `session-lock-acquire/-release --holder`。
+  锁在 `<tmp>/copilot-dot-session-locks/`，按会话身份分键、TTL 120 s
+  （`COPILOT_DOT_LOCK_ROOT` 可改目录）。
+- `attach` 的 `attached` 只表示“身份与标签已配置”，`verified` 才表示有真实往返；
+  `status` 与 `verify` 同义，`next` 给可执行命令。本地预检不等于浏览器已连接。
+- `--root` 与 `--workspace` 等价；两者指向不同目录直接报错，不按 cwd 兜底。
+- `doctor` 对缺失注册表不再假失败，并检查 `identity`/`round-trip`。
 
 ### 不可逆约束
 
@@ -508,22 +533,26 @@ G1–G3 是基础事实检查，不等于要求普通任务执行高风险流程
 
 ## 版本
 
-当前 **v10.1.0**（连接可靠性 + 奥卡姆精简）：在 v10.0.0 轻量通信层上补齐**自主恢复**与
-**默认加载成本**两条主线。
+当前 **v10.2.0**（Dot 会话连接与工作区绑定可靠性）：在 v10.1.0 的连接恢复与加载成本之上，
+补齐**会话发现与绑定、整机互斥发送、跨工作区隔离**。
 
-- **会话身份与标签定位分离（P1-A/P1-B）**：`dot_link.parse_dot_url` 从
+- **会话发现与绑定（v10.2）**：新增 `dot_session.py`（`discover`/`bind-session`/`verify`/
+  `round_trip`/`tab_claims`），工作区 `.dot` 注册表按工作区与任务记录 Dot 身份、会话与标签；
+  共享单会话下 `bound_elsewhere` 只提示，只有他工作区**在途请求或未释放租约**才阻断；
+  `verify` 结合 `--tabs-json`/`--tabs-file` 给出 `tab_unobserved`/`identity_ok` 与真实往返。
+- **整机会话锁（v10.2）**：`bridge-permit` 消耗单次许可前取整机写锁（TTL 120 s，
+  `COPILOT_DOT_LOCK_ROOT` 可覆盖，键 `sha256(dot_id|chat_id|profile)[:16]`），
+  `bridge-close`/`FAILED`/`lease-release` 释放，外锁 exit 4；新增
+  `session-lock-status|acquire|release`。锁只约束共用同一锁根与 profile 的 v10.2 参与方，
+  不隔离聊天历史。
+- **v10.1 基线继续有效**：会话身份与标签定位分离（`dot_link.parse_dot_url` 从
   `chatgpt.com/dots/<dot_id>~<chat_id>` 确定性解析身份；`reconnect` 唯一匹配才改写
   `config.tab_id`，`bridge-rebind` 只换在途请求的定位器（状态、许可、正文、身份不变，不重发）；
-  回执校验接受“经 URL 身份核验”的历史标签，未核验的仍 `wrong_tab`。新增 `dot_link.py` 与
-  `reconnect`/`bridge-rebind` 两个 CLI，`attach` 可带 `--tabs-json` 附带 `link`。
-- **SessionStart 不再全量遍历（P1-C）**：`task_index.py` 以 `state.json`/收件箱的
-  `mtime+size` 签名缓存只读投影，普通新会话只读指针成本下降约 4–5 倍（P50 520ms → ~112ms），
-  输出逐行不变；索引损坏或输入变化自动回退全量。
-- **SKILL.md 默认加载量减半（P2-A）**：治理引擎细则（状态机细节、PWW、认知义务/统计、
-  Context Engine、效能观测）收敛到 `references/`，正文只留入口、硬约束与指针；协议总字节从
-  97.8 KB 降到约 45 KB，必要规则全部保留（逐一映射到 references）。
-- **治理引擎裁剪（P2-B）**：默认路径去重，治理能力按 KEEP/SIMPLIFY/REMOVE/DEFER 清点，
-  Dot 仍是唯一治理主体，通信与历史兼容完整保留。
+  回执校验接受“经 URL 身份核验”的历史标签，未核验的仍 `wrong_tab`）；SessionStart 不再全量
+  遍历（`task_index.py` 的 `mtime+size` 签名索引，普通新会话只读指针成本约降 4–5 倍，输出
+  逐行不变，索引损坏或输入变化自动回退全量）；SKILL.md 默认加载量减半（治理细则归位
+  `references/`，必要规则全部保留）；治理引擎裁剪（Dot 仍是唯一治理主体，通信与历史兼容
+  完整保留）。
 - 以下 v10.0.0/v9.30.x 基线继续有效：`attach` 一次给出连接事实（身份每次重读、不触发认知）、
   `bridge-open`/`bridge-close` 合并准备与入账（安全判断不合并，许可仍点击前独立消耗）、
   `bridge-list` 紧凑、`bridge-ingest` 批量、渲染投影同浏览器折叠；授权闸门

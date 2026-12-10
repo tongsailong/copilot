@@ -589,3 +589,69 @@ dot_control.py bridge-close --id <request> --disposition accepted --note <说明
 列表（MCP 不可用、扩展桥断开）时停在当前状态并报告；扩展桥本身的恢复仍是**有人值守**的
 huashu-chrome「重连」动作，重连后从 `PAUSED`/`SEND_UNKNOWN`/`awaiting_reply` 只读恢复，
 禁止因“重连了”就重发。
+
+## 16 会话发现、工作区绑定与连接核验（v10.2）
+
+**问题**：v10.1 之前，Dot 身份只能由人手工 `configure` 写入
+`<workspace>/.copilot-tasks/.dot/config.json`。即使浏览器里已有可用 Dot 标签，Python 侧
+既不能枚举、也不能选择、更不能验证；新工作区（例如 designwise）会一直停在身份为空。
+同时 `attach` 在该状态下仍返回 `attached=true`，`doctor` 因 `load_json(default=None)` 对
+缺失文件返回 `{}` 而对全新工作区给出两条假失败，真正的问题（没有身份）反而看不到。
+`--root` 被 `attach`/`configure`/`config-show`/`activity` 用 `--workspace` 重新解析后
+静默丢弃，是跨工作区误绑通道。
+
+**命令**（`dot_control.py`，全部只读写 `.copilot-tasks/.dot/`）：
+
+- `discover --tabs-file|--tabs-json [--peer-workspace <ws> ...]`：只读枚举观测到的 Dot
+  会话，按 `(dot_id, chat_id)` 分组，给出每个标签的占用（config 绑定 / 在途请求 / 未释放
+  租约 / 对端工作区）和状态：`available`、`bound_here`、`in_use_task`、`in_use_peer`、
+  `ambiguous`（同一会话出现在多个标签）。非 Dot URL 只计数，不猜。
+- `bind-session --tab-id <标签> [--select <dot_id|chat_id|dot~chat|序号>] --confirm
+  [--task-id <id>] [--rebind] [--peer-workspace <ws> ...]`：显式绑定。
+  - 身份只取自该标签 URL；`--confirm` 缺失时只校验、绝不写入。
+  - 多个候选会话必须 `--tab-id`/`--select` 显式指定，脚本不替调用方挑。
+  - **共用会话语义**：本机只有一个 Dot 会话时，多个工作区必须共用它。其他工作区的
+    静态 `config.json` 绑定只是“休息中的归属”，只报告 `bound_elsewhere`，不阻止绑定；
+    只有**对端在途请求或未释放租约**（`source=request|lease`、`blocking=true`）才拒绝，
+    并说明“等其上一条请求处置后再绑定，不并发接管”。本工作区其他任务的在途请求照旧拒绝。
+  - 身份不变只换标签（崩溃恢复）允许，`link_history.from_tab_id` 记**旧**标签；
+    工作区或任务已绑定另一个会话时必须 `--rebind`。
+  - 写入 `config.json`（`identity_source=observed-tab-url`、`bound_at`、`bound_url`、
+    `link_history`），可选写 `bindings/<task_id>.json` 作为任务级归属。`auto_send` 永远
+    保持原值（默认 false），绑定不是发送授权。
+- `verify [--tabs-file|--tabs-json] [--task-id <id>] [--peer-workspace ...]`：核验身份完整、
+  标签仍是同一会话、无活动占用、任务归属一致，并从请求台账取**真实往返**证据：
+  `DISPOSED` + `disposition=accepted` + `reply.sha256` + `sent_proof.level ∈
+  {strict, equivalence, rendered}`。`claimed` 不算往返。状态：
+  `ready`/`unverified`/`identity-missing`/`tab-missing`/`tab-mismatch`/
+  `claim-conflict`/`task-binding-mismatch`，并附可执行的 `next`。
+- `attach`：`attached` 只表示“身份与 `tab_id` 已配置”，不再是恒真；`verified` 表示该会话
+  存在已接受的真实往返；`status` 与 `verify` 同义并附 `next`。`connection=local-precheck`
+  不变：本地预检不等于浏览器或登录会话已被观测。
+- `doctor`：缺失的 v1/v2 注册表按“无此文件”处理；新增 `identity`、`round-trip` 检查。
+  全新工作区 `ok=false` 是**准确**结论，原因指向身份缺失而不是 schema 误报。
+
+**整机会话锁（跨工作区互斥）**：工作区内的在途请求与浏览器租约只对本工作区可见，
+另一个工作区在同一会话里准备发送时看不见它们。因此：
+
+- 锁文件放在整机共享的临时目录（`COPILOT_DOT_LOCK_ROOT` 可覆盖；默认
+  `<tmp>/copilot-dot-session-locks/`），按 `sha256(dot_id|chat_id|profile)` 分键；
+  标签 id 与工作区**不参与分键**（它们是定位器，不是身份）。
+- 语义与浏览器租约一致：被他人持有 → `DotConflict`（退出码 4）；写锁过期需
+  `break_stale_write` + `old_executor_confirmed_stopped` 双标志人工接管，不自动抢占；
+  过期的读锁可直接接管并记录 `preempted_from`。TTL 默认 120 s。
+- `bridge-permit` 在**消耗单次许可前**取写锁（取锁失败时许可仍未消费），把
+  `session_lock`（holder/workspace/task/request/expires）记进请求信封；
+  `bridge-close`、`FAILED` 入账与 `lease-release` 释放它。同一请求重试不重签许可。
+- 命令：`session-lock-status [--dot-id --chat-id --profile]`（只读）、
+  `session-lock-acquire --holder ... [--ttl --read-only --break-stale-write
+  --old-executor-confirmed-stopped]`、`session-lock-release --holder ...`；
+  `lease-acquire`/`lease-release` 在工作区已绑定身份时同步取/放整机锁，未绑定身份时
+  只取本地租约并在回执里说明。
+
+**作用域**：`--root` 与 `--workspace` 等价，给出两个不同目录时直接 `DotError`（退出码 2），
+不再按 cwd 兜底。CLI 每次调用只解析一个工作区。
+
+**边界**：发现、绑定、核验、锁命令都不操作浏览器、不联网、不调用模型、不发送消息；浏览器
+标签列表仍由主 Agent 只读取得。绑定不是授权，也不改变单次发送许可、租约与其他不可逆约束。
+

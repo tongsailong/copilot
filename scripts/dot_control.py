@@ -23,6 +23,7 @@ import dot_link as LINK
 import dot_observer as OBS
 import dot_progress as PROGRESS
 import dot_registry as REG
+import dot_session as SESSION
 import dot_store as STORE
 import dot_update as UPDATE
 
@@ -297,7 +298,7 @@ def cmd_attach(args):
     缓存缺失或损坏都不影响连接，只是 `warm=false`。
     """
     started = time.perf_counter()
-    root = STORE.dot_root(args.workspace)
+    root = args.root
     link: dict = {}
     if getattr(args, "tabs_file", "") or getattr(args, "tabs_json", ""):
         # 自动重连与本地预检合并成一次调用（v10.1）：主 Agent 只读给出标签列表，
@@ -361,6 +362,39 @@ def cmd_attach(args):
     except (TypeError, ValueError):
         # 缓存只是线索：计数字段坏了不阻断本地预检，按 1 重写（F8）。
         count = 1
+    # 身份完整才叫“已绑定”；真实往返证据单独判定。两者都不成立时绝不报成功
+    # （v10.2：v10.1 之前 identity 为空仍返回 attached=true）。
+    identity_pair = (current["dot_id"].strip().lower(),
+                     current["chat_id"].strip().lower())
+    complete = bool(identity_pair[0] and identity_pair[1] and current["tab_id"])
+    trip = SESSION.round_trip(root, identity_pair, requests=requests)
+    if not identity_pair[0] or not identity_pair[1]:
+        status = "identity-missing"
+        next_steps = [
+            "发现会话：dot_control.py discover --tabs-file <标签列表>",
+            "显式绑定：dot_control.py bind-session --tab-id <标签> --confirm",
+        ]
+    elif not current["tab_id"]:
+        status = "tab-missing"
+        next_steps = [
+            "重连：dot_control.py reconnect --tabs-json <标签列表>",
+            "或绑定：dot_control.py bind-session --tab-id <标签> --confirm",
+        ]
+    elif not trip["verified"]:
+        status = "unverified"
+        next_steps = [
+            "完成一次真实往返：bridge-open → bridge-permit → 发送 → "
+            "bridge-ingest → bridge-close，再 attach 复验",
+        ]
+    else:
+        status = "ready"
+        next_steps = [
+            "创建请求：dot_control.py bridge-open --kind ... --task-id ... "
+            "--message-file ... --section ...",
+            "点击前：dot_control.py bridge-permit --id <id> --holder <token>",
+            "回执：dot_control.py bridge-close --id <id> --disposition accepted",
+        ]
+    binding = SESSION.load_binding(root, args.task_id) if args.task_id else None
     record = {
         "schema": "copilot-dot-session/v1",
         "dot_id": current["dot_id"],
@@ -373,6 +407,9 @@ def cmd_attach(args):
         "last_at": STORE.now_iso(),
         "last_task_id": args.task_id or str(cached.get("last_task_id") or ""),
         "identity_source": "config.json",
+        "status": status,
+        "verified": bool(trip["verified"]),
+        "verified_request_id": str(trip.get("request_id") or ""),
         "note": "热缓存只记录上次连接事实；身份每次从 config.json 重读，缓存不是凭证",
     }
     STORE.ensure_dir(os.path.dirname(cache_path))
@@ -386,13 +423,19 @@ def cmd_attach(args):
     return {
         # attach 只是本地预检：身份来自 config.json、活动请求来自本地目录，
         # 不代表浏览器标签页/登录会话已被观测或可复用（v10.0 REVIEW F4）。
-        "attached": True,
+        # v10.2：attached 只表示“身份与标签已配置”，不再是恒真；`verified`
+        # 才表示存在该会话已接受的真实往返记录。
+        "attached": complete,
+        "verified": bool(trip["verified"]),
+        "status": status,
         "connection": "local-precheck",
         "browser_verified": False,
         "at": record["last_at"],
         "identity": dict(identity, identity_source="config.json"),
         "link": link,
         "task": task,
+        "task_binding": binding or {},
+        "round_trip": trip,
         "active_requests": summary,
         "active_count": active_count,
         "attention": [row["request_id"] for row in attention],
@@ -407,13 +450,41 @@ def cmd_attach(args):
         },
         "cost": {"elapsed_ms": elapsed, "browser": False, "model_calls": 0,
                  "scanned": ["config.json", "bridge/requests", SESSION_CACHE]},
-        "next": [
-            "创建请求：dot_control.py bridge-open --kind ... --task-id ... "
-            "--message-file ... --section ...",
-            "点击前：dot_control.py bridge-permit --id <id> --holder <token>",
-            "回执：dot_control.py bridge-close --id <id> --disposition accepted",
-        ],
+        "next": next_steps,
     }
+
+
+def _peer_roots(args) -> list[str]:
+    """`--peer-workspace`（可重复）→ 对端 `.dot` 根目录。"""
+    return [STORE.dot_root(item) for item
+            in (getattr(args, "peer_workspace", None) or []) if item]
+
+
+def cmd_discover(args):
+    """只读列出观测到的 Dot 会话、身份与占用（v10.2）。"""
+    return SESSION.discover(args.root, tabs=_observed_tabs(args),
+                            peers=_peer_roots(args),
+                            workspace=args.workspace or None)
+
+
+def cmd_bind_session(args):
+    """显式把工作区/任务绑定到一个已观测的 Dot 会话（v10.2）。"""
+    return SESSION.bind(
+        args.root, tabs=_observed_tabs(args), tab_id=args.tab_id or "",
+        select=args.select or "", confirm=bool(args.confirm),
+        task_id=args.task_id or "", profile=args.profile or "",
+        note=args.note or "", peers=_peer_roots(args),
+        rebind=bool(args.rebind), workspace=args.workspace or None)
+
+
+def cmd_verify(args):
+    """核验连接：身份、标签观测、占用冲突、任务归属与真实往返（v10.2）。"""
+    given = bool(getattr(args, "tabs_file", "")
+                 or getattr(args, "tabs_json", ""))
+    return SESSION.verify(
+        args.root, tabs=_observed_tabs(args) if given else None,
+        task_id=args.task_id or "", peers=_peer_roots(args),
+        workspace=args.workspace or None)
 
 
 def cmd_bridge_open(args):
@@ -482,15 +553,76 @@ def cmd_bridge_close(args):
     return {"request_id": args.id,
             "state": str(request.get("state") or ""),
             "recorded": request.get("recorded") or {},
-            "disposed": request.get("disposed") or {}}
+            "disposed": request.get("disposed") or {},
+            "session_lock": _release_request_lock(args.root, request)}
+
+
+def _session_target(root: str, request: dict) -> tuple[tuple[str, str], str]:
+    identity = SESSION.request_identity(request)
+    profile = str((request.get("browser") or {}).get("profile") or "")
+    return identity, profile
+
+
+def _release_request_lock(root: str, request: dict) -> dict:
+    """按信封里记下的 holder 释放整机会话锁；不猜、不代他人解锁。"""
+    record = request.get("session_lock") or {}
+    holder = str(record.get("holder") or "")
+    if not holder:
+        return {"released": False, "reason": "no_session_lock"}
+    identity = (str(record.get("dot_id") or ""), str(record.get("chat_id") or ""))
+    try:
+        return SESSION.release_session_lock(
+            identity, str(record.get("profile") or ""), holder=holder)
+    except STORE.DotError as exc:
+        return {"released": False, "reason": str(exc)}
 
 
 def cmd_bridge_permit(args):
-    return BRIDGE.consume_permit(args.root, args.id, args.holder)
+    """点击前消耗单次发送许可；同时取得整机会话锁（v10.2）。
+
+    单次许可只防同一请求重发，挡不住另一个工作区在同一会话里并发发送——
+    工作区内的请求台账彼此不可见。所以消耗许可前先取整机锁：取锁失败时许可
+    仍未消费；许可消耗失败时把刚取的锁释放，不留悬空占用。
+    """
+    request = BRIDGE.load_request(args.root, args.id)
+    identity, profile = _session_target(args.root, request)
+    lock = SESSION.acquire_session_lock(
+        identity, profile, workspace=args.workspace, holder=args.holder,
+        task_id=str(request.get("task_id") or ""), request_id=args.id,
+        purpose=f"bridge-permit:{args.id}", write=True)
+    try:
+        payload = BRIDGE.consume_permit(args.root, args.id, args.holder)
+    except Exception:
+        SESSION.release_session_lock(identity, profile, holder=args.holder)
+        raise
+    request = BRIDGE.load_request(args.root, args.id)
+    request["session_lock"] = {
+        key: lock.get(key) for key in
+        ("dot_id", "chat_id", "profile", "workspace", "task_id",
+         "request_id", "holder", "acquired_at", "expires_at",
+         "write_in_flight", "pid")}
+    BRIDGE.save_request(args.root, request)
+    if isinstance(payload, dict):
+        payload["session_lock"] = request["session_lock"]
+    return payload
 
 
 def cmd_bridge_clear_write(args):
     return BRIDGE.clear_write(args.root, args.id, args.holder, args.note)
+
+
+def _ingest_one(root: str, *, result=None, result_path: str = "") -> dict:
+    """吸收一个结果；请求进入 FAILED 终态时同时释放整机会话锁。"""
+    payload = BRIDGE.ingest_result(root, result=result,
+                                   result_path=result_path)
+    if not isinstance(payload, dict):
+        return payload
+    if str(payload.get("state") or "") != "FAILED":
+        return payload
+    payload = dict(payload)
+    payload["session_lock"] = _release_request_lock(
+        root, payload.get("request") or {})
+    return payload
 
 
 def cmd_bridge_ingest(args):
@@ -504,16 +636,16 @@ def cmd_bridge_ingest(args):
             result = json.loads(args.result_json)
         except json.JSONDecodeError as exc:
             raise STORE.DotError(f"--result-json 不是合法 JSON：{exc}") from exc
-        return BRIDGE.ingest_result(args.root, result=result)
+        return _ingest_one(args.root, result=result)
     files = [item for item in (args.result_file or []) if str(item).strip()]
     if not files:
         raise STORE.DotError("bridge-ingest 需要 --result-file 或 --result-json")
     if len(files) == 1:
-        return BRIDGE.ingest_result(args.root, result_path=files[0])
+        return _ingest_one(args.root, result_path=files[0])
     ingested = []
     for path in files:
         try:
-            payload = BRIDGE.ingest_result(args.root, result_path=path)
+            payload = _ingest_one(args.root, result_path=path)
         except STORE.DotError as exc:
             # 非事务批处理（v10.0 REVIEW F10）：已入账的文件保持原样，报告
             # 最后已持久化的阶段与失败文件；继续从该文件重试，不回退、不重发。
@@ -682,12 +814,42 @@ def cmd_lease_status(args):
     return STORE.lease_status(args.root, args.profile, args.tab_id)
 
 
+def _configured_identity(root: str) -> tuple[tuple[str, str], str]:
+    config = PROGRESS.load_config(root)
+    identity = (str(config.get("dot_id") or ""), str(config.get("chat_id") or ""))
+    return identity, str(config.get("profile") or "google-chrome")
+
+
 def cmd_lease_acquire(args):
-    return STORE.acquire_lease(
-        args.root, args.profile, args.tab_id, args.holder, args.purpose,
-        ttl_s=args.ttl, write=args.write,
-        break_stale_write=args.break_stale_write,
-        old_executor_confirmed_stopped=args.old_executor_confirmed_stopped)
+    """获取浏览器租约；工作区已绑定会话时同时取整机会话锁（v10.2）。
+
+    浏览器租约只写在本工作区目录里，另一个工作区看不到；整机锁保证“同一个
+    Dot 会话在同一时刻只有一个工作区在写”。未绑定会话的工作区只取本地租约
+    （没有会话身份可加锁），并在回执里明确说明。
+    """
+    identity, profile = _configured_identity(args.root)
+    lock = None
+    if identity[0] and identity[1]:
+        lock = SESSION.acquire_session_lock(
+            identity, profile, workspace=args.workspace, holder=args.holder,
+            purpose=args.purpose or "lease-acquire",
+            ttl_s=max(float(args.ttl), 0.0), write=bool(args.write),
+            break_stale_write=bool(args.break_stale_write),
+            old_executor_confirmed_stopped=bool(
+                args.old_executor_confirmed_stopped))
+    try:
+        lease = STORE.acquire_lease(
+            args.root, args.profile, args.tab_id, args.holder, args.purpose,
+            ttl_s=args.ttl, write=args.write,
+            break_stale_write=args.break_stale_write,
+            old_executor_confirmed_stopped=args.old_executor_confirmed_stopped)
+    except Exception:
+        if lock:
+            SESSION.release_session_lock(identity, profile, holder=args.holder)
+        raise
+    return dict(lease, session_lock=lock,
+                note=("" if lock else
+                      "工作区未绑定 Dot 会话身份，只取本地浏览器租约"))
 
 
 def cmd_lease_heartbeat(args):
@@ -697,8 +859,54 @@ def cmd_lease_heartbeat(args):
 
 
 def cmd_lease_release(args):
-    return STORE.release_lease(args.root, args.profile, args.tab_id,
-                               args.holder)
+    released = STORE.release_lease(args.root, args.profile, args.tab_id,
+                                   args.holder)
+    identity, profile = _configured_identity(args.root)
+    lock = {"released": False, "reason": "no_session_identity"}
+    if identity[0] and identity[1]:
+        try:
+            lock = SESSION.release_session_lock(identity, profile,
+                                                holder=args.holder)
+        except STORE.DotError as exc:
+            lock = {"released": False, "reason": str(exc)}
+    return {"lease": released, "session_lock": lock}
+
+
+def cmd_session_lock_status(args):
+    """只读查看整机会话锁（默认取本工作区绑定的会话身份）。"""
+    identity = (args.dot_id or "", args.chat_id or "")
+    profile = args.profile or ""
+    if not identity[0] or not identity[1]:
+        configured, configured_profile = _configured_identity(args.root)
+        identity = identity if identity[0] and identity[1] else configured
+        profile = profile or configured_profile
+    if not identity[0] or not identity[1]:
+        raise STORE.DotError(
+            "会话锁需要 dot_id 与 chat_id：先在当前工作区绑定会话，"
+            "或用 --dot-id/--chat-id 显式给出")
+    return SESSION.read_session_lock(identity, profile)
+
+
+def cmd_session_lock_acquire(args):
+    identity, profile = _configured_identity(args.root)
+    if args.dot_id or args.chat_id:
+        identity = (args.dot_id or "", args.chat_id or "")
+    return SESSION.acquire_session_lock(
+        identity, args.profile or profile, workspace=args.workspace,
+        holder=args.holder, task_id=args.task_id or "",
+        request_id=args.request_id or "", purpose=args.purpose or "",
+        ttl_s=args.ttl, write=not args.read_only,
+        break_stale_write=bool(args.break_stale_write),
+        old_executor_confirmed_stopped=bool(
+            args.old_executor_confirmed_stopped))
+
+
+def cmd_session_lock_release(args):
+    identity, profile = _configured_identity(args.root)
+    if args.dot_id or args.chat_id:
+        identity = (args.dot_id or "", args.chat_id or "")
+    return SESSION.release_session_lock(identity, args.profile or profile,
+                                        holder=args.holder)
 
 
 def cmd_queue_add(args):
@@ -758,12 +966,29 @@ def cmd_doctor(args):
           "浏览器操作租约可用" if STORE.fcntl is not None
           else "缺少 fcntl，浏览器写操作必须失败关闭")
     check("root", os.path.isdir(root), root)
-    legacy = STORE.load_json(REG.legacy_path(root), None)
-    v2 = STORE.load_json(REG.registry_path(root), None)
+    # 缺失文件必须按“无此文件”处理：`load_json(path, None)` 对缺失返回 `{}`，
+    # 曾让全新工作区稳定出现两条假失败（v10.2）。
+    legacy = STORE.load_optional_json(REG.legacy_path(root))
+    v2 = STORE.load_optional_json(REG.registry_path(root))
     check("legacy-v1", legacy is None or legacy.get("schema") == REG.LEGACY_SCHEMA,
-          "无 v1 或 schema 正确")
+          "无 v1 或 schema 正确"
+          if legacy is None or legacy.get("schema") == REG.LEGACY_SCHEMA
+          else f"v1 schema 不合法：{legacy.get('schema')}")
     check("registry-v2", v2 is None or v2.get("schema") == REG.SCHEMA,
-          "无 v2 或 schema 正确")
+          "无 v2 或 schema 正确"
+          if v2 is None or v2.get("schema") == REG.SCHEMA
+          else f"v2 schema 不合法：{v2.get('schema')}")
+    identity = PROGRESS.config_identity(root)
+    complete = bool(identity["dot_id"] and identity["chat_id"]
+                    and identity["tab_id"])
+    check("identity", complete,
+          "身份与受控标签齐全" if complete
+          else "缺少 dot_id/chat_id/tab_id：先 discover 再 bind-session --confirm")
+    trip = SESSION.round_trip(
+        root, (identity["dot_id"].lower(), identity["chat_id"].lower()))
+    check("round-trip", bool(trip["verified"]),
+          f"已有已接受的真实往返：{trip.get('request_id')}" if trip["verified"]
+          else "还没有该会话已接受的真实往返：连接只能算 local-precheck")
     in_flight = [item.get("request_id") for item in BRIDGE.list_requests(root)
                  if item.get("write_in_flight")]
     check("write_in_flight", not in_flight,
@@ -890,7 +1115,7 @@ def cmd_progress_status(args):
 
 # ── v9.28：自动接管配置、活动账本、Dispatcher 与交付步骤机 ──────────────────
 def cmd_configure(args):
-    root = STORE.dot_root(args.workspace)
+    root = args.root
     return PROGRESS.configure(
         root, dot_id=args.dot_id or "", chat_id=args.chat_id or "",
         display_name=args.display_name or "", profile=args.profile,
@@ -900,13 +1125,13 @@ def cmd_configure(args):
 
 
 def cmd_config_show(args):
-    root = STORE.dot_root(args.workspace)
+    root = args.root
     return {"config": PROGRESS.load_config(root),
             "identity": PROGRESS.config_identity(root)}
 
 
 def cmd_activity(args):
-    root = STORE.dot_root(args.workspace)
+    root = args.root
     if args.summary:
         return EVENTS.summary(root, task_id=args.task_id)
     return {"events": EVENTS.list_events(
@@ -1006,6 +1231,38 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true",
                    help="只给判定结果，不改写 config.json")
     p.add_argument("--reason", default="")
+
+    p = add("discover", cmd_discover,
+            "只读发现观测到的 Dot 会话：身份、标签、占用与可绑定状态")
+    p.add_argument("--tabs-file", default="")
+    p.add_argument("--tabs-json", default="")
+    p.add_argument("--peer-workspace", action="append", default=[],
+                   help="对端工作区（可重复），用于识别跨工作区占用")
+
+    p = add("bind-session", cmd_bind_session,
+            "显式绑定工作区/任务到单个已观测 Dot 会话（唯一匹配 + 冲突拒绝）")
+    p.add_argument("--tabs-file", default="")
+    p.add_argument("--tabs-json", default="")
+    p.add_argument("--tab-id", default="",
+                   help="要保持的受控标签；同一会话多标签时必须显式指定")
+    p.add_argument("--select", default="",
+                   help="dot_id / chat_id / <dot_id>~<chat_id> / 1 起序号")
+    p.add_argument("--task-id", default="",
+                   help="可选：同时登记任务级归属 bindings/<task_id>.json")
+    p.add_argument("--profile", default="")
+    p.add_argument("--note", default="")
+    p.add_argument("--peer-workspace", action="append", default=[])
+    p.add_argument("--rebind", action="store_true",
+                   help="工作区或任务已绑定另一个会话时，显式换绑")
+    p.add_argument("--confirm", action="store_true",
+                   help="确认写入；缺少时只做校验并拒绝写入")
+
+    p = add("verify", cmd_verify,
+            "核验连接：身份、标签观测、占用冲突、任务归属与真实往返")
+    p.add_argument("--tabs-file", default="")
+    p.add_argument("--tabs-json", default="")
+    p.add_argument("--task-id", default="")
+    p.add_argument("--peer-workspace", action="append", default=[])
 
     p = add("registry-init", cmd_registry_init, "只读迁移 v1 注册表到 v2")
     p = add("registry-create", cmd_registry_create, "新建长期责任")
@@ -1354,6 +1611,32 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tab-id", required=True)
     p.add_argument("--holder", required=True)
 
+    p = add("session-lock-status", cmd_session_lock_status,
+            "查看整机会话锁（跨工作区互斥，只读）")
+    p.add_argument("--dot-id", default="")
+    p.add_argument("--chat-id", default="")
+    p.add_argument("--profile", default="")
+    p = add("session-lock-acquire", cmd_session_lock_acquire,
+            "获取/续租整机会话锁")
+    p.add_argument("--holder", required=True)
+    p.add_argument("--dot-id", default="")
+    p.add_argument("--chat-id", default="")
+    p.add_argument("--profile", default="")
+    p.add_argument("--task-id", default="")
+    p.add_argument("--request-id", default="")
+    p.add_argument("--purpose", default="")
+    p.add_argument("--ttl", type=float, default=SESSION.SESSION_LOCK_TTL_S)
+    p.add_argument("--read-only", action="store_true",
+                   help="只登记读占用；发送前必须取写锁")
+    p.add_argument("--break-stale-write", action="store_true")
+    p.add_argument("--old-executor-confirmed-stopped", action="store_true")
+    p = add("session-lock-release", cmd_session_lock_release,
+            "释放整机会话锁")
+    p.add_argument("--holder", required=True)
+    p.add_argument("--dot-id", default="")
+    p.add_argument("--chat-id", default="")
+    p.add_argument("--profile", default="")
+
     p = add("queue-add", cmd_queue_add, "追加队列项")
     p.add_argument("--kind", required=True)
     p.add_argument("--ref", required=True)
@@ -1495,7 +1778,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = add("configure", cmd_configure,
             "登记 Dot 身份与自动接管（用户显式动作；不发送消息）")
-    p.add_argument("--workspace", required=True)
+    p.add_argument("--workspace", default="",
+                   help="工作区根目录；与全局 --root 等价（默认自动发现）")
     p.add_argument("--dot-id", default="")
     p.add_argument("--chat-id", default="")
     p.add_argument("--display-name", default="")
@@ -1507,11 +1791,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--note", default="")
 
     p = add("config-show", cmd_config_show, "查看自动接管配置")
-    p.add_argument("--workspace", required=True)
+    p.add_argument("--workspace", default="")
 
     p = add("activity", cmd_activity,
             "查看本地活动账本（不是 Dot 页面 Activity）")
-    p.add_argument("--workspace", required=True)
+    p.add_argument("--workspace", default="")
     p.add_argument("--task-id", default="")
     p.add_argument("--responsibility-id", default="")
     p.add_argument("--event-type", default="", choices=("",) +
@@ -1584,11 +1868,38 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_scope(args) -> tuple[str, str]:
+    """把 `--root` 与 `--workspace` 收敛成同一工作区（v10.2）。
+
+    v10.1 之前，`--root` 只在 main 里转成 `.dot` 根，而 `attach`/`configure`/
+    `config-show`/`activity` 又各自用 `--workspace`（缺省空串）重新解析，导致
+    `--root <A>` 被静默丢弃、实际按 cwd 读写另一个工作区。这里统一解析一次：
+    两者都给出时必须指向同一目录，否则明确拒绝，避免跨工作区误绑。
+    """
+    workspace = str(getattr(args, "workspace", "") or "").strip()
+    root = str(getattr(args, "root", "") or "").strip()
+
+    def norm(path: str) -> str:
+        return os.path.abspath(os.path.expanduser(path))
+
+    if workspace and root and norm(workspace) != norm(root):
+        raise STORE.DotError(
+            f"--workspace 与 --root 指向不同工作区（{norm(workspace)} != "
+            f"{norm(root)}）；一次调用只能绑定一个工作区")
+    chosen = norm(workspace or root) if (workspace or root) else \
+        STORE.workspace_root(None)
+    return STORE.dot_root(chosen), chosen
+
+
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     # 模块统一以 `.copilot-tasks/.dot` 为根；CLI 接收工作区根目录。
-    args.root = STORE.dot_root(args.root)
+    try:
+        args.root, args.workspace = _resolve_scope(args)
+    except STORE.DotError as exc:
+        _emit({"ok": False, "error": str(exc)})
+        return 2
     try:
         payload = args.func(args)
     except STORE.DotNeedsUser as exc:

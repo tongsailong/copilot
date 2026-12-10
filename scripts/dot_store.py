@@ -370,6 +370,17 @@ def load_json(path: str, default=None, *, required: bool = False):
         raise DotError(f"JSON 损坏：{path}（{exc}）") from exc
 
 
+def load_optional_json(path: str):
+    """文件不存在时返回 None（区别于 `load_json` 的空 dict 默认值）。
+
+    用于“缺失即正常”的检查（如 doctor 的旧注册表探测）：调用方需要区分
+    “文件不存在”和“文件存在但内容为空”，否则会把正常状态误判成 schema 错误。
+    """
+    if not os.path.isfile(path):
+        return None
+    return load_json(path, None)
+
+
 def write_json_atomic(path: str, value: object) -> str:
     directory = os.path.dirname(os.path.abspath(path))
     ensure_dir(directory)
@@ -571,6 +582,54 @@ def lease_status(root: str | None, profile: str, tab_id: int | str) -> dict:
         "path": path,
         "lease": lease,
     }
+
+
+def list_leases(root: str | None = None) -> list[dict]:
+    """列出本地浏览器租约（只读），用于会话占用判定。
+
+    返回 [{profile, tab_id, holder, purpose, held, expired, corrupt, file}]；
+    心跳新鲜度按租约自己的 `expires_at` 判断，不替调用方推断。
+    """
+    root = root or dot_root()
+    directory = os.path.join(root, "bridge", "locks")
+    rows: list[dict] = []
+    try:
+        names = sorted(os.listdir(directory))
+    except FileNotFoundError:
+        return rows
+    now = datetime.now().astimezone()
+    for name in names:
+        if not name.endswith(".lock"):
+            continue
+        path = os.path.join(directory, name)
+        try:
+            lease = load_json(path, {})
+        except DotError:
+            rows.append({"file": name, "corrupt": True, "held": False,
+                         "expired": True})
+            continue
+        if not isinstance(lease, dict) or not lease:
+            continue
+        try:
+            expires = parse_iso(lease.get("expires_at"))
+        except DotError:
+            rows.append({"file": name, "corrupt": True, "held": False,
+                         "expired": True, "lease": lease})
+            continue
+        fresh = expires > now
+        rows.append({
+            "file": name,
+            "profile": str(lease.get("profile") or ""),
+            "tab_id": str(lease.get("tab_id") or ""),
+            "holder": str(lease.get("holder") or ""),
+            "purpose": str(lease.get("purpose") or ""),
+            "write_in_flight": bool(lease.get("write_in_flight")),
+            "heartbeat_at": str(lease.get("heartbeat_at") or ""),
+            "expires_at": str(lease.get("expires_at") or ""),
+            "held": bool(fresh),
+            "expired": not fresh,
+        })
+    return rows
 
 
 def acquire_lease(root: str | None, profile: str, tab_id: int | str,
