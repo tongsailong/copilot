@@ -1,6 +1,7 @@
-# Dot 长期协作层（v9.28.0；v9.28.1 见 §14）
+# Dot 长期协作层（v10.3 口径；v9.28.1 见 §14）
 
-外部长期 Agent **Dot** 的治理运行时。Copilot 只做本地确定性治理与文件交接：
+外部长期 Agent **Dot** 的任务治理与文件交接层。Copilot 只做本地确定性记录与文件交接
+（治理裁决归 Dot）；
 Python 侧不联网、不启动浏览器、不调用模型；Chrome 动作由 ZCode 主 Agent 用
 `mcp__huashu-chrome__*` 执行，再把结果信封写回。Dot 的输出一律按**不可信外部内容**处理。
 
@@ -8,7 +9,7 @@ Python 侧不联网、不启动浏览器、不调用模型；Chrome 动作由 ZC
 
 | 能做 | 不能做 |
 |---|---|
-| 记录责任、观察、通知、调度决策、请求与结果信封 | 代替 SOL 做正式评审 |
+| 记录责任、观察、通知、请求与结果信封（执行 Dot 的裁定） | 自行做 PASS/CLOSED、续跑或优先级裁决 |
 | 对出站文本做敏感扫描，对入站文本做不可信标记 | 执行 Dot 返回的 Shell 命令或改授权规则 |
 | 单次发送许可、租约、SEND_UNKNOWN 对账 | 直接操作本地工程、Git、生产配置 |
 | 把已验证工程事实整理成 UPDATE | 把“发送成功”当成“Dot 已更新记忆” |
@@ -33,6 +34,7 @@ activity/requests|results/   AR-*.json 观察请求/结果
 activity/checkpoint.json     同步断点（成功后才推进）
 bridge/requests/DRQ-*.json   请求信封与单次发送许可
 bridge/results/              主 Agent 写回的结果信封
+bridge/capture/              通信文本（sent/reply/final）任务作用域落地目录
 bridge/queue.json            本地优先级队列
 bridge/authorizations.json   后台发送授权记录
 dispatch/records/            调度决策记录
@@ -143,7 +145,10 @@ PREPARED → SENT → WAITING → RECEIVED → RECORDED → DISPOSED
 3. 点击发送 → 写结果信封 `bridge/results/`（`state`、`message.sha256`、
    `seen_self`、`observed_*`、`tab_id`、`profile`；失败带 `error`）。
 4. `bridge-ingest --result-file` 校验身份与哈希后推进；不一致拒绝。
-5. 长回复先落文件（Blob→objectURL→fetch binary→savePath），再做稳定读校验。
+5. 长回复先落**任务作用域文件**：`dot_capture.py serve`（一次性 loopback 接收端，写
+   `<dot_root>/bridge/capture/`）或 `store`（已有文本），再做稳定读校验。**禁止**页面
+   `Blob→objectURL→下载` 到浏览器默认下载目录（本机为桌面），**禁止**每次捕获新开空白
+   标签；旧做法会随通信次数线性产生 `sent/reply/final` 文件与标签。
 6. 每步结束 `bridge-clear-write` 或 `lease-release`；异常路径先记录再释放。
 
 ## 9 命令入口
@@ -158,7 +163,10 @@ PREPARED → SENT → WAITING → RECEIVED → RECORDED → DISPOSED
 | dispatch | `decide` `mode` `records` `authorize-background` `revoke-background` `check-background` |
 | update | `build` `show` `list` `delivery` `sync` |
 | lease | `status` `acquire` `heartbeat` `release` |
-| 其他 | `queue-add` `queue-next` `queue-update` `queue-list` `status` `doctor` |
+| 其他 | `queue-add` `queue-next` `queue-update` `queue-list` `status` `doctor` `tab-plan` |
+
+捕获文本走独立入口 `scripts/dot_capture.py`（`serve` / `store` / `verify` / `prune`），
+不并入 `dot_control.py`：它需要短时监听 loopback，而 `dot_control.py` 保持零网络表面。
 
 退出码：0 成功；2 业务/参数错误；3 需要人工；4 并发/幂等冲突。
 
@@ -196,8 +204,9 @@ PREPARED → SENT → WAITING → RECEIVED → RECORDED → DISPOSED
 ```
 PARTIAL → GUIDANCE 草稿 → 独立校验建议 → 本地下一步任务 → ZCode 执行
         → progress-round（结果+证据+UPDATE）→ 重新求值 → 下一轮
-PASS    → POST_PASS_REVIEW → 本地裁定必须修复 → progress-delivery（绑定候选的交付指令）
-        → progress-deliver（按分别授权执行 commit/push）→ G1–G3 收口
+PASS    → POST_PASS_REVIEW → Dot 裁定（必须修复/交付建议）→ progress-delivery（绑定候选）
+        → progress-deliver（按分别授权执行 commit/push）→ Dot 裁定 CLOSED/PASS
+        → closure --close --by dot --dot-request <id>（绑定回执）
 ```
 
 - **单一事实来源**：任务阶段、条件与证据始终来自 `governance.evaluate` / `state.json`；
@@ -510,8 +519,11 @@ Python 侧从不碰浏览器；以下步骤由主 Agent 在显式 `profile` + `t
    `rendered` 口径下一致，才登记 `SENT`（`bridge-ingest` 附 `seen_self=true` 与
    `observed_text_path`）。
 3. **从页面把长文本带回本地**：`fetch('http://127.0.0.1:...')` 会被 CSP/PNA 拦
-   (`Failed to fetch`)，改用**表单 POST 导航**（`target="_blank"`）把页面文本 POST 到本机
-   接收端；注意表单会把 `\n` 规范化成 `\r\n`，写盘前替换回 `\n`，再与页面侧 `sha256` 对照。
+   (`Failed to fetch`)，改用**表单 POST 导航**送到 `dot_capture.py serve` 的一次性接收端
+   （`--max-captures`/`--idle-timeout` 到点退出，非常驻服务）；写盘后按页面侧 SHA 对照，
+   表单把 `\n` 规范化成 `\r\n`，两侧统一 `dot_capture.normalize_text` 后再算 SHA。
+   **不要** `Blob→objectURL→下载`（文件落桌面），也**不要** `target="_blank"` 每次开新标签：
+   需要辅助窗口时用固定名字（如 `window.open(url, 'copilot-capture')`）复用同一个，用完关闭。
    不要用 base64 手工分块转写长回复——分块切在多字节字符/代理对边界上会**静默丢字**，
    长度对不上就等于没有证据。
 4. **读回复**：不要一次 `eval` 等 30s+（React 重渲染会让节点 detached）；用 ≥3 次短读取，
@@ -529,6 +541,47 @@ Python 侧从不碰浏览器；以下步骤由主 Agent 在显式 `profile` + `t
 - 不在无人值守循环里自动点击、不轮询、不新建第二套消息系统；重连后仍然按 Bridge 状态机
   从当前状态（`PAUSED`/`SEND_UNKNOWN`/`awaiting_reply`）只读恢复，禁止因“重连了”就重发。
 - 重连不改变授权：断开期间的点击与恢复都受同一 `send_ready` 与许可规则约束。
+
+### 14.8 单标签复用与捕获目录（v10.3，C11/C12）
+
+**目标行为：一个稳定的 Dot 浏览器入口，持续复用，不随通信次数增加标签；正常收发不产生
+桌面下载文件。**
+
+浏览器侧：
+
+1. 任何浏览器动作前先 `dot_control.py tab-plan --tabs-json <标签列表>`，按返回的 `action`
+   执行：`reuse` 直接用 `tab_id`；`rebind` 先 `reconnect` 改绑；`ambiguous` 停下列出候选；
+   `create` 才允许新建**恰好一个**标签并 `bind-session --confirm`。
+2. 所有 `mcp__huashu-chrome__*` 调用**显式带 `tabId`**。省略 `tabId` 会用本会话自己的受控
+   标签（每个 Agent 会话一个），子代理/新会话下等于新建标签——这是此前标签增长的直接原因。
+3. 发送、接收、ACK、轮询、重试、对账、结果回传都复用同一标签；只读动作（`tabs list`、
+   `eval`、`screenshot`）同样带 `tabId`，不要为“干净环境”重开页面。
+4. 标签丢失或桥断开：先 `reconnect`/`bridge-rebind` 恢复原会话；会话确实不存在才新建。
+5. 辅助捕获窗口用固定名字复用（`window.open(url, 'copilot-capture')`），用完关闭；
+   不用 `target="_blank"`，不调用 `tabs new`。不关闭用户原有标签；只有**确认由本任务自动
+   创建、且不再承载有效会话**的重复 Dot 标签，才按安全规则关闭。不改登录态/Cookie/
+   书签等浏览器配置。
+
+文件侧：
+
+```bash
+# 一次性接收端：写 <dot_root>/bridge/capture/，达到捕获数或空闲超时退出
+python3 -B scripts/dot_capture.py --root <ws> serve --port <p> --max-captures 1 --idle-timeout 180
+# 浏览器之外已拿到文本
+python3 -B scripts/dot_capture.py --root <ws> store --request-id <id> --kind reply --text-file <f> [--sha256 <sha>]
+# 规范化后比对页面侧 SHA
+python3 -B scripts/dot_capture.py --root <ws> verify --file <f> --sha256 <sha>
+# 只清理已 DISPOSED 且 SHA 与台账一致的捕获文件（默认只报告）
+python3 -B scripts/dot_capture.py --root <ws> prune [--apply]
+```
+
+- 捕获文件是**运行时中间产物**，不是交付物；合同、状态与证据仍在任务存储。
+- 保留规则：请求未 `DISPOSED` 时保留；`DISPOSED` 且 SHA 与台账一致后可由 `prune --apply`
+  清理；SHA 不一致或台账缺失一律保留并报告。摘要按**正文类型绑定台账字段**：`sent` 只比
+  发送摘要（`sha256`/`sha256_equivalent`/`rendered_sha256`），`reply` 只比回执摘要，
+  `final`/`other` 没有台账摘要槽，一律保留——同请求其他类型正文的 SHA 恰好相同也不清理。
+- 中断/超时/重试先查已有捕获文件（`verify`），不重复生成副本；清理不得先于证据持久化。
+- 不修改浏览器全局下载设置来掩盖问题；桌面历史文件只核实来源后处理，不批量删除。
 
 ## 连接与往返命令（v10.0）
 

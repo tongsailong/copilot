@@ -4,10 +4,10 @@
 Copilot 做轻量协作治理：任务合同、工作项、证据、审计、本地 G1–G3，以及认知
 生命周期调度（A 启动 / B 规划 / C 事件 / D 里程碑 / E 收口）。
 `cognition-consult` / `cognition-plan` / `cognition-review` 是显式模型调用入口；其余生命周期命令
-（`start` / `plan` / `record` / `criterion` / `closure` 等）和 `drive` 在默认
-`--cognition auto` 下会顺带执行**至多 1 条** recommended 调度义务（1 次请求，失败只
-记录、不阻断），因此“不调用模型”只对 `--cognition off` / `advise`、读命令与测试进程
-成立。认知结论只是参考输入，工程执行与技术决策始终由 ZCode 主代理完成。
+（`start` / `plan` / `record` / `criterion` / `closure` 等）和 `drive` 在默认策略 `advise`
+下只物化义务并打印命令，不发起付费调用；`--cognition auto` 或任务级 `auto` 才顺带执行
+**至多 1 条** recommended 调度义务（1 次请求，失败只记录、不阻断）。`lifecycle_owner=dot`
+的任务由 Dot 判断与收口，本地 `close_task` 拒绝 `by != dot` 的收口。认知结论只是参考输入，工程执行与技术决策始终由 ZCode 主代理完成。
 
 常用命令::
 
@@ -56,7 +56,7 @@ import model_inference as MI  # noqa: E402
 # `agent_policy` 只服务 `agent-policy` 子命令，且不参与 `build_parser` 的默认值，
 # 因此在命令内部按需导入（其余三个模块被 argparse 默认值引用，顶层导入无法省）。
 
-__version__ = "10.2.0"
+__version__ = "10.3.0"
 
 
 class CLIError(Exception):

@@ -8319,6 +8319,18 @@ def close_task(path: str, *, by: str = "zcode-native", cognition_entry: str = ""
     if cache is None:
         cache = {}
     state = load_state(path)
+    if bool((state.get("closure") or {}).get("closed")):
+        return state["closure"]
+    # 治理主体边界（v10.3）：`lifecycle_owner=dot` 表示任务判断与收口由 Dot 负责，
+    # 本地不能把工程 PASS 自行写成 CLOSED。dot-led 收口必须由 Dot 裁定绑定
+    # （`--by dot` + 同任务 DISPOSED/accepted 的 POST_PASS_REVIEW 回执），
+    # 否则就是 Copilot 替 Dot 做治理决定——这与“Dot 唯一治理决策主体”冲突。
+    if str(state.get("lifecycle_owner") or "") == "dot" and str(by) != "dot":
+        raise GovernanceError(
+            "该任务 lifecycle_owner=dot：收口裁定归 Dot，本地不能以 "
+            f"by={by} 自行 CLOSED。先用 Bridge 走完 POST_PASS_REVIEW"
+            "（DISPOSED/accepted），再用 closure --close --by dot "
+            "--dot-request <request_id> 收口。")
     # 收口主体必须可核对（v10.0）：写 `by dot` 不是来源字符串，而是“Dot 已就
     # 同一任务作出裁定”的事实，必须有同任务、已处置且 accepted 的回执摘要
     # 绑定。只写一个来源名等于让执行方自证；缺绑定直接失败关闭。
@@ -9057,8 +9069,18 @@ def _evaluate_core(state: dict, *, cache: dict | None = None,
         if quality.get("verdict") == PWW:
             reason = ("G1–G3 通过，质量结论为已接受的 PASS_WITH_WARNINGS（"
                       + "、".join(quality.get("accepted_ids") or []) + "）")
-        commands = ["copilot_auto.py drive --state <state>（收口）",
-                    "或 copilot_dispatch.py closure --state <state> --close"]
+        if str(state.get("lifecycle_owner") or "") == "dot":
+            # Dot 主导：PASS 只是工程事实，收口裁定归 Dot。本地把“条件与门禁
+            # 已过”直接写成 CLOSED，等于 Copilot 替 Dot 做治理决定（v10.3）。
+            commands = [
+                "准备 POST_PASS_REVIEW 材料并通过 Bridge 请求 Dot 裁定"
+                "（bridge-open --kind POST_PASS_REVIEW）",
+                "Dot 裁定 CLOSED/PASS 后：copilot_dispatch.py closure --state <state> "
+                "--close --by dot --dot-request <request_id>",
+            ]
+        else:
+            commands = ["copilot_auto.py drive --state <state>（收口）",
+                        "或 copilot_dispatch.py closure --state <state> --close"]
         return {
             "phase": "PASS", "reason": reason,
             "actions": [], "stalled": [], "blocked_items": blocked_items,
@@ -9098,8 +9120,10 @@ def continuation(state: dict, *, cache: dict | None = None,
     """续跑判定（只读）：任务是否还有必须继续执行的下一步。
 
     `required=True` 表示本次回填/报告之后还有可执行动作（执行工作项、派生下一步
-    或收口），不得把它当作任务终点；`required=False` 只有三种情况：已收口、
-    已完成待收口以外无动作（PASS 归入必须收口）、或所有剩余工作真实阻塞。
+    或收口），不得把它当作任务终点；`required=False` 有四种情况：已收口、
+    已完成待收口以外无动作（PASS 归入必须收口）、所有剩余工作真实阻塞，或
+    `lifecycle_owner=dot` 的任务已工程 PASS、收口裁定归 Dot（本地无必须继续的
+    动作，也不是“已通过”）。
 
     判定只使用本地状态，不调用任何模型。
     """
@@ -9147,6 +9171,20 @@ def continuation(state: dict, *, cache: dict | None = None,
                                  "<cmd> ... 或 report），再重新 drive"),
                 "reason": ("G1–G3 已通过，但最终工程验证尚未完成："
                            + "；".join(closure_blockers_text(readiness))),
+            })
+            return base
+        if str(state.get("lifecycle_owner") or "") == "dot":
+            # Dot 主导的任务：工程侧已无必须继续的动作，收口由 Dot 裁定。
+            # required=False 表示“不要把它当成可执行的本地下一步”，避免 Stop
+            # 守卫或 drive 反复要求执行一个必然被拒绝的本地 close（v10.3）。
+            base.update({
+                "required": False,
+                "action": "wait",
+                "next_command": ("请求 Dot POST_PASS_REVIEW 裁定："
+                                 "dot_control.py bridge-open --kind POST_PASS_REVIEW …；"
+                                 "裁定后 closure --close --by dot --dot-request <id>"),
+                "reason": ("工程 PASS 已就绪，但 lifecycle_owner=dot："
+                           "收口裁定归 Dot，本地不自行 CLOSED"),
             })
             return base
         base.update({

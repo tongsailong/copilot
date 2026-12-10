@@ -38,7 +38,7 @@
 | 5 | 全部剩余工作受阻且无可推进条件 | BLOCKED | 项级阻塞覆盖所有剩余工作；退出码 11 |
 | 6 | 仍有未闭合（未被阻塞）条件 | PARTIAL | 派生 `AUTO-C<n>` |
 | 7 | 存在停摆工作项 | PARTIAL | 派生恢复项 |
-| 8 | G1–G3 全部通过 | PASS | 收口为 CLOSED |
+| 8 | G1–G3 全部通过 | PASS | `lifecycle_owner=dot`：移交 Dot 裁定；否则收口为 CLOSED |
 | 9 | 其他门禁未过 | PARTIAL | 按缺口派生 |
 
 - **项级阻塞不短路**：`ready_actions` 只跳过被 `work_items` 冻结的工作项及其无法开始的
@@ -60,7 +60,8 @@
 |---|---|---|
 | CLOSED | `none` | false |
 | 所有剩余工作真实阻塞 | `wait` | false |
-| PASS | `close` | true |
+| PASS（zcode 主导） | `close` | true |
+| PASS（`lifecycle_owner=dot`） | `wait` | false（等待 Dot 的 POST_PASS_REVIEW/收口裁定） |
 | 有 ready 项 | `execute` | true |
 | 无 ready 但可派生（dry-run 预演） | `derive` | true |
 | 具体缺口已被其它会话领取 | `wait`（`claimed_by_others`） | false |
@@ -129,8 +130,10 @@
    （把“用户已批准但状态没落地”变成必须处理的下一步）；否则若 `continuation.required`
    为真（口径不一致）抛出内部错误，否则退出 11；
 4. PASS → 先查最终验证准入（`closure_readiness`）：有缺口就打印缺口并退出 10，既不执行
-   E 也不收口；准入通过才按 §5 消费 family E 的收口认知窗口（`--cognition auto` 时真的执行一次
-   CONSULT），再 `close_task`，退出 0；
+   E 也不收口；准入通过后分两种：`lifecycle_owner=dot` 时打印 POST_PASS_REVIEW 交接
+   （`next_step.required=false`）并退出 0——本地不执行 `close_task`；zcode 主导时才按 §5
+   消费 family E 的收口认知窗口（`--cognition auto` 时真的执行一次 CONSULT），再
+   `close_task`，退出 0；
 5. RUNNING → 先按 §5 有界消费 1 个到期义务（每次 `drive` 最多一次，只展示或执行，
    不改变阶段），再取前 `--max-actions` 个 ready 项，写入调度领取并把工作单打印出来；
    `backend=native` 且工作项属于已登记计划时，经 `native_bridge.build_dispatch` 写出

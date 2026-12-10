@@ -2,8 +2,9 @@
 """Copilot 持续推进器：本地阶段机 + 工作单 + 原生执行信封回填。
 
 它不做远程判断，也不等待外部裁决；唯一可能发起模型调用的是认知生命周期
-调度：默认 `--cognition auto` 下每条命令最多消费 1 条 recommended 义务（1 次请求，
-失败只记录、不阻断），`--cognition off|advise` 或测试进程不调用。
+调度：默认策略 `advise`（只物化义务并打印命令，不付费）；`--cognition auto` 或任务级
+`auto` 下每条命令最多消费 1 条 recommended 义务（1 次请求，失败只记录、不阻断），
+`--cognition off|advise` 或测试进程不调用。`lifecycle_owner=dot` 时 PASS 不由本地自动收口。
 
 * `drive`：读取状态 → 本地求值 → 命中 PASS 就收口；命中 BLOCKED/CLOSED 就停下
   报告；有可领取工作项就输出工作单并以 EXIT_EXECUTE 退出；PARTIAL 则本地派生
@@ -527,6 +528,24 @@ def drive(args) -> int:
                 if action == "error":
                     print("推进循环本地出错：为不绕过门禁，暂不自动收口。")
                     return EXIT_EXECUTE
+            if str(state.get("lifecycle_owner") or "") == "dot":
+                # Dot 主导：工程 PASS 只说明条件与 G1–G3 已过，收口裁定归 Dot。
+                # 本地 drive 不替 Dot 写 CLOSED（v10.3），把下一步固定为
+                # “请求 POST_PASS_REVIEW 并按裁定收口”，required=False 让 Stop
+                # 守卫不再以“必须收口”为由反复续跑。
+                print("工程 PASS 已就绪；lifecycle_owner=dot：收口裁定归 Dot，"
+                      "本地不自行 CLOSED。")
+                print("下一步：准备 POST_PASS_REVIEW 材料并通过 Bridge 请求 Dot 裁定"
+                      "（dot_control.py bridge-open --kind POST_PASS_REVIEW …）；"
+                      "裁定后 closure --close --by dot --dot-request <request_id>。")
+                G.persist_next_step(
+                    path,
+                    {"required": False, "action": "wait",
+                     "reason": "工程 PASS 已就绪，等待 Dot POST_PASS_REVIEW 与收口裁定",
+                     "next_command": ("dot_control.py bridge-open --kind "
+                                      "POST_PASS_REVIEW …")},
+                    phase=phase)
+                return EXIT_DONE
             # 这里必须消费调度，否则收口 CONSULT 在 drive 路径上永远不可达。
             step = _drive_cognition_step(path, args, gates_passed=True,
                                          prefer_family="E",

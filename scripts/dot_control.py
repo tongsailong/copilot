@@ -467,6 +467,11 @@ def cmd_discover(args):
                             workspace=args.workspace or None)
 
 
+def cmd_tab_plan(args):
+    """浏览器动作前的确定性计划（v10.3，C11）：只读决策，不碰浏览器。"""
+    return LINK.plan_tabs(args.root, tabs=_observed_tabs(args))
+
+
 def cmd_bind_session(args):
     """显式把工作区/任务绑定到一个已观测的 Dot 会话（v10.2）。"""
     return SESSION.bind(
@@ -1238,6 +1243,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tabs-json", default="")
     p.add_argument("--peer-workspace", action="append", default=[],
                    help="对端工作区（可重复），用于识别跨工作区占用")
+
+    p = add("tab-plan", cmd_tab_plan,
+            "浏览器动作前的确定性计划（v10.3）：复用已绑定标签 > 重绑唯一匹配 > "
+            "仅当会话不存在才允许新建；不操作浏览器、不改状态")
+    p.add_argument("--tabs-file", default="")
+    p.add_argument("--tabs-json", default="")
 
     p = add("bind-session", cmd_bind_session,
             "显式绑定工作区/任务到单个已观测 Dot 会话（唯一匹配 + 冲突拒绝）")
