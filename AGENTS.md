@@ -19,7 +19,15 @@ SOL PLAN/CONSULT；REVIEW 只在用户明确要求时由 `gpt-6.2-sol` 零工具
 模型级/传输级故障时唯一的单次兜底目标）。没有第二认知通道、没有 `--model` 切换；兜底只有
 一次、同一认知对象、不写默认模型、不切 Provider、不产生第三次尝试。
 
-当前基线 **v10.1.0**（Dot 主导，Copilot 仅通信与 REVIEW）：
+当前基线 **v10.2.0**（Dot 主导，Copilot 仅通信与 REVIEW）：
+
+- **会话绑定与整机互斥（v10.2）**：新增 `scripts/dot_session.py`（`discover`/`bind-session`/
+  `verify`/`round_trip`/`tab_claims`），工作区 `.dot` 注册表按工作区与任务登记 Dot 身份、
+  会话与标签；共享单会话下 `bound_elsewhere` 只提示，只有他工作区在途请求或未释放租约才阻断。
+  `bridge-permit` 在消耗单次许可前取整机写锁（TTL 120 s，`COPILOT_DOT_LOCK_ROOT` 可覆盖，
+  键 `sha256(dot_id|chat_id|profile)[:16]`），`bridge-close`/`FAILED`/`lease-release` 释放，
+  外锁 exit 4；新增 `session-lock-status|acquire|release`。互斥只覆盖共用同一锁根与 profile
+  的 v10.2 参与方，不隔离聊天历史；`verify --tabs-json` 区分 `tab_unobserved` 与身份不符。
 
 - **连接恢复与加载成本（v10.1）**：会话身份与标签定位分离——`dot_link.parse_dot_url` 只从
   `chatgpt.com/dots/<dot_id>~<chat_id>` 确定性解析身份，`reconnect --tabs-json` 唯一匹配才

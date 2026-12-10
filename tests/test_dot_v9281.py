@@ -312,10 +312,13 @@ class PermitTests(Base):
         rid = request["request_id"]
         B.enable_foreground(self.root, rid)
         script = os.path.join(SCRIPTS, "dot_control.py")
+        env = {**os.environ,
+               "COPILOT_DOT_LOCK_ROOT": os.path.join(self.ws, ".test-session-locks")}
         procs = [subprocess.Popen(
             [sys.executable, "-B", script, "--root", self.ws,
              "bridge-permit", "--id", rid, "--holder", f"h{index}"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=env)
             for index in range(8)]
         codes = [proc.wait(timeout=60) for proc in procs]
         self.assertEqual(codes.count(0), 1, codes)

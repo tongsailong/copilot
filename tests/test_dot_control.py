@@ -26,10 +26,16 @@ import dot_store as S  # noqa: E402
 SCRIPT = os.path.join(SCRIPTS, "dot_control.py")
 
 
+def lock_env(ws: str) -> dict:
+    """每个测试工作区自带整机会话锁目录（默认整机共享，测试之间不串）。"""
+    return {"COPILOT_DOT_LOCK_ROOT": os.path.join(ws, ".test-session-locks")}
+
+
 def run(ws: str, *args, timeout: float = 60.0):
     proc = subprocess.run(
         [sys.executable, "-B", SCRIPT, "--root", ws, *args],
-        capture_output=True, text=True, timeout=timeout)
+        capture_output=True, text=True, timeout=timeout,
+        env={**os.environ, **lock_env(ws)})
     payload = {}
     if proc.stdout.strip():
         try:
@@ -45,9 +51,10 @@ def read_file(path: str) -> bytes:
 
 
 def run_many(ws: str, argvs, timeout: float = 60.0):
+    env = {**os.environ, **lock_env(ws)}
     procs = [subprocess.Popen(
         [sys.executable, "-B", SCRIPT, "--root", ws, *args],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         for args in argvs]
     results = []
     for proc in procs:
