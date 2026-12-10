@@ -19,7 +19,17 @@ SOL PLAN/CONSULT；REVIEW 只在用户明确要求时由 `gpt-6.2-sol` 零工具
 模型级/传输级故障时唯一的单次兜底目标）。没有第二认知通道、没有 `--model` 切换；兜底只有
 一次、同一认知对象、不写默认模型、不切 Provider、不产生第三次尝试。
 
-当前基线 **v10.0.0**（Dot 主导，Copilot 仅通信与 REVIEW）：
+当前基线 **v10.1.0**（Dot 主导，Copilot 仅通信与 REVIEW）：
+
+- **连接恢复与加载成本（v10.1）**：会话身份与标签定位分离——`dot_link.parse_dot_url` 只从
+  `chatgpt.com/dots/<dot_id>~<chat_id>` 确定性解析身份，`reconnect --tabs-json` 唯一匹配才
+  改写 `config.tab_id`（0 个/多个匹配只报告），`bridge-rebind` 只把在途请求
+  （`PREPARED`/`SENT`/`WAITING`/`SEND_UNKNOWN`）的定位器换成同一会话的新标签，状态、许可、
+  正文与 dot/chat 身份不变、不重发；回执只接受“当前标签 + 经 URL 身份核验的历史标签”，
+  未核验仍 `wrong_tab`。SessionStart 普通新会话改走 `task_index.py` 的 stat 签名索引
+  （`<workspace>/.copilot-tasks/.readonly-index.json`，命中跳过求值、输入变化/损坏回退全量），只读指针
+  输出逐行不变，Stop 强制口径仍以 `state.json` 为准。`SKILL.md` 默认加载量减半
+  （97.8 KB → 44.1 KB），治理细则归位 `references/`，规则文本逐条保留。
 
 - **轻量通信层（v10.0）**：连接入口 `dot_control.py attach` 一次给出身份、会话与活动
   请求；身份每次从 `config.json` 重读，`.dot/session.json` 只记上次连接事实（不是凭证），

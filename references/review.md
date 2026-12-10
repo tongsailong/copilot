@@ -23,6 +23,7 @@
 
 - 三种模式共用一条管线：`copilot_dispatch.py` 的 `_run_cognition_channel` → `cognition_call.run_cognition`
   → `governance.record_cognition_call`；模式差异只在提示词、阶段语义、结果结构与失败语义。
+  三模式共用同一把 `.cognition.lock`（同一任务目录内串行，避免并发写同一 `cognition_calls`）。
 - 提示词由 `cognition_call.build_prompt` 统一构造，自动注入同一份任务目标、合同正文（
   `done_criteria_text` 与边界）、完成条件、工作项状态与证据登记摘要（ID、类型、摘要前缀、
   大小、支持的条件、归档标记，上限 80 条 / 6000 字符）。主代理只需提供本次增量的材料与

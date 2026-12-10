@@ -465,6 +465,31 @@ def _inbox():
         return None
 
 
+_INDEX: object = False
+
+
+def _index():
+    """惰性导入只读索引（v10.1）；缺失时退化为全量求值。"""
+    global _INDEX
+    if _INDEX is False:
+        try:
+            import task_index as module  # 同目录模块；无网络依赖
+            _INDEX = module
+        except Exception:  # noqa: BLE001 - 索引可选，缺失不阻断注入
+            _INDEX = None
+    return _INDEX
+
+
+def _inbox_path(state_path: str) -> str:
+    module = _inbox()
+    if module is None:
+        return ""
+    try:
+        return str(module.inbox_path(state_path) or "")
+    except Exception:  # noqa: BLE001 - 路径推导失败按“无收件箱”处理
+        return ""
+
+
 def _pending_inputs(task_dir: str, state: dict) -> list[dict]:
     """未处置的用户输入（只读投影）；模块缺失或解析失败返回空列表。"""
     path = os.path.join(task_dir, "state.json")
@@ -488,7 +513,7 @@ def _pending_inputs(task_dir: str, state: dict) -> list[dict]:
 
 def collect(root: str, *, session: str = "",
             include_open: bool = False, include_pending: bool = False,
-            stats: dict | None = None,
+            stats: dict | None = None, cache: dict | None = None,
             ) -> tuple[list[dict], list[dict]]:
     """返回 (要求续跑的任务, 异常)。
 
@@ -505,6 +530,10 @@ def collect(root: str, *, session: str = "",
     `stats` 可选：调用方传入空字典时回填按会话过滤时的绑定计数
     （`bound`/`corrupt`/`others`），用于在不读其它任务状态的前提下给出
     “另有其它会话任务”的提示。
+
+    `cache`（v10.1）可选：来自 `task_index` 的求值索引，只有输入文件统计签名
+    完全一致时才复用上次的只读投影；任何变化都对那一个任务重新求值。缓存只用于
+    SessionStart 的只读指针，Stop 的强制口径（不传 cache）始终读状态原文。
     """
     rows: list[dict] = []
     anomalies: list[dict] = []
@@ -563,49 +592,94 @@ def collect(root: str, *, session: str = "",
             anomalies.append({"kind": "binding", "task_id": name,
                               "task_dir": task_dir, "state_path": path,
                               "binding": binding, "detail": bind_error})
-        G = _governance()
-        try:
-            state = G.load_state(path)
-        except (G.GovernanceError, OSError, ValueError, TypeError) as exc:
-            anomalies.append({"kind": "state", "task_id": name,
-                              "task_dir": task_dir, "state_path": path,
-                              "binding": binding,
-                              "detail": f"{type(exc).__name__}: {exc}"})
-            continue
-        if (counts is not None and binding == "bound"
-                and (state.get("closure") or {}).get("closed")):
+        index_mod = _index() if cache is not None else None
+        entry = None
+        sig = None
+        if index_mod is not None:
+            sig = index_mod.signature(path, _inbox_path(path))
+            entry = index_mod.lookup(cache, name, sig)
+        if entry is not None:
+            # 命中索引：输入文件统计签名与上次求值时完全一致，复用只读投影。
+            error = entry.get("error") or {}
+            if error:
+                anomalies.append({"kind": str(error.get("kind") or "state"),
+                                  "task_id": name, "task_dir": task_dir,
+                                  "state_path": path, "binding": binding,
+                                  "detail": str(error.get("detail") or "")})
+                continue
+            state_closed = bool(entry.get("closed"))
+            disabled = bool(entry.get("disabled"))
+            cont = entry.get("cont") or {}
+            blocks = list(entry.get("blocks") or [])
+            pending_inputs = list(entry.get("pending_inputs") or [])
+            actionable_inputs = [row for row in pending_inputs
+                                 if row.get("actionable")]
+            unmet = list(entry.get("unmet_criteria") or [])
+            task_id = str(entry.get("task_id") or name)
+            updated = str(entry.get("updated") or "")
+        else:
+            G = _governance()
+            try:
+                state = G.load_state(path)
+            except (G.GovernanceError, OSError, ValueError, TypeError) as exc:
+                detail = f"{type(exc).__name__}: {exc}"
+                anomalies.append({"kind": "state", "task_id": name,
+                                  "task_dir": task_dir, "state_path": path,
+                                  "binding": binding, "detail": detail})
+                if index_mod is not None:
+                    index_mod.store(cache, name, sig, {
+                        "error": {"kind": "state", "detail": detail}})
+                continue
+            # `G.continuation(state)` 内部先跑一次完整 evaluate，而 evaluate 尾部
+            # 又会算一遍 continuation（实测 78 个任务 = eval 78 / cont 156）。
+            # 直接取 evaluate 的结果：语义等价，少一遍重复计算。
+            try:
+                cont = G.evaluate(state).get("continuation") or {}
+            except Exception as exc:  # noqa: BLE001 - 任何异常都不能变成静默放行
+                detail = f"{type(exc).__name__}: {exc}"
+                anomalies.append({"kind": "evaluate", "task_id": name,
+                                  "task_dir": task_dir, "state_path": path,
+                                  "binding": binding, "detail": detail})
+                if index_mod is not None:
+                    index_mod.store(cache, name, sig, {
+                        "error": {"kind": "evaluate", "detail": detail}})
+                continue
+            state_closed = bool((state.get("closure") or {}).get("closed"))
+            disabled = _task_disabled(state)
+            blocks = _open_blocks(state)
+            pending_inputs = _pending_inputs(task_dir, state)
+            actionable_inputs = [row for row in pending_inputs
+                                 if row.get("actionable")]
+            unmet = _unmet_criteria(state)
+            task_id = str(state.get("task_id") or name)
+            updated = str(state.get("updated") or "")
+            if index_mod is not None:
+                index_mod.store(cache, name, sig, {
+                    "closed": state_closed,
+                    "disabled": disabled,
+                    "cont": cont,
+                    "blocks": blocks,
+                    "pending_inputs": pending_inputs,
+                    "unmet_criteria": unmet,
+                    "task_id": task_id,
+                    "updated": updated,
+                })
+        if counts is not None and binding == "bound" and state_closed:
             # 只统计“已确认属于本会话且已收口”的任务：用于判断无候选行时
             # 是否还需要全量回退（见 cmd_user_prompt）。读取状态失败不计入，
             # 因此异常任务仍走回退，不会被静默略过。
             counts["bound_closed"] = int(counts.get("bound_closed") or 0) + 1
-        if _task_disabled(state):
-            continue
-        try:
-            # `G.continuation(state)` 内部先跑一次完整 evaluate，而 evaluate 尾部
-            # 又会算一遍 continuation（实测 78 个任务 = eval 78 / cont 156）。
-            # 直接取 evaluate 的结果：语义等价，少一遍重复计算。
-            cont = G.evaluate(state).get("continuation") or {}
-        except Exception as exc:  # noqa: BLE001 - 任何异常都不能变成静默放行
-            anomalies.append({"kind": "evaluate", "task_id": name,
-                              "task_dir": task_dir, "state_path": path,
-                              "binding": binding,
-                              "detail": f"{type(exc).__name__}: {exc}"})
+        if disabled:
             continue
         if not cont.get("required"):
             # BLOCKED 只在显式要求提示时纳入：Stop 不能因“等用户授权”反复续跑。
             # 但如果本任务有未处置的用户输入（用户刚给出批准/条件），必须纳入：
             # 这正是“用户说继续，回合却直接结束”的断点。
-            blocks = _open_blocks(state)
-            pending_inputs = _pending_inputs(task_dir, state)
-            actionable_inputs = [row for row in pending_inputs if row.get("actionable")]
             if not ((include_open and blocks)
                     or (include_pending and actionable_inputs)):
                 continue
-        else:
-            pending_inputs = _pending_inputs(task_dir, state)
-            actionable_inputs = [row for row in pending_inputs if row.get("actionable")]
         rows.append({
-            "task_id": str(state.get("task_id") or name),
+            "task_id": task_id,
             "task_dir": task_dir,
             "state_path": path,
             "phase": cont.get("phase"),
@@ -616,12 +690,12 @@ def collect(root: str, *, session: str = "",
             "derivable": list(cont.get("derivable") or []),
             "blocked_items": list(cont.get("blocked_items") or []),
             "unattributed_criteria": list(cont.get("unattributed_criteria") or []),
-            "unmet_criteria": _unmet_criteria(state),
-            "blocks": _open_blocks(state),
+            "unmet_criteria": unmet,
+            "blocks": blocks,
             "pending_inputs": pending_inputs,
             "actionable_inputs": actionable_inputs,
             "next_command": cont.get("next_command") or "",
-            "updated": str(state.get("updated") or ""),
+            "updated": updated,
             "binding": binding,
             "sessions": sorted(ids),
         })
@@ -1142,8 +1216,18 @@ def cmd_session_start() -> int:
         # 没有本会话任务：给只读指针（含 BLOCKED 的原因/需要），不自动绑定。
         # 归属其它会话的任务也列出并标注，否则重启换了会话标识就再也发现不了现场；
         # 是否接管由用户/主代理判断，Stop 仍只强制绑定本会话的任务。
+        index_mod = _index()
+        cache = index_mod.load(root) if index_mod is not None else None
         all_rows, all_anomalies = collect(root, session="", include_open=True,
-                                          include_pending=True)
+                                          include_pending=True, cache=cache)
+        if cache is not None:
+            # 索引只加速下一次普通新会话；写失败不影响本次注入。
+            try:
+                dirs = {name for name in os.listdir(os.path.join(root, TASKS_DIR))
+                        if os.path.isdir(os.path.join(root, TASKS_DIR, name))}
+            except OSError:
+                dirs = None
+            index_mod.save(root, cache, keep=dirs)
         if not all_rows:
             _log(0, root, note="session-start-no-open-task", session=session)
             return 0

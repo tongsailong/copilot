@@ -24,6 +24,35 @@
 
 <!-- v9.5.0–v9.7.1 条目于 2026-11-24 从 SKILL.md 版本段迁入，正文未改写；SKILL.md 只保留当前版本与跨版本不变量。 -->
 
+## v10.1.0（2026-12-10）连接恢复、SessionStart 索引与 SKILL 减半
+
+在 v10.0.0 轻量通信层上继续奥卡姆：不新增治理层，只补“断了怎么自己回来”和“默认加载多少”。
+
+- **会话身份与标签定位分离（P1-A/P1-B）**：新增 `scripts/dot_link.py`。
+  `parse_dot_url` 只从 `chatgpt.com/dots/<dot_id>~<chat_id>` 解析身份（标签 id 不是身份）；
+  `reconnect` 唯一匹配才改写 `config.tab_id`，0 个/多个匹配只报告；`bridge-rebind` 把
+  在途请求（`PREPARED`/`SENT`/`WAITING`/`SEND_UNKNOWN`）的定位器换成同一会话新标签，
+  状态、许可、正文、dot/chat 身份全不变，**不重发、不重签许可**。`dot_bridge.allowed_tab_ids`
+  让回执校验接受“经过 URL 身份核验”的历史标签，未核验仍 `wrong_tab`；dot/chat 与首行
+  marker 绑定不变。新增 CLI `reconnect`、`bridge-rebind`，`attach` 支持 `--tabs-json`
+  附带 `link` 结果。协议见 `references/dot.md` §15。
+- **SessionStart 求值索引（P1-C）**：新增 `scripts/task_index.py`。以 `state.json` 与
+  收件箱的 `mtime_ns+size` 签名为键缓存**同一 `collect()` 生成的只读投影**
+  （`<workspace>/.copilot-tasks/.readonly-index.json`）；命中跳过 `governance.evaluate`，输入变化、索引
+  缺失/损坏/版本不符回退全量，写失败不影响注入。实测同一 113 任务 / 53 MB 现场：
+  SessionStart P50 520 ms → 112 ms（热）、486 ms（冷，索引已存在但全未命中），
+  指针输出逐行一致。v10.0 回退的目录 mtime 方案没有复活：这里校验输入文件自身签名。
+- **SKILL.md 奥卡姆（P2-A）**：正文 97,841 B → 44,666 B（−54.4%），默认加载从 1,159 行
+  降到约 560 行。治理引擎细节（PARTIAL 派生表、BLOCKED 白名单、PWW、认知义务/统计、
+  Context Engine、效能观测）归位 `references/runtime.md` / `workflow.md` / `review.md` /
+  `docs/CONTEXT-ENGINE.md`；正文保留入口、硬约束、授权边界、恢复语义与指针。确定性信号
+  表迁入 `references/runtime.md` §5，`.cognition.lock` 与三模式共用管线补记在
+  `references/review.md`。文档契约测试仍逐条守护规则文本（H1 产品名改为跟随版本演进，
+  版本单一来源校验保留）。
+- **治理引擎裁剪（P2-B）**：默认路径去重，按 KEEP/SIMPLIFY/REMOVE/DEFER 清点；
+  协议级删除（后台派发、队列、Activity 观察）会改变既有通信/治理协议，未获授权一律
+  DEFER，Dot 仍是唯一治理主体，历史记录、兼容入口与裁定证据完整保留。
+
 ## v10.0.0（2026-12-10）轻量化 Dot 通信层
 
 Dot 仍是唯一任务大脑，Copilot 收窄为消息收发、回执与交付基础设施；不新增治理层，不重建

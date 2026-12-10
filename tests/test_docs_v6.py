@@ -161,8 +161,12 @@ class SkillEntryTests(unittest.TestCase):
             desc.startswith(f'description: "Copilot v{version}（'),
             f"frontmatter description 未以 v{version} 开头：{desc[:60]}")
         lines = self.doc.splitlines()
-        self.assertIn(f"# copilot：轻量协作治理（v{version}）", lines,
-                      "SKILL.md H1 未写当前版本")
+        # H1 的产品名可随版本调整口径（v10.1 起是“轻量 Dot 通信层”），
+        # 但 H1 必须仍是单一版本来源：标题以 `# copilot：` 开头且括号内为当前 __version__。
+        self.assertTrue(
+            any(re.fullmatch(rf"# copilot：.+（v{re.escape(version)}）", line)
+                for line in lines),
+            f"SKILL.md H1 未写当前版本 v{version}")
         current = [line for line in lines if line.startswith("当前 **v")]
         self.assertTrue(current, "SKILL.md 缺少“当前 **vX.Y.Z**”版本段")
         self.assertTrue(current[0].startswith(f"当前 **v{version}**（"),
