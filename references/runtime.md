@@ -242,6 +242,14 @@ Dot 决定。跨回合续接仍用同一 `--state`：它就是续接点，由用
   不注入，避免启动重复噪音。
 - 快照上限 1600 字符，附加召回块 ≤700，指针上限 1200；不再扫描 git/Memory/Vault 项目现场，
   也不注入认知判断/议程（本次精简移除，避免每次恢复重复旧治理提示）。
+- **求值索引（v10.1）**：`startup` 指针要判断“哪些任务还开着”，v10.0 每次都解析全部
+  `state.json` 并跑 `governance.evaluate`（实测 113 个任务 / 53 MB：冷 442–520 ms、热
+  214 ms）。`task_index.py` 把**已算出的只读投影**连同 `state.json` 与收件箱的
+  `mtime_ns+size` 签名写入 `<workspace>/.copilot-tasks/.readonly-index.json`：签名完全一致才命中，否则
+  该任务重新求值；索引缺失/损坏/版本不符一律回退全量，写失败不影响注入。它只服务
+  SessionStart 的只读指针，不改判定、不写任务状态，Stop 的强制口径仍以 `state.json` 为准。
+  与 v10.0 回退的目录 mtime 方案不同：这里校验的是**输入文件自身的 stat 签名**，且投影
+  由同一 `collect()` 生成，因此不引入“目录没变但内容变了”的漏判。
 - 它不写 state/session、不消费 Stop 次数；无未闭合任务、文件损坏或输入非法时一律静默
   退出 0（fail-open），不阻断会话启动。
 
@@ -287,6 +295,27 @@ Dot 决定。跨回合续接仍用同一 `--state`：它就是续接点，由用
   它只决定自动窗口与统计归因；C 仍由事件触发，D 保持退役。
 - 义务与建议都带 `tier` / `tier_reason` / `windows`，调用记录带 `tier` / `dispatch` /
   `cognition_family`，因此“建议但未执行”与“自动执行”可区分。
+
+确定性信号（`complexity.signals`，只读、不是门禁）。`review-admission` / `evaluate` / `drive` /
+`status` 同时输出 `intent`（`available` / `goal_fallback`）、`complexity`
+（`tier` / `tier_reason` / `windows` / `signals`）、`advice.action`
+（`none` / `reuse` / `consult` / `plan` / `review` 与命令）与兼容视图 `recommended_action`：
+
+| 信号 | 含义 |
+|---|---|
+| `risk-high` | 任务风险为 high（不可逆/生产/安全影响） |
+| `plan-kind` | 显式声明为方案类任务类型（架构/重构/研究/多方案/发布/性能/产品设计/数据基础设施/治理） |
+| `declared-trigger` | 准入时声明了 security / permissions / core-logic / data-integrity / architecture / global-execution / production / release |
+| `high-impact-scope` | 目标/意图/合同文字涉及治理、架构、协作规则等高影响范围（与文件类型无关，`docs` 也适用） |
+| `multi-module` | 已登记证据跨越 ≥2 个模块目录 |
+| `multi-action` | 计划内工作项 ≥4 |
+| `interdependent` | 计划内工作项依赖边 ≥2 |
+| `replan-history` | 出现过 `AUTO-REPLAN`（方案失败后重规划） |
+| `reopened` | 任务曾重开 |
+| `user-request` | 用户明确要求认知判断或独立复核（`--user-request`） |
+
+升级型信号只有 `risk-high` / `replan-history` / `reopened`：它们新出现或合同被修订（合同
+指纹变化＝新范围）时才允许追加咨询；证据目录与工作项增减不算新的认知对象。
 
 **评审优化任务的强制窗口（v9.17）**：识别为评审优化的任务（只读原始意图的评审动作语义，
 机制名中性化；`--review-opt`/`--no-review-opt` 覆盖）**不受等级限制**：

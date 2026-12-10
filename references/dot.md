@@ -556,3 +556,36 @@ dot_control.py bridge-close --id <request> --disposition accepted --note <说明
 验证；`active_count` 与 `attention` 都是该窗口内的统计，不是全量台账。`attach` 只写
 `.dot/session.json` 连接缓存：身份每次从 `config.json` 重读，缓存缺失、为空或损坏都
 不影响连接，缓存写入失败也不阻断预检；缓存不是授权、身份或任务状态凭证。
+
+## 15 会话重连与在途换标签（v10.1）
+
+**问题**：`config.tab_id` 曾是静态手工值。标签关闭、浏览器重启或换到别的标签后，旧标签
+消失，配置必须人工改；在途请求的合法回执也会因为 `tab_id` 不一致被 `wrong_tab` 拒收，
+把“承载会话的标签变了”误判成“换了一个会话”。
+
+**分离**：会话身份与标签定位是两件事。
+
+- 身份只从 URL 解析：`chatgpt.com/dots/<dot_id>~<chat_id>`（`dot_link.parse_dot_url`，
+  也接受 `chat.openai.com`、尾斜杠与 query）。标签 id 只是定位器，**永远不从观测结果里
+  学新身份**。
+- `reconnect --tabs-json <列表>`（或 `--tabs-file`，`--dry-run` 只看不改）：按 URL 身份
+  唯一匹配时改写 `config.tab_id` 并追加 `link_history`（`from/to/url/identity/reason`）；
+  0 个匹配 `not_found`、多个匹配 `ambiguous` 只报告、不改写；其他 Dot 会话进
+  `other_sessions`。`attach --tabs-json` 会在输出里附带同一份 `link` 结果（预检失败只返回
+  `{"status":"error",...}`，不影响连接事实）。
+- `bridge-rebind --id <请求> --tab-id <新标签> --observed-url <会话URL> [--profile]`：只允许
+  `PREPARED`/`SENT`/`WAITING`/`SEND_UNKNOWN`；状态、`permit_id`、`message.sha256`、
+  `dot_identity` 全不变，**不重发、不重签许可**；只追加 `rebind_history`（含
+  `identity_verified=true`、当时状态与许可状态）与 `browser.tab_id_history`，并写一条
+  同名 history 事件。错会话（`wrong_dot`/`wrong_chat`）、错 profile、URL 无法解析、终态
+  请求一律拒绝，原信封不动。
+- **回执接受集合**：`dot_bridge.allowed_tab_ids(request)` = 当前 `browser.tab_id` +
+  `rebind_history` 中 `identity_verified` 为真的 `from_tab_id`/`to_tab_id`。未核验的历史
+  标签仍按 `wrong_tab` 拒绝；`observed_dot_id`/`observed_chat_id` 与信封不一致依旧拒绝；
+  请求首行 marker 绑定（F6）与章节门禁不受影响。换标签只改“在哪读回执”，不放宽“必须是
+  同一个 Dot 会话、同一个请求”。
+
+**边界**：重连/重绑只写本地治理元数据，不碰浏览器、不联网、不调用模型。拿不到可信标签
+列表（MCP 不可用、扩展桥断开）时停在当前状态并报告；扩展桥本身的恢复仍是**有人值守**的
+huashu-chrome「重连」动作，重连后从 `PAUSED`/`SEND_UNKNOWN`/`awaiting_reply` 只读恢复，
+禁止因“重连了”就重发。

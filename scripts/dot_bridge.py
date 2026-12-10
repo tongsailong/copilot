@@ -894,6 +894,26 @@ def _result_copy_path(root: str | None, request_id: str,
     return os.path.join(results_dir(root), f"{request_id}.{safe}.json")
 
 
+def allowed_tab_ids(request: dict) -> set[str]:
+    """信封允许的回执标签：当前标签 + 经 URL 会话身份核验过的历史标签。
+
+    换标签重绑（v10.1）只改定位器：`dot_link.rebind_request` 在改写前先按 URL
+    `/dots/<dot_id>~<chat_id>` 核验新标签确实是同一会话，并把该事实写进
+    `rebind_history.identity_verified`。这里只接受带该核验标记的标签；未经验证的
+    标签仍按 `wrong_tab` 拒绝——会话身份与请求绑定两层校验都不放宽。
+    """
+    browser = request.get("browser") or {}
+    allowed = {str(browser.get("tab_id") or "")} - {""}
+    for row in request.get("rebind_history") or []:
+        if not isinstance(row, dict) or not row.get("identity_verified"):
+            continue
+        for key in ("from_tab_id", "to_tab_id"):
+            value = str(row.get(key) or "")
+            if value:
+                allowed.add(value)
+    return allowed
+
+
 def _identity_ok(request: dict, result: dict) -> None:
     expected = request.get("dot_identity") or {}
     if (str(result.get("observed_dot_id") or "") != expected.get("dot_id")
@@ -901,7 +921,7 @@ def _identity_ok(request: dict, result: dict) -> None:
             expected.get("chat_id")):
         raise DotError("结果身份与请求不匹配（wrong_dot/wrong_chat），拒绝 ingest")
     browser = request.get("browser") or {}
-    if str(result.get("tab_id") or "") != str(browser.get("tab_id")):
+    if str(result.get("tab_id") or "") not in allowed_tab_ids(request):
         raise DotError("结果 tab_id 与请求不匹配（wrong_tab），拒绝 ingest")
     if str(result.get("profile") or browser.get("profile") or "") != str(
             browser.get("profile") or ""):

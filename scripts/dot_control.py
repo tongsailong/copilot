@@ -19,6 +19,7 @@ import dot_bridge as BRIDGE
 import dot_delivery as DELIVERY
 import dot_dispatch as DISPATCH
 import dot_events as EVENTS
+import dot_link as LINK
 import dot_observer as OBS
 import dot_progress as PROGRESS
 import dot_registry as REG
@@ -249,6 +250,44 @@ def cmd_bridge_list(args):
 SESSION_CACHE = "session.json"
 
 
+def _observed_tabs(args) -> list[dict]:
+    """读主 Agent 观测到的标签列表：`--tabs-file` 或 `--tabs-json`。"""
+    payload = None
+    path = str(getattr(args, "tabs_file", "") or "")
+    inline = str(getattr(args, "tabs_json", "") or "")
+    if inline:
+        try:
+            payload = json.loads(inline)
+        except json.JSONDecodeError as exc:
+            raise STORE.DotError(f"--tabs-json 不是合法 JSON：{exc}") from exc
+    elif path:
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except OSError as exc:
+            raise STORE.DotError(f"--tabs-file 读取失败：{exc}") from exc
+        except json.JSONDecodeError as exc:
+            raise STORE.DotError(f"--tabs-file 不是合法 JSON：{exc}") from exc
+    else:
+        raise STORE.DotError("reconnect 需要 --tabs-file 或 --tabs-json"
+                             "（主 Agent 只读观测到的标签列表）")
+    return LINK.normalize_tabs(payload)
+
+
+def cmd_reconnect(args):
+    """会话级自动重连：按 URL 会话身份唯一匹配后改写 config.tab_id。"""
+    return LINK.reconnect(args.root, tabs=_observed_tabs(args),
+                          reason=args.reason or "", apply=not args.dry_run)
+
+
+def cmd_bridge_rebind(args):
+    """请求级换标签重绑：在途请求换定位器，不重发、不重签许可。"""
+    return LINK.rebind_request(
+        args.root, request_id=args.id, tab_id=args.tab_id,
+        observed_url=args.observed_url, profile=args.profile or "",
+        reason=args.reason or "", by=args.by or "agent")
+
+
 def cmd_attach(args):
     """一次调用给出连接所需的全部本地事实（v10.0）。
 
@@ -259,6 +298,15 @@ def cmd_attach(args):
     """
     started = time.perf_counter()
     root = STORE.dot_root(args.workspace)
+    link: dict = {}
+    if getattr(args, "tabs_file", "") or getattr(args, "tabs_json", ""):
+        # 自动重连与本地预检合并成一次调用（v10.1）：主 Agent 只读给出标签列表，
+        # 这里只做确定性重绑；没给标签时行为与 v10.0 完全一致。
+        try:
+            link = LINK.reconnect(root, tabs=_observed_tabs(args),
+                                  reason="attach")
+        except STORE.DotError as exc:
+            link = {"status": "error", "detail": str(exc)}
     cache_path = os.path.join(root, SESSION_CACHE)
     identity = PROGRESS.config_identity(root)
     cached = {}
@@ -343,6 +391,7 @@ def cmd_attach(args):
         "browser_verified": False,
         "at": record["last_at"],
         "identity": dict(identity, identity_source="config.json"),
+        "link": link,
         "task": task,
         "active_requests": summary,
         "active_count": active_count,
@@ -942,6 +991,21 @@ def build_parser() -> argparse.ArgumentParser:
                    help="任务状态文件（默认按 --task-id 在工作区下查找）")
     p.add_argument("--limit", type=int, default=200)
     p.add_argument("--max-active", type=int, default=5)
+    p.add_argument("--tabs-file", default="",
+                   help="可选：主 Agent 只读观测到的标签列表；给出时先做确定性"
+                        "重连（唯一匹配才改写 config.tab_id）")
+    p.add_argument("--tabs-json", default="", help="同上，内联 JSON")
+
+    p = add("reconnect", cmd_reconnect,
+            "会话级自动重连：按观测标签的 URL 会话身份唯一匹配后改写 "
+            "config.tab_id；0 个/>1 个匹配只报告、不猜测（不操作浏览器）")
+    p.add_argument("--tabs-file", default="",
+                   help="主 Agent 只读观测到的标签列表 JSON 文件")
+    p.add_argument("--tabs-json", default="",
+                   help="同上，内联 JSON（[{tab_id,url}] 或 {tabs:[...]}）")
+    p.add_argument("--dry-run", action="store_true",
+                   help="只给判定结果，不改写 config.json")
+    p.add_argument("--reason", default="")
 
     p = add("registry-init", cmd_registry_init, "只读迁移 v1 注册表到 v2")
     p = add("registry-create", cmd_registry_create, "新建长期责任")
@@ -1091,6 +1155,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--result-file", action="append", default=[],
                    help="结果信封路径；重复给出时按顺序吸收，任一被拒即停")
     p.add_argument("--result-json", default="")
+
+    p = add("bridge-rebind", cmd_bridge_rebind,
+            "在途请求换标签重绑：只换定位器，不改状态/许可/身份、不重发")
+    p.add_argument("--id", required=True)
+    p.add_argument("--tab-id", required=True)
+    p.add_argument("--observed-url", required=True,
+                   help="新标签 URL；必须解析出与信封相同的 dot_id/chat_id")
+    p.add_argument("--profile", default="")
+    p.add_argument("--reason", default="")
+    p.add_argument("--by", default="agent")
 
     p = add("bridge-reconcile", cmd_bridge_reconcile,
             "SEND_UNKNOWN 只读对账（永不重发）")
