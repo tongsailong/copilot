@@ -19,7 +19,7 @@ Stop Hook、自动提醒或其他隐式机制重建门禁。是否需要强制�
 一旦发起，它审查的是**一个确定候选**与**一组确定条件**是否匹配；裁定只对本次审查的候选、
 范围与条件有效。
 
-请求与回复按 ChatGPT V5.0 的结构组织（11.5.0 起，`copilot-sol-final-review/v2`）：
+请求与回复按 ChatGPT V5.3 的结构组织（11.5.0 起，`copilot-sol-final-review/v2`）：
 
 | REVIEW_REQUEST | 绑定方式 | REVIEW_RESPONSE | 约束 |
 |---|---|---|---|
@@ -44,7 +44,7 @@ PASS**，评审范围外的建议也不得升级为强制条件；`NOT_VERIFIED`
 | 模式 | `review` | — |
 | 候选身份 | `candidate.candidate_sha256` 非空 | 拒绝发送（`cognition_candidate_missing`） |
 | 完成条件 | 至少一条，逐条编号，不重复 | 拒绝发送（`cognition_criteria_missing` / `_invalid` / `_duplicate`） |
-| 条件契约 | `--criteria v113`（本版本）、`--criteria original`（历史合同，仅历史复验），或任务自定义条件文件（V5.0 ACCEPTANCE，C1..Cn）；只有显式选择 `original`/`v113` 时正文才与对应合同逐字一致且不得混用 | 显式合同漂移退出码 2（`criteria_contract_mismatch`）；自定义文件按任务书解析 |
+| 条件契约 | `--criteria v113`（本版本）、`--criteria original`（历史合同，仅历史复验），或任务自定义条件文件（V5.3 ACCEPTANCE，C1..Cn）；只有显式选择 `original`/`v113` 时正文才与对应合同逐字一致且不得混用 | 显式合同漂移退出码 2（`criteria_contract_mismatch`）；自定义文件按任务书解析 |
 | 模型 | **指定主模型**（`gpt-6.2-sol`） | 发送前拒绝（`cognition_model_not_primary`；CONSULT 同样适用） |
 | 候选现场 | 传入的候选 JSON 必须与 `workspace` 现场重采集一致 | 拒绝发送（`candidate-changed`，退出码 9） |
 | 材料小节 | 必须含「评审范围 / 关键证据 / 未验证事项 / 剩余风险」四个标题且有实质内容 | 拒绝发送（`cognition_materials_incomplete`，退出码 2） |
@@ -99,7 +99,7 @@ FINAL REVIEW 不要求另做大型材料包。ZCode 的正常工程回报已经�
 - 四个必需小节缺失或空着 → `cognition_materials_incomplete`（退出码 2），与材料长短无关。
   围栏代码块里的同名标题不算小节；更深一层的子标题属于上一级小节正文。
 
-条件来源按任务选择：新任务用其自身任务书定义的完成条件（自定义文件，V5.0 ACCEPTANCE 的
+条件来源按任务选择：新任务用其自身任务书定义的完成条件（自定义文件，V5.3 ACCEPTANCE 的
 `C1..Cn` 直接可用），或本版本的版本化合同 `--criteria v113`（V113-01–V113-06，机器来源为
 `V113_CONDITIONS`，`criteria --contract v113 --json` 可复算）；`--criteria original` 保留历史
 兼容语义，直接用 `references/conditions.md` 的 C1–C10（机器唯一来源为 `ORIGINAL_CONDITIONS`，
@@ -117,7 +117,7 @@ C1: ...
 C2: ...
 ```
 逐行格式默认状态为 `unverified`——未声明即未验证，工具不做有利推定。
-**编号规则**：自定义文件的编号由任务书定义（V5.0 的 C1、C2…均可），文本不套用历史合同；
+**编号规则**：自定义文件的编号由任务书定义（V5.3 的 C1、C2…均可），文本不套用历史合同；
 只有显式 `--criteria original` / `--criteria v113` 才逐字校验 C1–C10 / V113-xx 正文，并禁止
 两份合同混用（发送前退出 2）。`critical` 严重级别按 `blocking` 处理。
 
@@ -223,7 +223,7 @@ verdict == pass 且 有 blocking/major 发现     → partial（pass_with_blocki
 | `verdict_original` | 模型原始回复的裁词（降级后仍保留，供人读报告如实标注） |
 | `request_key` | 复用指纹：模式 + 材料 + 候选 + 模型 + 图片 + 现场/问题 + 条件 |
 
-11.5.0 起的新记录另存 V5.0 字段别名：`must_fix`（= `next_actions`）、
+11.5.0 起的新记录另存 V5.3 字段别名：`must_fix`（= `next_actions`）、
 `not_verified`（= `unverified`）、`recommendations`、`review_scope`（= `scope`）；
 `SOL_IDENTITY` 由 `requested_model` / `actual_model` / `fallback_used` / `reply_sha256`
 四项组成，任何一项缺失或矛盾都不是有效主模型裁定。

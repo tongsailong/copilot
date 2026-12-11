@@ -10,6 +10,38 @@
 已确认 = 当前执行依据；建议 = 尚未采纳，需要用户授权；待决 = 需要业务或授权决定。
 本文件不把建议或规划写成既成事实。
 
+## v11.5.1 新增决策（2026-12-11，三方协作接口 V5.3 / ZCode V10.5.0）
+
+1. **接口基线升级到 ChatGPT V5.3 与 ZCode V10.5.0，字段集不变。** TASK 六段、REPORT 九项、
+   CONSULT_REQUEST 六段 / CONSULT_RESPONSE 九项、REVIEW_REQUEST 五段 / REVIEW_RESPONSE 九项
+   与 V5.3 逐项一致；`copilot-sol-consult/v2` 与 `copilot-sol-final-review/v2` 两个 Schema
+   保持不动，历史 v1/v2 记录逐字保留并按原 schema 重放。不新增全局 Schema、message_id 或
+   第二套状态机。依据：V5.3 的接口字段与 V5.0 相同，差异在职责表述与产品验收结构。
+
+2. **PRODUCT ACCEPTANCE 七项明确由 ChatGPT 负责。** 结构为 `STATUS` / `TASK` / `CANDIDATE` /
+   `ACCEPTANCE_RESULTS` / `EVIDENCE_ASSESSMENT` / `REMAINING` / `DECISION`，结果仍只有
+   `PASS` / `PARTIAL` / `BLOCKED`。Copilot 不实现产品验收、不冒充当验收方，只提供 CONSULT
+   建议与按需 FINAL REVIEW。依据：ZCode V10.5.0 §6 与 ChatGPT V5.3 的三方分工。
+
+3. **ZCode 角色表述统一为「唯一工程执行者与技术决策主体」**，明确自主整体规划、连续执行、
+   修复与一次性交付；ChatGPT 负责研究与目标/条件定义、方案与风险判断、传达用户已授予的授权；
+   用户保留产品方向、重大取舍、全部操作授权与最终业务接受。Copilot 仍只有 CONSULT 与按需
+   FINAL REVIEW 两项能力。
+
+4. **最小充分与风险驱动落到 Copilot 行为。** 评审范围按实际风险选择，不为形式完整扩大范围、
+   不要求重跑仍有效的测试或另做材料包；`MUST_FIX` 与 `RECOMMENDATIONS` 严格区分，非阻塞建议
+   不得阻止 PASS；`NOT_VERIFIED` 不得写成已通过；CONSULT 不制造没有实际价值的挑战、风险或
+   备选；咨询建议不改变原始目标、业务规则与授权。
+
+5. **`next_actions` 与 ChatGPT `NEXT_ACTIONS` 保持语义一致。** 均为可执行、可验证的下一步；
+   需要用户授权或决策的事项仍写入 `user_decision`。`SOL_IDENTITY` 继续由工具按真实上游回显
+   生成，模型自述不作身份证据。
+
+6. **不再宣称全局 Copilot Hook 已注册。** 用户级 `~/.zcode/cli/config.json` 的 `hooks.events`
+   已为空，当前没有 `Stop` / `SessionStart` / `UserPromptSubmit` 注册；Copilot 不新增 Hook、
+   不恢复自动治理、不修改该配置。`copilot_stop_guard.py` 只作为旧版配置可能指向的兼容空操作
+   入口保留。依据：2026-12-11 只读核实的实际配置与 ChatGPT V5.3 / ZCode V10.5.0 的职责边界。
+
 ## v11.5.0 新增决策（2026-12-11，三方协作接口 V5.0）
 
 1. **CONSULT 回复契约升级为 `copilot-sol-consult/v2`（V5.0 九项）。** 字段为 `assessment` /

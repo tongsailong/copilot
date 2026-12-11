@@ -11,11 +11,11 @@
 | `scripts/copilot_sol.py` | 唯一命令行入口：`consult` / `review` / `preflight` / `criteria` / `evidence` / `verify` / `doctor` | `sol_call`、`candidate_identity` |
 | `scripts/candidate_identity.py` | 候选身份摘要（Git 树/状态/文件/APK），确定性、可复算 | 仅标准库 |
 | `scripts/lib_common.py` | 脱敏与摘要工具 | 仅标准库 |
-| `scripts/copilot_stop_guard.py` | 兼容入口：全局 Hook 仍指向它，行为已退场（只读 stdin 到 EOF、exit 0、无输出） | 仅标准库 |
+| `scripts/copilot_stop_guard.py` | 兼容入口：旧版全局 Hook 配置可能仍指向它，行为已退场（只读 stdin 到 EOF、exit 0、无输出）；当前用户级配置不再注册任何 Copilot Hook | 仅标准库 |
 
-宿主输入契约：Hook 事件 JSON 由 ZCode 写入 stdin 并在事件处理结束前关闭；读到 EOF 即
-返回，不等待用户输入。若宿主改为保持 stdin 常开，需要同时调整入口与全局 Hook 注册
-（注册不在 Copilot 分发范围内）。
+宿主输入契约：若旧版配置仍把 Hook 事件 JSON 写入 stdin，入口读到 EOF 即返回，不等待用户
+输入。当前用户级 `~/.zcode/cli/config.json` 的 `hooks.events` 为空，Copilot 不注册 Hook、
+不注入内容；若用户将来重新启用 Hook，需要在本地配置中自行注册（注册不在 Copilot 分发范围内）。
 
 没有任何依赖指向 Dot、桥、治理引擎、任务状态机：这些模块已删除，测试用例
 `test_distributed_files_are_only_sol_layer` 与 `test_cli_has_no_dot_dependency` 会阻止它们回归。
@@ -156,7 +156,7 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
                      "question_sha256": "<sha256>", "criteria_sha256": "<sha256>"},
   "request_key": "<完整请求指纹>",
   "reply_source": "upstream_text",
-  "copilot_version": "11.5.0",
+  "copilot_version": "11.5.1",
   "attempts": [{"model": "gpt-6.2-sol", "ok": true, "latency_ms": 12345,
                 "request_attempted": true, "send_observed": "response_received",
                 "model_resolved": "gpt-6.2-sol", "reply_sha256": "<sha256>",
@@ -311,7 +311,7 @@ python3 scripts-sync/sync_runtime.py --check
   候选绑定、记录核验与请求指纹重算、`core.fileMode=false` 模式别名与子模块
   一致性（未暂存指针移动、`ignore=all` 隐藏的指针/脏工作区、目录缺失、未初始化、
   子模块内部暂存/未暂存/未跟踪/隐藏改动与嵌套 gitlink）。
-- `test_collaboration_policy.py`：版本 11.5.0、V113 合同编号/摘要/漂移与 C1–C10 逐字对照、
+- `test_collaboration_policy.py`：版本 11.5.1、V113 合同编号/摘要/漂移与 C1–C10 逐字对照、
   两份合同不得混用、自定义 `C1..Cn` 条件文件不被当历史合同校验、显式 `--criteria original`
   仍逐字校验、`--criteria v113` 与 `criteria --contract v113`、默认通用模式不做关键词
   分类、显式类型仍生效、各类型正向/负向校验、架构不强制备选、比较判定只用于历史重放、
