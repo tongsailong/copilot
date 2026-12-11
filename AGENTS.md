@@ -14,9 +14,26 @@ Copilot 是运行于 ZCode 内的**独立认知通道**，只提供两条能力�
 它不登记任务、不维护状态机、不做计划与进度管理、不执行工程、不做技术决策、不替代用户授权、
 不发外部消息、不启动浏览器、不保存聊天记录。Copilot 不拥有第二套治理系统。
 
-当前基线 **v11.4.0**（按需独立评审 + 统一三态 + 通用咨询默认 + 调用日志）。CONSULT 默认走通用咨询
-（不按关键词分类、不强制备选与比较），调用可靠性由 `.copilot-sol/journal/` 的发送前登记与
-原文优先落盘保证；细节分别见 `SKILL.md` §3/§8 与 `references/{consult,runtime}.md`。
+当前基线 **v11.4.2**（按需独立评审 + 统一三态 + 通用咨询默认 + 调用日志 + 候选身份加固）。
+CONSULT 默认走通用咨询（不按关键词分类、不强制备选与比较），调用可靠性由
+`.copilot-sol/journal/` 的发送前登记与原文优先落盘保证；细节分别见 `SKILL.md` §3/§8 与
+`references/{consult,runtime}.md`。v11.4.2 在 v11.4.1 的暂存区 gate 上补齐未被摘要覆盖的边界：`core.fileMode=false`
+下无法由物理执行位证明的暂存模式变化（已有路径以 HEAD 同路径模式为基准、新增文件以
+`100644` 为基准，其他暂存模式失败关闭）；子模块指针与内容一致性（父 HEAD gitlink / index
+gitlink / 子模块 HEAD 三路，以及子模块内部 `git status --ignore-submodules=none` 的暂存/
+未暂存/未跟踪改动、隐藏标志、嵌套 gitlink 递归核验；未初始化、缺失、`ignore=all`/`dirty`/
+`untracked` 隐藏的脏工作区一律失败关闭，干净的稀疏检出放行）；隐藏标志下与 index 不一致的
+跟踪文件；非删除条目取不到 stage-0 时失败关闭。v11.4.2 的评审缺陷修复轮再补齐三处：
+`core.symlinks=false` 的 `120000` 占位只有在 HEAD 同路径也是 `120000` 时才放行（新增路径与
+类型变更失败关闭）；`EACCES`/`ENOTDIR`/`ELOOP` 等不可读路径不再当成稀疏缺失（只有 `ENOENT`
+放行）；`review` 返回后重跑完整 `index_worktree_mixed`，调用窗口内的暂存/子模块/隐藏标志
+混合态报 `candidate-index-mixed-during-call` 并使 `ruling_valid=false`；`preflight` 与
+`review` 的 `--criteria` 缺省与 `--image` 口径统一，同一候选同一材料算出同一 `request_key`。
+v11.4.1 只修候选绑定边界：`--apk`/`--file` 相对路径按候选
+基准目录解析、非 Git 目录允许 APK-only 绑定、暂存内容未被摘要覆盖的状态（两侧都变的
+`MM`/`AM`/`AD`/`MD`/`RM`/`TM`/`UU`/`DU`，以及隐藏标志下的单侧不一致）在
+`review`/`preflight` 失败关闭、符号链接按目标串入摘要；身份 Schema
+`copilot-candidate/v1` 与历史 `verify` 不变，被忽略产物仍只按显式绑定进入身份。
 v10.3.0 及更早的 Dot 协作/治理层已整体退役：
 `dot_*`、`bridge_*`、`governance`、`cognition_*`、`review_policy`、`task_index`、
 `context_engine`、`prompt_recall`、`native_*`、`agent_policy`、`host_records` 等模块与其测试

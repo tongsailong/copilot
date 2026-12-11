@@ -6445,3 +6445,309 @@ Bash 白名单、rollout 强依赖与重复校验入口退役。
 
 **未验证 / 未执行**：未发起真实 SOL CONSULT / FINAL REVIEW（本轮无技术分歧，非任务要求）；
 未 COMMIT / PUSH / PR / MERGE / RELEASE / DEPLOY（未授权）；CI 未运行（本地等价测试为证）。
+
+## v11.4.1 候选身份可靠性加固（2026-12-11）
+
+**任务**：修 v11.4.0 研究所发现的候选绑定边界（相对路径、非 Git APK-only、忽略产物、暂存区
+blob、`ACCEPT` 口径），不改 `copilot-candidate/v1` Schema、不改 C1–C10/V113 合同、不改写历史
+记录；版本统一为 11.4.1。
+
+**现场**：`/media/vdb/projects/copilot`，`main` HEAD `69190c01ba9f`（v11.4.0）；工作区改动为
+本次任务；未 COMMIT / PUSH / PR / MERGE / TAG / RELEASE / DEPLOY，未做官方运行时同步（均未
+授权）。
+
+**修改**：
+
+- `scripts/candidate_identity.py`：`--apk` / `--file` 的相对路径按候选基准目录解析（Git 归一化
+  后的仓库根、非 Git 给定工作区目录），不回退进程 CWD；非 Git 目录允许只给 `--apk`（`--file`
+  与 `--apk` 都为空仍失败关闭）；新增只读 `index_worktree_mixed()` 识别「暂存内容未被候选
+  摘要覆盖」的路径；`_parse_status` 保留原始 XY，`_git_root` / `_status_raw` 统一根定位。
+  身份输出字段与 `candidate_sha256` 计算未变。
+- C4 定向补充：`index_worktree_mixed()` 的判据从「仅 `MM`」扩为两类——两侧都变
+  （`MM`/`AM`/`AD`/`MD`/`RM`/`TM`、冲突 `UU`/`DU`），以及单侧暂存（`M `/`A `/`R `/`T `）
+  但工作区内容或模式与 index 不一致（`assume-unchanged` / `skip-worktree` 会隐藏这种差异；
+  用 `git hash-object` 按 Git 过滤器规则重算 blob，按 `core.fileMode` 重算
+  `100644`/`100755`/`120000`，符号链接按目标串重算）。删除类、未跟踪与忽略文件不标记；
+  子模块 gitlink（`160000`）的提交内容不在摘要里，暂存后按混合态拒绝。符号链接的候选摘要
+  改为哈希链接目标串（原先跟随目标文件，两个不同目标的同内容文件会得到同一摘要）。
+- `scripts/copilot_sol.py`：`review` 在发送前对混合暂存态失败关闭（退出码 9、不写记录）；
+  `preflight` 用同一判据并输出 `candidate.index_worktree_mixed`；`__version__` 11.4.1。
+- 文档：`SKILL.md`（候选形态、路径基准、混合态拒绝、`ACCEPT` 只属历史产品验收）、
+  `references/evidence.md`（C1–C4 边界与裁定词来源）、`references/runtime.md`、`AGENTS.md`、
+  `README.md`、`docs/PROJECT-CHARTER.md`、`docs/ROADMAP.md`（Phase 23）。
+
+**证据**：
+
+- 新增 33 项回归（V11.4.1 18 + C4 补充 15）：相对 `--apk` / `--file` 不绑 CWD 同名文件、
+  子目录仍按仓库根、绝对路径原样；非 Git APK-only 有效且内容变化改变摘要、缺失 APK 报错；
+  忽略 APK 默认不可见而显式 `--apk` 变化改变摘要；暂存 blob 不同但摘要相同（已文档化边界）；
+  `review` / `preflight` 拒绝混合态；`accept` 不是 SOL 裁定；版本断言 11.4.1。
+- C4 状态矩阵（全部由真实 Git 操作生成，非伪造 porcelain）：被拒绝——`MM`、`AM`、`AD`、
+  `MD`、`RM`、`TM`、`UU`、`DU`；放行——` M`、`M `、` D`、`D `、`A `、`R `、`T `、`??`。
+  另证：同一工作区 + 同一 XY 字母、不同 index blob 时 `candidate_sha256` 相同且 `git diff
+  --cached` 不同（`MM`/`AM`/`AD`/`MD` 均被标记）；两侧都变之外，`M ` + 隐藏标志 + index
+  内容分歧（工作区旧内容）或模式分歧（暂存 0755、工作区 0644）也被标记；
+  `assume-unchanged`/`skip-worktree` 下的工作区改动经 `git add`/`git commit -a` 均不改变
+  index 与 HEAD 树（由 `tracked_sha256` 覆盖）；CRLF (`autocrlf=true`) 正常暂存不误判；
+  `core.fileMode=false` 不比较可执行位；符号链接按目标串区分（含悬空链接、同内容不同目标）；
+  暂存子模块 gitlink 被拒绝；intent-to-add（` A`）由 Git 自身拒绝直接提交空 blob，不重复实现。
+- 全量测试：Python 3.12.3 与 `/var/tmp/venv310`（3.10.21，含 Pillow）均 `Ran 327 tests` `OK`；
+  `python3 -m compileall scripts scripts-sync tests` 退出 0。
+- 合同摘要复算：C1–C10 `1c64ffac…`、V113 `1429dfd3…` 与代码常量一致，合同正文未改。
+- 裁定词来源：当前代码没有 `ACCEPT` 消费点（旧 Dot 产品验收层已退役），`accept` 经
+  `normalize_verdict` 返回空、`normalize_review` 以 `cognition_verdict_invalid` 拒绝；
+  `LEGACY_VERDICT_ALIASES` 只有 `continue` → `partial`，历史记录读取口径不变。
+- 历史兼容：`.copilot-sol/` 内 9 条 `verdict=continue` 记录 `record_problem=[]`；`verify` 仍按
+  记录候选重采集（现场已变 ⇒ `candidate-changed`、退出 9），记录与原文未改写。
+- 基线与同步：`--baseline` 13 文件 → `--verify-baseline` 通过；`--check` 缺失 0 / 不同 6
+  （`SKILL.md`、`references/{evidence,final-review,runtime}.md`、`scripts/{candidate_identity,
+  copilot_sol}.py`），**运行时仍为 11.4.0**；运行时不参与分发的 4 个文件保持不变。本轮未
+  `--apply`、未 `--prune`、未做官方运行时同步（未授权）。
+
+**剩余风险**：单侧暂存核验对每个路径各跑一次 `git hash-object`，成本随暂存文件数线性增长
+（临时仓库 1000 个暂存文件实测 `index_worktree_mixed` 2.67 s；普通评审规模可忽略）；未在
+真实大体量仓库上做性能基准。被 `assume-unchanged` 隐藏的工作区改动永远不会进入提交（测试
+已证），但评审看到的是工作区内容，仍应主动去除隐藏标志后再采集候选。
+
+**未验证 / 未执行**：未发起真实 SOL CONSULT / FINAL REVIEW（非任务要求）；未 COMMIT / PUSH /
+PR / MERGE / TAG / RELEASE / DEPLOY；未做官方运行时同步；CI 未运行（本地等价测试为证）。
+
+## v11.4.2 候选身份边界补齐（2026-12-11）
+
+**任务**：修 v11.4.1 后仍未覆盖的三类边界——`core.fileMode=false` 的暂存模式别名、
+未暂存/被隐藏的子模块指针、非删除条目缺失 stage-0；不改 `copilot-candidate/v1` Schema、
+不改 C1–C10/V113 合同、不改写历史记录；版本统一为 11.4.2。
+
+**现场**：`/media/vdb/projects/copilot`，`main` HEAD `69190c01ba9f`（v11.4.0）；V11.4.1 的
+16 个修改文件为本轮工作基础，全部保留。未 COMMIT / PUSH / PR / MERGE / TAG / RELEASE /
+DEPLOY，未做官方运行时同步（均未授权）。
+
+**修改**：
+
+- `scripts/candidate_identity.py`：`index_worktree_mixed()` 补齐三类失败关闭，并新增
+  `_symlinks_enabled` / `_head_facts` / `_worktree_type` / `_submodule_mixed`（旧
+  `_worktree_index_mode` 删除；`_head_facts` 只在 `core.fileMode=false` 或存在 gitlink 时
+  执行）：
+  - R3 模式：`core.fileMode=false` 下不可由物理执行位证明 index 模式。已有路径以 HEAD
+    同路径模式为唯一基准、新增文件以 Git 默认 `100644` 为基准，其他暂存模式失败关闭；
+    `core.fileMode=true` 仍按物理执行位比较。
+  - C5 120000：普通文件对 index `120000`（`symlinks=true`）拒绝；`core.symlinks=false` 的
+    占位检出（普通文件内容=目标串、index 仍 `120000`）由 `hash-object` 与 index oid 相等
+    证明后放行。
+  - R4 子模块（本日补充闭环后为「指针 + 内部状态」）：父 HEAD gitlink / index gitlink /
+    子模块 HEAD 三路核对，再在子模块仓库内部按 `git status --ignore-submodules=none`
+    核验暂存/未暂存/未跟踪改动、隐藏标志与嵌套 gitlink（深度上限 4）。未暂存指针移动、
+    `submodule.<name>.ignore=all`/`dirty`/`untracked` 隐藏的脏工作区、index 与父 HEAD 不同、
+    index 与子模块 HEAD 不一致、未初始化/缺失/不可读、不可证明的嵌套指针均拒绝；干净且
+    内部一致的子模块与稀疏检出放行（详见下方补充闭环）。
+    未初始化判定用 `rev-parse --show-toplevel` 是否等于子模块目录本身（避免向上发现父仓库）。
+  - R1：非删除条目取不到 stage-0 时失败关闭；`D ` 保持放行。
+  候选身份字段、`candidate_sha256` 计算与 `covers` 均未变。
+- `scripts/copilot_sol.py`：`__version__` 11.4.2（`review` / `preflight` 判据与退出码不变）。
+- 文档：`references/evidence.md`（四类判据与放行边界）、`references/final-review.md`
+  （准入拒绝清单）、`references/runtime.md`、`SKILL.md`、`AGENTS.md`、`README.md`、
+  `docs/PROJECT-CHARTER.md`、`docs/ROADMAP.md`（Phase 24）。
+
+**证据（真实 Git 操作，非伪造 porcelain）**：
+
+- 现场探针 26 例（脚本与原始输出在 `.copilot-sol/v1142-index-submodule-probe.py` /
+  `.copilot-sol/v1142-probe-output.jsonl`，逐字复刻 V11.4.1 旧判据对照）全部符合预期：
+  - `core.fileMode=false`：已有路径 `644→755`、`755→644`、新增文件暂存 `755` —— 旧判据
+    `mixed=[]`，新判据 `mixed=[path]`；同一工作区下 index `100644` 与 `100755` 的
+    `candidate_sha256` **相同**（新增文件 `d861f5aa…`、修改文件 `c1dbeeba…`），而
+    `git ls-files -s` 模式不同；新增文件暂存 `644` 与 `fileMode=true` 的正常 exec 暂存均放行。
+  - 子模块：clean 三路一致放行；未暂存指针移动 ` M sub` 旧 `[]` / 新 `["sub"]`；两个不同
+    指针（`338bc866…` / `c169bd7b…`）摘要同为 `c84669ae…`；`ignore=all` 时 porcelain 为空、
+    旧 `[]` / 新 `["sub"]`；`git add sub` 暂存新指针两者都拒绝；index 与子模块 HEAD 不一致
+    两者都拒绝；目录缺失（` D sub`，`commit -a` 会删除 gitlink）旧 `[]` / 新 `["sub"]`；
+    未初始化空目录旧 `[]` / 新 `["sub"]`、子模块内部脏工作区旧 `[]` / 新 `["sub"]`
+    （均为本日补充闭环收紧）。
+  - 其他：`assume-unchanged` 隐藏内容/模式差异两者都拒绝；主仓库中被隐藏标志掩盖的工作区
+    编辑（旧判据因 porcelain 为空而放行）由补充闭环改为拒绝；`core.symlinks=false` 占位检出与
+    内容变化放行、暂存目标变化（`MM`）两者都拒绝；暂存删除 `D ` 放行；非 cone 稀疏检出
+    （真实 skip-worktree 条目）放行。
+- 回归：新增 25 项真实 Git 测试（`tests/test_candidate_identity.py` 43 → 68 项：
+  `FileModeAliasTests` 6、`SymlinkIndexModeTests` 5、`SubmodulePointerTests` 11、
+  `StagedWithoutIndexEntryTests` 2、`SparseCheckoutTests` 1）；`tests/test_sol_cli.py` 的
+  `MixedIndexGuardTests` 状态矩阵新增 `filemode-alias` 与 `submodule-moved`，`review`
+  退出 9 且不写记录、`preflight` 退出 2 且 `index_worktree_mixed` 精确等于 `["a.txt"]` /
+  `["sub"]`；只读 git 子命令白名单同步允许 `config --bool core.symlinks`。
+- 全量测试：Python 3.12.3 与 `/var/tmp/venv310`（3.10.21，含 Pillow）均 `Ran 352 tests` `OK`；
+  `python3 -m compileall scripts scripts-sync tests` 退出 0；`git diff --check` 无输出。
+- 性能：本仓库（无子模块、`fileMode=true`）单次 16.6–19.6 ms；1000 个暂存新文件
+  2.55–2.66 s（与 v11.4.1 记录的 2.67 s 同量级，逐路径 `hash-object` 成本未变）；1 个 clean
+  子模块额外约 12 ms（三路核对 2 次 git 调用）；`fileMode=true` 且无 gitlink 时不读 HEAD 树
+  （有单测断言）。
+- 合同摘要：C1–C10 `1c64ffac…`、V113 `1429dfd3…` 与代码常量一致，合同正文未改。
+- 历史兼容：`.copilot-sol/` 内 9 条 `verdict=continue` 记录 `verify` 重新解析原文无
+  `verdict-not-derived` / `criteria-not-derived` / 原始回复问题，仅因现场已变报
+  `live:candidate-changed`（退出 9）；记录与原文未改写。
+- 基线与同步：`--baseline` 13 文件 → `--verify-baseline` 通过；`--check` 缺失 0 / 不同 6
+  （`SKILL.md`、`references/{evidence,final-review,runtime}.md`、`scripts/{candidate_identity,
+  copilot_sol}.py`），**运行时仍为 11.4.0**；运行时不参与分发的 4 个文件未动。未 `--apply`、
+  未 `--prune`、未做官方运行时同步（未授权）。
+
+**剩余风险**：`_head_facts` 在 `core.fileMode=false` 或存在子模块时读取整棵 HEAD 树，成本随
+仓库规模增长（本仓库规模可忽略；未做大型仓库基准）；每个子模块额外约 20–30 ms
+（`status --ignore-submodules=none`、`ls-files -v`、`ls-files -s` 与配置读取），成本随
+子模块数量与嵌套深度线性增长；未验证 fsmonitor、非确定性 clean filter 等非常规配置；
+`core.fileMode=false` 下有意暂存 `100755` 的用户需先开启 `core.fileMode` 或接受拒绝，这是
+「不可证明即拒绝」的取舍，已文档化。详见下方补充闭环。
+
+**未验证 / 未执行**：未发起真实 SOL CONSULT / FINAL REVIEW（非任务要求）；未 COMMIT / PUSH /
+PR / MERGE / TAG / RELEASE / DEPLOY；未做官方运行时同步；CI 未运行（本地等价测试为证）。
+
+## v11.4.2 补充闭环：子模块工作区一致性（2026-12-11）
+
+**任务**：V11.4.2 三路指针核对之后，子模块内部工作区仍可能被放行——父仓库 index 指向
+Commit A、子模块 HEAD 仍是 A，但工作区文件已改成 B；`submodule.<name>.ignore=all` 让父
+porcelain 完全为空，候选摘要不变，评审读到的却是 B。本轮把「评审内容 == 提交内容」扩展
+到子模块内部，并同样收紧主仓库的隐藏标志边界。
+
+**现场**：`/media/vdb/projects/copilot`，`main` HEAD `69190c01ba9f`；V11.4.1/V11.4.2 的
+16 个修改文件全部保留。未 COMMIT / PUSH / PR / MERGE / TAG / RELEASE / DEPLOY，未做官方
+运行时同步（均未授权）。
+
+**修改**：
+
+- `scripts/candidate_identity.py`：
+  - 新增 `_status_raw_strict()`：子模块内部 `git status --porcelain=v1 -z
+    --untracked-files=all --ignore-submodules=none`；`--ignore-submodules=none` 覆盖
+    `submodule.<name>.ignore`，脏工作区、暂存修改、未跟踪文件、嵌套 gitlink 改动都会出现。
+  - 新增 `_submodule_content_mixed()`：子模块内部状态有任何条目即失败关闭；再核验隐藏
+    标志下的跟踪文件与 index 一致性；存在嵌套 gitlink 时递归 `_submodule_mixed`，深度上限
+    `_MAX_SUBMODULE_DEPTH = 4`，超出失败关闭。
+  - `_submodule_mixed()`：新增 `depth` 参数；未初始化（含“向上发现父仓库”）由放行改为
+    拒绝；三路一致后调用 `_submodule_content_mixed()` 核验内部；其余拒绝项不变。
+  - 新增 `_hidden_flag_mixed()`：读取 `git ls-files -v -z`，只对 `assume-unchanged`（小写
+    标签）与 `skip-worktree`（`S`/`s`）路径重算类型/模式/blob 并与 index 比较；skip-worktree
+    且文件缺失视为正常稀疏检出放行；`160000` 交给子模块三路核验。`index_worktree_mixed()`
+    对主仓库同样调用该检查（R2：隐藏标志不让评审读到未绑定内容）。
+  - 身份字段、`candidate_sha256` 计算与 `covers` 未变；只读 git 子命令仍限白名单。
+- `tests/test_candidate_identity.py`（68 → 82 项）：`SubmodulePointerTests` 新增脏工作区/
+  暂存修改/暂存删除/未跟踪/忽略产物/两种隐藏标志/子模块稀疏检出/摘要别名 8 项，未初始化
+  改为拒绝；新增 `NestedSubmoduleTests` 5 项（干净、内部脏、指针移动、未初始化、深度上限）；
+  主仓库隐藏工作区编辑改为拒绝。
+- `tests/test_sol_cli.py`：`MixedIndexGuardTests` 状态矩阵新增 `submodule-dirty`（`ignore=all`
+  + 已修改跟踪文件），`review` 退出 9、`preflight` 退出 2 且 `index_worktree_mixed=["sub"]`。
+- 文档：`references/{evidence,final-review,runtime}.md`、`SKILL.md`、`AGENTS.md`、`README.md`、
+  `docs/ROADMAP.md`（Phase 24）同步；`scripts/copilot_sol.py` 版本仍为 11.4.2。
+
+**证据（真实 Git 操作，全部使用临时仓库与真实 `git` 命令）**：
+
+- 现场探针 22 例（`.copilot-sol/v1142b-submodule-worktree-probe.py`，`before` 为修复前源码
+  逐字副本 `.copilot-sol/v1142b-identity-before.py`，sha256 `727a66ee…` 与修复前
+  `scripts/candidate_identity.py` 相同）全部符合预期：
+  - 脏工作区：无 ignore 配置时父 porcelain 为 ` M sub`，旧判据 `[]`、新判据 `["sub"]`；
+    `ignore=dirty` / `ignore=all` 时 porcelains 为空，旧 `[]`、新 `["sub"]`；
+  - 暂存修改/暂存删除 + `ignore=all`：旧 `[]`、新 `["sub"]`；
+  - 未跟踪文件 + `ignore=untracked`：旧 `[]`、新 `["sub"]`；被 `.gitignore` 排除的
+    `build/out.bin`（无跟踪改动）新判据仍 `[]`；
+  - HEAD 移动 + `ignore=all`、目录缺失：新旧都拒绝；
+  - 未初始化空目录：旧 `[]`、新 `["sub"]`（本轮收紧）；
+  - 嵌套：干净（递归 init）新 `[]`；嵌套脏工作区 + 父 `ignore=all`、嵌套指针移动、嵌套
+    未初始化：旧 `[]`、新 `["sub"]`；
+  - 子模块内 `assume-unchanged` / `skip-worktree` 隐藏已修改跟踪文件：旧 `[]`、新 `["sub"]`；
+    子模块内干净稀疏检出：新 `[]`；主仓库两种隐藏标志下的工作区编辑：旧 `[]`、新
+    `["base.txt"]`；主仓库干净稀疏检出：新 `[]`；
+  - 摘要别名：脏子模块工作区在 `ignore=all` 下内容 A/B 与干净态摘要完全相同
+    （`56ed60bf…` 三次一致），只能靠失败关闭兜住；
+  - 性能（中位数/最小/最大，7 次）：本仓库 `17.0/15.2/17.9 ms` → `20.8/20.1/24.1 ms`
+    （新增 `ls-files -v` 扫描）；1 个 clean 子模块 `31.0/27.7/73.2 ms` →
+    `47.9/41.0/52.7 ms`（新增内部 status、隐藏标志与嵌套枚举）；1000 个暂存文件仍在
+    2.6–2.9 s 量级（逐路径 `hash-object` 未变）。
+- review / preflight：`MixedIndexGuardTests` 覆盖 `submodule-dirty`，两者走同一个
+  `CI.index_worktree_mixed()`，`review` 在发送前退出 9 且不写记录，`preflight` 退出 2 并在
+  `facts["candidate"]["index_worktree_mixed"]` 精确给出 `["sub"]`。
+- 全量测试：Python 3.12.3 与 `/var/tmp/venv310`（3.10.21，含 Pillow）均 `Ran 366 tests` `OK`；
+  `python3 -m compileall scripts scripts-sync tests` 退出 0；`git diff --check` 无输出。
+- 合同摘要：C1–C10 `1c64ffac…`、V113 `1429dfd3…` 与代码常量一致，合同正文未改。
+- 历史兼容：`.copilot-sol/` 内 9 条 `verdict=continue` 记录 `verify` 无
+  `verdict-not-derived` / `criteria-not-derived` / 原始回复问题，仅因现场已变报
+  `live:candidate-changed`（退出 9）；记录与原文未改写。
+- 基线与同步：`--baseline` 13 文件 → `--verify-baseline` 通过；`--check` 缺失 0 / 不同 6，
+  **运行时仍为 11.4.0**；未 `--apply`、未 `--prune`、未做官方运行时同步。
+
+**R2 最终判断**：主仓库 `assume-unchanged` / `skip-worktree` 确实会让 `git status` 不报告
+工作区改动，评审可能读到既非 HEAD 也非 index 的内容；本轮已用最小检测收紧（只重算带标志
+的路径，skip-worktree 缺失仍放行以保留稀疏检出）。仍保留的边界：index blob 内容本身不进
+摘要（单侧暂存已由工作区内容核对覆盖）；被忽略的未跟踪产物不进入身份（既有设计，必要时用
+`--apk`/`--file` 显式绑定）；`core.fsmonitor`、非确定性 clean filter、超过 4 层的嵌套子模块
+与大型仓库性能未验证（后者按失败关闭处理）。
+
+**未验证 / 未执行**：未发起真实 SOL CONSULT / FINAL REVIEW（非任务要求）；未 COMMIT / PUSH /
+PR / MERGE / TAG / RELEASE / DEPLOY；未做官方运行时同步；CI 未运行（本地等价测试为证）。
+
+## v11.4.2 评审缺陷修复轮（2026-12-11）
+
+**任务**：修前一轮 V11.4.2 候选的 FINAL REVIEW 缺陷 M1–M5，并补 C6（preflight 与 review 的
+`request_key` 口径）与 C7（V1 摘要边界披露）。版本仍为 11.4.2；不改 `copilot-candidate/v1`
+Schema、不改 C1–C10/V113 合同、不改写历史原始评审记录。
+
+**现场**：`/media/vdb/projects/copilot`，`main` HEAD `69190c01ba9f`（v11.4.0）；工作区含
+V11.4.1 / V11.4.2 既有改动，全部保留。未 COMMIT / PUSH / PR / MERGE / TAG / RELEASE /
+DEPLOY，未做官方运行时同步（均未授权）；未发起第二次 SOL 调用。
+
+**修改**：
+
+- `scripts/candidate_identity.py`
+  - `_worktree_type` 只把 `ENOENT` 当 `missing`；`EACCES` / `ENOTDIR` / `ELOOP` 等返回
+    `unreadable`，主循环与隐藏标志检查都失败关闭（M3）；
+  - `index_worktree_mixed` / `_hidden_flag_mixed` 的 `120000` 分支要求 HEAD 同路径历史模式
+    也是 `120000` 才放行 `core.symlinks=false` 占位；新增路径、类型变更失败关闭（M1）；
+  - `_worktree_blob_oid` 在 `hash-object` 失败（读不到、坏 filter）时返回空串，由调用方按
+    「与 index 不一致」失败关闭，不再抛异常中断检查（M3 的一致性收口）。
+- `scripts/copilot_sol.py`
+  - `review` 返回后重采集候选并**重跑完整 `index_worktree_mixed`**：摘要漂移报
+    `candidate-drift-during-call`，摘要不变但门禁非空报 `candidate-index-mixed-during-call`
+    （记录带 `candidate_drift.reason="index-worktree-mixed"` 与 `mixed` 列表，`ruling_valid=false`、退出 9）（M2）；
+  - `preflight` 的 `--criteria` 缺省与 `review` 一致（都不附加条件），新增 `--image` /
+    `--image-note` 并让 `images_sha256` 进入请求指纹；同一候选同一材料两边 `request_key` 相同（C6）。
+- 测试：`test_candidate_identity.py` 新增 `UnreadablePathTests` 并重写符号链接模式测试
+  （真实 `git clone -c core.symlinks=false` 写仓库本地配置）；`test_sol_cli.py` 新增
+  `PostCallGateTests`（fake transport 在调用中弄脏/移动/致盲子模块）与 `RequestKeyParityTests`；
+  `test_contract_preflight.py` 显式传 `--criteria original` 并新增默认口径对照（C6）。
+- 文档：`references/evidence.md`（§1.1 保护分层表 + 四条未覆盖边界）、
+  `references/final-review.md`、`references/runtime.md`、`SKILL.md`、`AGENTS.md`、`README.md`、
+  `docs/{DECISIONS,ROADMAP}.md`。历史合同、历史回复与 journal 未改写。
+
+**证据（真实 Git 操作，均为临时仓库）**：
+
+- 探针 13 例（`.copilot-sol/v1142c-probe.py`，sha256 `c0bdae7e…`；输出
+  `.copilot-sol/v1142c-probe-output.jsonl`，sha256 `141ffe9a…`）。`old_*` 是修复前判据的
+  逐字复刻（`OSError`→缺失、`120000` 无 HEAD 基线）：
+  - M1 新增路径别名：仓库本地 `core.symlinks=false` 读回 `false`，`new.txt` 是普通文件、
+    porcelain `A  new.txt`；index `100644` 与 `120000` 的 `candidate_sha256` **相同**
+    （`190fb188…`），旧门禁 `[]`，新门禁 `["new.txt"]`；
+  - M1 既有链接占位：clone 读回 `false`，占位内容 `keep.txt`、index `120000`、porcelain 空，
+    新旧都 `[]`；悬空链接与占位悬空链接都 `[]`；
+  - M3 稀疏缺失（skip-worktree 且 `ENOENT`）新旧都 `[]`；不可读目录 `EACCES` 旧 `[]` →
+    新 `["d/f.txt"]`；`ENOTDIR` 旧 `[]` → 新 `["a.txt/child"]`；`ELOOP` 旧 `[]` →
+    新 `["d/f.txt"]`；可读 skip-worktree 都 `[]`；文件级 `EACCES` 旧实现抛
+    `CandidateError`（失败关闭但中断检查），新实现列入 `["secret.txt"]`；
+  - M2 窗口：`submodule.sub.ignore=all` 下弄脏子模块，父 porcelain 与
+    `candidate_sha256` 都不变（`42a11419…`），调用后门禁 `["sub"]`；
+  - 子模块脏工作区门禁：修复前后都 `["sub"]`（该判据属上一轮，修复轮只补「返回后重跑」）。
+- 定向测试：`tests.test_candidate_identity` / `tests.test_sol_cli` /
+  `tests.test_contract_preflight` 共 `Ran 170 tests` `OK`；`PostCallGateTests` 覆盖调用中
+  子模块变脏 / 移指针 / 不可读与无变化放行，`RequestKeyParityTests` 覆盖有/无条件的
+  `request_key` 一致与图片进入指纹。
+- 全量测试：Python 3.12.3 与 `/var/tmp/venv310`（3.10.21，含 Pillow）均 `Ran 383 tests` `OK`；
+  `python3 -m compileall -q scripts scripts-sync tests` 退出 0；`git diff --check` 无输出。
+- 合同摘要：C1–C10 `1c64ffac…`、V113 `1429dfd3…` 与代码常量一致，合同正文未改。
+- Schema：最终候选 JSON 与 `copilot-candidate/v1` 字段集合完全一致，
+  `covers=worktree-files+index-status+head-tree+worktree-mode`。
+- 历史兼容：`.copilot-sol/` 内 9 条 `verdict=continue` 记录 `verify` 均无
+  `verdict-not-derived` / `criteria-not-derived` / 原文或请求指纹问题，仅因现场已变报
+  `live:candidate-changed`（退出 9）；记录与原文未改写。
+- 基线与同步：`--baseline` 13 文件 → `--verify-baseline` 通过；`--check` 缺失 0 / 不同 6，
+  4 个未受管文件保持不变，**运行时仍为 11.4.0**；未 `--apply`、未 `--prune`。
+
+**剩余边界（已披露，未解决）**：`core.fileMode=false` 且同时带隐藏标志时物理执行位不进
+门禁；CRLF/`core.autocrlf`/clean filter 跨配置可能「同摘要不同 blob」；未跟踪的嵌套 Git
+仓库只按路径进入摘要；index blob 与 gitlink SHA 不直接进入 V1 摘要，只靠发送前/返回后门禁；
+调用窗口内的并发改动只能事后发现，不能阻止已发生的改动。
+
+**未验证 / 未执行**：未发起第二次 SOL CONSULT / FINAL REVIEW；未 COMMIT / PUSH / PR / MERGE /
+TAG / RELEASE / DEPLOY；未做官方运行时同步；CI 未运行（本地等价测试为证）；上一候选
+`b1f89917…` 的测试、探针与评审证据不得沿用到本轮候选。

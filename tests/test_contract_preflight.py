@@ -271,7 +271,8 @@ class PreflightTests(unittest.TestCase):
                 + "Ran 181 tests\n")
             proc = run_cli(["preflight", "--materials", materials,
                             "--candidate",
-                            self._candidate_file(tmp, candidate), "--json"])
+                            self._candidate_file(tmp, candidate),
+                            "--criteria", "original", "--json"])
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             facts = json.loads(proc.stdout)
             self.assertTrue(facts["ready"])
@@ -282,6 +283,20 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual(len(facts["request_key"]), 64)
             self.assertTrue(facts["evidence_presence"]["candidate_sha256"])
             self.assertTrue(facts["evidence_presence"]["reply_sha256"])
+
+    def test_default_criteria_matches_review(self):
+        """C6：不传 `--criteria` 时 preflight 与 review 都不附加条件。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = make_repo(tmp)
+            materials = write(os.path.join(tmp, "m.md"), REVIEW_MATERIALS)
+            proc = run_cli(["preflight", "--materials", materials,
+                            "--candidate",
+                            self._candidate_file(tmp, candidate), "--json"])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            facts = json.loads(proc.stdout)
+            self.assertEqual(facts["criteria"]["mode"], "none")
+            self.assertEqual(facts["criteria"]["count"], 0)
+            self.assertEqual(facts["criteria"]["contract_sha256"], "")
 
     def test_parenthetical_required_headings_are_accepted(self):
         materials = ("## 1. 评审范围（scope）\n候选工作区。\n"

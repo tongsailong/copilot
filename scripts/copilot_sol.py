@@ -3,7 +3,7 @@
 
     copilot_sol.py consult  --materials M.md [--question Q] [--candidate C.json]
     copilot_sol.py review   --materials M.md --candidate C.json --criteria original
-    copilot_sol.py preflight --materials M.md --candidate C.json [--criteria original]
+    copilot_sol.py preflight --materials M.md --candidate C.json [--criteria FILE|original|v113]
     copilot_sol.py criteria [--file CR.json]
     copilot_sol.py evidence [--workspace DIR] [--apk A.apk]
     copilot_sol.py verify   --record R.json [--candidate C.json]
@@ -24,7 +24,7 @@ import sys
 import candidate_identity as CI
 import sol_call as SC
 
-__version__ = "11.4.0"
+__version__ = "11.4.2"
 
 DEFAULT_OUT = ".copilot-sol"
 TIMEOUT_DEFAULT = SC.DEFAULT_TIMEOUT
@@ -973,6 +973,20 @@ def cmd_review(args: argparse.Namespace) -> int:
                           "live": current.get("candidate_sha256")},
                          ensure_ascii=False, indent=1), file=sys.stderr)
         return 9
+    # 候选摘要不覆盖 index blob：`MM` 这类路径的暂存内容既不是 HEAD 也不是工作区。
+    # FINAL REVIEW 在这类状态下失败关闭，保证「被评审的工作区内容」与随后由 index
+    # 产生的提交内容不会出现未被摘要绑定的第三份内容。
+    try:
+        mixed = CI.index_worktree_mixed(workspace)
+    except CI.CandidateError as exc:
+        print(f"candidate-error: {exc}", file=sys.stderr)
+        return 9
+    if mixed:
+        print("candidate-error: 暂存区内容未被候选摘要覆盖（index 与工作区不一致）："
+              + ", ".join(mixed)
+              + "；请先 `git add` 或 `git restore --staged` 统一暂存区后重新采集候选，"
+              "再发起评审。", file=sys.stderr)
+        return 9
     candidate = current
     criteria = load_criteria(args.criteria) if args.criteria else []
     criteria_mode = str(args.criteria or "").strip().lower()
@@ -1053,11 +1067,15 @@ def cmd_review(args: argparse.Namespace) -> int:
         raise
     # 远程裁定可能耗时一分多钟：返回后必须再采一次现场。期间候选变了，这份裁定
     # 审的就是过去的现场，只能作为无效证据保留，不能作为当前候选的终态。
+    # 只比摘要不够：子模块工作区在调用窗口内变脏、而父仓库配置了
+    # `submodule.<name>.ignore=all` 时，父 porcelain 与摘要都不变，但提交内容已
+    # 不再等于评审内容。因此返回后必须重跑完整门禁（含子模块递归与隐藏标志）。
     drift = None
     try:
         after = CI.capture(workspace,
                            apk=list((candidate.get("apk_sha256") or {}).keys()),
                            files=list((candidate.get("files") or {}).keys()))
+        mixed_after = CI.index_worktree_mixed(workspace)
     except CI.CandidateError as exc:
         drift = {"recorded": candidate_sha, "live": "",
                  "error": str(exc), "at": _stamp()}
@@ -1065,10 +1083,16 @@ def cmd_review(args: argparse.Namespace) -> int:
         live = str(after.get("candidate_sha256") or "")
         if live != candidate_sha:
             drift = {"recorded": candidate_sha, "live": live, "at": _stamp()}
+        elif mixed_after:
+            drift = {"recorded": candidate_sha, "live": live,
+                     "reason": "index-worktree-mixed",
+                     "mixed": mixed_after, "at": _stamp()}
     if drift:
         record["candidate_drift"] = drift
         record.setdefault("binding_problems", []).append(
-            "candidate-drift-during-call")
+            "candidate-index-mixed-during-call"
+            if drift.get("reason") == "index-worktree-mixed"
+            else "candidate-drift-during-call")
         record["ruling_valid"] = False
     if contract_mode:
         contract = SC.contract_by_name(criteria_mode)
@@ -1101,8 +1125,14 @@ def cmd_review(args: argparse.Namespace) -> int:
     else:
         print_summary(record, paths)
     if drift:
-        print("candidate-drift: 调用期间现场候选已变化，该裁定对当前候选无效；"
-              "请重新采集候选身份后重新评审。", file=sys.stderr)
+        if drift.get("reason") == "index-worktree-mixed":
+            print("candidate-index-mixed: 调用期间候选现场出现暂存/子模块/隐藏标志"
+                  "混合态（摘要无法覆盖），该裁定对当前候选无效；"
+                  "请统一暂存区与子模块状态后重新采集候选并重新评审。",
+                  file=sys.stderr)
+        else:
+            print("candidate-drift: 调用期间现场候选已变化，该裁定对当前候选无效；"
+                  "请重新采集候选身份后重新评审。", file=sys.stderr)
         print(json.dumps(drift, ensure_ascii=False, indent=1), file=sys.stderr)
         return 9
     if not record.get("ruling_valid"):
@@ -1213,11 +1243,30 @@ def cmd_preflight(args: argparse.Namespace) -> int:
                     problems.append(
                         "candidate: 传入的候选 JSON 与现场不一致（stale），"
                         "需重新采集后再评审")
+                # 与 `review` 保持同一判据：暂存内容既不是 HEAD 也不是工作区时，
+                # 身份摘要绑不住它，发送前就应当拒绝（review 侧同样 exit 9）。
+                try:
+                    mixed = CI.index_worktree_mixed(workspace)
+                except CI.CandidateError as exc:
+                    problems.append(f"candidate: 暂存区状态不可判定：{exc}")
+                else:
+                    facts["candidate"]["index_worktree_mixed"] = mixed
+                    if mixed:
+                        problems.append(
+                            "candidate: 暂存区内容未被候选摘要覆盖（index 与工作区"
+                            "不一致）：" + ", ".join(mixed)
+                            + "；review 会拒绝发送")
     criteria: list[dict] = []
-    try:
-        criteria = load_criteria(args.criteria or SC.CONTRACT_MODE)
-    except SystemExit as exc:
-        problems.append(f"criteria: {exc}")
+    criteria_arg = str(args.criteria or "").strip()
+    rows: list[dict] = []
+    if criteria_arg:
+        try:
+            criteria = load_criteria(criteria_arg)
+        except SystemExit as exc:
+            problems.append(f"criteria: {exc}")
+    # 与 `review` 同一口径：没有显式给条件时不做任何合同校验（review 侧同样
+    # criteria=[]）；只有显式条件才参与请求指纹，否则 preflight 显示的
+    # request_key 与实际记录身份必然不同。
     if criteria:
         try:
             rows = SC.validate_criteria(criteria)
@@ -1227,22 +1276,30 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         if rows:
             problems += [f"criteria: {item}"
                          for item in SC.criteria_contract_problems(rows)]
-        requested_mode = str(args.criteria or SC.CONTRACT_MODE).strip().lower()
-        contract_name = requested_mode if requested_mode in SC.CONTRACT_MODES \
-            else "custom"
-        facts["criteria"] = {
-            "mode": contract_name,
-            "count": len(rows),
-            "criteria_sha256": SC.criteria_identity(rows) if rows else "",
-            "contract_sha256": (SC.contract_by_name(contract_name)["sha256"]
-                                if contract_name in SC.CONTRACT_MODES
-                                else SC.ORIGINAL_CONDITIONS_SHA256),
-        }
+    requested_mode = criteria_arg.lower() if criteria_arg else "none"
+    contract_name = (requested_mode if requested_mode in SC.CONTRACT_MODES
+                     else ("custom" if criteria else "none"))
+    facts["criteria"] = {
+        "mode": contract_name,
+        "count": len(rows),
+        "criteria_sha256": SC.criteria_identity(rows) if rows else "",
+        "contract_sha256": (SC.contract_by_name(contract_name)["sha256"]
+                            if contract_name in SC.CONTRACT_MODES
+                            else (SC.ORIGINAL_CONDITIONS_SHA256
+                                  if criteria else "")),
+    }
     try:
         model = SC.resolve_model(args.model)
     except SC.CognitionError as exc:
         problems.append(f"{exc.code}: {exc.detail}")
         model = ""
+    images: list[dict] = []
+    try:
+        images = _load_images(args)
+    except SystemExit as exc:
+        problems.append(f"images: 无法读取图片材料（{exc.code}）")
+    images_sha = SC.images_digest(images)
+    facts["images_sha256"] = images_sha
     materials_sha = (hashlib.sha256(materials.encode("utf-8")).hexdigest()
                      if materials else "")
     context = "\n\n".join(args.context)
@@ -1254,6 +1311,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         facts["request_inputs"] = SC.request_input_facts(
             mode="REVIEW", materials_sha256=materials_sha,
             candidate_sha256=candidate_sha, model=model,
+            images_sha256=images_sha,
             context=context, question="", criteria=criteria)
         facts["request_key"] = SC.request_key_from_inputs(
             facts["request_inputs"])
@@ -1414,9 +1472,13 @@ def build_parser() -> argparse.ArgumentParser:
     preflight.add_argument("--candidate", default="",
                            help="candidate_identity.py 生成的候选身份 JSON")
     preflight.add_argument("--criteria", default="",
-                           help="`original`（默认）或条件文件")
+                           help="条件文件或保留合同名（`original` / `v113`）；"
+                                "省略时与 `review` 一致，不附加任何条件")
     preflight.add_argument("--context", action="append", default=[])
     preflight.add_argument("--model", default="")
+    preflight.add_argument("--image", action="append", default=[],
+                           help="图片材料（与 review 同一口径，参与请求指纹）")
+    preflight.add_argument("--image-note", action="append", default=[])
     preflight.add_argument("--json", action="store_true")
     preflight.set_defaults(func=cmd_preflight)
 

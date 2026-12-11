@@ -1,6 +1,6 @@
 ---
 name: copilot
-description: "Copilot v11.4.0（按需独立评审）。①在任意工程阶段发起 SOL 现场 CONSULT（问题本质、根因、方案取舍、明确下一步）；②按需发起 FINAL REVIEW（可选，不是普通任务门禁；用户/ChatGPT 明确要求或重大风险时发起；绑定最终候选身份与完成条件，只出 PARTIAL/PASS/BLOCKED）。用户明确要求「问 SOL」「找 Copilot 咨询」「让 SOL 终审」时加载；ZCode 遇到根因不明、连续失败、重大技术分歧、实质风险或条件缺口时也可主动加载并发起 CONSULT。普通编码、修复、单步问答、UI 改动、只是提到 Copilot/SOL 不加载。Copilot 不接管任务、不登记 Task、不做工程执行。"
+description: "Copilot v11.4.2（按需独立评审）。①在任意工程阶段发起 SOL 现场 CONSULT（问题本质、根因、方案取舍、明确下一步）；②按需发起 FINAL REVIEW（可选，不是普通任务门禁；用户/ChatGPT 明确要求或重大风险时发起；绑定最终候选身份与完成条件，只出 PARTIAL/PASS/BLOCKED）。用户明确要求「问 SOL」「找 Copilot 咨询」「让 SOL 终审」时加载；ZCode 遇到根因不明、连续失败、重大技术分歧、实质风险或条件缺口时也可主动加载并发起 CONSULT。普通编码、修复、单步问答、UI 改动、只是提到 Copilot/SOL 不加载。Copilot 不接管任务、不登记 Task、不做工程执行。"
 when_to_use: >
   ①明确要求向 SOL/Copilot 咨询现场问题（「问一下 SOL」「让 Copilot 看看这个根因」「SOL
   觉得该走哪条路」）→ 加载，走 CONSULT；②用户/ChatGPT 明确要求 FINAL REVIEW / 最终独立裁定，
@@ -12,7 +12,7 @@ when_to_use: >
   不构成强制加载条件；任务生命周期归 ZCode 与用户，Copilot 不做任务登记与进度管理。
 ---
 
-# copilot：SOL 按需协作（v11.4.0）
+# copilot：SOL 按需协作（v11.4.2）
 
 Copilot 是 ZCode 内的一条**独立认知通道**，只做两件事：
 
@@ -24,7 +24,9 @@ Copilot 是 ZCode 内的一条**独立认知通道**，只做两件事：
 
 状态词只有三态：`PASS` / `PARTIAL` / `BLOCKED`（ZCode 工程状态、SOL 独立评审、ChatGPT 产品
 验收共用同一套词）。旧记录里的 `CONTINUE` 与 `PARTIAL` 同义、`ACCEPT` 与 `PASS` 同义，只在
-读取时归一，不改写原始记录；新提示词、新输出与新记录只产生三态。
+读取时归一，不改写原始记录；新提示词、新输出与新记录只产生三态。归一只适用于**读取历史
+记录**：`ACCEPT` 是已退役的 ChatGPT 产品验收词，只出现在那类历史记录里；SOL 解析器不接受
+它（也不接受任何注册表外裁词），`LEGACY_VERDICT_ALIASES` 里只有 `continue` → `partial`。
 
 三态按范围隔离：SOL `PASS` 只表示本次独立评审通过，不等于 ZCode 工程 `PASS`，也不等于
 ChatGPT 产品验收 `PASS`；SOL `BLOCKED` 只针对具体候选与事项，ZCode 必须核实实际阻塞与替代
@@ -213,13 +215,31 @@ CONSULT 不自动触发 FINAL REVIEW。
 （它们是 v11 任务的历史合同）。完整合同、V113 与 H1 登记见 `references/conditions.md`。
 
 候选形态：Git 工作区绑定 HEAD/tree/status 指纹与逐文件 SHA-256；非 Git 目录**必须**用
-`--file` 显式绑定证据文件（否则拒绝），不会悄悄降级成空身份。Git 采集一律以**仓库根**为基准
-（从子目录发起也一样），`covers` 字段写明摘要覆盖面：工作区内容（含未跟踪文件）、暂存区状态
-字母与 HEAD 跟踪树；不含暂存区 blob 内容。
+`--file` 或 `--apk` 显式绑定证据文件（否则拒绝），不会悄悄降级成空身份。Git 采集一律以
+**仓库根**为基准（从子目录发起也一样），`covers` 字段写明摘要覆盖面：工作区内容（含未跟踪
+文件）、暂存区状态字母与 HEAD 跟踪树；不含暂存区 blob 内容。`--apk` / `--file` 的相对路径
+以候选基准目录解析（Git 为仓库根，非 Git 为给定工作区目录），**不**回退到进程当前目录；
+绝对路径（历史记录里的形态）保持原样。被 `.gitignore` 忽略的产物默认不进身份，只有在显式
+`--apk` 绑定时才被摘要覆盖。
 
 `review` 在调用前后各重采集一次：发送前传入的候选 JSON 与现场不一致时直接拒绝发送（退出码 9）；
-远程裁定返回后现场又发生变化（`candidate_drift`）时，该裁定对当前候选无效，记录保留但
+远程裁定返回后不仅重采集摘要，还**重跑完整 `index_worktree_mixed`**（子模块递归与隐藏标志），
+摘要漂移或门禁非空（`candidate_drift`，`candidate-drift-during-call` /
+`candidate-index-mixed-during-call`）时该裁定对当前候选无效，记录保留但
 `ruling_valid=false`、退出码 9。旧候选无法复用旧 PASS，调用期间被改动的候选也不能。
+暂存内容未被候选摘要覆盖时，`review` 与 `preflight` 在发送前失败关闭（退出码 9 /
+`ready=false`），先 `git add` 或 `git restore --staged` 统一暂存区再重新采集。判据包括：
+两侧都变的 `MM` / `AM` / `AD` / `MD` / `RM` / `TM` 与冲突 `UU` / `DU`；单侧暂存
+（`M ` / `A ` / `R ` / `T `）但工作区内容或模式（可执行位、文件/链接类型）与 index
+不一致——后者通常被 `assume-unchanged` 或 `skip-worktree` 隐藏，工具按 `git hash-object`
+/ 链接目标串重算后核对；`core.fileMode=false` 下无法由物理执行位证明的暂存模式变化（已有
+路径以 HEAD 同路径模式为基准、新增文件以 `100644` 为基准）；`core.symlinks=false` 的
+`120000` 占位只在 HEAD 同路径也是 `120000` 时放行，新增路径或类型变更无法证明链接身份即
+拒绝；无法读取的路径（`EACCES` / `ENOTDIR` / `ELOOP`，只有 `ENOENT` 才按稀疏缺失放行）；
+隐藏标志下与 index 不一致的跟踪文件；子模块指针或内部状态不一致（父 HEAD gitlink / index
+gitlink / 子模块 HEAD 三路，以及子模块内部暂存/未暂存修改、未跟踪非忽略文件、
+`submodule.<name>.ignore=all` 隐藏的脏工作区、未初始化/缺失、不可证明的嵌套 gitlink）。
+干净的稀疏检出、纯删除与忽略文件不受影响。
 
 ### 4.3 三种裁定
 
@@ -269,10 +289,21 @@ python3 scripts/copilot_sol.py preflight --materials review.md \
     --candidate .copilot-sol/candidate.json --criteria original
 ```
 
-`preflight` 不联网、不读凭据、不写文件，只做四类检查：候选 JSON 是否仍等于现场（stale 即拒）、
-材料四个必需小节是否齐全、条件是否原始合同、请求指纹能否由 `request_inputs` 复算；同时列出
-材料里已内联的原始件类型（`candidate_sha256`、`reply_sha256`、`requested_model`/
-`actual_model`、`fallback`、`request_key`、测试原始输出、解除条件）以及评审者的能力边界。
+`preflight` 与 `review` 使用同一套条件与图片解析：`--criteria` 缺省时两边都按「无条件」处理
+（不隐式套用 `original`），显式给出时两边都校验合同；`--image`/`--image-note` 也一致参与
+`images_sha256`。因此同一候选、同一材料在两边算出的 `request_key` 相同，`preflight` 显示的
+请求身份就是实际发送记录的身份。
+
+`preflight` 不联网、不读凭据、不写文件，只做五类检查：候选 JSON 是否仍等于现场（stale 即拒）、
+暂存区是否存在摘要未覆盖的混合态（两侧都变的 `MM`/`AM`/`AD`/`MD`/`RM`/`TM`/`UU`/`DU`，
+隐藏标志下与 index 不一致的跟踪文件，`core.fileMode=false` 下无法证明的暂存模式，
+`core.symlinks=false` 下缺少 HEAD `120000` 基线的占位，`EACCES`/`ENOTDIR`/`ELOOP` 等
+不可读路径（只有 `ENOENT` 按稀疏缺失放行），子模块
+指针或内部状态不一致（脏工作区、暂存/未暂存修改、未跟踪非忽略文件、未初始化/缺失、嵌套
+gitlink 不可证明）；`review` 同样拒绝发送）、材料四个必需小节是否
+齐全、条件是否合法、请求指纹能否由 `request_inputs` 复算；同时列出材料里已内联的原始件
+类型（`candidate_sha256`、`reply_sha256`、`requested_model`/`actual_model`、`fallback`、
+`request_key`、测试原始输出、解除条件）以及评审者的能力边界。
 `ready=false` 时先补齐材料或候选，不要用付费调用替代本地自检。
 
 评审本身要求**同一份材料的全部发现、全部 `next_actions`、全部 `unverified` 一次性给出**，
@@ -342,7 +373,8 @@ python3 scripts/copilot_sol.py preflight --materials review.md \
   `request_key`（模式 + 材料 + 候选 + 模型 + 图片 + 现场/问题 + 条件清单的完整指纹）。复用只认
   完整指纹：任何一项变化都必须重新提问，不能拿旧裁定顶替。
 - `verify` 会按记录里的候选形态重新采集（Git 工作区、APK 与显式证据文件都重新计算），给出
-  `candidate-changed` / `materials-changed` / `live:*` / `candidate-drift-during-call` 等问题；
+  `candidate-changed` / `materials-changed` / `live:*` / `candidate-drift-during-call` /
+  `candidate-index-mixed-during-call` 等问题；
   REVIEW 记录没有候选时报 `record:no-candidate`（不静默跳过；CONSULT 的候选是可选的，缺失属正常
   形态）。它还会重新解析记录里的原文，用原请求条件清单（`criteria_requested`）重放，核对存下的
   `verdict` 与 `criteria` 每一行的状态与依据确实由该原文推出、候选回显确实出现在原文里，并按
