@@ -1,0 +1,731 @@
+"""协作策略 v11.3.1：FINAL REVIEW 可选化、CONSULT 通用契约与版本化验收合同。"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS = os.path.join(ROOT, "scripts")
+
+sys.path.insert(0, SCRIPTS)
+import copilot_sol as CS  # noqa: E402
+import sol_call as SC  # noqa: E402
+
+CURRENT_POLICY_DOCS = (
+    "SKILL.md",
+    "references/final-review.md",
+    "references/consult.md",
+    "AGENTS.md",
+    "docs/PROJECT-CHARTER.md",
+    "README.md",
+)
+
+# 旧策略的强制性表述：当前文档不得再原样出现。
+MANDATORY_PHRASES = (
+    "在宣告工程 PASS/BLOCKED 前发起 FINAL REVIEW",
+    "只有当 ZCode 准备宣告工程 PASS 或 BLOCKED 时，才发起 FINAL REVIEW",
+    "所有由 ZCode 承接并进入工程执行的正式任务，在最终宣告工程 PASS 或 BLOCKED 前，必须",
+    "最终必须由 Copilot 实际调用 SOL",
+    "必须由 Copilot 实际调用指定 SOL 主模型进行独立裁定",
+)
+
+MINIMAL = {
+    "judgment": "先修缓存键",
+    "essence": "状态错位",
+    "root_cause": "复用键只含材料摘要",
+    "root_cause_evidence": "候选变化后旧记录仍被命中",
+    "approach_problems": "重试掩盖根因",
+    "alternatives": ["每次强制重问", "把候选摘要纳入复用键"],
+    "tradeoffs": ["强制重问：成本高"],
+    "risks": ["并发写入"],
+    "strategy": "纳入候选摘要",
+    "priority": ["先修复用键"],
+    "next_steps": ["改 request_key 并补测试"],
+    "unverified": [],
+}
+
+
+def read(rel: str) -> str:
+    with open(os.path.join(ROOT, rel), encoding="utf-8") as fh:
+        return fh.read()
+
+
+def consult_data(**overrides) -> dict:
+    data = copy.deepcopy(MINIMAL)
+    data["schema"] = SC.CONSULT_SCHEMA
+    data.update(overrides)
+    return data
+
+
+class VersionTests(unittest.TestCase):
+    def test_source_and_skill_versions_match(self):
+        self.assertEqual(CS.__version__, "11.3.1")
+        self.assertIn("Copilot v11.3.1", read("SKILL.md"))
+
+    def test_project_rules_version_is_current(self):
+        self.assertIn("v11.3.1", read("AGENTS.md"))
+        self.assertNotIn("v11.2.0", read("AGENTS.md"))
+
+
+class OptionalReviewDocTests(unittest.TestCase):
+    def test_product_direction_belongs_to_user(self):
+        """产品方向由用户决定；ChatGPT 只在用户方向内定义目标与条件。"""
+        for rel in ("SKILL.md", "AGENTS.md", "README.md",
+                    "docs/PROJECT-CHARTER.md"):
+            text = read(rel)
+            self.assertIn("产品方向", text, f"{rel} 缺少产品方向职责")
+        for rel in ("SKILL.md", "AGENTS.md", "README.md"):
+            self.assertIn("在用户确定的产品方向内", read(rel), rel)
+
+    def test_current_docs_have_no_mandatory_review_phrases(self):
+        for rel in CURRENT_POLICY_DOCS:
+            text = read(rel)
+            for phrase in MANDATORY_PHRASES:
+                self.assertNotIn(phrase, text, f"{rel} 仍含强制 REVIEW 表述：{phrase}")
+
+    def test_skill_states_review_is_optional(self):
+        text = read("SKILL.md")
+        self.assertIn("不是普通工程任务的默认完成条件", text)
+        self.assertIn("CONSULT 不自动触发 FINAL REVIEW", text)
+        self.assertIn("需要独立审查时发起", text)
+
+    def test_final_review_reference_is_optional(self):
+        text = read("references/final-review.md")
+        self.assertIn("按需发起", text)
+        self.assertIn("没有发起 FINAL REVIEW 就没有 SOL 裁定", text)
+
+    def test_consult_does_not_trigger_review(self):
+        for rel in ("references/consult.md", "SKILL.md"):
+            self.assertIn("不自动触发 FINAL REVIEW", read(rel), rel)
+
+    def test_project_rules_and_charter_are_optional(self):
+        self.assertIn("不是普通任务默认门禁", read("AGENTS.md"))
+        self.assertIn("不是普通任务默认门禁", read("docs/PROJECT-CHARTER.md"))
+        self.assertIn("不是普通任务的默认门禁", read("README.md"))
+
+    def test_three_completion_states_are_separated(self):
+        skill = read("SKILL.md")
+        self.assertIn("IMPLEMENTATION COMPLETE", skill)
+        self.assertIn("ChatGPT", skill)
+        charter = read("docs/PROJECT-CHARTER.md")
+        for word in ("IMPLEMENTATION COMPLETE", "SOL 独立评审", "ChatGPT 产品验收"):
+            self.assertIn(word, charter)
+
+    def test_blocked_does_not_freeze_unrelated_work(self):
+        skill = read("SKILL.md")
+        self.assertIn("BLOCKED", skill)
+        self.assertIn("不受影响的其他授权内工作", skill)
+
+    def test_blocked_scope_is_verified_before_stop(self):
+        """BLOCKED 先由 ZCode 核实影响范围，只暂停受影响事项。"""
+        skill = read("SKILL.md")
+        self.assertIn("先核实该阻塞实际影响的事项与范围", skill)
+        self.assertIn("只暂停受影响事项", skill)
+
+    def test_stop_guard_has_no_review_gate(self):
+        text = read("scripts/copilot_stop_guard.py")
+        self.assertNotIn("run_review", text)
+        self.assertNotIn("run_consult", text)
+        self.assertIn("return 0", text)
+
+    def test_skill_separates_explicit_and_risk_triggers(self):
+        """明确要求与按风险酌情发起必须分开表述，不能混成同一份可选清单。"""
+        skill = read("SKILL.md")
+        self.assertIn("A. 用户或 ChatGPT 明确要求独立技术评审", skill)
+        self.assertIn("B. ZCode 按风险自行判断是否值得发起", skill)
+        self.assertIn("不等同", skill)
+        self.assertIn("任务收尾、PARTIAL、规模较大", skill)
+        self.assertIn("发起条件分两类，不等同", read("references/final-review.md"))
+
+    def test_ordinary_work_does_not_trigger_review(self):
+        """普通开发/修复/UI/常规重构与优化/普通测试修复都不构成发起理由。"""
+        for rel in ("SKILL.md", "references/final-review.md"):
+            text = read(rel)
+            self.assertIn("普通开发", text, rel)
+            self.assertIn("常规缺陷修复", text, rel)
+            self.assertIn("普通 UI/文案改动", text, rel)
+            self.assertIn("常规重构与性能优化", text, rel)
+            self.assertIn("普通测试失败修复", text, rel)
+            self.assertIn("不构成发起理由", text, rel)
+
+    def test_risk_trigger_list_is_complete(self):
+        """高风险发起信号完整列出，且明确“不命中也不强制”。"""
+        skill = read("SKILL.md")
+        for phrase in ("核心架构重构", "安全、隐私、权限机制重大变化",
+                       "重要数据迁移、删除或完整性改造",
+                       "支付、广告收益或关键业务链路重大变更",
+                       "重大稳定性与兼容性风险"):
+            self.assertIn(phrase, skill)
+        self.assertIn("不命中也不强制", skill)
+
+    def test_confirmed_major_risk_triggers_review(self):
+        """风险线索要核实；确认达到重大程度时应当发起，未达到才不发起。"""
+        for rel in ("SKILL.md", "references/final-review.md"):
+            text = read(rel)
+            self.assertIn("需要核实的风险线索", text, rel)
+            self.assertIn("确认达到", text, rel)
+            self.assertIn("不发起", text, rel)
+        self.assertIn("不用 Hook、自动提醒", read("SKILL.md"))
+
+    def test_disagreement_trigger_requires_both_conditions(self):
+        """实质分歧单独不构成发起理由，须同时能显著降险。"""
+        skill = read("SKILL.md")
+        self.assertIn("两项同时成立", skill)
+        self.assertIn("只有分歧、审查并不能降险时不发起", skill)
+        self.assertIn("只有分歧、审查不能降险", read("references/final-review.md"))
+
+    def test_ruling_and_consult_failures_do_not_stop_work(self):
+        """CONTINUE 不是停工命令；CONSULT 失败也不是执行门禁。"""
+        skill = read("SKILL.md")
+        self.assertIn("CONTINUE 不是终态，也不是工程停止命令", skill)
+        self.assertIn("调用失败也不构成执行门禁", skill)
+        self.assertIn("不受影响的其他授权内工作", skill)
+
+
+class HistoricalContractTests(unittest.TestCase):
+    """C1–C10 保留为历史合同：原文不动，但不得再被当作当前默认策略。"""
+
+    def test_original_contract_text_is_unchanged(self):
+        ids = [cid for cid, _title, _text in SC.ORIGINAL_CONDITIONS]
+        self.assertEqual(ids, [f"C{i}" for i in range(1, 11)])
+        self.assertIn("宣告 PASS/BLOCKED 前必须 FINAL REVIEW",
+                      SC.ORIGINAL_CONDITION_TEXTS["C4"])
+
+    def test_conditions_doc_marks_contract_as_historical(self):
+        text = read("references/conditions.md")
+        self.assertIn("当前策略", text)
+        self.assertIn("不代表当前默认调用策略", text)
+        self.assertIn("逐字保留", text)
+
+    def test_contract_digest_is_kept(self):
+        self.assertEqual(SC.ORIGINAL_CONDITIONS_SHA256,
+                         "1c64ffacf812774805c949c6471776a6398793878cd052d808b08d5d9ef9edf7")
+
+    def test_legacy_consult_contract_still_enforced(self):
+        """历史记录重放：默认 legacy 仍按六项严格校验。"""
+        data = consult_data(alternatives=["只有一条"])
+        with self.assertRaises(SC.CognitionResponseError) as ctx:
+            SC.normalize_consult(data)
+        self.assertEqual(ctx.exception.code, "cognition_consult_incomplete")
+        self.assertIsNotNone(SC.normalize_consult(consult_data()))
+
+
+class VersionedContractTests(unittest.TestCase):
+    """V11.3.0 独立合同：编号、正文、摘要与 C1–C10 分别管理。"""
+
+    def test_v113_ids_do_not_collide(self):
+        self.assertEqual(list(SC.V113_CONDITION_IDS),
+                         [f"V113-0{index}" for index in range(1, 7)])
+        self.assertFalse(set(SC.V113_CONDITION_IDS) &
+                         set(SC.ORIGINAL_CONDITION_IDS))
+
+    def test_v113_contract_is_self_consistent(self):
+        rows = SC.release_criteria()
+        self.assertEqual(SC.criteria_contract_problems(rows), [])
+        self.assertEqual(len(rows), len(SC.V113_CONDITIONS))
+        self.assertEqual(len(SC.V113_CONDITIONS_SHA256), 64)
+
+    def test_v113_text_drift_rejected(self):
+        rows = SC.release_criteria()
+        rows[0]["text"] = "改成摘要"
+        self.assertIn("contract-text-drift:V113-01",
+                      SC.criteria_contract_problems(rows))
+
+    def test_mixing_contracts_rejected(self):
+        rows = [SC.original_criteria()[0], SC.release_criteria()[0]]
+        self.assertEqual(SC.criteria_contract_problems(rows),
+                         ["contract-mixed-contracts"])
+
+    def test_cli_loader_supports_both_contracts(self):
+        original = CS.load_criteria("original")
+        release = CS.load_criteria("v113")
+        self.assertEqual([item["id"] for item in original],
+                         list(SC.ORIGINAL_CONDITION_IDS))
+        self.assertEqual([item["id"] for item in release],
+                         list(SC.V113_CONDITION_IDS))
+        self.assertIn("V113-01", CS.load_criteria("V113")[0]["id"])
+
+    def test_conditions_doc_matches_v113_source_verbatim(self):
+        """文档与机器唯一来源逐字一致：不许只写摘要或漏条。"""
+        text = read("references/conditions.md")
+        self.assertIn(SC.V113_CONDITIONS_SHA256, text)
+        sections: dict[str, str] = {}
+        current = ""
+        buffer: list[str] = []
+        for line in text.splitlines():
+            if line.startswith("### V113-"):
+                if current:
+                    sections[current] = " ".join(buffer).strip()
+                current = line[4:].split()[0]
+                buffer = []
+            elif line.startswith("### ") or line.startswith("## "):
+                if current:
+                    sections[current] = " ".join(buffer).strip()
+                current, buffer = "", []
+            elif current:
+                buffer.append(line)
+        if current:
+            sections[current] = " ".join(buffer).strip()
+        for cid, _title, body in SC.V113_CONDITIONS:
+            self.assertIn(cid, sections, f"文档缺少 {cid} 小节")
+            self.assertEqual(" ".join(sections[cid].split()),
+                             " ".join(body.split()), f"{cid} 正文漂移")
+
+
+class ConsultProblemTypeTests(unittest.TestCase):
+    """CONSULT 默认通用模式：不按关键词分类，也不由关键词强制比较。"""
+
+    def test_default_is_general_without_keyword_classification(self):
+        """未指定类型时一律用通用模式：关键词不再决定问题类别。"""
+        for question in ("根因是 A 还是 B？", "两个方案该怎么选？",
+                         "核心状态机要怎么改？", "这里的越权风险怎么处理？",
+                         "下一步先做什么？"):
+            self.assertEqual(
+                SC.resolve_consult_problem_type("", question), "general", question)
+            self.assertEqual(
+                SC.resolve_consult_problem_type("auto", question), "general", question)
+
+    def test_explicit_type_is_still_respected(self):
+        self.assertEqual(SC.resolve_consult_problem_type("root_cause"), "root_cause")
+        self.assertEqual(SC.resolve_consult_problem_type("simple"), "simple")
+        self.assertEqual(SC.resolve_consult_problem_type("option_choice"),
+                         "option_choice")
+
+    def test_general_mode_accepts_short_answer(self):
+        """通用模式只要求结论与下一步：简单问题不必为格式补全字段。"""
+        data = {"schema": SC.CONSULT_SCHEMA, "judgment": "先修 A",
+                "next_steps": ["修 A"]}
+        parsed = SC.normalize_consult(data, problem_type="general")
+        self.assertEqual(parsed["judgment"], "先修 A")
+        self.assertEqual(parsed["essence"], "")
+        self.assertEqual(parsed["alternatives"], [])
+        data["next_steps"] = []
+        with self.assertRaises(SC.CognitionResponseError) as ctx:
+            SC.normalize_consult(data, problem_type="general")
+        self.assertEqual(ctx.exception.code, "cognition_consult_incomplete")
+
+    def test_unknown_explicit_type_rejected_before_send(self):
+        def transport(url, key, body, timeout):
+            raise AssertionError("未知类型不应发出请求")
+        with self.assertRaises(SC.CognitionUsageError) as ctx:
+            SC.run_consult("材料", question="下一步？", problem_type="deep",
+                           api_key="test", transport=transport)
+        self.assertEqual(ctx.exception.code, "cognition_problem_type_invalid")
+
+    def test_simple_type_needs_only_judgment_and_next_steps(self):
+        data = consult_data()
+        for key in ("essence", "root_cause", "root_cause_evidence",
+                    "approach_problems"):
+            data[key] = ""
+        data["alternatives"] = []
+        data["tradeoffs"] = []
+        data["risks"] = []
+        data["strategy"] = ""
+        data["priority"] = []
+        parsed = SC.normalize_consult(data, problem_type="simple")
+        self.assertEqual(parsed["judgment"], "先修缓存键")
+        data["next_steps"] = []
+        with self.assertRaises(SC.CognitionResponseError) as ctx:
+            SC.normalize_consult(data, problem_type="simple")
+        self.assertEqual(ctx.exception.code, "cognition_consult_incomplete")
+
+    def test_root_cause_type_requires_evidence_and_unknown_disclosure(self):
+        data = consult_data()
+        data["root_cause_evidence"] = ""
+        with self.assertRaises(SC.CognitionResponseError):
+            SC.normalize_consult(data, problem_type="root_cause")
+        data = consult_data(root_cause="材料不足以判断根因", unverified=[])
+        with self.assertRaises(SC.CognitionResponseError) as ctx:
+            SC.normalize_consult(data, problem_type="root_cause")
+        self.assertEqual(ctx.exception.code, "cognition_consult_incomplete")
+        data["unverified"] = ["缺少 12:00 之后的日志"]
+        parsed = SC.normalize_consult(data, problem_type="root_cause")
+        self.assertEqual(parsed["unverified"], ["缺少 12:00 之后的日志"])
+
+    def test_option_choice_requires_two_alternatives(self):
+        data = consult_data(alternatives=["只做这一条"])
+        with self.assertRaises(SC.CognitionResponseError) as ctx:
+            SC.normalize_consult(data, problem_type="option_choice")
+        self.assertEqual(ctx.exception.code, "cognition_consult_incomplete")
+        data["alternatives"] = ["甲", "乙"]
+        self.assertIsNotNone(
+            SC.normalize_consult(data, problem_type="option_choice"))
+
+    def test_option_choice_requires_priority(self):
+        data = consult_data(strategy="", priority=[])
+        with self.assertRaises(SC.CognitionResponseError):
+            SC.normalize_consult(data, problem_type="option_choice")
+
+    def test_architecture_requires_risks(self):
+        data = consult_data(risks=[])
+        with self.assertRaises(SC.CognitionResponseError):
+            SC.normalize_consult(data, problem_type="architecture")
+
+    def test_security_requires_risks_and_steps(self):
+        data = consult_data(risks=[], next_steps=[])
+        with self.assertRaises(SC.CognitionResponseError):
+            SC.normalize_consult(data, problem_type="security")
+
+    def test_prompt_declares_type_and_spares_format_tax(self):
+        prompt = SC.build_prompt("材料", question="下一步先做什么？",
+                                 problem_type="simple")
+        self.assertIn("简单问题", prompt)
+        self.assertIn("不要为了格式编造备选方案", prompt)
+        self.assertIn("本类型必填字段", prompt)
+
+    def test_prompt_declares_required_fields_for_each_type(self):
+        """每类问题的提示词都要列出本类型必填字段，而不是只在代码里约定。"""
+        for ptype in SC.CONSULT_PROBLEM_TYPES:
+            prompt = SC.build_prompt("材料", question="两个方案比较一下选哪个？",
+                                     problem_type=ptype)
+            contract = SC.consult_output_contract(ptype, needs_comparison=True)
+            for field in SC.CONSULT_TYPE_FIELDS[ptype]:
+                self.assertIn(f"`{field}`", prompt, f"{ptype} 缺少 {field}")
+                self.assertIn(f"`{field}`", contract, f"{ptype} 契约缺少 {field}")
+            required = prompt.split("**本类型必填字段**", 1)[1]
+            required = required.split("**可选字段", 1)[0]
+            for field in SC.CONSULT_TYPE_FIELDS[ptype]:
+                self.assertIn(f"`{field}`", required)
+
+    def test_architecture_no_longer_forces_alternatives(self):
+        """架构问题不再强制备选/取舍；只有真的给出备选时才要求至少两项。"""
+        single = consult_data(alternatives=[], tradeoffs=[])
+        for needs in (False, True):
+            parsed = SC.normalize_consult(single, problem_type="architecture",
+                                          needs_comparison=needs)
+            self.assertEqual(parsed["judgment"], "先修缓存键")
+        one = consult_data(alternatives=["只此一条"], tradeoffs=["取舍"])
+        # 单项“备选”不是比较：既然给了备选，就必须至少两项。
+        with self.assertRaises(SC.CognitionResponseError) as ctx:
+            SC.normalize_consult(one, problem_type="architecture")
+        self.assertIn("alternatives", str(ctx.exception))
+        two = consult_data(alternatives=["甲", "乙"], tradeoffs=["甲快乙稳"])
+        self.assertIsNotNone(
+            SC.normalize_consult(two, problem_type="architecture"))
+        prompt = SC.build_prompt("材料", question="核心状态机要怎么改？",
+                                 problem_type="architecture")
+        self.assertIn("只有确实需要比较时才给多条路线", prompt)
+        self.assertNotIn("本问题要求比较路线", prompt)
+
+    def test_default_prompt_is_general_consultation(self):
+        prompt = SC.build_prompt("材料", question="下一步先做什么？")
+        self.assertIn("通用咨询", prompt)
+        self.assertIn("只有确实需要比较时才给多条路线", prompt)
+        self.assertNotIn("本问题要求比较路线", prompt)
+        contract = SC.consult_output_contract("general")
+        self.assertIn("`judgment`", contract)
+        self.assertIn("`next_steps`", contract)
+        self.assertNotIn("本类型以比较为前提", contract)
+
+    def test_comparison_intent_is_kept_for_legacy_replay_only(self):
+        """关键词比较判定只服务 v11.3.0 及更早记录重放；新调用不依赖它。
+
+        否定优先、背景提及不强制、方案甲乙可识别——这些历史口径必须保持稳定，
+        否则旧记录无法按当时的规则复验；但当前契约只在显式 option_choice 时
+        以比较为前提。
+        """
+        self.assertFalse(SC._current_needs_comparison("general"))
+        self.assertFalse(SC._current_needs_comparison("architecture"))
+        self.assertTrue(SC._current_needs_comparison("option_choice"))
+        self.assertFalse(SC.consult_needs_comparison(
+            "这次不做方案比较，直接给单一路线。"))
+        self.assertFalse(SC.consult_needs_comparison("只给一条实现路线就行"))
+        self.assertFalse(SC.consult_needs_comparison(
+            "状态机怎么收敛？",
+            "背景：上一轮比较过两套方案，但本次只问收敛顺序。"))
+        self.assertTrue(SC.consult_needs_comparison(
+            "状态机重构", "请比较两套实现并选出更稳的一套。"))
+        self.assertTrue(SC.consult_needs_comparison(
+            "状态机改造：方案甲与方案乙各有什么问题？"))
+        self.assertTrue(SC.consult_needs_comparison("这两个实现哪个更稳？"))
+        self.assertFalse(SC.consult_needs_comparison("这个比较难改，先定位根因。"))
+        # 问题侧的明确请求必须立即生效，不能只在背景里才算。
+        self.assertTrue(SC.consult_needs_comparison(
+            "请比较 Redis 和 PostgreSQL 作为会话存储的方案"))
+        # 裸词“分别”不是比较要求。
+        self.assertFalse(SC.consult_needs_comparison(
+            "请分别说明现有状态机的入口与退出条件"))
+        # 背景里的历史否定不能压过本轮明确请求。
+        self.assertTrue(SC.consult_needs_comparison(
+            "请比较 Redis 与 PostgreSQL 的会话存储方案",
+            "上一轮已经决定不做方案比较。"))
+        # 只排除一个比较维度，仍要求比较另一个维度。
+        self.assertTrue(SC.consult_needs_comparison(
+            "不需要比较实现代价，但需比较稳定性"))
+        # 背景自身被否定时，普通提及仍不触发。
+        self.assertFalse(SC.consult_needs_comparison(
+            "状态机怎么收敛？", "上一轮不做方案比较，只定了收敛顺序。"))
+        # 否定词吞掉的“要比较/需比较”不是请求（子串误判）。
+        self.assertFalse(SC.consult_needs_comparison("先给结论，不要比较"))
+        self.assertFalse(SC.consult_needs_comparison("不需要比较，直接给单一路线"))
+        self.assertFalse(SC.consult_needs_comparison("请不要比较代价，直接给单一路线"))
+        # 连续否定不叠加成请求。
+        self.assertFalse(SC.consult_needs_comparison(
+            "核心状态机怎么改？不要比较代价，也不要比较稳定性。"))
+        # 否定当前维度但明确要求比较另一维度，仍是要求比较。
+        self.assertTrue(SC.consult_needs_comparison(
+            "不要比较，但请比较 A 与 B 的稳定性"))
+        self.assertTrue(SC.consult_needs_comparison(
+            "不要比较代价，但要比较稳定性"))
+        # “无需对比”“不对比”也是否定：其中的“需对比”不算请求。
+        self.assertFalse(SC.consult_needs_comparison(
+            "核心状态机无需对比两套设计，直接给推荐"))
+        self.assertFalse(SC.consult_needs_comparison(
+            "状态机怎么改？不对比，直接给结论"))
+        # 单个方案标签只是提及，不是比较请求；两个标签被比较结构连起来才算。
+        self.assertFalse(SC.consult_needs_comparison(
+            "请核对既定的状态机方案 A 能否上线"))
+        self.assertTrue(SC.consult_needs_comparison(
+            "请核对方案 A 与方案 B 能否上线"))
+        # “X 与 Y 的差异/不同”本身就是比较请求。
+        self.assertTrue(SC.consult_needs_comparison(
+            "请列出 Redis 与 PostgreSQL 在会话存储架构中的差异"))
+        self.assertTrue(SC.consult_needs_comparison("这两个实现有何不同？"))
+
+    def test_truncated_new_record_is_detected_by_version_not_type(self):
+        """新记录丢了 problem_type 也必须识别为截断；真正的旧记录不受影响。"""
+        def transport(url, key, body, timeout):
+            text = json.dumps({
+                "schema": SC.CONSULT_SCHEMA,
+                "judgment": "先修缓存键",
+                "essence": "缓存未失效",
+                "root_cause": "缓存未失效",
+                "root_cause_evidence": "日志命中旧值",
+                "approach_problems": "重试掩盖了根因",
+                "alternatives": ["方案甲", "方案乙"],
+                "tradeoffs": ["甲快乙稳"],
+                "strategy": "先修根因",
+                "risks": ["回归窗口"],
+                "next_steps": ["先修缓存键"],
+            }, ensure_ascii=False)
+            return {
+                "id": "resp_legacy_ok", "model": "gpt-6.2-sol",
+                "reasoning": {"effort": "high", "mode": "standard"},
+                "status": "completed",
+                "output": [{"type": "message", "status": "completed",
+                            "content": [{"type": "output_text", "text": text}]}],
+                "usage": {}, "_http_status": 200,
+            }
+
+        record = SC.run_consult("材料", question="缓存为什么没失效？",
+                                api_key="test", transport=transport)
+        self.assertEqual(record["problem_type"], "general")
+        self.assertEqual(SC.record_problem(record), [])
+        # 回复同时满足历史契约：去掉类型与原文后，唯一的问题只应来自截断检测，
+        # 不能靠“旧契约恰好解析失败”蒙对。
+        truncated = dict(record)
+        for key in ("question_text", "context_text", "problem_type"):
+            truncated.pop(key)
+        truncated["copilot_version"] = "11.3.0"
+        self.assertEqual(SC.record_problem(truncated), ["request-text-missing"])
+        # 同一份记录标成真正的历史版本时仍走兼容重放，不得误报截断。
+        historical = dict(truncated)
+        historical["copilot_version"] = "11.2.1"
+        self.assertEqual(SC.record_problem(historical), [])
+
+    def test_architecture_record_replay_uses_record_version_contract(self):
+        """重放按记录版本取契约：v11.3.0 仍要求比较，11.3.1 不再强制。"""
+        def transport(url, key, body, timeout):
+            text = json.dumps({
+                "schema": SC.CONSULT_SCHEMA,
+                "judgment": "直接改状态机",
+                "essence": "状态分散",
+                "approach_problems": "分支散落",
+                "risks": ["迁移窗口"],
+                "strategy": "集中在单一状态机",
+                "next_steps": ["先收敛状态"],
+            }, ensure_ascii=False)
+            return {
+                "id": "resp_arch", "model": "gpt-6.2-sol",
+                "reasoning": {"effort": "high", "mode": "standard"},
+                "status": "completed",
+                "output": [{"type": "message", "status": "completed",
+                            "content": [{"type": "output_text", "text": text}]}],
+                "usage": {}, "_http_status": 200,
+            }
+
+        record = SC.run_consult("材料", question="核心状态机要怎么改？",
+                                problem_type="architecture", api_key="test",
+                                transport=transport)
+        self.assertFalse(record["needs_comparison"])
+        self.assertEqual(SC.record_problem(record), [])
+        # 当前契约下比较意图由类型确定性推导：直接改派生字段不会被采信。
+        strict = dict(record)
+        strict["needs_comparison"] = True
+        self.assertIn("comparison-intent-mismatch", SC.record_problem(strict))
+        # 新记录声明了类型却缺原文：视为记录不完整，不再静默退回存储值。
+        truncated = dict(record)
+        truncated.pop("question_text")
+        self.assertIn("request-text-missing", SC.record_problem(truncated))
+
+        compare = SC.run_consult("材料", question="两个架构方案比较一下选哪个？",
+                                 problem_type="architecture", api_key="test",
+                                 transport=transport)
+        old = dict(compare)
+        old["copilot_version"] = "11.3.0"
+        old["needs_comparison"] = True
+        self.assertTrue(SC.record_problem(old),
+                        "v11.3.0 架构记录要求比较时，单路线回复不应通过")
+        current = dict(old)
+        current["copilot_version"] = "11.3.1"
+        current["needs_comparison"] = False
+        self.assertEqual(SC.record_problem(current), [])
+
+    def test_question_text_tamper_is_still_bound_to_request(self):
+        """原文摘要与请求指纹绑定；比较意图只由类型决定，不再由关键词决定。"""
+        def transport(url, key, body, timeout):
+            text = json.dumps({
+                "schema": SC.CONSULT_SCHEMA,
+                "judgment": "直接改状态机",
+                "essence": "状态分散",
+                "approach_problems": "分支散落",
+                "risks": ["迁移窗口"],
+                "strategy": "集中在单一状态机",
+                "next_steps": ["先收敛状态"],
+            }, ensure_ascii=False)
+            return {
+                "id": "resp_arch", "model": "gpt-6.2-sol",
+                "reasoning": {"effort": "high", "mode": "standard"},
+                "status": "completed",
+                "output": [{"type": "message", "status": "completed",
+                            "content": [{"type": "output_text", "text": text}]}],
+                "usage": {}, "_http_status": 200,
+            }
+
+        record = SC.run_consult("材料", question="核心状态机要怎么改？",
+                                problem_type="architecture", api_key="test",
+                                transport=transport)
+        # 落盘记录由 CLI 盖上调用器版本；这里补上同一字段，按当前契约重放。
+        record["copilot_version"] = CS.__version__
+        self.assertEqual(SC.record_problem(record), [])
+        forged_question = "请比较方案甲与方案乙的迁移代价"
+        # 只改原文不改指纹 → 原文与请求指纹不符。
+        text_only = dict(record)
+        text_only["question_text"] = forged_question
+        self.assertIn("request-text-mismatch", SC.record_problem(text_only))
+        # 原文与指纹一起改：当前契约下比较意图只由类型决定，记录仍自洽。
+        forged = dict(record)
+        forged["question_text"] = forged_question
+        inputs = dict(forged["request_inputs"])
+        inputs["question_sha256"] = hashlib.sha256(
+            forged_question.encode("utf-8")).hexdigest()
+        forged["request_inputs"] = inputs
+        forged["request_key"] = SC.request_key_from_inputs(inputs)
+        self.assertEqual(SC.record_problem(forged), [])
+        # v11.3.0 记录仍按当时的文本判定重放，同一份篡改可被识别。
+        forged_old = dict(forged)
+        forged_old["copilot_version"] = "11.3.0"
+        self.assertIn("comparison-intent-mismatch", SC.record_problem(forged_old))
+
+    def test_typed_consult_record_verify_uses_its_own_type(self):
+        """verify 重放按记录里的 problem_type 校验，不能一律套用严格六项。"""
+        def transport(url, key, body, timeout):
+            text = json.dumps({"schema": SC.CONSULT_SCHEMA, "judgment": "直接改",
+                               "next_steps": ["改 A"]}, ensure_ascii=False)
+            return {
+                "id": "resp_test", "model": "gpt-6.2-sol",
+                "reasoning": {"effort": "high", "mode": "standard"},
+                "status": "completed",
+                "output": [{"type": "message", "status": "completed",
+                            "content": [{"type": "output_text", "text": text}]}],
+                "usage": {}, "_http_status": 200,
+            }
+
+        record = SC.run_consult("材料", question="下一步先做什么？",
+                                problem_type="simple", api_key="test",
+                                transport=transport)
+        self.assertEqual(record["problem_type"], "simple")
+        self.assertEqual(SC.record_problem(record), [])
+        strict = dict(record)
+        strict["problem_type"] = "root_cause"
+        problems = SC.record_problem(strict)
+        self.assertTrue(problems, "改成根因类型后，简单回复不应通过校验")
+        self.assertTrue(any("consult" in item or "reply" in item
+                            for item in problems), problems)
+        legacy = dict(record)
+        legacy.pop("problem_type")
+        legacy["copilot_version"] = "11.2.1"
+        self.assertTrue(SC.record_problem(legacy),
+                        "无 problem_type 的历史记录按 legacy 严格契约校验")
+
+    def test_visual_pixel_rule_is_kept(self):
+        intent = SC.visual_intent("评审这个界面是否合格？", "")
+        self.assertTrue(intent["required"])
+
+    def test_explicit_type_enters_fingerprint_but_auto_does_not(self):
+        base = dict(mode="CONSULT", materials_sha256="m" * 64,
+                    candidate_sha256="", model="gpt-6.2-sol",
+                    context="", question="下一步？", criteria=None)
+        auto = SC.request_input_facts(**base, problem_type="auto")
+        general = SC.request_input_facts(**base, problem_type="general")
+        explicit = SC.request_input_facts(**base, problem_type="root_cause")
+        legacy = SC.request_input_facts(**base)
+        self.assertNotIn("problem_type", auto)
+        self.assertNotIn("problem_type", general)
+        self.assertEqual(auto, legacy)
+        self.assertEqual(general, legacy)
+        self.assertEqual(explicit["problem_type"], "root_cause")
+        self.assertNotEqual(SC.request_key_from_inputs(auto),
+                            SC.request_key_from_inputs(explicit))
+
+    def test_legacy_record_fingerprint_still_recomputes(self):
+        """v11.2.1 记录是八项指纹：新增可选字段不得改变重算结果。"""
+        inputs = {
+            "mode": "CONSULT", "materials_sha256": "m" * 64,
+            "candidate_sha256": "", "model": "gpt-6.2-sol",
+            "images_sha256": "", "context_sha256": "c" * 64,
+            "question_sha256": "q" * 64, "criteria_sha256": "",
+        }
+        expected = SC.hashlib.sha256(
+            SC._canonical_text(inputs).encode("utf-8")).hexdigest()
+        self.assertEqual(SC.request_key_from_inputs(inputs), expected)
+        self.assertEqual(len(SC.request_input_facts(
+            mode="CONSULT", materials_sha256="m" * 64, candidate_sha256="",
+            model="gpt-6.2-sol", context="", question="q")), 8)
+
+
+class NoImplicitRulingTests(unittest.TestCase):
+    """CONSULT 只产出建议记录：不写 verdict，也不隐式生成 REVIEW 裁定。"""
+
+    def test_consult_record_has_no_verdict(self):
+        record = {
+            "mode": "CONSULT", "requested_model": "gpt-6.2-sol",
+            "actual_model": "gpt-6.2-sol", "fallback_used": False,
+            "attempts_count": 1, "latency_ms": 1,
+            "materials_sha256": "m" * 64, "reply_text": "{}",
+            "problem_type": "root_cause",
+            "judgment": "先修 A", "essence": "本质是状态错位",
+            "root_cause": "缓存未失效", "root_cause_evidence": "日志命中旧值",
+            "approach_problems": "重试掩盖了根因",
+            "alternatives": ["方案甲", "方案乙"], "tradeoffs": ["甲快乙稳"],
+            "risks": ["并发"], "priority": ["先修缓存键"],
+            "next_steps": ["先修缓存键"],
+        }
+        original = SC.run_consult
+        SC.run_consult = lambda *args, **kwargs: dict(record)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                materials = os.path.join(tmp, "m.md")
+                with open(materials, "w", encoding="utf-8") as fh:
+                    fh.write("材料")
+                out = os.path.join(tmp, "out")
+                CS.main(["consult", "--materials", materials,
+                         "--question", "根因为何？", "--out", out])
+                names = [n for n in os.listdir(out) if n.endswith(".json")]
+                self.assertEqual(len(names), 1)
+                with open(os.path.join(out, names[0]), encoding="utf-8") as fh:
+                    stored = json.load(fh)
+                self.assertEqual(stored["mode"], "CONSULT")
+                self.assertNotIn("verdict", stored)
+                self.assertNotIn("ruling_valid", stored)
+        finally:
+            SC.run_consult = original
+
+
+if __name__ == "__main__":
+    unittest.main()

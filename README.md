@@ -1,6 +1,6 @@
-# Copilot — SOL 现场咨询与最终裁定（ZCode Skill）
+# Copilot — SOL 现场咨询与按需独立评审（ZCode Skill）
 
-**On-site SOL CONSULT & FINAL REVIEW for ZCode**
+**On-site SOL CONSULT & on-demand FINAL REVIEW for ZCode**
 
 [![CI](https://github.com/tongsailong/copilot/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tongsailong/copilot/actions/workflows/ci.yml)
 
@@ -8,8 +8,9 @@ Copilot 是运行在 ZCode 内的一条**独立认知通道**，只做两件事�
 
 1. **CONSULT** — 任意工程阶段的一次现场咨询：问题本质、根因判断、当前方案的问题、可选路线与
    优先级、风险取舍、明确的下一步执行建议。
-2. **FINAL REVIEW** — 宣告工程 PASS/BLOCKED 前的独立裁定，绑定最终候选身份与强制完成条件，
-   只输出 `CONTINUE` / `PASS` / `BLOCKED`。
+2. **FINAL REVIEW（可选）** — 按需发起的独立审查，绑定最终候选身份与完成条件，只输出
+   `CONTINUE` / `PASS` / `BLOCKED`。它不是普通任务的默认门禁：普通任务由 ZCode 自主实施、
+   测试和验证，向 ChatGPT 提交工作回报并由其产品验收；CONSULT 不自动触发 REVIEW。
 
 它**不**登记任务、**不**维护状态机、**不**做计划与进度管理、**不**执行工程、**不**做技术决策、
 **不**替代用户授权、**不**发外部消息、**不**启动浏览器、**不**保存聊天记录。
@@ -21,10 +22,10 @@ CONSULT——不需要用户批准，咨询不是审批；收到建议后自行�
 
 | 角色 | 职责 | 边界 |
 |---|---|---|
-| **用户** | 目标、优先级、重大取舍、**全部操作授权** | Copilot 的 PASS 不产生任何授权 |
-| **ChatGPT（用户侧）** | 产品方向、业务规则、完成条件、产品验收 | Copilot 不重新定义目标、不改写条件 |
+| **用户** | **产品方向**、目标、优先级、重大取舍、**全部操作授权**、最终业务接受 | Copilot 的 PASS 不产生任何授权 |
+| **ChatGPT（用户侧）** | 在用户确定的产品方向内，负责产品研究与目标/业务规则/完成条件定义、产品验收 | Copilot 不重新定义目标、不改写条件；不自行改变产品方向 |
 | **ZCode 主代理** | **唯一工程执行与技术决策主体**：调查、方案、实现、构建、测试、验证、交付 | 不擅自改变产品目标或授权范围 |
-| **Copilot + SOL** | CONSULT 建议与 FINAL REVIEW 裁定 | 零工具、单轮；不执行、不决策、不治理 |
+| **Copilot + SOL** | 按需 CONSULT 建议与可选 FINAL REVIEW 裁定 | 零工具、单轮；不执行、不决策、不治理；未发起即无裁定 |
 
 三条不可混淆的边界：
 
@@ -47,7 +48,7 @@ python3 ~/.zcode/skills/copilot/scripts/copilot_sol.py consult \
   --materials site.md --question "根因是 A 还是 B？下一步先做什么？" \
   --candidate .copilot-sol/candidate.json --out .copilot-sol
 
-# 3) 最终裁定（必须带候选身份与强制完成条件）
+# 3) 最终裁定（可选；需要独立审查时发起，必须带候选身份与完成条件）
 python3 ~/.zcode/skills/copilot/scripts/copilot_sol.py review \
   --materials review.md --candidate .copilot-sol/candidate.json \
   --criteria criteria.json --out .copilot-sol
@@ -176,6 +177,8 @@ python3 -B scripts-sync/sync_runtime.py --check     # 复查：缺失 0、不同
 
 | 版本 | 要点 |
 |---|---|
+| **v11.3.1** | **轻量化与调用可靠性**：CONSULT 默认改回**通用咨询**——不再按关键词给问题分类、不再由关键词推导比较意图、不强制备选（只有 `option_choice` 以比较为前提），工具只强制 `judgment` + `next_steps`，显式类型保留各自最小字段集；新增调用日志（`.copilot-sol/journal/`）：发送前登记请求指纹/候选/材料/模型，原文优先落盘，区分 `prepared`/`in_flight`/`completed`/`invalid`/`response_lost`/`not_sent`/`indeterminate`，未收敛的同键调用不自动重发（退出码 9，`--force --reason` 才重试并留档旧日志）；FINAL REVIEW 直接使用正常工作回报、不重跑已有测试、不做大材料包；重复规则去重。C1–C10 与 V113 合同、历史记录不变 |
+| **v11.3.0** | **协作架构对齐与按需独立评审**：FINAL REVIEW 不再是普通任务强制完成条件，改为用户/ChatGPT 明确要求或重大风险时按需发起；CONSULT 与 FINAL REVIEW 解耦；三种完成状态分层（ZCode 工程完成 / SOL 独立评审 / ChatGPT 产品验收）；CONSULT 输出契约按问题类型（根因/方案选择/架构/安全/简单）动态要求，校验逻辑与提示词同步修改；保留真实调用、主模型身份核验、fallback 检测、原文保全、候选绑定、证据校验与裁定硬化。C1–C10 作为历史验收合同逐字保留（`CONTRACT-SHA256` 不变），V11.3.0 使用独立编号的版本化合同 `V113-01`–`V113-06`，新旧合同分别管理、不得混用；`--criteria original` 保留历史兼容语义 |
 | **v11.2.1** | **合同纠偏**：按原始任务恢复 C2 正文（只承载 Dot 运行时解耦，去掉 v11.1 误并入的「历史文档与记录未被删除」），迁移前历史全集缺口独立登记为 H2（NOT VERIFIED，不改写 H1）；`references/conditions.md` §2 明确 C10 的执行完成与任务终态门是两件事；新增文档/代码合同漂移测试（解析 `### Cn` 逐条比对并复算 `CONTRACT-SHA256`）；`CONTRACT-SHA256` 更新为 `1c64ffac…`。分发范围仍 13 个文件 |
 | **v11.2.0** | **自主推进与同步边界**：ZCode 可主动发起 CONSULT（不需要用户批准）；正常工作回报直接作为材料、PARTIAL 持续咨询修复；同一候选同一合同不重复完整 REVIEW（`review-duplicate` 提示并优先复用，不阻断发送；`--force --reason` 仅用于实质增量）；BLOCKED 即时止损；同步入口彻底移除字节码预编译，默认同步只写 13 个受管文件（C9 写入范围逐文件可核对） |
 | **v11.1.0** | **合同与评审可靠性**：原始 C1–C10 成为单一来源（`ORIGINAL_CONDITIONS` + `CONTRACT-SHA256`，保留编号禁止改写，自定义条件漂移即拒）、`preflight` 离线自检（候选/小节/条件/指纹/原始件披露）、`criteria` 合同查询、一次性评审与零工具能力边界写入提示词、`--force` 必须给理由、同步工具新增「未受管文件写前后不变」硬不变量；含 H1 历史事件登记与 NOT VERIFIED 项。分发文件 12 → 13 |

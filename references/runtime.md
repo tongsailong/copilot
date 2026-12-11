@@ -40,10 +40,16 @@ Endpoint  : POST /responses（OpenAI Responses API）
 
 硬失败（发送前拒绝）：非本机 CPA 地址、注册表外模型、CONSULT/REVIEW 请求非主模型
 （`cognition_model_not_primary`）、CONSULT 缺判断事项（`cognition_question_missing`）、
+CONSULT 显式 `--problem-type` 不在受支持类型内（`cognition_problem_type_invalid`）、
 REVIEW 缺候选或条件不合法、REVIEW 材料缺必需小节或小节无实质内容
 （`cognition_materials_incomplete`）、REVIEW 传入候选与现场不一致（`candidate-changed`）、
 材料为空或超限（`cognition_materials_empty` / `_too_large`）、视觉问题无图且未显式降级
 （`cognition_visual_images_required`）、图片超限/格式不符/完整性校验失败。
+
+CONSULT 回复按 `problem_type` 取最小必填字段集：默认 `general` 只要求 `judgment` 与
+`next_steps`，显式类型在发送前校验；缺字段被拒（`cognition_consult_incomplete`），根因类写
+「材料不足以判断根因」但缺 `unverified` 说明同样被拒；`legacy` 只用于按 v11.2.1 严格九项
+重放历史记录。原文仍进失败记录。
 
 REVIEW 返回后还会再采一次现场：候选在调用期间变化时报 `candidate-drift`，记录保留但
 `ruling_valid=false`、退出码 9（`candidate-drift-during-call`）。
@@ -105,7 +111,7 @@ REVIEW 返回后还会再采一次现场：候选在调用期间变化时报 `ca
 | 6 | 响应形态/解析失败 |
 | 7 | 审计/记录写入失败 |
 | 8 | 额度问题 |
-| 9 | 身份不符、fallback、原文缺失或不符、裁定无效、候选/材料已变化 |
+| 9 | 身份不符、fallback、原文缺失或不符、裁定无效、候选/材料已变化、同名调用未收敛（journal 保护） |
 
 失败时 stderr 输出 `sol-error: <code>: <detail>`（脱敏并限长），并写一条 `ok=false` 记录。
 
@@ -142,7 +148,7 @@ REVIEW 返回后还会再采一次现场：候选在调用期间变化时报 `ca
                      "question_sha256": "<sha256>", "criteria_sha256": "<sha256>"},
   "request_key": "<完整请求指纹>",
   "reply_source": "upstream_text",
-  "copilot_version": "11.2.0",
+  "copilot_version": "11.3.1",
   "attempts": [{"model": "gpt-6.2-sol", "ok": true, "latency_ms": 12345,
                 "request_attempted": true, "send_observed": "response_received",
                 "model_resolved": "gpt-6.2-sol", "reply_sha256": "<sha256>",
@@ -159,9 +165,11 @@ REVIEW 返回后还会再采一次现场：候选在调用期间变化时报 `ca
 与 `request_key`，供事后核对。`actual_model` 取实际回显（未知时为空），`fallback_used` 由尝试
 列表推导，兜底失败不会被写成「主模型失败」。
 
-`request_inputs` 只存八项指纹（不存 `context`/`question` 原文），因此记录里既能重算
-`request_key`，又不把原始材料再抄一遍；`copilot_version` 标明产出该记录的制品版本，历史记录与
-当前制品因此可区分。
+`request_inputs` 只存指纹摘要（不存 `context`/`question` 原文），因此记录里既能重算
+`request_key`，又不把原始材料再抄一遍；CONSULT 记录在**显式指定** `--problem-type`（既非
+`auto` 也非默认 `general`）时额外包含 `problem_type` 一项，默认通用模式与历史记录仍是八项，
+旧记录的 `request_key` 逐字节可复算。
+`copilot_version` 标明产出该记录的制品版本，历史记录与当前制品因此可区分。
 
 同名 `.md` 是给人看的摘要：模式、模型与身份、候选、裁定、条件表、发现、原始回复。
 
@@ -170,10 +178,30 @@ REVIEW 返回后还会再采一次现场：候选在调用期间变化时报 `ca
 - 键 = `request_key` = 模式 + `materials_sha256` + `candidate_sha256` + 模型 + 图片摘要 +
   `--context` + `--question` + 条件清单指纹（含调用方声明的条件状态；同 id 改状态也算另一个
   请求）。
-- 记录保存 `request_inputs`（八项摘要），`request_key` 必须能由它重算出来；复用判定与 `verify`
+- 记录保存 `request_inputs`（指纹摘要；显式 `--problem-type` 时多一项 `problem_type`），
+  `request_key` 必须能由它重算出来；复用判定与 `verify`
   走同一条校验路径（`record_problem`），不会出现「复用放行、复核拒绝」两套口径。
 - 命中且记录有效（`ok=true`、身份有效、非 fallback、请求指纹自洽）时直接复用并打印记录路径。
 - `--force` 忽略复用重新调用；材料、候选、现场、问题或条件变化都不会命中，因此无需 `--force`。
+
+### 7.1 调用日志（journal）
+
+每次 `consult` / `review` 在 `<out>/journal/<request_key 前 32 位>.json` 留一份调用日志
+（`copilot-sol-call-journal/v1`，与记录分开存）。它解决「上游已 HTTP 200 并产生用量，但客户端
+中断或解析失败，还能不能安全重发」：
+
+- 发送前写 `prepared`：请求指纹、`request_inputs`、`materials_sha256`、`candidate_sha256`、
+  `requested_model`、模式与 `problem_type`。
+- 发送时转 `in_flight` 并计一次尝试；**原文先落盘**再解析（`raw`：`reply_text`、
+  `reply_sha256`、`response_id`、`model_resolved`、`http_status`、`reasoning`、`usage`）。
+  拿到原文不等于有有效结论，状态仍是 `in_flight`。
+- 只有记录成功写盘后才转 `completed` 并记 `record_path`；解析/校验失败转 `invalid` 但保留
+  原文；发送前失败转 `not_sent`；发出后没有原文转 `response_lost`；进程被中断（Ctrl-C、宿主
+  退出）转 `indeterminate`——此时无法判定上游是否已处理，哪怕已收到半截原文也照样保留。
+- 再次发起同一 `request_key` 时，上次停在 `prepared` / `in_flight` / `response_lost` /
+  `indeterminate`，或 `completed` 但 `record_path` 不存在，CLI 拒绝发送（退出码 9）并打印
+  已有原文与状态；`--force --reason` 才重试，旧日志按时间戳改名留档（`os.replace`），不删除。
+- 日志原子写入（临时文件 + `os.replace`）；不保存 API Key、`Authorization` 或任何凭据。
 
 ## 8. verify 的判定
 
@@ -249,9 +277,18 @@ python3 scripts-sync/sync_runtime.py --check
 ```
 
 - `test_sol_call.py`：零工具载荷、采样参数、材料上限、终审材料必需小节、CONSULT 判断事项与
-  路线优先级、effort 固定、模型注册表、本机路由、裁定解析与硬化、CONSULT 解析、兜底判定、
+  路线优先级、effort 固定、模型注册表、本机路由、裁定解析与硬化、CONSULT 解析（按类型必填
+  字段、默认通用模式、legacy 严格九项契约）、显式类型与未知类型拒绝、兜底判定、
   传输契约（身份/超时/无第三次尝试）、传输失败原文保全（截断与不可解析信封）、
   候选绑定、记录核验与请求指纹重算。
+- `test_collaboration_policy.py`：版本 11.3.1、V113 合同编号/摘要/漂移与 C1–C10 逐字对照、
+  两份合同不得混用、`--criteria v113` 与 `criteria --contract v113`、默认通用模式不做关键词
+  分类、显式类型仍生效、各类型正向/负向校验、架构不强制备选、比较判定只用于历史重放、
+  显式类型进入指纹而默认通用不改变旧八项指纹、普通任务不自动触发 REVIEW、BLOCKED 不冻结
+  无关工作、Stop guard 无隐式门禁、CONSULT 记录无 `verdict`/`ruling_valid`。
+- `test_call_journal.py`：拿到原文但未写出记录时保持 `in_flight`、日志不存凭据、未收敛
+  journal 阻止自动重发（退出码 9）且不覆盖已有原文、`completed` 但记录缺失同样阻止、
+  `--force --reason` 重试时旧日志留档、解析失败标 `invalid` 且保留原文、`not_sent` 不阻塞。
 - `test_candidate_identity.py`：Git 候选稳定性、工作区/未跟踪改动、文件模式进入摘要、
   子目录采集与仓库根一致、APK、缺失文件、非 Git 目录、比对、CLI 落盘。
 - `test_sol_cli.py`：失败不产生裁定、失败记录保留兜底与原文、缺候选被拒、未知模型被拒、

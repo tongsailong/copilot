@@ -1,24 +1,26 @@
 ---
 name: copilot
-description: "Copilot v11.2.1（SOL 直接协作）。①在任意工程阶段发起 SOL 现场 CONSULT（问题本质、根因、方案取舍、明确下一步）；②在宣告工程 PASS/BLOCKED 前发起 FINAL REVIEW（绑定最终候选身份与完成条件，只出 CONTINUE/PASS/BLOCKED）。用户明确要求「问 SOL」「找 Copilot 咨询」「让 SOL 终审」时加载；ZCode 遇到根因不明、连续失败、重大技术分歧、实质风险或强制条件缺口时也可主动加载并发起 CONSULT。普通编码、修复、单步问答、UI 改动、只是提到 Copilot/SOL 不加载。Copilot 不接管任务、不登记 Task、不做工程执行。"
+description: "Copilot v11.3.1（按需独立评审）。①在任意工程阶段发起 SOL 现场 CONSULT（问题本质、根因、方案取舍、明确下一步）；②按需发起 FINAL REVIEW（可选，不是普通任务门禁；用户/ChatGPT 明确要求或重大风险时发起；绑定最终候选身份与完成条件，只出 CONTINUE/PASS/BLOCKED）。用户明确要求「问 SOL」「找 Copilot 咨询」「让 SOL 终审」时加载；ZCode 遇到根因不明、连续失败、重大技术分歧、实质风险或条件缺口时也可主动加载并发起 CONSULT。普通编码、修复、单步问答、UI 改动、只是提到 Copilot/SOL 不加载。Copilot 不接管任务、不登记 Task、不做工程执行。"
 when_to_use: >
   ①明确要求向 SOL/Copilot 咨询现场问题（「问一下 SOL」「让 Copilot 看看这个根因」「SOL
-  觉得该走哪条路」）→ 加载，走 CONSULT；②明确要求在宣告 PASS/BLOCKED 前做 FINAL REVIEW /
-  最终独立裁定 → 加载，走 REVIEW；③ZCode 自己遇到无法确定的根因、连续失败、两个以上方案
-  需要权衡、架构级变化、实质风险或强制条件缺口 → 主动加载并发起 CONSULT（不需要用户批准，
-  咨询不是审批）；④普通开发、修 bug、写测试、单步问答、设计与文案改动、只是提及
-  Copilot/Dot/SOL 或复述历史 → 不加载。是否 PARTIAL、规模大小、是否跨会话都不构成强制加载
-  条件；任务生命周期归 ZCode 与用户，Copilot 不做任务登记与进度管理。
+  觉得该走哪条路」）→ 加载，走 CONSULT；②用户/ChatGPT 明确要求 FINAL REVIEW / 最终独立裁定，
+  或任务存在核心架构、安全/隐私/权限、数据迁移、支付/广告链路、重大稳定性兼容性等实质风险
+  且需要独立审查 → 加载，走 REVIEW（可选，不是普通任务门禁）；③ZCode 自己遇到无法确定的
+  根因、连续失败、两个以上方案需要权衡、架构级变化、实质风险或条件缺口 → 主动加载并发起
+  CONSULT（不需要用户批准，咨询不是审批）；④普通开发、修 bug、写测试、单步问答、设计与文案
+  改动、只是提及 Copilot/Dot/SOL 或复述历史 → 不加载。是否 PARTIAL、规模大小、是否跨会话都
+  不构成强制加载条件；任务生命周期归 ZCode 与用户，Copilot 不做任务登记与进度管理。
 ---
 
-# copilot：SOL 直接协作（v11.2.1）
+# copilot：SOL 按需协作（v11.3.1）
 
 Copilot 是 ZCode 内的一条**独立认知通道**，只做两件事：
 
 1. **CONSULT** — 工程过程中随时可以发起的一次现场咨询：给出问题本质、根因判断、当前方案的
    问题、可选路线与优先级、风险取舍、明确的下一步执行建议。
-2. **FINAL REVIEW** — 在宣告工程 PASS 或 BLOCKED 之前，对**最终候选**做的一次独立裁定：
-   只允许 `CONTINUE` / `PASS` / `BLOCKED`。
+2. **FINAL REVIEW** — 在确有必要时，对**最终候选**做的一次独立裁定：只允许
+   `CONTINUE` / `PASS` / `BLOCKED`。它是**可选能力**，不是普通工程任务的默认门禁；
+   没有发起就不存在 SOL 裁定。
 
 除这两件事以外，Copilot 没有职责。它**不**登记任务、**不**维护状态机、**不**拆解计划、
 **不**管理进度、**不**执行工程、**不**替代技术决策、**不**替代用户授权、**不**发外部消息、
@@ -28,14 +30,15 @@ Copilot 是 ZCode 内的一条**独立认知通道**，只做两件事：
 
 | 角色 | 决定什么 | Copilot 与之的关系 |
 |---|---|---|
-| 用户 | 目标、优先级、重大取舍、**全部操作授权** | 授权只来自用户；Copilot 的 PASS 不产生任何授权 |
-| ChatGPT（用户侧） | 产品方向、业务规则、目标与完成条件、产品验收 | Copilot 不重新定义目标，也不能改写完成条件 |
-| ZCode 主代理 | 工程执行与技术决策：调查、定位根因、方案、实现、构建、测试、验证、交付 | Copilot 只提供认知输入；**采纳与否由 ZCode 判断** |
-| Copilot + SOL | 认知顾问与最终工程裁定者 | 独立判断候选与证据是否匹配；裁定对 ZCode 是最终工程结论 |
+| 用户 | **产品方向**、目标、优先级、重大取舍、**全部操作授权**、最终业务接受 | 授权只来自用户；Copilot 的 PASS 不产生任何授权 |
+| ChatGPT（用户侧） | 在用户确定的产品方向内，负责产品研究与目标/业务规则/完成条件定义、产品验收 | Copilot 不重新定义目标，也不能改写完成条件 |
+| ZCode 主代理 | 工程执行与技术决策：调查、定位根因、方案、实现、构建、测试、验证、交付 | Copilot 只提供认知输入；**采纳与否由 ZCode 判断**；普通任务自主验证并向 ChatGPT 回报 |
+| Copilot + SOL | 认知顾问与按需独立审查者 | 仅在发起 FINAL REVIEW 时独立判断候选与证据；裁定只对该候选有效 |
 
-授权口径：**操作授权只来自用户**。ChatGPT 负责把产品目标、完成条件与「用户已确认的授权范围」
-表达清楚并传达给 ZCode；它不自行授予权限，Copilot 也不得把任何模型判断解释成授权。三方对
-授权来源的表述必须一致：用户给权限，ChatGPT 给目标与条件，ZCode 在授权内执行。
+授权口径：**操作授权只来自用户**，**产品方向也由用户决定**。在用户确定的方向内，ChatGPT 负责
+把产品目标、业务规则、完成条件与「用户已确认的授权范围」表达清楚并传达给 ZCode；它不自行授予
+权限，也不自行改变产品方向，Copilot 不得把任何模型判断解释成授权。三方对授权来源的表述必须
+一致：用户给方向与权限，ChatGPT 在方向内定义目标与条件，ZCode 在授权内执行。
 
 三条硬边界，任何时候都不放宽：
 
@@ -47,14 +50,16 @@ Copilot 是 ZCode 内的一条**独立认知通道**，只做两件事：
 
 ## 2. 什么时候加载、什么时候不加载
 
-加载：用户明确要求「问 SOL / 找 Copilot 咨询 / 让 SOL 独立看一遍 / 做 FINAL REVIEW」；
-或 ZCode 在工程中遇到自己无法确定的问题（见 §3.1），需要一次独立认知输入。后者由 ZCode
-自行判断并发起，**不需要用户批准，也不需要 ChatGPT 中转**——CONSULT 是问题解决机制，不是审批。
+加载：用户明确要求「问 SOL / 找 Copilot 咨询 / 让 SOL 独立看一遍」；或 ZCode 在工程中遇到
+自己无法确定的问题（见 §3.1），需要一次独立认知输入。后者由 ZCode 自行判断并发起，
+**不需要用户批准，也不需要 ChatGPT 中转**——CONSULT 是问题解决机制，不是审批。
+FINAL REVIEW 只在用户/ChatGPT 明确要求独立审查，或任务存在重大风险（见 §4.1）时加载，
+普通任务不要求。
 
 不加载：普通编码与修复、写测试、单步问答、纯分析、UI/文案/资源改动、只是提到 Copilot 或
 SOL、只是复述历史。规模大、跨会话、处于 PARTIAL 状态都**不是**加载理由——这些由 ZCode 自己
 推进，需要认知时再按需咨询。收到建议后自行核实、自主决定实现方式，然后继续工作，不等待
-Copilot「批准」下一步。
+Copilot「批准」下一步；CONSULT 结束后也不自动要求 FINAL REVIEW。
 
 ## 3. CONSULT：现场咨询
 
@@ -88,15 +93,26 @@ Copilot「批准」下一步。
 事项」小节。两者都没有时直接拒绝发送（`cognition_question_missing`，退出码 2）——没有明确题目
 的咨询，结论无法核对。
 
-### 3.3 SOL 必须回答的内容
+### 3.3 SOL 必须回答的内容（通用模式 + 按需类型）
 
-问题本质 → 根因判断（附证据推理）→ 当前方案的问题 → 可选路线与推荐优先级 → 风险与取舍 →
-**建议的下一步**（ZCode 核实后自主决定；确需用户授权的事项单列）。
+默认是**通用咨询**：不按关键词给问题贴标签，也不由关键词推导「要不要比较」。模型按问题的
+实际情况组织回答——简单问题直接给结论与下一步，复杂问题按需补充根因、依据、风险与方案。
+工具只强制两项：结论（`judgment`）与下一步（`next_steps`），其余字段可留空。
 
-这六项在输出契约里是硬字段：`judgment`、`essence`、`root_cause` + `root_cause_evidence`、
-`approach_problems`、`alternatives`（至少两项）、`tradeoffs`、`risks`、`next_steps` 缺任一项，
-或 `strategy` 与 `priority` 都为空时，工具直接拒绝消费该回复（原文仍进失败记录）。根因确实无法判断时写「材料不足以判断根因」并说明
-缺什么，但不能留空；只给泛泛建议、不给下一步也算不合格。
+只有调用方**显式指定类型**时，才进入该类型的最小字段集（`root_cause` / `option_choice` /
+`architecture` / `security` / `simple`）。
+
+- `--problem-type` 接受 `auto`（等同默认 `general`）与上述类型；显式类型进入请求指纹。
+  未指定或 `auto` 一律走通用模式，未知类型在发送前拒绝（`cognition_problem_type_invalid`）。
+  **各类型的必填字段表与判据以 `references/consult.md` §4 为准**（与代码
+  `CONSULT_TYPE_FIELDS` 同源），本节不重复列表。
+- **不强制备选**：只有 `option_choice` 以比较为前提。其它类型（含 `architecture`）单一路线
+  就是合格答复；一旦给出 `alternatives` 就至少两项——单项「备选」既不是比较，也无法核对取舍。
+- 不得为满足格式编造方案、根因、风险或依据。事实、推断与未知要分开，未知项写进 `unverified`；
+  `next_steps` 必须可执行、可验证。
+- 缺少**本类型**必填字段的回复会被拒绝消费（`cognition_consult_incomplete`，原文仍进失败记录）。
+- 历史重放只用于复验：v11.2.1 记录按严格九项契约、v11.3.0 记录按当时的类型化契约、11.3.1 起
+  按通用契约复算；历史口径不影响新调用。细节见 `references/consult.md` §4。
 
 **视觉问题必须有真实像素**：问题与背景同时出现视觉对象与判断动作时，`consult` 在发送前要求至少
 一张图片。可以用 `--image` 指定截图，或用 `--image-auto` 从材料中的真实图片路径自动附加；确需
@@ -105,7 +121,8 @@ Copilot「批准」下一步。
 
 ### 3.4 纪律
 
-- CONSULT **不是审批**：发起后 ZCode 继续干活，不等待、不阻塞。
+- CONSULT **不是审批**：发起后 ZCode 继续干活，不等待、不阻塞；**调用失败也不构成执行门禁**，
+  记录失败原因后继续其它已授权工作。
 - 可以反复发起、次数不限，但**同一问题同一材料不重复付费**：材料实质变化（新证据、新候选、
   新尝试结果）才有必要再问。复用以完整请求指纹为准。确需重问必须 `--force --reason "..."`：
   CLI 在发送前检查理由（缺理由直接退出 2，不落记录、不联网），理由写入记录 `force_reason`。
@@ -121,12 +138,41 @@ Copilot「批准」下一步。
 
 详细协议（材料清单、问答模板、常见退化情形）见 `references/consult.md`。
 
-## 4. FINAL REVIEW：最终裁定
+## 4. FINAL REVIEW：按需独立裁定
 
-### 4.1 触发条件
+### 4.1 何时发起（可选）
 
-只有当 ZCode 准备**宣告工程 PASS 或 BLOCKED**时，才发起 FINAL REVIEW。它是工程终态前的
-唯一独立裁定，不是每个阶段的例行检查点，也不能用来替代测试、构建或真机验证。
+FINAL REVIEW 是可选能力，**不是普通工程任务的默认完成条件**。普通任务由 ZCode 自主实施、
+测试和验证，向 ChatGPT 提交工作回报并由其进行产品验收即可完成，不要求 SOL CONSULT 或
+FINAL REVIEW，也不为取得 SOL PASS 制作材料或增加额外模型调用。
+
+发起条件分两类，**不等同**：
+
+**A. 用户或 ChatGPT 明确要求独立技术评审。** 该要求只约束当前任务；ZCode 按任务要求发起，
+但不需要、也不得把「每个任务都必须 SOL PASS」推回为默认规则。
+
+**B. ZCode 按风险自行判断是否值得发起。** 以下信号是**需要核实的风险线索**，不是自动触发条件；
+线索本身不构成发起理由，不命中也不强制：
+
+- 核心架构重构，或核心接口、数据模型、状态机发生重大变化。
+- 安全、隐私、权限机制重大变化。
+- 重要数据迁移、删除或完整性改造。
+- 支付、广告收益或关键业务链路重大变更。
+- 重大稳定性与兼容性风险。
+- ZCode 与 ChatGPT 对关键技术风险存在实质分歧，**且**独立技术审查能够显著降低该决策风险
+  （两项同时成立才构成发起理由；只有分歧、审查并不能降险时不发起）。
+
+ZCode 负责核实这些线索是否已经达到**重大**程度（影响核心行为、安全或权限边界、数据完整性、
+关键业务链路，或引入重大稳定性/兼容性风险）。**核实后确认达到**重大程度的，就属于本任务内
+应当发起的独立审查情形，按 §4.2 绑定候选后发起；核实后只是常规改动、局部影响或风险可忽略的
+不发起。是否达到阈值的判断依据写进工作回报由 ZCode 说明，不用 Hook、自动提醒或裁定状态代替
+这个判断。
+
+以上两类都**不**因任务收尾、PARTIAL、规模较大或多轮对话而自动触发；普通开发、常规缺陷修复、
+普通 UI/文案改动、常规重构与性能优化、普通测试失败修复同样不构成发起理由，它们属于 ZCode
+自主实施与验证的范围。也不通过 Stop Hook、自动提醒、裁定状态或其他隐式机制重建门禁。
+CONSULT 不自动触发 FINAL REVIEW。
+发起时它是一次独立裁定，不能替代测试、构建或真机验证。
 
 ### 4.2 必须绑定
 
@@ -134,7 +180,7 @@ Copilot「批准」下一步。
 |---|---|
 | 候选身份 | `candidate_sha256`（由 `evidence` 命令确定性计算）；REVIEW 缺候选直接拒绝发送 |
 | 评审范围 | 改了哪些文件、哪些路径不在范围内 |
-| 强制完成条件 | `--criteria original`（原始合同 C1–C10，唯一合法来源）或自定义条件文件；**回复必须与清单逐项对应** |
+| 强制完成条件 | 当前任务实际定义的完成条件：自定义条件文件 / `--criteria v113`（V11.3.0 版本化合同）/ `--criteria original`（历史合同 C1–C10，仅供历史复验）；**回复必须与清单逐项对应** |
 | 关键证据 | 测试命令与结果、构建产物、运行日志、Commit SHA / Tree / APK SHA-256 |
 | 未验证事项 | 显式列出 NOT VERIFIED |
 | 剩余风险 | 已知缺陷、环境限制、未覆盖路径 |
@@ -145,11 +191,18 @@ Copilot「批准」下一步。
 小节没有实质内容（破折号、TODO、待补）直接拒绝（`cognition_materials_incomplete`，退出码 2）；
 确实没有内容时写「无」或「不适用」。
 
-条件契约：`C1`–`C10` 是**保留编号**，编号、顺序与文本不得改写、缩写、重排，也不得用历史
-事件（例如 H1：首次 `--prune` 删除 4 个未受管文件）替换某个条件。`--criteria original` 直接使用
-`scripts/sol_call.py` 里的唯一来源；自定义条件文件若使用保留编号，文本必须与原始合同逐字一致，
-否则发送前退出 2（`criteria_contract_mismatch`）。合同摘要 `contract_sha256` 会写入记录
-`criteria_contract`，并可用 `criteria` 命令复算。完整合同与 H1 登记见 `references/conditions.md`。
+**材料就用手上的工作回报。** 不需要为评审另做一套大型材料包：直接复用 ZCode 的正常工作回报、
+已有的测试/构建输出与记录路径（附 `reply_sha256` / `request_key` 等可复核摘要），只补与评审
+范围真正相关的部分；已经跑过且适用于当前候选的测试不重复执行，历史记录里能证明的原始件
+不重新抄写。`preflight` 只做本地自检，不产生新的证据采集。
+
+条件契约：`C1`–`C10` 与 `V113-xx` 都是**保留编号**，编号、顺序与文本不得改写、缩写、重排，
+也不得用历史事件（例如 H1：首次 `--prune` 删除 4 个未受管文件）替换某个条件；两份合同不得
+混用。`--criteria original` / `--criteria v113` 直接使用 `scripts/sol_call.py` 里的唯一来源；
+自定义条件文件若使用保留编号，文本必须与对应合同逐字一致，否则发送前退出 2
+（`criteria_contract_mismatch`）。合同摘要 `contract_sha256` 会写入记录 `criteria_contract`，
+并可用 `criteria` 命令复算。新任务使用自身任务定义的完成条件，**不得默认套用 C1–C10**
+（它们是 v11 任务的历史合同）。完整合同、V113 与 H1 登记见 `references/conditions.md`。
 
 候选形态：Git 工作区绑定 HEAD/tree/status 指纹与逐文件 SHA-256；非 Git 目录**必须**用
 `--file` 显式绑定证据文件（否则拒绝），不会悄悄降级成空身份。Git 采集一律以**仓库根**为基准
@@ -164,7 +217,8 @@ Copilot「批准」下一步。
 
 **CONTINUE** — 存在未满足的强制条件、关键证据不足、实质缺陷或未解决的重大风险，且存在可行
 修复路径。必须给出可执行 `next_actions`（缺下一步的回复会被拒绝消费；由 `pass` 降级而来的
-continue 同样要求）。**CONTINUE 不是终态**，ZCode 继续修复并在候选变化后重新提交。
+continue 同样要求）。**CONTINUE 不是终态，也不是工程停止命令**：它只说明本次候选未获 PASS，
+未受影响且已授权的工作继续推进，ZCode 修复后在候选变化后重新提交。
 
 **PASS** — 同时满足：全部强制完成条件达成；候选与证据一致；证据充分、可追溯、适用于该候选；
 无实质未解决缺陷；模型身份与原始结果有效。**不构成阻塞的非强制建议不得单独阻止 PASS。**
@@ -220,17 +274,25 @@ python3 scripts/copilot_sol.py preflight --materials review.md \
 
 ### 4.7 候选冻结、去重与 BLOCKED 止损
 
-- **CONSULT 不需要冻结候选**；FINAL REVIEW 前必须冻结最终候选。评审期间改代码，旧裁定只对
+- **CONSULT 不需要冻结候选**；发起 FINAL REVIEW 前必须冻结最终候选。评审期间改代码，旧裁定只对
   旧候选有效，必须重新采集候选后按需增量复核。
 - **同一候选、同一合同、同一范围不重复完整评审**：不通过更换材料、request_key 或报告格式
   绕过。`review` 在 `--out` 目录发现同候选同条件合同的有效记录时打印 `review-duplicate`
   提示并优先复用该结论；提示不改变发送资格（不是门禁），是否重审由调用方判断。只有实质
   新证据、新问题或候选变化才做增量复核，并用 `--force --reason "..."` 写明变化点。
-- **BLOCKED 即时止损**：解除条件明确依赖用户决定时，立即停止该事项的重复咨询、完整评审和
-  材料生成，直接向用户报告原因、证据、影响、解除条件与待决事项；不受影响的其他授权内工作
-  继续执行。技术困难、测试失败、方案不成熟不是 BLOCKED，必须继续修。
+- **BLOCKED 即时止损**：解除条件明确依赖用户决定时，ZCode **先核实该阻塞实际影响的事项与范围，
+  只暂停受影响事项**；随后立即停止该事项的重复咨询、完整评审和材料生成，直接向用户
+  报告原因、证据、影响、解除条件与待决事项；不受影响的其他授权内工作继续执行。技术困难、
+  测试失败、方案不成熟不是 BLOCKED，必须继续修。
 
 完整契约（证据分层、判定表、失效规则、反例）见 `references/final-review.md`。
+
+### 4.8 不发起 REVIEW 时的完成口径
+
+未发起 FINAL REVIEW 时，ZCode 只能报告自身的工程完成状态：`IMPLEMENTATION COMPLETE`、
+`TEST PASS`、`PARTIAL` 或 `BLOCKED`。不得把工程自评写成 SOL PASS/BLOCKED，也不得虚构
+SOL 裁定。ChatGPT 依据原始产品目标、完成条件与 ZCode 提供的证据进行产品验收；产品验收
+通过不等于 RELEASE / PUSH / MERGE / DEPLOY 授权。
 
 ## 5. 模型身份与调用纪律
 
@@ -252,6 +314,13 @@ python3 scripts/copilot_sol.py preflight --materials review.md \
 - 原始回复全文 + `sha256` 必须落盘。`reply_sha256` 按**收到的原始字节**计算（不先 strip），
   `reply_normalized_sha256` 仅供解析比对；报告里区分「SOL 的判断」与「ZCode 的执行结果」，
   不得把执行报告描述成独立验证，也不得把别的模型的意见冒充 SOL。
+- **调用日志（journal）先于解析**：发送前把请求指纹、候选身份与模型登记到
+  `.copilot-sol/journal/`，收到原文立刻落盘，再解析与校验。`HTTP 200` 或上游已产生 usage
+  都不等于存在有效结果——只有解析成功并写下记录，journal 才是 `completed`。
+  进程中断后同一请求留下 `in_flight` / `response_lost` 等未收敛状态时，CLI **不会自动重发**，
+  而是返回退出码 9 并列出 journal 与已保全原文；先核对已有记录，确认没有有效结果且确有必要
+  重试时，才用 `--force --reason "..."` 显式重试（旧 journal 原样留档）。请求未发出（`not_sent`）
+  不阻止下一次同样请求。
 
 实现细节（传输、退出码、记录字段、复现方式）见 `references/runtime.md`。
 
@@ -280,18 +349,21 @@ python3 scripts/candidate_identity.py --workspace . --apk app.apk --out .copilot
 # 或
 python3 scripts/copilot_sol.py evidence --workspace . --apk app.apk --out .copilot-sol/candidate.json
 
-# 现场咨询
+# 现场咨询（默认通用模式；需要固定输出要求时显式指定类型）
 python3 scripts/copilot_sol.py consult --materials site.md --question "根因为何未定位？" \
     --candidate .copilot-sol/candidate.json --out .copilot-sol
+python3 scripts/copilot_sol.py consult --materials site.md --question "两个方案怎么选？" \
+    --problem-type option_choice --out .copilot-sol
 
-# 最终裁定（必须带候选与完成条件；先跑 preflight）
+# 最终裁定（可选；需要独立审查时发起，必须带候选与完成条件；先跑 preflight）
 python3 scripts/copilot_sol.py preflight --materials review.md \
-    --candidate .copilot-sol/candidate.json --criteria original
+    --candidate .copilot-sol/candidate.json --criteria v113
 python3 scripts/copilot_sol.py review --materials review.md --candidate .copilot-sol/candidate.json \
-    --criteria original --out .copilot-sol
+    --criteria v113 --out .copilot-sol
 
-# 查看原始合同 C1–C10 / 校验一个自定义条件文件（不联网）
+# 查看保留合同（C1–C10 历史合同 / V113 版本化合同）/ 校验条件文件（不联网）
 python3 scripts/copilot_sol.py criteria
+python3 scripts/copilot_sol.py criteria --contract v113
 python3 scripts/copilot_sol.py criteria --file criteria.json --json
 
 # 核验一条记录（模型身份 / fallback / 原文摘要 / 现场候选重采集与原文对账）
@@ -302,17 +374,26 @@ python3 scripts/copilot_sol.py doctor
 ```
 
 退出码：`0` 有效；`2` 参数/模型不支持或前置校验未通过；`9` 记录或裁定无效；其余见
-`references/runtime.md`。`--criteria` 接受 `original`（原始合同 C1–C10）、JSON 数组、
-`{"criteria":[...]}` 或逐行 `A1: 文本`；C1–C10 为保留编号，文本必须与原始合同逐字一致。
+`references/runtime.md`。`--criteria` 接受 `original`（历史合同 C1–C10）、`v113`（V11.3.0
+版本化合同）、JSON 数组、`{"criteria":[...]}` 或逐行 `A1: 文本`；保留编号的文本必须与对应
+合同逐字一致。
 
 ## 8. 持久化
 
-唯一产物是调用记录，默认写入 `.copilot-sol/`（Git 忽略）：`<name>.json` 与同名 `.md`。
-记录里含完整原始回复、身份回显、尝试列表、耗时与全部摘要，并用 `reply_source` 标明原文来自
-上游文本、HTTP 响应体还是响应信封；失败也会落一条 `ok=false` 记录，**且不含 `verdict`**——没有
-裁定就没有裁定，不允许用失败记录冒充结论。记录里的 `request_inputs` 只存八项请求摘要（不抄
-材料正文），`request_key` 必须能由它重算；`copilot_version` 标明产出记录的制品版本。
+运行产物都写入 `.copilot-sol/`（Git 忽略）：
 
-原始验收合同与 H1 事件登记见 `references/conditions.md`；历史版本沿革见
+- **调用记录**：`<name>.json` 与同名 `.md`。记录里含完整原始回复、身份回显、尝试列表、耗时
+  与全部摘要，并用 `reply_source` 标明原文来自上游文本、HTTP 响应体还是响应信封；失败也会落
+  一条 `ok=false` 记录，**且不含 `verdict`**——没有裁定就没有裁定，不允许用失败记录冒充结论。
+  记录里的 `request_inputs` 存请求摘要（不抄材料正文），显式 `--problem-type` 时另加
+  `problem_type`（`auto`/`general` 不加）；`request_key` 必须能由它重算，历史八项记录仍可原地
+  复算；`copilot_version` 标明产出记录的制品版本。
+- **调用日志**：`journal/<request_key>.json`，记录请求指纹、候选/材料摘要、模型、逐次尝试、
+  未收敛状态与**已收到的原文**。它就是防「进程中断后盲重发」的证据：同一请求的未收敛 journal
+  会阻止自动重发（退出码 9），只接受 `--force --reason` 的显式重试；旧 journal 在重试前被
+  移走留档，不销毁中断证据。
+
+原始验收合同（历史 C1–C10）、V11.3.0 版本化合同（V113-xx）与 H1 事件登记见
+`references/conditions.md`；历史版本沿革见
 `references/history.md`（只作追溯，不是当前规则来源）；长期决策见 `docs/DECISIONS.md`，
 当前现场见 `docs/STATUS.md`。
