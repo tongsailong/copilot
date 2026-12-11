@@ -9,6 +9,469 @@
 > 仍没有 `--model` 开关。历史段落里的旧名只作事实与审计记录，不代表当前角色、模型、命令或
 > 默认配置。
 
+## v11.2.0 现场（2026-12-11，自主推进与同步边界）
+
+本轮目标是让 Copilot 成为 ZCode 的自主工程推进顾问：CONSULT 可主动发起、正常工作回报
+直接作材料、PARTIAL 持续修复、同一候选不重复完整评审。仓库仍为 `main`、HEAD `c49b2377`
+（v10.3.0）+ 未提交 v11 重构；**未 COMMIT / PUSH / PR / MERGE / RELEASE / DEPLOY**。
+
+**本轮改动**
+
+- **C9 同步写入范围**：`scripts-sync/sync_runtime.py` 彻底移除同步后的字节码预编译入口
+  （`--precompile`、`precompile_bytecode`、`compileall` 导入），默认 `--apply` 只写 13 个
+  受管文件，不再写 `__pycache__`。删除 1 条预编译测试，保留「默认同步前后运行时文件集合
+  不变、不产生 `__pycache__`」测试。
+- **去重不阻断**：`review` 发现同候选、同条件合同的有效 REVIEW 记录时只打印
+  `review-duplicate` 提示并优先复用；不再退出 2、不再拒发。命中完整请求指纹时直接复用
+  既有记录（不重复付费）。
+- **F3 反例**：新增「原始回复漏报 C2、记录如实保存」的测试，断言 `ruling_valid=false`、
+  `record_problem` 返回 `criteria:criterion-missing:C2`、`verify` 退出 9。
+- **Skill 定位**：`SKILL.md` 明确 ZCode 可在根因不明、连续失败、重大分歧、实质风险或
+  强制条件缺口时主动 CONSULT（不需要用户批准）；新增 §3.5「PARTIAL 不是停止条件」、
+  §4.7「候选冻结、去重与 BLOCKED 止损」；材料以正常工作回报为主，不重建证据包。
+- **C2 历史保留**：6 份退役 Dot 协议文档从 `references/` 移出后，逐字节归档到
+  `docs/archive/retired-dot/`（含 `INDEX.md` 与 SHA-256），不参与分发；`docs/` 31/31 个
+  HEAD 跟踪文件均存在，8 个为 v11 已记录修改，无删除。
+- **无效裁定的显示语义**：`render_markdown` 与 CLI 主结论以 `ruling_valid` 为先——无效
+  结果标题为「SOL FINAL REVIEW — 无有效裁定（原因）」，正文标明「原始回复裁词：X（无效，
+  不作为裁定）」；`normalize_review` 新增 `verdict_original` 留痕，降级后仍能如实展示模型
+  原话与降级原因。原始 `reply_text`/`reply_sha256` 不变。
+
+**真实现场证据**
+
+- 测试：`python3 -B -m unittest discover -s tests -p 'test_*.py'` → **225 tests OK**；
+  `python3 -m compileall -q scripts scripts-sync` 退出 0（无输出）。
+- 基线：`--baseline` 记录 13 个 Git 跟踪分发文件；`--verify-baseline` 通过。
+- 官方同步（`--apply --allow-dirty`，**未用** `--precompile` / `--prune`）：
+  - 同步前运行时 94 个文件（含 51 个既有 `__pycache__`；4 个 H1 未受管文件），
+    整树 SHA-256 清单 `744e1654…`；
+  - 实际写入 3 个受管文件：`SKILL.md`、`references/consult.md`、`scripts/copilot_sol.py`；
+  - 同步后整树仍 94 个文件、`__pycache__` 仍 51 个，前后差异**仅这 3 行**；
+  - 4 个 H1 未受管文件同步前后 SHA-256 完全相同：
+    `hm.txt adf447cb…`、`docs/CONTEXT-ENGINE.md 382a4774…`、
+    `docs/DECISIONS.md b04a3a32…`、`scripts/.copilot-tasks/.dot/session.json d0efee97…`；
+  - 13 个受管文件源码与运行时逐文件 SHA-256 全等；`--check` 缺失 0、不同 0；
+    运行时 `copilot_sol.py` `__version__ = "11.2.0"`，`SKILL.md` 标题 v11.2.0。
+- 第二轮修复后再次官方同步（同一最终脚本、正常参数）产生**新的非空写入窗口**：
+  预检、参数、脚本 SHA-256、执行输出、同步前后整树清单与 H1 哈希分别落盘；只写受管文件，
+  `__pycache__` 与 H1 文件未变（详见 `evidence/sync-window-*` 与附录 F）。
+- 第三轮修复后的官方非空窗口（正常参数，未用 `--prune`/`--precompile`）：预检「缺失 0 ·
+  不同 5」，写入 `SKILL.md` 之外的 5 个改动文件（`references/final-review.md`、
+  `references/runtime.md`、`scripts/{copilot_sol,sol_call,copilot_stop_guard}.py`）；同步前后
+  整树均 94 文件（含 51 个 `__pycache__`），diff 仅这 5 行；4 个 H1 未受管文件哈希前后相同；
+  写后 `--check` 0/0、`--verify-baseline` 通过、13/13 受管文件源码=运行时。另有隔离目录
+  `strace` 写入追踪：唯一写入是隔离目标内的临时文件 + `rename` 到 `SKILL.md`（仓库侧仅有
+  `git status` 的 `.git/index.lock` 临时锁），未触及其它 Skill、全局配置或凭据路径。
+- 第四轮修复后的官方非空窗口（最终脚本、正常参数，未用 `--prune`/`--precompile`）：预检
+  「缺失 0 · 不同 3」，写入 `references/final-review.md`、`references/runtime.md`、
+  `scripts/copilot_sol.py`；同步前后整树均 94 文件（含 51 个 `__pycache__`），diff 仅这
+  3 行；4 个 H1 未受管文件哈希前后相同；写后 `--check` 0/0、`--verify-baseline` 通过、
+  13/13 受管文件源码=运行时；13 个受管文件的父目录全部解析在目标根内、无符号链接组件。
+- 成对 CLI 消费证据：有效 PASS 经 `review` 落盘后 `verify` 退出 0；原始回复自称 PASS
+  但漏报 A2 时，记录保原文（`reply_sha256` 逐字节一致）、裁定降级为 continue 且退出 9，
+  `verify` 同样退出 9（`criteria:criterion-missing:A2`）。
+- 未退役能力回归：CLI 子命令面固定为 `consult/review/criteria/preflight/evidence/verify/doctor`，
+  `criteria`、`preflight`、`evidence` 冒烟通过；Hook 仍只有 Stop/SessionStart/UserPromptSubmit
+  三个空操作入口，新建会话只读观测见附录 H。
+
+**真实 SOL CONSULT（gpt-6.2-sol，无兜底）**
+
+- 记录：`20261210T160024Z-consult-a44784be.json`（`/var/tmp/copilot-v112-2026-12-10/records/`）。
+- 身份：`requested_model=gpt-6.2-sol`、`actual_model=gpt-6.2-sol`、`fallback_used=False`、
+  `attempts=1`、`effort=high`、零工具、单轮。
+- 采纳：C9 合规判定看实际受管同步写入，而不是仅看路径集合；`review-duplicate` 改为不改变
+  发送资格的提示；C2 优先保留可直接访问的退役副本，缺基线范围标 NOT VERIFIED；主动 CONSULT
+  仅限重大且现有排查不足的问题，不设逐次批准。
+- 未采纳：SOL 提出「显式预编译开关可保留」，但权衡后选择**移除整个预编译入口**——除非有
+  明确构建加速需求，保留一条会写清单外文件的路径只增加误用与验证成本，C9 边界越窄越可靠。
+- SOL 同时指出：CONSULT 输出不扩大授权，最终仍需按本轮授权决定。
+
+**真实 SOL FINAL REVIEW（三轮，均 gpt-6.2-sol、无兜底）**
+
+- 第一轮（候选 `1e07a913…`，记录 `20261210T161313Z-review-bc2aba47.json`）：**CONTINUE**，
+  要求原始证据、成对消费证据、同步写窗口记账。
+- 第二轮（同候选，记录 `20261210T162032Z-review-992d9a7d.json`）：**CONTINUE**，六项发现：
+  三份文档哈希与候选冲突（major）、迁移前历史保留缺基线（major）、缺完整 CLI 的有效/无效
+  PASS 成对消费（major）、缺同步后宿主观测与未退役能力回归（major）、官方非空下发窗口与
+  H1 归属未分列（major）、CONSULT 标题措辞（minor）。
+- 第三轮（候选 `7010005…`，记录 `20261210T164318Z-review-1a3e4a71.json`）：**CONTINUE**，
+  九项发现（六 major / 三 minor），见下节。
+- 三轮原文与 `reply_sha256` 均保留，未覆盖、未改写；每轮记录按 `response_id`、时间、
+  `prompt_sha256`、`materials_sha256`、`reply_sha256` 可区分。
+
+**第三轮 CONTINUE 与修复（2026-12-11）**
+
+- F1（major）证据包混入旧候选身份原件 → 根因是附录 A 取用了 `evidence/candidate.json`
+  （`1e07a913…`，第二次采集的旧副本），而页首与 `review` 绑定的是 `final-candidate.json`
+  （`7010005…`）。本轮附录 A 只放冻结候选原始 JSON，旧快照另名并在索引中标注；状态计数
+  口径写明（163 条含 rename 源/目标双列，删除 124、修改 28、未跟踪 8、新增 1、重命名 1）。
+- F2（major）附录 D 两轮记录同源 → 根因是复制了 `bc2aba47` 第一轮记录充当第二轮。本轮
+  分别取 `bc2aba47`（第一轮）与 `992d9a7d`（第二轮完整记录），附 `response_id`/时间/摘要
+  对照表；无重放旧请求。
+- F3（major）历史保留计数口径不一致（CONSULT 材料称 127 个任务目录，索引 115 + 4）→
+  以当前逐项枚举为准：`.copilot-tasks/` 一级目录 **121** = 115 个索引内任务目录（全部存在，
+  `state.json` 字节大小 115/115 相符）+ 6 个非索引目录（`.dot`、`.review-opt-pending` 两个
+  Dot 基础设施目录，非任务；4 个快照后新建任务目录，均无 `state.json`）。`state.json` 共
+  116 = 115 顶层 + 1 个嵌套工作区副本（`copilot-v922x…/b2/workspace/state.json`）。CONSULT
+  里的 127 是粗口径误计，已撤回。mtime 只作补充信号，**不作为保留证据**（与
+  `RECONCILIATION.md` §4 统一）；迁移前完整性仍只由 v10.3 只读索引 + `backups/` 自校验
+  清单支撑，`.audit/`、`reports/` 保持 NOT VERIFIED。
+- F4（major）无效结果仍可显示为正式 PASS → 显示层改为有效性优先（见「本轮改动」），并新增
+  「无效 PASS 报告标题/结论行/原始裁词」断言。
+- F5（major）测试与复用边界覆盖不足 → 新增「同候选同合同换材料必须视为新请求」测试
+  （两条记录、`request_key` 与 `materials_sha256` 均不同、候选与条件相同）；`verify` 测试
+  增加 `--materials` 同文通过、改文 `materials-changed` 退出 9；补能力覆盖映射（下表）。
+- F6（major）官方窗口只证明目标树内差异 → 附录补 `apply_tree`、受管清单与目标解析实现
+  片段，并对隔离目录的 `--apply` 做 `strace` 文件写入追踪（只出现隔离目标内的 `openat`/
+  `mkdir`/`unlink`，无仓库、其它 Skill、全局配置或凭据路径）；不重跑官方目录写入。
+- F7（minor）历史提示措辞宽于实际复用校验 → 提示改为「定位历史记录；仅当完整请求指纹
+  一致且通过核验才复用」。
+- F8（minor）兼容入口读取 stdin → 文档写明宿主输入契约（事件 JSON 由宿主写入并在事件
+  结束前关闭，读到 EOF 即返回）；不改全局 Hook 注册。
+- F9（minor）CONSULT `decisions` 栏标题 → 改为「待决事项（区分用户授权与 ZCode 技术取舍）」。
+
+**第四轮 CONTINUE 与修复（2026-12-11，候选 `9a0079d9…`，记录 `6b491a9e`）**
+
+- F1（major）历史保留的计数已收敛，但迁移前后记录覆盖未闭合 → 对账改为**逐类表**（见下
+  「C2 逐类对账」）：每类分别写迁移前来源、保留位置、覆盖范围与未知项；明确「生成摘要清单
+  需要只读扫描」与「未修改/删除」是两件事；`RECONCILIATION.md` §3/§4 措辞同步修正。六份
+  退役文档的归档与 HEAD 差异不在本轮删除范围；8 份修改文档的完整 `HEAD` diff 作为证据附上。
+- F2（major）`_safe_dest` 的包含性判断未区分「根尚未创建」与「根内父路径解析到根的祖先」
+  → 收紧：根已存在时父路径解析必须仍在根内（`common == root_real`）；根尚未创建时 dest 的
+  现有祖先必须与根的现有祖先解析到同一位置。新增 3 条测试：根内父目录链接到根的祖先被拒、
+  缺失根沿现有祖先创建、根内新建子目录放行；隔离目录复现越界写入被拒。
+- F3（major）当前实际模型字段的生产来源未呈交 → 补运输层代码片段（`response.get("model")`
+  → `actual_model`；缺失即 `cognition_model_identity_mismatch`）与「上游不回显 model 时
+  `model_resolved` 为空、绝不回填请求模型」的测试；另附脱敏 `doctor` 输出证明路由未变。
+- F4（major）最终候选的完整证据归属 → 同一窗口内「采候选 → 跑 225 测试 + compileall →
+  再采候选」，前后候选摘要一致后才作为该候选证据；在 F8 修复后的运行时上重做新会话只读
+  观测；能力覆盖表补 `SymlinkAndPathTests`，退役清单补「明确退役/随实现退役/仍需回归」说明。
+- F5（minor）无效裁定的 CLI 次级摘要仍可更明确 → 无效记录输出
+  `original_summary（无效，不作为结论）`，且不再打印正式 `SOL PASS 仅为…` 提示；报告页脚
+  改为「本记录无有效裁定…不产生任何操作授权」。测试断言已加。
+
+**能力覆盖映射（C8 定向核对，测试类均为真实实现 + 运输层桩）**
+
+| 能力 | 覆盖测试 |
+|---|---|
+| `consult` 解析/渲染/身份/兜底 | `ConsultParsingTests`、`ConsultRenderTests`、`ConsultIdentityTests`、`ConsultFallbackTests` |
+| `review` 三态硬化/绑定/漂移 | `ReviewNormalizationTests`、`ReviewBindingTests`、`ReviewDriftTests`、`StaleCandidateGuardTests` |
+| `review` 有效/无效 PASS 成对消费 | `PairedPassConsumptionTests`（3 用例：有效消费、无效保原文拒绝、换材料新请求） |
+| `verify` 重放与材料变更 | `VerifyTests`、`PairedPassConsumptionTests`、`RecordProblemTests` |
+| `preflight`/`criteria`/`evidence`/`doctor` | `PreflightTests`、`CriteriaCliTests`、`OriginalContractTests`、`RetainedCapabilityTests` |
+| 失败无裁定/授权隔离 | `FailurePathTests`、`FailureRecordTests`、`AuthorizationIsolationTests`、`DirectEntryTests` |
+| 同步写入边界/基线 | `ApplyTests`、`SymlinkAndPathTests`、`BaselineGenerationTests`、`CliTests`、`RealDistributionTests`、`DowngradeAndDirtyGuardTests` |
+| 模型回显缺失（不以请求值代填） | `TransportContractTests.test_missing_model_echo_is_rejected_without_backfill` |
+| 候选身份 | `CandidateTests` |
+
+**退役清单归类（124 个删除条目）**
+
+| 类别 | 代表模块 | 处置 |
+|---|---|---|
+| Dot 通信/浏览器桥 | `dot_*`、`bridge_*`、`agent-bridge`/`dot` 协议 | 明确退役，协议文档归档 |
+| 任务台账/索引/状态机 | `task_index`、`governance`、`host_records` | 明确退役 |
+| 调度/认知扩展 | `cognition_schedule`、`prompt_recall`、`context_engine`、`review_policy` | 明确退役 |
+| 原生 Agent 策略/能力评估 | `native_*`、`agent_policy`、`capability_eval`、`code_scope*` | 明确退役 |
+| 旧测试与报表工具 | 对应 `test_*`、`efficiency_report`、`t4_acceptance` | 随实现退役 |
+
+保留并继续维护的只有 13 个分发文件（`SKILL.md`、5 个 `scripts/*.py`、7 个
+`references/*.md`）与同步工具；上表无「退役后又保留」的条目。
+
+**第二轮修复（2026-12-11）**
+
+- F1：`docs-current.sha256` 曾在最终文档编辑前生成；现已从同一工作树重采集，
+  31 个 HEAD 跟踪文档 + 7 个归档与候选 `changed_files` 逐项一致（0 冲突）。
+- F2：用 v10.3 生成的独立只读索引（`updated_at=2026-12-10T18:38:58+08:00`）作迁移前快照：
+  115/115 任务目录与 `state.json` 大小一致、快照后无改写；`backups/` 自校验清单相符；
+  HEAD 文档点名的 14 个具体历史路径全部存在。`.audit/`、`reports/` 仍无独立内容基线，
+  内容完整性保持 NOT VERIFIED。
+- F3：新增 `PairedPassConsumptionTests`（有效 PASS 消费 + 无效原始 PASS 保原文拒绝）。
+- F4：新增 `RetainedCapabilityTests`；同步后新建 ZCode 会话只读观测 Skill/Hook 实际路径。
+- F5：新的官方非空下发窗口单独记账；H1、旧版字节码写入、本次下发、隔离验证分列，
+  不以恢复或净零复跑消除历史偏差。
+- F6：CONSULT 报告标题改为「建议，不是审批」，小节改为「建议的下一步」，页脚区分
+  ZCode 技术取舍与需用户授权事项。
+
+**C2 逐类对账（迁移前来源 / 保留位置 / 覆盖 / 未知）**
+
+| 类别 | 迁移前来源 | 保留位置 | 覆盖 | 未知项（NOT VERIFIED） |
+|---|---|---|---|---|
+| 任务记录 `.copilot-tasks/<id>` | v10.3 独立只读索引（`2026-12-10T18:38:58+08:00`，115 tasks） | 仓库 `.copilot-tasks/`（未跟踪，未改动） | 115/115 目录存在；115/115 `state.json` 存在且字节大小相符 | 索引只覆盖任务集合与 `state.json` 存在性/大小，不含每个任务内部文件清单；6 个非索引目录（2 个 Dot 基础设施 + 4 个快照后新建任务）无迁移前基线 |
+| 备份 `backups/` | `skill-compress-20261108/SHA256SUMS.before`（2 条） | 仓库 `backups/` | 2/2 `.bak` 逐文件自校验相符 | 其余 8 个文件无迁移前清单 |
+| 历史文档 `docs/` | Git `HEAD c49b2377` 31 个对象 | 工作树 + Git 对象 | 31/31 存在；8 个修改均为已记录 v11 修改，无删除；6 份退役协议归档逐字节等于 HEAD | 需看 8 份文档的 `HEAD` diff 判断被移出段落去向（完整 diff 已作为证据附上），不再只凭路径存在 |
+| `.audit/` | **无** | 仓库 `.audit/`（未跟踪，未改动） | 当前 3 文件快照（内容摘要已固定） | 无迁移前清单，内容完整性 NOT VERIFIED |
+| `reports/` | **无** | 仓库 `reports/`（未跟踪，未改动） | 当前 8 文件快照（内容摘要已固定） | 无迁移前清单，内容完整性 NOT VERIFIED；旧任务记录引用的 `reports/junit.xml` 在 v6.12.0 阶段存在（`task-v612-g4-final4/A1.execution.json` 记录该路径与 820 tests），而 2026-11-21 的 `repo-hygiene-2026-11-21/evidence/inventory.md` 已载明 `reports/` 为空 → 消失早于 2026-11-21、早于本次迁移；具体删除时刻与原因仍无独立记录 |
+
+覆盖等级（F1 要求逐类区分）：`backups/` 的 2 条自校验与 `docs/` 的 31 个 HEAD 对象属
+**迁移前来源已覆盖**；四目录逐文件摘要相等只证明「第三轮采样」与「本轮采样」两个端点一致，
+**不等于迁移前覆盖**；`.audit/`、`reports/`、任务内部文件与 4 个快照后新建任务目录属
+**未知**。未知项不标 met。
+
+口径：生成上述「当前快照」摘要需要只读扫描文件，但**没有修改、移动或删除**任何条目；
+mtime 只作补充信号，**不作为保留证据**。6 个非索引目录中 4 个是快照后新建的任务目录，
+不是「非任务目录」。本任务的全部删除都是 Git 可见的代码/测试/旧协议文件（124 条 D 状态），
+不含 `docs/`、`.copilot-tasks/`、`backups/`、`.audit/`、`reports/` 下的任何路径；H1 的
+运行时删除发生在运行时目录且已恢复。上述未知项不由 ZCode 自行豁免，交目标与授权方决定。
+
+**待办**
+
+- 第五轮（`4a52944f`）六项与第六轮（`d9b79caa`）四项发现已按上节处置：轮次差异按实际快照
+  区分、测试/编译改为同窗夹定、失败与兜底演示按场景各自比较并区分字符数/字节数、diffstat
+  标注为未暂存差异、`reports/junit.xml` 的消失时点记为未知（不再推断为迁移前既存）。
+- C2 的保留覆盖按上表逐类区分：`backups/` 2/2 与 `docs/` 31/31 属迁移前已覆盖；四目录逐文件
+  摘要只证明两个采样端点一致；`.audit/`、`reports/` 与任务内部文件属未知。未知部分不标 met。
+- 仍未授权：COMMIT / PUSH / PR / MERGE / RELEASE / DEPLOY；`.audit`/`reports` 的保留
+  范围与 C2 未验证部分交由目标与授权方决定。
+
+## v11.1.0 现场（2026-12-10，建设阶段）
+
+本轮只做**建设与本地验证**：未调用任何 Copilot SOL（无 CONSULT、无 FINAL REVIEW），
+未 COMMIT / PUSH / PR / MERGE / RELEASE / DEPLOY。真实 SOL 终审留待 ChatGPT 验收并明确
+回复 `ACCEPTED_FOR_SOL_REVIEW` 之后。
+
+**新增能力（源码 + 运行时已同步）**
+
+- 原始 C1–C10 成为单一来源：`scripts/sol_call.py` 的 `ORIGINAL_CONDITIONS` +
+  `CONTRACT-SHA256 ccfdc5cb…b8f830`，`review --criteria original` 直接使用；保留编号出现在
+  自定义条件文件里时正文必须逐字一致，否则退出 2（`criteria_contract_mismatch`）。
+  逐行自定义条件改用 `A{n}` 编号；`critical` 单向归并为 `blocking`。
+- `preflight`：离线自检候选是否等于现场、四个材料小节、条件契约、`request_key` 可否复算，
+  并披露材料已内联的原始件与评审者能力边界；不联网、不读凭据、不写文件。
+- `criteria`：打印合同表与摘要，或校验自定义条件文件（`--json`）。
+- `--force` 必须同时给 `--reason`，缺理由发送前退出 2、不落记录、不联网。
+- 评审提示词加入「一次给全」与零工具能力边界；`--criteria original` 记录写入
+  `criteria_contract`（mode/count/ids/criteria_sha256/contract_sha256）。
+- `scripts-sync/sync_runtime.py`：`apply_tree` 写入前后对未受管文件做摘要快照，任何变化即
+  `SyncError` 中止（H1 类越界的实现级防线）。
+- 材料小节标题允许尾部括号注释（如「未验证事项（NOT VERIFIED）」）；此前文档模板与机械识别
+  不一致，模板照抄会被判缺小节，本轮修正并补两条测试（含「评审范围之外」不得误配）。
+
+**验证与同步证据（2026-12-10）**
+
+- `python3 -B -m unittest discover -s tests -p 'test_*.py'` → **208 tests OK**
+  （`test_sol_call` 104、`test_sync_runtime` 35、`test_sol_cli` 30、
+  `test_contract_preflight` 25、`test_candidate_identity` 14）；`compileall` 通过。
+- 基线：`--baseline` 写入 **13** 个 Git 跟踪分发文件（新增 `references/conditions.md`
+  已用明确路径 `git add`），`--verify-baseline` 通过。
+- 下发：`--apply --allow-dirty` 写入 8 个文件，**未清理**运行时多出文件；
+  `--check` = 缺失 0 / 不同 0 / 未受管 4；运行时版本 11.1.0 = 源码 11.1.0；
+  13/13 受管文件逐字节一致。
+- H1 四个未受管文件下发前后 SHA-256 全部不变：`hm.txt adf447cb…`、
+  `docs/CONTEXT-ENGINE.md 382a4774…`、`docs/DECISIONS.md b04a3a32…`、
+  `scripts/.copilot-tasks/.dot/session.json d0efee97…`。
+
+**两阶段状态**
+
+- 当前：`READY_FOR_CHATGPT_ACCEPTANCE`（等待 ChatGPT 产品验收）。
+- C10（真实 SOL 最终裁定）在建设阶段**未完成、不得标记完成**。
+- H1 按历史事件登记，未宣布消除，也未自我豁免；其对终审的影响留给第二阶段真实 SOL 判断。
+- NOT VERIFIED：首次 `--prune` 命令原文与时刻、触发 H1 的旧版 `apply_tree` 代码、xattr/ACL、
+  是否存在第 5 个未受管对象（详见 `references/conditions.md` §3）。
+
+## v11.0.0 现场（2026-12-10）
+
+Copilot 已重构为 **SOL 直接协作**：只保留 CONSULT 与 FINAL REVIEW，Dot 协作/治理层整体退役。
+
+**已完成并本地验证**
+
+- 分发层只剩 5 个脚本（`sol_call.py`、`copilot_sol.py`、`candidate_identity.py`、`lib_common.py`、
+  `copilot_stop_guard.py`）与 `SKILL.md` + 6 份 `references/`；33 个 Dot/治理脚本删除、
+  `cognition_call.py` 改名为 `sol_call.py`（1 个），85 个旧测试删除（`git rm`/改名均用明确路径，
+  未提交）。
+- 新增 `candidate_identity.py`（`copilot-candidate/v1`：Git 树/状态指纹、逐文件 SHA-256、APK、
+  规范化 `candidate_sha256`）与 `sol_call.py`（传输、上游回显身份核验、单次可归因兜底、
+  零工具、`effort=high`、裁定硬化、记录核验）。
+- CLI：`consult` / `review` / `evidence` / `verify` / `doctor`；支持 `--image`/`--image-note`
+  真实图片材料（≤6 张、≤8 MB/张、≤24 MB、PNG/JPEG/WebP），记录只存元数据与 `images_sha256`。
+- 测试：`tests/` 共 4 个文件（`test_sol_call.py` 104、`test_sync_runtime.py` 34、
+  `test_sol_cli.py` 29、`test_candidate_identity.py` 14，合计 **181**），
+  `python3 -B -m unittest discover -s tests -p 'test_*.py'` 全绿；`compileall` 通过。
+- 基线：`sync_runtime.py` 版本探测改为读 `scripts/copilot_sol.py` 的 `__version__ = "11.0.0"`；
+  `--baseline` / `--verify-baseline` 通过（**12** 个跟踪分发文稿）。
+- 环境变量收敛为 `COPILOT_SOL_MODEL` / `COPILOT_SOL_FALLBACK` / `COPILOT_SOL_BASE_URL`；
+  旧的 `COPILOT_COGNITION_BASE_URL` 仍被接受（兼容），新名优先，非本机地址一律拒绝。
+
+**首轮真实 FINAL REVIEW 后的修复轮（2026-12-10）**
+
+首轮终审（`gpt-6.2-sol`，单次尝试，`fallback_used=false`，记录
+`/var/tmp/copilot-sol-e2e/records/v11-final-review.json`）裁定 **`continue`**，6 条 major 发现，
+已按发现逐项修复并补回归：
+
+- F1 条件对账：`validate_criteria`（id 唯一、文本非空、请求前拒绝）+ `normalize_review(
+  expected_ids=...)` 逐项核对，漏项/重复/清单外/无依据 → `criteria_problems` → `pass` 降级为
+  `continue`；CONTINUE 无 `next_actions`、BLOCKED 无带说明的 `blocking` 发现 → 拒绝消费。
+- F2 复用与核验：`request_key` 纳入模式 + 材料 + 候选 + 模型 + 图片 + `context` + `question` +
+  条件指纹，`find_reusable` 全指纹匹配；`cmd_verify` 按记录里的候选重采集（自动带原 APK 与显式
+  文件；无 workspace 报 `live:workspace-missing`），并重新解析原文核对 `verdict`/`criteria` 来源。
+- F3 候选采集：`_parse_status` 按 `-z` 两段消费重命名（来源记为 `status=from`），不再产生
+  `status=sc/path=ipts/...` 伪记录；Git 采集失败（HEAD 未出生/仓库损坏）抛错不降级；非 Git
+  目录必须 `--file`；新增 `covers` 说明摘要覆盖面。
+- F4 主模型与原文：正式调用只认指定主模型——CONSULT 与 REVIEW 显式请求 `gpt-6.2-astra`
+  都在发送前拒绝（`cognition_model_not_primary`，并进入 `binding_problems`）；
+  `reasoning.effort`/`mode` 回显缺失即拒绝；`reply_sha256` 按原始字节（不 strip），
+  `reply_normalized_sha256` 单列；失败把已收到的原文/摘要/response_id/`actual_model` 写进记录。
+- F5 CONSULT 完整性：`judgment` 非空、`next_steps` 至少一项、`root_cause` +
+  `root_cause_evidence` + `approach_problems` 齐备、`alternatives`/`risks` 各至少一项；缺任一项
+  直接拒绝消费，输出契约两处一致。
+- F6 下发范围：未受管的 4 项（`hm.txt`、`docs/CONTEXT-ENGINE.md`、`docs/DECISIONS.md`、
+  `scripts/.copilot-tasks/.dot/session.json`）已从备份**逐字节还原**到运行时，还原后 SHA-256 与
+  备份清单 4/4 相同；`--check` 现在报「缺失 0 / 不同 0 / 未受管 4」。同步脚本相对 v10.3.0 仅
+  3 行差异（版本读取路径），`--prune` 语义未改。
+
+**第二轮真实 FINAL REVIEW 后的修复轮（2026-12-10）**
+
+第二轮终审（`gpt-6.2-sol`，单次尝试，`fallback_used=false`，记录
+`/var/tmp/copilot-sol-e2e/records/v11-final-review-round2.json`）再次裁定 **`continue`**，
+7 条 major（F1–F7），逐项核实为真实缺陷并修复：
+
+- 现场候选重验：`review` 发送前一律在候选的 `workspace` 重采集，传入候选与现场不一致即
+  `candidate-changed`（退出码 9），旧候选不能复用旧裁定；`verify` 对无候选的 **REVIEW** 记录报
+  `record:no-candidate`（CONSULT 候选可选），不再静默跳过。
+- 请求与原文对账：`verify` 用记录原文**裸解析**后再与存下的 `verdict`/`criteria` 逐项比较
+  `(id, status, evidence)` 三元组，手工改记录会被判 `criteria-not-derived-from-reply`。
+- 三态完整性：由 `pass` 降级而来的 `continue` 也要求 `next_actions`；`BLOCKED` 的 `blocking`
+  必须同时有 `summary`/`evidence`/`release_conditions` 与 `next_actions`，缺任一项拒绝消费。
+- 尝试身份与原文保全：`_attempt` 每次都提取 `raw_text`；`_reject` 带 `model_resolved`；
+  失败记录按 `exc.model_resolved` 写 `actual_model`，并按尝试列表推导 `fallback_used`。
+- 图片完整性：`load_images` 用 `lib_common.image_dimensions` 实际解码校验，损坏/截断图片
+  报 `cognition_image_integrity_failed`（Pillow 不可用时该路径按未验证处理）。
+- 候选采集基准：Git 采集一律以仓库根为基准（`rev-parse --show-toplevel` 之后所有命令在根上
+  执行），从子目录采集不再漏掉根目录改动；`covers` 仅声明「工作区内容 + 暂存区状态 + HEAD
+  跟踪树」，不再暗示覆盖暂存区 blob 内容。
+- 文档口径：`AGENTS.md`/`README.md`/`docs/DECISIONS.md`/`SKILL.md` 之前仍写「Astra 显式可选、
+  仅 REVIEW 拒绝」，已改为「正式调用只认主模型（CONSULT+REVIEW），Astra 仅兜底」。
+
+**第三轮真实 FINAL REVIEW 后的修复轮（2026-12-10）**
+
+第三轮终审（`gpt-6.2-sol`，单次尝试，`fallback_used=false`，记录
+`/var/tmp/copilot-sol-e2e/records/v11-final-review-round3.json`）仍为 **`continue`**，8 条 major
+（F1–F8），逐项核实后修复：
+
+- F1 终审契约：`summary` 与 `scope` 成为硬要求（空即拒绝消费）；BLOCKED 的 `blocking` 发现新增
+  `impact`（影响）；原始材料非空在发送前校验（`run_sol` 直接校验 `materials`，不再靠拼装提示词）；
+  Markdown 现在展示 `impact` 与 `release_conditions`。**第四轮前复查**发现输出契约文字与其校验器
+  不一致（CONSULT 的 `alternatives`/`tradeoffs`、REVIEW 的 `impact` 在提示词里仍是可选），已把
+  `CONSULT_INSTRUCTIONS`/`CONSULT_OUTPUT_CONTRACT`/`REVIEW_INSTRUCTIONS`/`REVIEW_OUTPUT_CONTRACT`
+  同步为硬要求，避免「校验器拒绝但提示词没要求」的不可满足状态；并补默认报告渲染用例
+  （`test_consult_markdown_shows_six_sections`），测试合计 157。
+- F2 复核口径统一：`run_sol` 保存原请求清单 `criteria_requested`；`record_problem` 用它重放原文，
+  要求候选回显真的出现在原文里（`candidate-echo-not-from-reply`）、条件行覆盖原请求
+  （`criteria-not-matching-request`），并按与 `review` 相同的规则重算 `identity_valid` /
+  `ruling_valid`（`identity-flag-not-recomputed` / `ruling-flag-not-recomputed`）。
+- F3 跨尝试取证：`_attempt_facts` 每次尝试都带 `model_resolved`、`reply_sha256`、`reply_chars`
+  （收到回复时含 `reply_text`）；成功尝试也带 `reply_sha256`/`model_resolved`；候选回显不符的异常
+  携带 `attempts` 与兜底标志；`fallback_used` 必须是严格布尔 `false`（`0`/`"false"` 不算）；
+  CONSULT 兜底结果 CLI 退出码 9、Markdown 标题标明「兜底结果」。
+- F4 调用期间漂移：`review` 返回后再次重采集，候选变化时写 `candidate_drift`、追加
+  `candidate-drift-during-call`、`ruling_valid=false` 并以 9 退出；记录保留，不当作当前候选终态。
+- F5 CONSULT 契约一致：`essence` 非空、`alternatives` 至少两项、`tradeoffs` 非空；
+  Markdown 单列根因、根因依据与当前做法的问题。
+- F6 迁移对账：单独用备份 tarball 与运行时逐路径对账（124 个备份文件 = 76 相同、8 变化
+  = 6 受管 + 2 `__pycache__`、40 预期退役、0 受保护/未受管删除，`RESULT: PASS`），并补齐
+  `--prune` 的真实作用域（遍历整个运行时根、`.audit` 属跳过目录、4 个未受管文件被删后已逐字节
+  还原）见「已下发运行时」。完整清单随终审材料提交；`DECISIONS` 中「34 个脚本」更正为
+  「33 删除 + 1 改名」。
+- F7 视觉准入恢复：`visual_intent` 只看问题与 `--context`（视觉对象 × 判断动作），无图即
+  `cognition_visual_images_required`（退出码 2）；`--image-auto` 从材料解析真实图片路径；
+  `--allow-text-visual --reason` 显式降级并写 `visual_review.satisfied=false`；新增测试证明
+  登记字节、完整性校验与出站 `input_image` 是同一份像素。
+- F8 验收材料：本轮终审材料附真实调用记录的原始回复与摘要、完整对账清单与逐项 C8 覆盖。
+
+**第四轮真实 FINAL REVIEW 后的修复轮（2026-12-10）**
+
+第四轮终审（`gpt-6.2-sol`，单次尝试，`fallback_used=false`，候选 `95294bfc…`，记录
+`/var/tmp/copilot-sol-e2e/records/v11-final-review-round4.json`）仍为 **`continue`**，8 条 major
+（F1–F8）。本轮只做逐项核实后确有必要的修复：
+
+- F1 终审材料准入：REVIEW 发送前要求材料含「评审范围 / 关键证据 / 未验证事项 / 剩余风险」四个
+  小节且各有实质内容（「无」「不适用」允许；破折号、TODO、待补拒绝；围栏内标题不算），否则
+  `cognition_materials_incomplete`（退出码 2）。反例测试覆盖空小节、占位符与围栏标题。
+- F2 记录校验统一：记录新增 `request_inputs`（八项摘要，不存材料正文），`request_key` 必须由其
+  重算；`record_problem` 增加 `request-fingerprint-missing` / `request-key-not-recomputed` /
+  `request-input-mismatch:<key>` / `criteria-request-not-fingerprinted`。CONSULT 记录带原文时
+  重放 `parse_consult_output` 并逐字段比对（`consult-not-derived-from-reply`、
+  `reply-not-parseable:<code>`）。复用与 `verify` 共用同一路径。
+- F3 传输失败取证：HTTP 响应体截断时按已收字节保存（`http_body`），信封可读但结构不符时保存
+  信封序列化（`response_envelope`），两者都带 `request_attempted`/`send_observed`；
+  `reply_source` 写入记录与每次尝试。CONSULT 与 REVIEW 一样以 `identity_valid` 决定退出码
+  （无效即 9）。
+- F4 候选指纹补模式：逐文件摘要纳入文件类型与权限位（`f:0755`/`l:`），`covers` 增加
+  `worktree-mode`；只改可执行位也会改变 `candidate_sha256`。
+- F5 CONSULT 必填项：判断事项必须有 `--question` 或材料小节（识别「本次问题 / 需要判断的事项 /
+  需要 SOL 判断的事项 / 判断事项 / 待判断问题」，忽略编号、空格与 SOL 字样），否则
+  `cognition_question_missing`；输出 `strategy` 与 `priority` 至少一项非空，Markdown 渲染优先级。
+- F6 下发范围（部分补齐，见下）：`--prune` 现在必须给 `--prune-from OLD.sha256`，只删除
+  「旧清单内有 + 按清单 SHA-256 逐字核验一致」的退役文件；未受管、已修改、状态目录保留，
+  预检逐项列出 plan/keep。**首次迁移越界删除 4 个未受管文件（已逐字节还原）是不可改写的历史
+  执行事实**，不因后来收紧 prune 或补证而视为未发生；**用户 2026-12-10 决定保持待决，交由 SOL
+  终审判断该未决事项对 PASS 的影响**（ZCode 不自行判 C9 满足）。
+- F7 单次读取：`load_images` 只读一次字节，体积上限、Pillow 解码、摘要与出站 `input_image`
+  全用同一份缓冲；补 PNG/JPEG/WebP 单缓冲测试、截断与超长读取测试。
+- F8 三态与版本标注：记录新增 `copilot_version`；历史记录与当前制品可区分。本轮另补当前制品
+  在无 Dot 状态的确定性三态记录（真实上游只覆盖 CONSULT + 本轮 REVIEW；PASS/BLOCKED 用当前
+  代码 + 本地回环传输的夹具，明确标为确定性回放），见交付报告的「三态证据」小节。
+- 成功记录顶层补 `ok=true`（与 `runtime.md` 的复用口径和示例一致；失败记录仍是 `ok=false`），
+  由 `test_success_preserves_identity_and_raw_reply` 断言。
+
+**真实 SOL 调用证据（2026-12-10，均为 `gpt-6.2-sol`、`requested_model==actual_model`、
+`fallback_used=false`、单次尝试、原始回复全文与 `reply_sha256` 落盘）**
+
+| 用途 | 结果 |
+|---|---|
+| pass 基准夹具（整数加法，C1/C2）第 1 次 | `continue`（真实发现 F1：`bool` 被 `isinstance(int)` 放行） |
+| 同一夹具修复后第 2 次 | `continue`（真实发现 F2：`int` 子类可重载 `__add__` 返回非整数） |
+| 再次修复（`type(value) is int` + 子类回归测试，6 用例 OK） | `pass`，2 项条件全 `met`，`findings=[]` |
+| blocked 夹具（MI 6 真机条件缺设备/APK/授权） | `blocked`，`F1/blocking` + 两条解除条件 |
+| 仓库 v11 现场 CONSULT（下发顺序 / prune / Hook 入口） | 有效分析 + 5 条可执行下一步 |
+| 故意 0.05 s 超时（真实调用失败） | `ok=false`、`error=cognition_timeout`、**无 `verdict`** |
+| 候选 1 记录对候选 3 复核 | `candidate-changed`、退出码 9 |
+| 仓库 v11 最终候选终审（修复轮前） | `continue`，6 条 major（F1–F6），逐项修复后重发 |
+| 仓库 v11 最终候选终审（第二轮，候选 `02cfb83b…`） | `continue`，7 条 major（F1–F7），逐项修复并重采集候选 |
+| 仓库 v11 最终候选终审（第三轮，候选 `916e960b…`） | `continue`，8 条 major（F1–F8），本轮逐项修复并重采集候选 |
+| 仓库 v11 第五轮前 CONSULT #1（运行时 11.0.0，无 Dot 状态） | 判断 C9 不得在用户裁定前判满足；要求制品清单与 C8 逐项对账 |
+| 仓库 v11 第五轮前 CONSULT #2（ok 字段补丁后同一制品链） | 判断按当前 C9 口径历史越界仍阻止 PASS；要求从最终候选重算制品清单、C8 逐项证据、写入/删除路径级记录 |
+
+**已下发运行时**
+
+- 备份（下发前预检）：`/var/tmp/copilot-runtime-backup-20261210T184253/`
+  （`runtime-v10.3.0.tar.gz` 全量 + 逐文件 `sha256sum` 清单 76 行 + `preserved-unmanaged/`
+  人工副本）。
+- 首次迁移 `--apply --prune --allow-dirty`：写入 11 个、清理 40 个旧 Dot/治理模块；当时
+  `--check` 为缺失 0 / 不同 0 / 多出 0。
+- **`--prune` 的真实作用域**（读 `sync_runtime.py` 确认）：`target_manifest()` 遍历运行时
+  **整个根目录**（只跳过 `SKIP_DIR_NAMES`/`SKIP_SUFFIXES`/`SKIP_NAMES`/敏感文件名），
+  `apply_tree` 删除 `compare_maps` 给出的全部 `extra`。因此 `--prune` 当时也删除了 4 个
+  **未受管**文件（`hm.txt`、`docs/CONTEXT-ENGINE.md`、`docs/DECISIONS.md`、
+  `scripts/.copilot-tasks/.dot/session.json`）；`.audit/` 在 `SKIP_DIR_NAMES` 中，26 个文件
+  从未被触碰。4 项已从备份 `preserved-unmanaged/` **逐字节还原**，SHA-256 4/4 与备份清单相同
+  （`adf447cb…`、`382a4774…`、`b04a3a32…`、`d0efee97…`）；还原后 `--check` 为
+  **缺失 0 / 不同 0 / 未受管 4**。后续同步只用 `--apply`，不再使用 `--prune`。
+- 迁移对账（`/var/tmp/copilot-migration-audit/reconcile.py`，只读备份与运行时）：备份 124 个
+  文件 = 76 `same` + 8 `changed`（6 受管：`SKILL.md`、`lib_common.py`、`copilot_stop_guard.py`、
+  `design-review.md`、`history.md`、`runtime.md`；2 个 `tests/__pycache__` 字节码）+ 40
+  `expected-removed`（v10.3.0 受管、v11 退役）；受保护/未受管位置删除 **0**，`RESULT: PASS`。
+  `.audit/` 76 行备份清单在运行时 `sha256sum -c` 全部成功。
+- 第三轮修复后重下发：`--apply --allow-dirty` 写入 7 个受管文件；`--check` 缺失 0 / 不同 0 /
+  未受管 4；独立逐文件 SHA-256 复核 12/12 与源码一致（`SKILL.md 9e8bc179…`、
+  `sol_call.py 3211c005…`、`copilot_sol.py ee8d643b…` 等）；`target_version=11.0.0`
+  （`copilot_sol.py` 的 `__version__` 与 `SKILL.md` 的 `Copilot v11.0.0` 一致）。
+- 第四轮修复后重下发：`--apply --allow-dirty` 写入 **9** 个受管文件；`--check` **缺失 0 /
+  不同 0 / 未受管 4**；独立逐文件 SHA-256 复核 **12/12** 与源码一致（`SKILL.md 46d542b6…`、
+  `sol_call.py 38bbdab3…`、`copilot_sol.py 416d6524…`、`candidate_identity.py d3343060…`、
+  `lib_common.py b0a341b9…`、7 份 `references/` 逐一致）；运行时版本 11.0.0。
+- `--prune` 收紧后：无 `--prune-from` 直接拒绝（退出码 2）；只删除「旧清单内有 + 按清单
+  SHA-256 核验一致」的退役文件，未受管/已修改/状态目录保留；预检逐项输出 plan/keep。
+  由 `test_sync_runtime.py` 的两个正向用例与两个 CLI 拒绝用例覆盖。本轮下发**未使用**
+  `--prune`（无退役文件可删）。
+
+**未提交**
+
+- 未 COMMIT、未 PUSH、未创建 PR、未 MERGE、未 RELEASE、未 DEPLOY（任务未授权）。
+- 候选是**未提交的工作区**：`git_head` 仍是 `c49b2377`（v10.3.0 基线），154 个路径改动；
+  候选绑定依赖 `tracked_sha256` + `git_status_sha256` + 12 个分发文件的逐文件 SHA-256。
+- 未验证：Windows 原生、Python 3.10 实机（CI 矩阵覆盖但本地未跑）、兜底路径的真实上游触发
+  （只能确定性单测，未制造真实可归因故障）、真机 APK 形态的 `apk_sha256` 绑定。
+
 更新：2026-12-08 CST。本文件只记录现场可核实的事实；规划与未完成事项单独标注。
 当前工作区：**`main` = `origin/main` = `ac5dc82`（v9.28.0 交付与 CLEANUP 修复；`bc2dac0`
 是 PR #46 Squash 合并的 v9.28.0 主体，`15d2e5a` 是 v9.27.0）**。v9.28.0 的 commit / push
@@ -5766,3 +6229,45 @@ Bash 白名单、rollout 强依赖与重复校验入口退役。
   测试命令均由 `capture_cmd` 采集（E11 全量、E12 legacy）。遗留/未验 5 项见任务
   `final-report.md`。收口时以 `--cognition off` 执行，未触发收口 E 认知（SO2/SO4 计漏调，
   advisory）。本轮未 commit / push / PR / Tag / Release / 部署。
+
+## v11.2.1 合同纠偏与自主推进闭环（2026-12-11）
+
+**现场身份**：分支 `main`，HEAD `c49b2377`（v10.3.0），工作树为未提交的 v11 重构；
+分发 13 文件；运行时 11.2.1；`CONTRACT-SHA256 = 1c64ffacf812774805c949c6471776a6398793878cd052d808b08d5d9ef9edf7`。
+
+- **原始合同一手依据**：从 ZCode 会话库（`sess_2c8a3a21…`，2026-12-10T18:19:15）恢复原始
+  任务原文 18,863 字符，sha256 `94f2e1cf0b608d4fe21f9e73c0c9170726d5a588796c5825a85c43d1eb7dea7c`；
+  仓外留存于 `restore8/original-v11-task-2026-12-10.md`。
+- **C2 映射纠正**：v11.1 把原始任务 C2「处理原则」第 4 条（历史文档、历史任务记录和历史证据
+  不擅自删除）拼进 C2 正文，使行为约束变成验收子项。已恢复原始 C2 标题/正文（只承载
+  「Dot 运行时依赖已被完整移除 …无需任何 Dot 状态即可完成」），`ORIGINAL_CONDITIONS`、
+  `references/conditions.md`、`preflight` 与文档漂移测试使用同一份定义与摘要。
+- **历史缺口独立登记为 H2**（`references/conditions.md` §5，NOT VERIFIED）：`.audit/`(3)、
+  `reports/`(8)、任务内部文件缺少迁移前全集清单；`reports/junit.xml` 在 2026-11-21 清点中
+  已不存在（早于迁移）；已核对范围内四目录逐文件 SHA-256 一致（3/3、3,339/3,339、10/10、
+  8/8），`docs/` 31/31 存在，6 份退役文档归档与 `HEAD c49b2377` 逐字节相同。H2 不等于 C2，
+  也不计为已通过；H1 原文未改写、未删除。
+- **C10 口径**：第八轮 `e0ce3b27` 是真实 `gpt-6.2-sol`（`requested==actual`、
+  `fallback_used=false`、原文与 `reply_sha256` 已封存、`verify` 复算 `valid=true`）的独立
+  FINAL REVIEW 执行，裁定 `blocked`；「执行完成」与「任务终态门（全部强制条件满足 + 真实
+  SOL PASS）」是两件事，旧候选的 blocked 不改写、不沿用。
+- **两次历史 CONSULT 的实际效果**：`a44784be`（54.9 s，6.9 KB 正常工作回报）4 项采纳
+  （移除预编译入口、`review-duplicate` 改提示不阻断、C2 归档优先、主动 CONSULT 边界）+
+  1 项说明理由不采纳；`consult-clean7`（62.0 s，2.7 KB）采纳「有边界只读取证 + 找不到就保留
+  unverified 并交授权方决定」，落地为穷尽来源清单与 junit 时点核查。
+- **本轮新增真实 CONSULT**：记录 `20261210T231931Z-consult-adbf8c93`（63.9 s，
+  `requested=actual=gpt-6.2-sol`、`fallback_used=false`、`verify` `valid=true`）；建议为
+  C2 限定时长解耦、F3 以清洁环境真实调用关联证据决定关闭、H2 表述必须显式 NOT VERIFIED
+  且不阻塞 PASS、C10 保留旧记录并只对新最终候选重做、CLOSED 需串联决策/实施/验证。本轮按
+  建议执行：不重复历史调用，把 F3 运行证据并入最终 REVIEW（隔离采集 + 主工作区 `strace`
+  零 Dot/state 路径访问 + `.gitignore` 排除）。
+- **F3 证据**：13 分发文件 `git init` 隔离工作区（commit `bc4ce53`，无任何 Dot 状态目录）
+  用当前脚本采集候选 `7cec9ab6…`，`preflight` `ready=true`、候选复采相等、合同 10 条、
+  新合同摘要；主工作区候选采集 `strace` 1484 行，对 `.copilot-tasks|/\.dot|\.audit|/reports|`
+  `.copilot-sol` 访问计数 0。
+- **测试与同步**：`tests/test_contract_preflight.py` 28 项通过（新增 C2 回归、文档/代码
+  逐条漂移、合同摘要复算）；全量 `Ran 228 tests` `OK`；`compileall` 退出 0；`--baseline`
+  13 文件、`--verify-baseline` 通过、`--apply` 与 `--check` 缺失 0 / 不同 0（`--prune` 未使用）。
+- **评审在途**：对最终候选的定向增量 FINAL REVIEW 记录写在仓外
+  `consult9/`/`records9/`，不回写本文件（回写会改变已审候选）；上文任何“待评审”表述不构成
+  工程 PASS。

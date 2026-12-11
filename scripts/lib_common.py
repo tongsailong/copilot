@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """copilot 共享工具：脱敏、证据指纹、敏感路径判定。
 
-被 bridge_evidence.py 等 v6 脚本导入。只提供纯函数，不产生副作用；
+被 `sol_call.py` / `copilot_sol.py` 导入。只提供纯函数，不产生副作用；
 不读取任何 Provider 配置或凭据内容（v5 的凭据解析链已随 SOL 通道移入 legacy/）。
 """
 from __future__ import annotations
@@ -1067,24 +1067,33 @@ def sniff_image_mime(head: bytes) -> str | None:
     return None
 
 
-def image_dimensions(path: str) -> tuple[int, int, str | None]:
-    """返回 (宽, 高, 错误)。PIL 不可用或解码失败时宽高为 0，并在第三项说明原因。
+def image_dimensions_bytes(data: bytes) -> tuple[int, int, str | None]:
+    """按**同一份字节**校验图片并返回 (宽, 高, 错误)。
 
-    `verify()` 会读遍文件、校验结构完整性，因此截断 / 损坏的图片在这里就会被挡下，
-    而不是等上游解码失败。Pillow 是**图片证据的必需依赖**：没有它就无法做完整性校验，
-    采集端（bridge_evidence.collect_image）会因此拒绝纳入图片，而不是放行未校验的像素。
+    `verify()` 会读遍输入、校验结构完整性，因此截断 / 损坏的图片在这里就会被挡下，
+    而不是等上游解码失败。调用方必须把传入的这份字节同时用于摘要与出站载荷，
+    避免「校验的是第二次打开的文件、发送的是第一次读取的内容」。
+    Pillow 是**图片证据的必需依赖**：没有它就无法做完整性校验，调用方会因此拒绝
+    纳入图片，而不是放行未校验的像素。
     """
     try:
         from PIL import Image
     except ImportError:
         return 0, 0, ("缺少依赖 Pillow：无法校验图片完整性，采集端会拒绝该图片。"
                       "请先安装 Pillow（pip install Pillow）；不要以文字描述替代像素。")
+    import io
     try:
-        with Image.open(path) as im:
+        with Image.open(io.BytesIO(data)) as im:
             width, height = int(im.width), int(im.height)
-            im.verify()  # 校验完整文件，捕获截断 / 结构损坏
+            im.verify()  # 校验完整输入，捕获截断 / 结构损坏
         return width, height, None
     except Exception as exc:  # noqa: BLE001 — 损坏/截断/未知格式统一按解码失败处理
         return 0, 0, f"图片解码失败（{type(exc).__name__}）：文件可能损坏或不是有效图像"
+
+
+def image_dimensions(path: str) -> tuple[int, int, str | None]:
+    """按文件路径校验图片；读取一次后交给 `image_dimensions_bytes`。"""
+    with open(path, "rb") as handle:
+        return image_dimensions_bytes(handle.read())
 
 

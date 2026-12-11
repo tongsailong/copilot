@@ -1,0 +1,1120 @@
+#!/usr/bin/env python3
+"""copilot_sol.py — Copilot Skill 的唯一命令行入口：SOL CONSULT / FINAL REVIEW。
+
+    copilot_sol.py consult  --materials M.md [--question Q] [--candidate C.json]
+    copilot_sol.py review   --materials M.md --candidate C.json --criteria original
+    copilot_sol.py preflight --materials M.md --candidate C.json [--criteria original]
+    copilot_sol.py criteria [--file CR.json]
+    copilot_sol.py evidence [--workspace DIR] [--apk A.apk]
+    copilot_sol.py verify   --record R.json [--candidate C.json]
+    copilot_sol.py doctor
+
+设计边界：本工具只做“发一次 SOL 请求 / 校验一次记录 / 计算候选身份”。它不登记
+任务、不维护状态机、不调用 Dot、不启动浏览器、不改授权。CONSULT 与 REVIEW 都是
+建议与裁定，工程执行与技术决策仍在 ZCode。
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+
+import candidate_identity as CI
+import sol_call as SC
+
+__version__ = "11.2.1"
+
+DEFAULT_OUT = ".copilot-sol"
+TIMEOUT_DEFAULT = SC.DEFAULT_TIMEOUT
+AUTHORIZATION_BOUNDARY = (
+    "SOL PASS 仅为工程质量裁定，不产生 COMMIT / PUSH / PR / MERGE / RELEASE / "
+    "DEPLOY 或任何新的操作授权；这些动作仍须由用户分别授权。")
+# 零工具评审者的能力边界：一次性评审前必须先向调用方与评审者说清，避免把“材料
+# 声称”当成“独立复算”，也避免为了同一材料反复付费补证据。
+CAPABILITY_BOUNDARY = (
+    "零工具：评审者不能执行命令、读取仓库、重算 SHA-256 或复算 HTTP 信封；"
+    "材料是唯一依据。",
+    "单轮：不能追问；材料缺失只能写进 unverified，或在 blocked 的 next_actions "
+    "中列出需要用户决定/提供的事项。",
+    "一次给全：同一份材料能判断的发现必须在同一次裁定内全部给出，不得分批保留。",
+)
+# 材料里出现这些标识，说明原始件已内联，评审者可以做交叉核对而不是只看转述。
+EVIDENCE_MARKERS = {
+    "candidate_sha256": "候选身份摘要",
+    "materials_sha256": "材料摘要",
+    "reply_sha256": "回复原文摘要",
+    "requested_model": "请求模型",
+    "actual_model": "实际模型回显",
+    "fallback": "兜底标记",
+    "request_key": "请求指纹",
+    "Ran ": "测试原始输出",
+    "release_conditions": "解除条件",
+}
+
+
+# ── 输入 ───────────────────────────────────────────────────────────────────
+def read_text(path: str, label: str) -> str:
+    if path == "-":
+        return sys.stdin.read()
+    resolved = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isfile(resolved):
+        raise SystemExit(f"{label} 不存在：{resolved}")
+    with open(resolved, "r", encoding="utf-8") as handle:
+        return handle.read()
+
+
+def read_materials(paths: list[str]) -> str:
+    chunks: list[str] = []
+    for path in paths:
+        text = read_text(path, "--materials")
+        if len(paths) > 1:
+            chunks.append(f"### 材料：{os.path.basename(path) or path}\n\n{text}")
+        else:
+            chunks.append(text)
+    materials = "\n\n".join(chunks)
+    # 空材料不能靠“拼装后的提示词”间接兜底：提示词自带模板，永远非空。
+    if not materials.strip():
+        raise SystemExit("--materials 为空：CONSULT/REVIEW 必须提供实际工程材料。")
+    return materials
+
+
+def read_json(path: str, label: str) -> dict:
+    text = read_text(path, label)
+    try:
+        value = json.loads(text)
+    except ValueError as exc:
+        raise SystemExit(f"{label} 不是合法 JSON：{exc}")
+    if not isinstance(value, dict):
+        raise SystemExit(f"{label} 必须是 JSON 对象")
+    return value
+
+
+def load_criteria(path: str) -> list[dict]:
+    """完成条件文件：JSON 数组 / `{"criteria": [...]}` / 逐行 `C1: 文本`。
+
+    特殊值 `original` 表示使用原始合同 C1–C10（唯一合法来源在 `sol_call.py`）。
+    文件里若出现 C1–C10 的保留编号，文本必须与原始合同逐字一致：这是防止把某个
+    条件改写成历史事件、缩写或重新排序的硬门。
+    """
+    if str(path or "").strip().lower() == SC.CONTRACT_MODE:
+        return SC.original_criteria()
+    text = read_text(path, "--criteria")
+    stripped = text.lstrip()
+    if stripped.startswith(("{", "[")):
+        try:
+            value = json.loads(text)
+        except ValueError as exc:
+            raise SystemExit(f"--criteria 不是合法 JSON：{exc}")
+        if isinstance(value, dict):
+            value = value.get("criteria")
+        if not isinstance(value, list):
+            raise SystemExit("--criteria 必须是数组或含 criteria 数组的对象")
+        rows = []
+        for index, item in enumerate(value, start=1):
+            if isinstance(item, str):
+                rows.append({"id": f"A{index}", "text": item})
+            elif isinstance(item, dict):
+                rows.append({"id": str(item.get("id") or f"A{index}"),
+                             "text": str(item.get("text")
+                                         or item.get("description") or ""),
+                             "status": str(item.get("status") or "")})
+            else:
+                raise SystemExit("--criteria 元素必须是字符串或对象")
+        return _check_criteria_contract(rows, path)
+    rows = []
+    for line in text.splitlines():
+        item = line.strip().lstrip("-*").strip()
+        if not item:
+            continue
+        cid, sep, rest = item.partition(":")
+        if sep and cid.strip():
+            rows.append({"id": cid.strip(), "text": rest.strip() or cid.strip()})
+        else:
+            rows.append({"id": f"A{len(rows) + 1}", "text": item})
+    if not rows:
+        raise SystemExit("--criteria 为空：最终裁定必须逐项对照强制完成条件")
+    return _check_criteria_contract(rows, path)
+
+
+def _check_criteria_contract(rows: list[dict], path: str) -> list[dict]:
+    problems = SC.criteria_contract_problems(rows)
+    if problems:
+        label = os.path.basename(path) or path
+        print(
+            f"sol-error: criteria_contract_mismatch: --criteria（{label}）与原始合同"
+            f"不一致（{'、'.join(problems)}）：C1–C10 是保留编号，只能整体按原顺序"
+            "使用原始文本；请改用 `--criteria original`，或为自定义条件使用其它编号"
+            "（如 A1、A2）。未发送请求。", file=sys.stderr)
+        raise SystemExit(2)
+    return rows
+
+
+def require_force_reason(args: argparse.Namespace) -> None:
+    """强制重跑必须说明“哪里变了”：没有理由的 --force 是重复付费与重复评审的入口。"""
+    if getattr(args, "force", False) and not str(args.reason or "").strip():
+        print(
+            "sol-error: force_reason_required: --force 必须同时给出 --reason：写明材料/"
+            "候选/条件/问题相较上次的实质变化点（只改措辞、只重跑同一份材料不构成"
+            "变化点）。未发送请求。", file=sys.stderr)
+        raise SystemExit(2)
+
+
+# ── 记录输出 ───────────────────────────────────────────────────────────────
+def _stamp() -> str:
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _out_dir(path: str) -> str:
+    target = os.path.abspath(os.path.expanduser(path or DEFAULT_OUT))
+    os.makedirs(target, exist_ok=True)
+    return target
+
+
+def write_failure(out_dir: str, *, mode: str, exc: Exception,
+                  materials: str, candidate: dict | None,
+                  model: str, request_key: str = "",
+                  extra: dict | None = None) -> str:
+    """失败也留证据：只记录事实，不写 verdict（失败不能被当成裁定）。
+
+    如果失败发生在**收到回复之后**（身份不符、解析失败、候选回显不符），已收到的
+    原文与摘要同样落盘：失败不销毁证据。
+    """
+    attempts = getattr(exc, "attempts", []) or []
+    # 失败记录也必须如实写出“实际打到了哪个模型、是否发生兜底”：把这两个字段写死
+    # 成空 / False，会让一次兜底失败看起来像一次主模型失败。
+    actual = str(getattr(exc, "model_resolved", "") or "")
+    fallback_used = any(str(item.get("model") or "") != model
+                        for item in attempts if isinstance(item, dict))
+    record = {
+        "schema": SC.SCHEMA_VERSION,
+        "mode": mode,
+        "ok": False,
+        "requested_model": model,
+        "actual_model": actual,
+        "fallback_used": fallback_used,
+        "fallback_allowed": bool(getattr(exc, "fallback_allowed", False)),
+        "fallback_reason": str(getattr(exc, "fallback_reason", "") or ""),
+        "attempts": attempts,
+        "error": str(getattr(exc, "code", "") or type(exc).__name__),
+        "error_class": str(getattr(exc, "error_class", "") or ""),
+        "http_status": getattr(exc, "http_status", None),
+        "detail": str(getattr(exc, "detail", "") or ""),
+        "materials_sha256": hashlib.sha256(materials.encode("utf-8")).hexdigest(),
+        "candidate_sha256": str((candidate or {}).get("candidate_sha256") or ""),
+        "request_key": request_key,
+        "copilot_version": __version__,
+        "failed_at": _stamp(),
+    }
+    reply_text = getattr(exc, "reply_text", "")
+    if isinstance(reply_text, str) and reply_text:
+        record["reply_text"] = reply_text
+        record["reply_sha256"] = str(getattr(exc, "reply_sha256", "") or "")
+        record["reply_chars"] = len(reply_text)
+        # 失败原文可能来自上游正文、HTTP 响应体或响应信封：来源必须写明，
+        # 不能把“解析失败时保存的响应体”当成模型原文。
+        record["reply_source"] = str(getattr(exc, "reply_source", "") or "")
+    if getattr(exc, "response_id", ""):
+        record["response_id"] = str(exc.response_id)
+    for key, value in (extra or {}).items():
+        if value is not None:
+            record.setdefault(key, value)
+    stem = f"{_stamp()}-{mode.lower()}-failed-{record['materials_sha256'][:8]}"
+    path = os.path.join(out_dir, stem + ".json")
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(record, handle, ensure_ascii=False, indent=1, sort_keys=True)
+        handle.write("\n")
+    return path
+
+
+def write_record(out_dir: str, record: dict, *, name: str = "") -> tuple[str, str]:
+    mode = str(record.get("mode") or "consult").lower()
+    digest = str(record.get("prompt_sha256")
+                 or record.get("materials_sha256") or "")[:8]
+    stem = name or f"{_stamp()}-{mode}-{digest}"
+    # 记录自报调用器版本：历史记录与当前制品的证据要能区分（例如三态夹具）。
+    record.setdefault("copilot_version", __version__)
+    json_path = os.path.join(out_dir, stem + ".json")
+    with open(json_path, "w", encoding="utf-8") as handle:
+        json.dump(record, handle, ensure_ascii=False, indent=1, sort_keys=True)
+        handle.write("\n")
+    md_path = os.path.join(out_dir, stem + ".md")
+    with open(md_path, "w", encoding="utf-8") as handle:
+        handle.write(render_markdown(record))
+    return json_path, md_path
+
+
+def _bullets(items: list[str], empty: str = "（无）") -> list[str]:
+    return [f"- {item}" for item in items] if items else [empty]
+
+
+def _invalid_reasons(record: dict) -> list[str]:
+    """无效裁定的可见原因（只用于人读报告标题与结论行，不改变记录字段）。"""
+    reasons: list[str] = []
+    if record.get("fallback_used"):
+        reasons.append("兜底结果")
+    if record.get("identity_valid") is False:
+        reasons.append("模型身份不符")
+    drift = record.get("candidate_drift")
+    if isinstance(drift, dict) and drift:
+        reasons.append("调用期间候选漂移")
+    problems = [str(item) for item in record.get("binding_problems") or [] if item]
+    criteria = [str(item) for item in record.get("criteria_problems") or [] if item]
+    problems = [item for item in problems if item not in criteria]
+    if problems:
+        reasons.append("绑定问题:" + ",".join(problems))
+    if criteria:
+        reasons.append("条件问题:" + ",".join(criteria))
+    adjusted = [str(item) for item in record.get("verdict_adjusted") or [] if item]
+    if adjusted:
+        reasons.append("确定性收窄:" + ",".join(adjusted))
+    return reasons or ["未通过有效性校验"]
+
+
+def render_markdown(record: dict) -> str:
+    mode = str(record.get("mode") or "CONSULT")
+    verdict = str(record.get("verdict") or "").upper()
+    if mode == "REVIEW":
+        # 有效性优先：无效裁定（兜底、条件问题、绑定问题、候选漂移等）不得在标题里
+        # 显示为正式 PASS/BLOCKED。原始 verdict 与原文仍完整保留，另行标注。
+        title = f"# SOL FINAL REVIEW — {verdict}"
+        if not record.get("ruling_valid"):
+            title = "# SOL FINAL REVIEW — 无有效裁定"
+            reasons = _invalid_reasons(record)
+            if reasons:
+                title += "（" + "、".join(reasons) + "）"
+    else:
+        title = "# SOL CONSULT（建议，不是审批）"
+        if record.get("fallback_used"):
+            title += " — 兜底结果（不是主模型结论）"
+    lines = [title, "",
+             f"- 结束时间：{record.get('completed_at') or ''}",
+             f"- 请求模型：{record.get('requested_model') or ''}",
+             f"- 实际模型：{record.get('actual_model') or ''}",
+             f"- fallback：{record.get('fallback_used')}",
+             f"- 推理强度：{record.get('reasoning_effort')} "
+             f"（回显 {record.get('reasoning_resolved')}）",
+             f"- 零工具：{record.get('zero_tool')}",
+             f"- 尝试次数：{record.get('attempts_count')}",
+             f"- 响应 ID：{record.get('response_id') or ''}",
+             f"- 材料摘要：{record.get('materials_sha256') or ''}"]
+    if record.get("candidate_sha256"):
+        lines.append(f"- 候选摘要：{record.get('candidate_sha256')}")
+    if mode == "REVIEW":
+        lines.append(f"- 裁定有效：{record.get('ruling_valid')}")
+        if record.get("ruling_valid"):
+            lines += ["", f"**{verdict}**：{record.get('summary') or ''}", ""]
+        else:
+            original = str(record.get("verdict_original")
+                           or record.get("verdict") or "").upper()
+            lines += ["", f"**原始回复裁词：{original or '（无）'}（无效，不作为裁定）**", "",
+                      f"原始摘要：{record.get('summary') or ''}", ""]
+        if record.get("verdict_adjusted"):
+            lines += ["确定性收窄：" + ", ".join(record["verdict_adjusted"]), ""]
+        lines += ["## 完成条件", ""]
+        criteria = record.get("criteria") or []
+        if criteria:
+            lines += ["| ID | 状态 | 依据 |", "|---|---|---|"]
+            for item in criteria:
+                lines.append(f"| {item.get('id')} | {item.get('status')} | "
+                             f"{(item.get('evidence') or '').replace('|', '/')} |")
+        else:
+            lines.append("（未返回完成条件逐项结果）")
+        lines += ["", "## Findings", ""]
+        findings = record.get("findings") or []
+        if findings:
+            for item in findings:
+                where = item.get("file") or ""
+                if item.get("line"):
+                    where += f":{item['line']}"
+                lines.append(f"- [{item.get('severity')}] {item.get('id')} "
+                             f"{where} {item.get('summary') or ''}".rstrip())
+                if item.get("evidence"):
+                    lines.append(f"  - 依据：{item['evidence']}")
+                if item.get("impact"):
+                    lines.append(f"  - 影响：{item['impact']}")
+                if item.get("suggestion"):
+                    lines.append(f"  - 建议：{item['suggestion']}")
+                for condition in item.get("release_conditions") or []:
+                    lines.append(f"  - 解除条件：{condition}")
+        else:
+            lines.append("（无）")
+        lines += ["", "## 下一步 / 待决事项", ""]
+        lines += _bullets(record.get("next_actions") or [])
+        lines += ["", "## 未验证", ""]
+        lines += _bullets(record.get("unverified") or [])
+        lines += ["", "## 剩余风险", ""]
+        lines += _bullets(record.get("residual_risks") or [])
+        lines += ["", "## 审查范围", ""]
+        lines += _bullets(record.get("scope") or [])
+        if record.get("ruling_valid"):
+            lines += ["", f"> {AUTHORIZATION_BOUNDARY}", ""]
+        else:
+            lines += ["", "> 本记录无有效裁定：上方的原始回复与原始摘要不作为结论，"
+                          "SOL PASS 提示不适用，且不产生任何操作授权；任何操作仍须由"
+                          "用户单独授权。", ""]
+    else:
+        lines += ["", f"**判断**：{record.get('judgment') or ''}", "",
+                  f"**问题本质**：{record.get('essence') or ''}", "",
+                  f"**根因**：{record.get('root_cause') or ''}", "",
+                  f"**根因依据**：{record.get('root_cause_evidence') or ''}", "",
+                  f"**当前做法的问题**：{record.get('approach_problems') or ''}", "",
+                  f"**推荐方向**：{record.get('strategy') or ''}", ""]
+        priority = [str(item) for item in record.get("priority") or [] if item]
+        if priority:
+            lines += ["**优先级**", ""]
+            lines += _bullets(priority)
+            lines.append("")
+        lines += ["## 建议的下一步", ""]
+        lines += _bullets(record.get("next_steps") or [])
+        visual = record.get("visual_review") or {}
+        if visual:
+            lines += ["", "## 视觉评审", ""]
+            lines.append(
+                f"- 需要真实图片：{visual.get('required')}；"
+                f"带图：{visual.get('image_count', 0)} 张；"
+                f"满足：{visual.get('satisfied')}")
+            if visual.get("signals"):
+                lines.append(f"- 判定信号：{'、'.join(visual['signals'])}")
+            downgrade = visual.get("downgrade") or {}
+            if downgrade:
+                lines.append(f"- 文字降级理由：{downgrade.get('reason') or ''}")
+        for key, label in (("risks", "风险"), ("tradeoffs", "关键取舍"),
+                           ("alternatives", "备选方案"),
+                           ("investigation", "优先调查"),
+                           ("challenges", "对当前方案的挑战"),
+                           ("assumptions", "关键假设"),
+                           ("decisions", "待决事项（区分用户授权与 ZCode 技术取舍）"),
+                           ("verify", "验证信号"),
+                           ("reconsult", "需要重新咨询的条件"),
+                           ("unverified", "未验证")):
+            items = record.get(key) or []
+            if items:
+                lines += ["", f"## {label}", ""]
+                lines += _bullets(items)
+        lines += ["", "> 结论是认知输入，不是工程决策；由 ZCode 核实并决定是否采纳。"
+                      "技术取舍由 ZCode 自主决定，确需用户授权的事项须单独取得授权。", ""]
+    lines += ["", "## 原始回复", "", "```text", record.get("reply_text") or "",
+              "```", ""]
+    return "\n".join(lines)
+
+
+def find_reusable(out_dir: str, *, mode: str, materials_sha: str,
+                  candidate_sha: str, model: str, request_key: str,
+                  images_sha: str = "") -> dict | None:
+    """复用判定按**完整请求指纹**（材料/候选/模型/图片/背景/问题/条件）比对。
+
+    只比材料与候选不够：同一份材料换一个问题、换一组条件或换一段背景，就是另一个
+    请求，必须重新付费调用。
+    """
+    for name in sorted(os.listdir(out_dir), reverse=True):
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(out_dir, name)
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                record = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        if str(record.get("mode") or "").upper() != mode:
+            continue
+        if str(record.get("request_key") or "") != request_key:
+            continue
+        if record.get("materials_sha256") != materials_sha:
+            continue
+        if str(record.get("candidate_sha256") or "") != candidate_sha:
+            continue
+        if str(record.get("requested_model") or "") != model:
+            continue
+        if str(record.get("images_sha256") or "") != images_sha:
+            continue
+        if record.get("fallback_used"):
+            continue
+        if SC.record_problem(record):
+            continue
+        return {"path": path, "record": record}
+    return None
+
+
+def find_prior_review(out_dir: str, *, candidate_sha: str,
+                      criteria_sha: str) -> dict | None:
+    """查找同一候选、同一条件合同的既有有效 REVIEW 记录。
+
+    同一候选已经完整评审过时，换一份材料重跑不产生新信息，只是重复付费并可能
+    换来一个措辞不同的答案。这里只做本地记录扫描：`--force --reason` 可显式
+    放行（用于实质新证据驱动的增量复核），不需要新增任何台账。
+    """
+    for name in sorted(os.listdir(out_dir), reverse=True):
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(out_dir, name)
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                record = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        if str(record.get("mode") or "").upper() != "REVIEW":
+            continue
+        if str(record.get("candidate_sha256") or "") != candidate_sha:
+            continue
+        if record.get("fallback_used") or not record.get("ruling_valid"):
+            continue
+        if SC.record_problem(record):
+            continue
+        contract = record.get("criteria_contract")
+        prior_sha = ""
+        if isinstance(contract, dict):
+            prior_sha = str(contract.get("criteria_sha256") or "")
+        if not prior_sha:
+            rows = [item for item in record.get("criteria_requested") or []
+                    if isinstance(item, dict)]
+            prior_sha = SC.criteria_identity(rows) if rows else ""
+        if prior_sha != criteria_sha:
+            continue
+        return {"path": path, "record": record}
+    return None
+
+
+def print_summary(record: dict, paths: tuple[str, str]) -> None:
+    mode = str(record.get("mode") or "CONSULT")
+    print(f"mode={mode} model={record.get('requested_model')} "
+          f"actual={record.get('actual_model')} "
+          f"fallback={record.get('fallback_used')} "
+          f"attempts={record.get('attempts_count')} "
+          f"latency={record.get('latency_ms')}ms")
+    if mode == "REVIEW":
+        if record.get("ruling_valid"):
+            print(f"verdict={record.get('verdict')} valid=True")
+        else:
+            original = str(record.get("verdict_original")
+                           or record.get("verdict") or "")
+            print(f"verdict=无有效裁定 original_verdict={original} "
+                  f"valid=False reason={'、'.join(_invalid_reasons(record))}")
+        valid = bool(record.get("ruling_valid"))
+        if record.get("summary"):
+            # 无效裁定的摘要只是原始回复的一部分，不能以未限定的 summary 呈现。
+            label = "summary" if valid else "original_summary（无效，不作为结论）"
+            print(f"{label}: {record['summary']}")
+        findings = record.get("findings") or []
+        if findings:
+            print("findings: " + ", ".join(
+                f"{item.get('id')}/{item.get('severity')}" for item in findings))
+        if record.get("next_actions"):
+            print("next_actions:")
+            for item in record["next_actions"]:
+                print(f"  - {item}")
+        if valid:
+            print(AUTHORIZATION_BOUNDARY)
+        else:
+            print("无有效裁定：原始回复与摘要不作为结论，SOL PASS 提示不适用，"
+                  "且不产生任何操作授权；任何操作仍须由用户单独授权。")
+    else:
+        print(f"judgment: {record.get('judgment') or ''}")
+        if record.get("essence"):
+            print(f"essence: {record['essence']}")
+        if record.get("root_cause"):
+            print(f"root_cause: {record['root_cause']}")
+        visual = record.get("visual_review") or {}
+        if visual.get("required"):
+            print(f"visual_review: satisfied={visual.get('satisfied')} "
+                  f"images={visual.get('image_count', 0)}")
+        if record.get("fallback_used"):
+            print("fallback: 本次 CONSULT 由备用模型兜底，结论无效。")
+        if record.get("next_steps"):
+            print("next_steps:")
+            for item in record["next_steps"]:
+                print(f"  - {item}")
+    print(f"record: {paths[0]}")
+    print(f"report: {paths[1]}")
+
+
+# ── 命令 ───────────────────────────────────────────────────────────────────
+def _common_call_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--materials", action="append", default=[],
+                        required=True,
+                        help="材料文件（可重复；`-` 表示 stdin）")
+    parser.add_argument("--context", action="append", default=[],
+                        help="任务背景/原始目标（可重复，纯文本）")
+    parser.add_argument("--candidate", default="",
+                        help="candidate_identity.py 生成的候选身份 JSON")
+    parser.add_argument("--out", default=DEFAULT_OUT, help="证据输出目录")
+    parser.add_argument("--name", default="", help="记录文件名（不含扩展名）")
+    parser.add_argument("--model", default="",
+                        help="显式模型（仅注册表内模型）")
+    parser.add_argument("--timeout", type=float, default=TIMEOUT_DEFAULT)
+    parser.add_argument("--force", action="store_true",
+                        help="忽略相同请求指纹的已完成记录重新调用（必须配 --reason）")
+    parser.add_argument("--image", action="append", default=[],
+                        help="图片材料（可重复，最多 6 张；PNG/JPEG/WebP）")
+    parser.add_argument("--image-note", action="append", default=[],
+                        help="与 --image 顺序一一对应的说明")
+    parser.add_argument("--image-auto", action="store_true",
+                        help="从材料中的真实图片路径自动附加（最多 6 张）")
+    parser.add_argument("--allow-text-visual", action="store_true",
+                        help="允许对视觉问题做纯文字咨询（必须配 --reason；"
+                             "该记录 visual_review.satisfied=false）")
+    parser.add_argument("--reason", default="",
+                        help="理由：--force 时必须写明相较上次的实质变化点；"
+                             "与 --allow-text-visual 一起时作为显式降级理由")
+    parser.add_argument("--json", action="store_true", help="stdout 输出完整记录 JSON")
+
+
+def _load_images(args: argparse.Namespace, paths: list[str] | None = None,
+                 notes: list[str] | None = None) -> list[dict]:
+    """读取图片材料；错误转成可读的 sol-error，不在参数阶段抛栈。"""
+    try:
+        return SC.load_images(
+            args.image if paths is None else paths,
+            labels=(args.image_note if notes is None else notes) or None)
+    except SC.CognitionError as exc:
+        print(f"sol-error: {exc.code}: {exc.detail}", file=sys.stderr)
+        raise SystemExit(exc.exit_code)
+    except OSError as exc:
+        print(f"sol-error: cognition_image_unreadable: {exc}", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def cmd_consult(args: argparse.Namespace) -> int:
+    require_force_reason(args)
+    materials = read_materials(args.materials)
+    candidate = read_json(args.candidate, "--candidate") if args.candidate else None
+    model = SC.resolve_model(args.model)
+    context = "\n\n".join(args.context)
+    # 视觉准入先于取图：视觉判断没有像素证据时拒绝调用，而不是让纯文字结果
+    # 冒充视觉评审。显式降级必须给理由，并记录 satisfied=false。
+    intent = SC.visual_intent(args.question, context)
+    image_paths = list(args.image)
+    image_notes = list(args.image_note)
+    if not image_paths and (args.image_auto or intent["required"]):
+        bases = [str((candidate or {}).get("workspace") or ""), os.getcwd()]
+        auto_paths, auto_skipped = SC.auto_image_paths(materials, bases)
+        image_paths = auto_paths
+        intent["auto_image"] = {"enabled": True,
+                                "attached": len(auto_paths),
+                                "skipped": auto_skipped[:10]}
+    downgrade_reason = ""
+    if not image_paths and intent["required"]:
+        reason = str(args.reason or "").strip()
+        if not (args.allow_text_visual and reason):
+            print(
+                "sol-error: cognition_visual_images_required: 本次咨询属于视觉判断"
+                f"（信号：{'、'.join(intent['signals'])}），但没有任何图片："
+                "文字材料不能代替像素证据。用 --image 指定关键截图，或用 "
+                "--image-auto 自动附加材料中已存在的图片路径；确需文字咨询时显式加 "
+                "--allow-text-visual --reason \"...\"，该记录不会被记为视觉评审。",
+                file=sys.stderr)
+            return 2
+        downgrade_reason = reason
+        intent["images_required"] = False
+    images = _load_images(args, image_paths, image_notes)
+    visual = SC.visual_review_facts(intent, images,
+                                    downgrade_reason=downgrade_reason)
+    images_sha = SC.images_digest(images)
+    materials_sha = hashlib.sha256(materials.encode("utf-8")).hexdigest()
+    candidate_sha = str((candidate or {}).get("candidate_sha256") or "")
+    request_key = SC.request_identity(
+        mode="CONSULT", materials_sha256=materials_sha,
+        candidate_sha256=candidate_sha, model=model, images_sha256=images_sha,
+        context=context, question=args.question, criteria=None)
+    out_dir = _out_dir(args.out)
+    if not args.force:
+        hit = find_reusable(out_dir, mode="CONSULT", materials_sha=materials_sha,
+                            candidate_sha=candidate_sha, model=model,
+                            request_key=request_key, images_sha=images_sha)
+        if hit:
+            print(f"reuse: 相同请求已有 CONSULT 记录，未重复调用 -> {hit['path']}")
+            if args.json:
+                print(json.dumps(hit["record"], ensure_ascii=False, indent=1))
+            return 0
+    try:
+        record = SC.run_consult(
+            materials, question=args.question, candidate=candidate,
+            context=context, model=model,
+            timeout=args.timeout, images=images)
+    except SC.CognitionError as exc:
+        path = write_failure(out_dir, mode="CONSULT", exc=exc,
+                             materials=materials, candidate=candidate,
+                             model=model, request_key=request_key,
+                             extra={"visual_review": visual})
+        print(f"failure-record: {path}", file=sys.stderr)
+        raise
+    record["visual_review"] = visual
+    paths = write_record(out_dir, record, name=args.name)
+    if args.json:
+        print(json.dumps(record, ensure_ascii=False, indent=1))
+    else:
+        print_summary(record, paths)
+    if not record.get("identity_valid"):
+        # 身份不成立（兜底、回显不符等）就不是指定主模型的结论：CONSULT 也必须
+        # 按无效结果返回非零，不能因为“CONSULT 没有裁定”就让无效输出以 0 退出。
+        print("身份无效（identity_valid=false，fallback_used="
+              f"{record.get('fallback_used')}）：不是指定主模型的 CONSULT 结论，"
+              "不得作为 SOL 建议使用。", file=sys.stderr)
+        return 9
+    return 0
+
+
+def cmd_review(args: argparse.Namespace) -> int:
+    require_force_reason(args)
+    materials = read_materials(args.materials)
+    if not args.candidate:
+        raise SystemExit("review 必须提供 --candidate（候选身份 JSON）")
+    candidate = read_json(args.candidate, "--candidate")
+    workspace = str(candidate.get("workspace") or "")
+    if not workspace:
+        print("candidate-error: 候选缺少 workspace，无法在现场重采集；拒绝发送。",
+              file=sys.stderr)
+        return 9
+    # 传入的候选 JSON 可能是旧的：发送前必须在同一工作区重采集一次。否则一份历史
+    # 候选就能复用旧的 pass，哪怕代码早已改变。
+    try:
+        current = CI.capture(workspace,
+                             apk=list((candidate.get("apk_sha256") or {}).keys()),
+                             files=list((candidate.get("files") or {}).keys()))
+    except CI.CandidateError as exc:
+        print(f"candidate-error: {exc}", file=sys.stderr)
+        return 9
+    if str(current.get("candidate_sha256") or "") != \
+            str(candidate.get("candidate_sha256") or ""):
+        print("candidate-changed: 传入的候选 JSON 与现场不一致，拒绝发送；"
+              "请重新采集候选身份后重试。", file=sys.stderr)
+        print(json.dumps({"recorded": candidate.get("candidate_sha256"),
+                          "live": current.get("candidate_sha256")},
+                         ensure_ascii=False, indent=1), file=sys.stderr)
+        return 9
+    candidate = current
+    criteria = load_criteria(args.criteria) if args.criteria else []
+    contract_mode = str(args.criteria or "").strip().lower() == SC.CONTRACT_MODE
+    if contract_mode:
+        SC.validate_contract_criteria(criteria)
+    model = SC.resolve_model(args.model)
+    images = _load_images(args)
+    images_sha = SC.images_digest(images)
+    context = "\n\n".join(args.context)
+    materials_sha = hashlib.sha256(materials.encode("utf-8")).hexdigest()
+    candidate_sha = str(candidate.get("candidate_sha256") or "")
+    request_key = SC.request_identity(
+        mode="REVIEW", materials_sha256=materials_sha,
+        candidate_sha256=candidate_sha, model=model, images_sha256=images_sha,
+        context=context, question="", criteria=criteria)
+    out_dir = _out_dir(args.out)
+    if not args.force:
+        prior = find_prior_review(out_dir, candidate_sha=candidate_sha,
+                                  criteria_sha=SC.criteria_identity(criteria))
+        if prior:
+            # 只是提示，不改变发送资格：是否重复完整评审由调用方决定，工具不设门禁。
+            print(
+                f"review-duplicate: 同一候选与同一强制条件合同存在历史 FINAL REVIEW"
+                f"（verdict={prior['record'].get('verdict')}）→ {prior['path']}；"
+                "该提示只用于定位历史记录：仅当本次完整请求指纹（材料/背景/问题/"
+                "模型/条件）与该记录逐项一致且记录通过核验时才复用，否则按新请求处理。"
+                "确有实质新证据、新问题或候选变化时，用 --force --reason 说明变化点再做"
+                "定向复核，不要为同一候选重做完整评审。",
+                file=sys.stderr)
+        hit = find_reusable(out_dir, mode="REVIEW", materials_sha=materials_sha,
+                            candidate_sha=candidate_sha, model=model,
+                            request_key=request_key, images_sha=images_sha)
+        if hit:
+            print(f"reuse: 相同请求已有 FINAL REVIEW 记录，未重复调用 -> "
+                  f"{hit['path']}")
+            record = hit["record"]
+            if args.json:
+                print(json.dumps(record, ensure_ascii=False, indent=1))
+            else:
+                print(f"verdict={record.get('verdict')} "
+                      f"valid={record.get('ruling_valid')}")
+            return 0 if record.get("ruling_valid") else 9
+    try:
+        record = SC.run_review(
+            materials, candidate=candidate, criteria=criteria,
+            context=context, model=model,
+            timeout=args.timeout, images=images)
+    except SC.CognitionError as exc:
+        path = write_failure(out_dir, mode="REVIEW", exc=exc,
+                             materials=materials, candidate=candidate,
+                             model=model, request_key=request_key)
+        print(f"failure-record: {path}", file=sys.stderr)
+        raise
+    # 远程裁定可能耗时一分多钟：返回后必须再采一次现场。期间候选变了，这份裁定
+    # 审的就是过去的现场，只能作为无效证据保留，不能作为当前候选的终态。
+    drift = None
+    try:
+        after = CI.capture(workspace,
+                           apk=list((candidate.get("apk_sha256") or {}).keys()),
+                           files=list((candidate.get("files") or {}).keys()))
+    except CI.CandidateError as exc:
+        drift = {"recorded": candidate_sha, "live": "",
+                 "error": str(exc), "at": _stamp()}
+    else:
+        live = str(after.get("candidate_sha256") or "")
+        if live != candidate_sha:
+            drift = {"recorded": candidate_sha, "live": live, "at": _stamp()}
+    if drift:
+        record["candidate_drift"] = drift
+        record.setdefault("binding_problems", []).append(
+            "candidate-drift-during-call")
+        record["ruling_valid"] = False
+    if contract_mode:
+        record["criteria_contract"] = {
+            "mode": SC.CONTRACT_MODE,
+            "count": len(criteria),
+            "ids": [item.get("id") for item in criteria],
+            "criteria_sha256": SC.criteria_identity(criteria),
+            "contract_sha256": SC.ORIGINAL_CONDITIONS_SHA256,
+        }
+    if args.force:
+        record["force_reason"] = str(args.reason).strip()
+    paths = write_record(out_dir, record, name=args.name)
+    if args.json:
+        print(json.dumps(record, ensure_ascii=False, indent=1))
+    else:
+        print_summary(record, paths)
+    if drift:
+        print("candidate-drift: 调用期间现场候选已变化，该裁定对当前候选无效；"
+              "请重新采集候选身份后重新评审。", file=sys.stderr)
+        print(json.dumps(drift, ensure_ascii=False, indent=1), file=sys.stderr)
+        return 9
+    if not record.get("ruling_valid"):
+        reasons = ", ".join(record.get("binding_problems") or []) or (
+            "请求模型与实际模型不一致或发生了 fallback")
+        print(f"裁定无效（{reasons}）：该结果不得作为 SOL 最终裁定。",
+              file=sys.stderr)
+        return 9
+    return 0
+
+
+def cmd_criteria(args: argparse.Namespace) -> int:
+    """打印原始合同（或校验一个自定义条件文件），不联网、不写文件。"""
+    if args.file:
+        try:
+            rows = load_criteria(args.file)
+        except SystemExit as exc:
+            facts = {"schema": "copilot-sol-criteria/v1",
+                     "contract_mode": False, "contract_ok": False,
+                     "problems": [str(exc)]}
+            print(json.dumps(facts, ensure_ascii=False, indent=1))
+            return 2
+    else:
+        rows = SC.original_criteria()
+    problems = SC.criteria_contract_problems(rows)
+    facts = {
+        "schema": "copilot-sol-criteria/v1",
+        "contract_mode": not args.file,
+        "count": len(rows),
+        "ids": [str(item.get("id") or "") for item in rows],
+        "criteria_sha256": SC.criteria_identity(rows),
+        "contract_sha256": SC.ORIGINAL_CONDITIONS_SHA256,
+        "contract_ok": not problems,
+        "problems": problems,
+    }
+    if args.json:
+        print(json.dumps(facts, ensure_ascii=False, indent=1))
+    else:
+        for item in rows:
+            cid = str(item.get("id") or "")
+            title = SC.ORIGINAL_CONDITION_TITLES.get(cid.upper(), "")
+            label = f"{cid} {title}：" if title else f"{cid}："
+            print(f"{label}{item.get('text') or ''}")
+        print("")
+        print(f"count={facts['count']} contract_ok={facts['contract_ok']}")
+        print(f"criteria_sha256={facts['criteria_sha256']}")
+        print(f"contract_sha256={facts['contract_sha256']}")
+        if problems:
+            print("problems: " + ", ".join(problems))
+    return 0 if not problems else 2
+
+
+def cmd_preflight(args: argparse.Namespace) -> int:
+    """FINAL REVIEW 发送前的本地自检：不联网、不读凭据、不写任何文件。
+
+    它把“材料是否够评审、候选是否还是现场、条件是否原合同、请求指纹是否可复算”
+    一次问清，避免用一次付费调用去发现本可本地发现的问题（一次性评审的第一道闸）。
+    """
+    problems: list[str] = []
+    facts: dict = {"schema": "copilot-sol-preflight/v1", "mode": "REVIEW"}
+    materials = ""
+    try:
+        materials = read_materials(args.materials)
+    except SystemExit as exc:
+        problems.append(f"materials:{exc}")
+    if materials:
+        try:
+            SC.validate_materials(materials, "REVIEW")
+        except SC.CognitionError as exc:
+            problems.append(f"{exc.code}: {exc.detail}")
+    candidate = None
+    if not args.candidate:
+        problems.append("candidate: 缺少 --candidate（REVIEW 必须绑定候选）")
+    else:
+        try:
+            candidate = read_json(args.candidate, "--candidate")
+        except SystemExit as exc:
+            problems.append(f"candidate: {exc}")
+    if isinstance(candidate, dict):
+        workspace = str(candidate.get("workspace") or "")
+        recorded = str(candidate.get("candidate_sha256") or "")
+        if not workspace:
+            problems.append("candidate: 缺少 workspace，无法重采集现场")
+        else:
+            try:
+                current = CI.capture(
+                    workspace,
+                    apk=list((candidate.get("apk_sha256") or {}).keys()),
+                    files=list((candidate.get("files") or {}).keys()))
+            except CI.CandidateError as exc:
+                problems.append(f"candidate: 现场重采集失败：{exc}")
+            else:
+                live = str(current.get("candidate_sha256") or "")
+                facts["candidate"] = {
+                    "recorded_sha256": recorded,
+                    "live_sha256": live,
+                    "equal": live == recorded,
+                    "dirty": bool(current.get("dirty")),
+                    "changed_files": len(current.get("changed_files") or []),
+                }
+                if live != recorded:
+                    problems.append(
+                        "candidate: 传入的候选 JSON 与现场不一致（stale），"
+                        "需重新采集后再评审")
+    criteria: list[dict] = []
+    try:
+        criteria = load_criteria(args.criteria or SC.CONTRACT_MODE)
+    except SystemExit as exc:
+        problems.append(f"criteria: {exc}")
+    if criteria:
+        try:
+            rows = SC.validate_criteria(criteria)
+        except SC.CognitionError as exc:
+            problems.append(f"{exc.code}: {exc.detail}")
+            rows = []
+        if rows:
+            problems += [f"criteria: {item}"
+                         for item in SC.criteria_contract_problems(rows)]
+        facts["criteria"] = {
+            "mode": ("original" if not args.criteria
+                     or str(args.criteria).strip().lower() == SC.CONTRACT_MODE
+                     else "custom"),
+            "count": len(rows),
+            "criteria_sha256": SC.criteria_identity(rows) if rows else "",
+            "contract_sha256": SC.ORIGINAL_CONDITIONS_SHA256,
+        }
+    try:
+        model = SC.resolve_model(args.model)
+    except SC.CognitionError as exc:
+        problems.append(f"{exc.code}: {exc.detail}")
+        model = ""
+    materials_sha = (hashlib.sha256(materials.encode("utf-8")).hexdigest()
+                     if materials else "")
+    context = "\n\n".join(args.context)
+    candidate_sha = str((candidate or {}).get("candidate_sha256") or "")
+    facts["materials_sha256"] = materials_sha
+    facts["materials_chars"] = len(materials)
+    facts["model"] = model
+    if model and materials:
+        facts["request_inputs"] = SC.request_input_facts(
+            mode="REVIEW", materials_sha256=materials_sha,
+            candidate_sha256=candidate_sha, model=model,
+            context=context, question="", criteria=criteria)
+        facts["request_key"] = SC.request_key_from_inputs(
+            facts["request_inputs"])
+    facts["evidence_presence"] = {
+        key: (key in materials) for key in EVIDENCE_MARKERS}
+    facts["evidence_missing"] = [
+        f"{key}（{label}）" for key, label in EVIDENCE_MARKERS.items()
+        if key not in materials]
+    facts["capability_boundary"] = list(CAPABILITY_BOUNDARY)
+    facts["ready"] = not problems
+    facts["problems"] = problems
+    if args.json:
+        print(json.dumps(facts, ensure_ascii=False, indent=1))
+    else:
+        print(f"ready={facts['ready']} model={model} "
+              f"criteria={facts.get('criteria', {}).get('count', 0)} "
+              f"contract={facts.get('criteria', {}).get('contract_sha256', '')[:16]}…")
+        if facts.get("candidate"):
+            cand = facts["candidate"]
+            print(f"candidate equal={cand['equal']} dirty={cand['dirty']} "
+                  f"changed={cand['changed_files']} sha={cand['recorded_sha256'][:16]}…")
+        if facts.get("request_key"):
+            print(f"request_key={facts['request_key']}")
+        if facts["evidence_missing"]:
+            print("evidence missing: " + "; ".join(facts["evidence_missing"]))
+        for item in problems:
+            print(f"problem: {item}")
+        for item in CAPABILITY_BOUNDARY:
+            print(f"boundary: {item}")
+    return 0 if not problems else 2
+
+
+def cmd_evidence(args: argparse.Namespace) -> int:
+    candidate = CI.capture(args.workspace, apk=args.apk, files=args.file)
+    text = json.dumps(candidate, ensure_ascii=False, indent=1)
+    if args.out:
+        target = os.path.abspath(os.path.expanduser(args.out))
+        os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(text + "\n")
+        if not args.json:
+            print(target)
+    if args.json or not args.out:
+        print(text)
+    return 0
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    record = read_json(args.record, "--record")
+    stored = (record.get("candidate")
+              if isinstance(record.get("candidate"), dict) else None)
+    candidate = read_json(args.candidate, "--candidate") if args.candidate else stored
+    materials = read_materials(args.materials) if args.materials else None
+    problems = SC.record_problem(record, candidate=candidate, materials=materials)
+    if not candidate:
+        # REVIEW 必须绑定候选：候选对象缺失就无法判断“审的是不是现在的现场”，
+        # 不能静默跳过现场核验。CONSULT 的候选是可选的，没有候选属正常形态。
+        if str(record.get("mode") or "").strip().upper() == "REVIEW":
+            problems.append("record:no-candidate")
+    else:
+        # 未显式给 --workspace 时，以候选记录里的工作区为准，避免在错误目录上比对。
+        workspace = (args.workspace
+                     or str(candidate.get("workspace") or ""))
+        if not workspace:
+            problems.append("live:workspace-missing")
+        else:
+            # 现场重采集必须带上原候选绑定的 APK 与显式文件，否则“文件还在不在”
+            # 根本没被核验，差异会被漏报。
+            apk = list((candidate.get("apk_sha256") or {}).keys())
+            files = list((candidate.get("files") or {}).keys())
+            try:
+                current = CI.capture(workspace, apk=apk, files=files)
+            except CI.CandidateError as exc:
+                problems.append(f"live:candidate-unavailable:{exc}")
+            else:
+                problems += [f"live:{item}" for item in
+                             CI.compare(candidate, current)["problems"]]
+    print(json.dumps({"record": args.record,
+                      "mode": record.get("mode"),
+                      "verdict": record.get("verdict"),
+                      "valid": not problems,
+                      "problems": problems}, ensure_ascii=False, indent=1))
+    return 0 if not problems else 9
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    facts: dict = {
+        "schema": "copilot-sol-doctor/v1",
+        "provider": SC.PROVIDER,
+        "models": list(SC.SUPPORTED_MODELS),
+        "default_model": SC.resolve_model(""),
+        "fallback_model": SC.FALLBACK_MODEL,
+        "fallback_enabled": SC.fallback_enabled(),
+        "reasoning": {"effort": SC.REASONING_EFFORT,
+                      "mode": SC.REASONING_MODE,
+                      "zero_tool": True},
+        "contract": {"count": len(SC.ORIGINAL_CONDITION_IDS),
+                     "ids": list(SC.ORIGINAL_CONDITION_IDS),
+                     "sha256": SC.ORIGINAL_CONDITIONS_SHA256},
+    }
+    problems: list[str] = []
+    try:
+        facts["base_url"] = SC.resolve_base_url()
+    except SC.CognitionError as exc:
+        facts["base_url"] = ""
+        problems.append(exc.code)
+    try:
+        SC.resolve_api_key()
+        facts["credentials_present"] = True
+    except SC.CognitionError as exc:
+        facts["credentials_present"] = False
+        problems.append(exc.code)
+    facts["provider_config"] = os.path.isfile(SC.ZCODE_PROVIDER_FILE)
+    facts["ok"] = not problems
+    facts["problems"] = problems
+    print(json.dumps(facts, ensure_ascii=False, indent=1))
+    return 0 if not problems else 2
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="copilot_sol.py",
+        description="Copilot SOL 调用入口：CONSULT 现场咨询 / FINAL REVIEW 最终裁定。")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    consult = sub.add_parser("consult", help="向 SOL 发起一次现场认知咨询")
+    _common_call_args(consult)
+    consult.add_argument("--question", default="", help="本次需要判断的事项")
+    consult.set_defaults(func=cmd_consult)
+
+    review = sub.add_parser("review", help="对最终候选发起一次 FINAL REVIEW")
+    _common_call_args(review)
+    review.add_argument("--criteria", default="",
+                        help="强制完成条件：`original`（原始合同 C1–C10）或条件文件"
+                             "（JSON 或逐行 `A1: 文本`；C1–C10 为保留编号）")
+    review.set_defaults(func=cmd_review)
+
+    criteria_cmd = sub.add_parser(
+        "criteria", help="打印原始合同 C1–C10，或校验一个条件文件（不联网）")
+    criteria_cmd.add_argument("--file", default="",
+                              help="要校验的条件文件（省略则打印原始合同）")
+    criteria_cmd.add_argument("--json", action="store_true")
+    criteria_cmd.set_defaults(func=cmd_criteria)
+
+    preflight = sub.add_parser(
+        "preflight", help="FINAL REVIEW 发送前自检：材料/候选/条件/请求指纹（不联网）")
+    preflight.add_argument("--materials", action="append", default=[],
+                           required=True, help="材料文件（可重复；`-` 表示 stdin）")
+    preflight.add_argument("--candidate", default="",
+                           help="candidate_identity.py 生成的候选身份 JSON")
+    preflight.add_argument("--criteria", default="",
+                           help="`original`（默认）或条件文件")
+    preflight.add_argument("--context", action="append", default=[])
+    preflight.add_argument("--model", default="")
+    preflight.add_argument("--json", action="store_true")
+    preflight.set_defaults(func=cmd_preflight)
+
+    evidence = sub.add_parser("evidence", help="计算候选身份摘要")
+    evidence.add_argument("--workspace", default=".")
+    evidence.add_argument("--apk", action="append", default=[])
+    evidence.add_argument("--file", action="append", default=[])
+    evidence.add_argument("--out", default="")
+    evidence.add_argument("--json", action="store_true")
+    evidence.set_defaults(func=cmd_evidence)
+
+    verify = sub.add_parser("verify", help="核验一条调用记录是否有效")
+    verify.add_argument("--record", required=True)
+    verify.add_argument("--workspace", default="",
+                        help="工作区（默认取候选记录里的工作区，其次当前目录）")
+    verify.add_argument("--candidate", default="")
+    verify.add_argument("--materials", action="append", default=[])
+    verify.set_defaults(func=cmd_verify)
+
+    doctor = sub.add_parser("doctor", help="检查 Provider/模型/凭据配置（不联网）")
+    doctor.set_defaults(func=cmd_doctor)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except SC.CognitionError as exc:
+        # 失败如实报告；不写任何带 verdict 的记录（C8.11）。
+        print(f"sol-error: {exc.code}: {exc.detail}", file=sys.stderr)
+        attempts = getattr(exc, "attempts", None)
+        if attempts:
+            print("attempts: " + json.dumps(attempts, ensure_ascii=False),
+                  file=sys.stderr)
+        return exc.exit_code
+    except CI.CandidateError as exc:
+        print(f"candidate-error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
