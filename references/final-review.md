@@ -135,9 +135,9 @@ python3 scripts/copilot_sol.py preflight --materials review.md \
 回显不一致直接判定该裁定无效（`cognition_candidate_binding_mismatch`），记录不写入，
 退出码非零。这是防止「审了旧候选却报新候选 PASS」的机械闸门。
 
-## 4. 三种裁定
+## 4. 三种裁定（PASS / PARTIAL / BLOCKED）
 
-### CONTINUE
+### PARTIAL
 
 存在以下任一情况，且存在可行修复路径：
 
@@ -146,7 +146,7 @@ python3 scripts/copilot_sol.py preflight --materials review.md \
 - 存在实质缺陷，或未解决的重大风险。
 
 必须写明：缺口逐条、原因、**可执行的修复方向**（`next_actions` 为空会被拒绝消费，
-`cognition_review_incomplete`）。CONTINUE 不是终态：ZCode **集中修复**所有可解决缺口后重新
+`cognition_review_incomplete`）。PARTIAL 不是终态：ZCode **集中修复**所有可解决缺口后重新
 提交一次候选，不逐条重跑完整 REVIEW；只对修复后仍然成立的开放项重新征集判断。
 
 ### PASS
@@ -173,7 +173,7 @@ python3 scripts/copilot_sol.py preflight --materials review.md \
 必须写明：阻塞原因、影响与已尝试方案，并给出一条 `blocking` finding，同时带 `summary`、
 `evidence`、`impact`（影响）与 `release_conditions`（解除条件），并用 `next_actions` 列出需要
 用户决定或提供的事项；缺任一项即拒绝消费（`cognition_review_incomplete`）。技术困难、测试失败、
-方案不成熟**不构成** BLOCKED——那是 CONTINUE。
+方案不成熟**不构成** BLOCKED——那是 PARTIAL。
 
 任何裁定（不只是 BLOCKED）都必须给出非空 `summary`（一句话结论）与非空 `scope`（实际审查的
 文件/路径），否则拒绝消费——没有范围声明的「通过」无法核对审的是哪一部分。
@@ -183,10 +183,10 @@ python3 scripts/copilot_sol.py preflight --materials review.md \
 工具对解析结果做单向收紧（只降级、不升级）：
 
 ```text
-verdict == pass 且 条件清单为空              → continue（pass_with_criteria_problems）
-verdict == pass 且 条件有漏项/重复/未知/无依据 → continue（pass_with_criteria_problems）
-verdict == pass 且 任一条件 != met            → continue（pass_with_unmet_or_unverified_criteria）
-verdict == pass 且 有 blocking/major 发现     → continue（pass_with_blocking_or_major）
+verdict == pass 且 条件清单为空              → partial（pass_with_criteria_problems）
+verdict == pass 且 条件有漏项/重复/未知/无依据 → partial（pass_with_criteria_problems）
+verdict == pass 且 任一条件 != met            → partial（pass_with_unmet_or_unverified_criteria）
+verdict == pass 且 有 blocking/major 发现     → partial（pass_with_blocking_or_major）
 ```
 
 条件对账是 1:1 的：请求里的每个 id 都必须在回复里出现且只出现一次，每项都要有 `evidence`；
@@ -217,9 +217,9 @@ CLI 次级输出同样受限：`summary` 改标为 `original_summary（无效，
 里没有候选时报 `record:no-candidate`，不会静默跳过现场核验（CONSULT 的候选是可选的，缺失属
 正常形态）；记录带 `candidate_drift` 时报 `candidate-drift-during-call`。
 
-降级发生在硬化阶段，因此 **CONTINUE 的 `next_actions` 要求对降级结果同样生效**：一个因条件或
+降级发生在硬化阶段，因此 **PARTIAL 的 `next_actions` 要求对降级结果同样生效**：一个因条件或
 finding 被降级的 `pass` 如果没有 `next_actions`，整条回复被拒绝消费，而不是变成「无下一步的
-continue」。
+partial」。
 
 ## 6. 候选变化后的有效性
 
@@ -250,7 +250,7 @@ continue」。
 | 「SOL 说没问题」但记录 `ruling_valid=false` | 身份或 fallback 无效，裁定不可消费 |
 | 用执行报告顶替评审 | 执行报告是 ZCode 自述，不是独立判断 |
 | 候选改了但沿用旧裁定 | 旧裁定只对旧候选有效 |
-| 有 `unverified` 条件仍判 PASS | 未验证≠通过，工具会硬化为 CONTINUE |
+| 有 `unverified` 条件仍判 PASS | 未验证≠通过，工具会硬化为 PARTIAL |
 | 把失败记录当结论 | 失败记录 `ok=false` 且无 `verdict` |
 | 认为 PASS 附带提交授权 | PASS 是工程质量判断，不产生任何操作授权 |
 

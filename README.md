@@ -9,7 +9,7 @@ Copilot 是运行在 ZCode 内的一条**独立认知通道**，只做两件事�
 1. **CONSULT** — 任意工程阶段的一次现场咨询：问题本质、根因判断、当前方案的问题、可选路线与
    优先级、风险取舍、明确的下一步执行建议。
 2. **FINAL REVIEW（可选）** — 按需发起的独立审查，绑定最终候选身份与完成条件，只输出
-   `CONTINUE` / `PASS` / `BLOCKED`。它不是普通任务的默认门禁：普通任务由 ZCode 自主实施、
+   `PASS` / `PARTIAL` / `BLOCKED`。它不是普通任务的默认门禁：普通任务由 ZCode 自主实施、
    测试和验证，向 ChatGPT 提交工作回报并由其产品验收；CONSULT 不自动触发 REVIEW。
 
 它**不**登记任务、**不**维护状态机、**不**做计划与进度管理、**不**执行工程、**不**做技术决策、
@@ -177,6 +177,7 @@ python3 -B scripts-sync/sync_runtime.py --check     # 复查：缺失 0、不同
 
 | 版本 | 要点 |
 |---|---|
+| **v11.4.0** | **统一三态**：ZCode 工程结果、SOL 独立评审、ChatGPT 产品验收统一使用 `PASS` / `PARTIAL` / `BLOCKED`；SOL 的 `CONTINUE` 改称 `PARTIAL`、产品验收的 `ACCEPT` 改称 `PASS`；新提示词、新输出与新记录只产生三态，旧回复与旧记录在读取时归一（`verdict_original` 保留原文裁词，记录与原文不改写，历史记录仍可 `verify`）；保留三层范围隔离：SOL PASS ≠ 工程 PASS ≠ 产品验收 PASS，SOL BLOCKED 由 ZCode 核实实际阻塞与替代路径。历史合同 C1–C10 与 V113 正文逐字保留、摘要不变 |
 | **v11.3.1** | **轻量化与调用可靠性**：CONSULT 默认改回**通用咨询**——不再按关键词给问题分类、不再由关键词推导比较意图、不强制备选（只有 `option_choice` 以比较为前提），工具只强制 `judgment` + `next_steps`，显式类型保留各自最小字段集；新增调用日志（`.copilot-sol/journal/`）：发送前登记请求指纹/候选/材料/模型，原文优先落盘，区分 `prepared`/`in_flight`/`completed`/`invalid`/`response_lost`/`not_sent`/`indeterminate`，未收敛的同键调用不自动重发（退出码 9，`--force --reason` 才重试并留档旧日志）；FINAL REVIEW 直接使用正常工作回报、不重跑已有测试、不做大材料包；重复规则去重。C1–C10 与 V113 合同、历史记录不变 |
 | **v11.3.0** | **协作架构对齐与按需独立评审**：FINAL REVIEW 不再是普通任务强制完成条件，改为用户/ChatGPT 明确要求或重大风险时按需发起；CONSULT 与 FINAL REVIEW 解耦；三种完成状态分层（ZCode 工程完成 / SOL 独立评审 / ChatGPT 产品验收）；CONSULT 输出契约按问题类型（根因/方案选择/架构/安全/简单）动态要求，校验逻辑与提示词同步修改；保留真实调用、主模型身份核验、fallback 检测、原文保全、候选绑定、证据校验与裁定硬化。C1–C10 作为历史验收合同逐字保留（`CONTRACT-SHA256` 不变），V11.3.0 使用独立编号的版本化合同 `V113-01`–`V113-06`，新旧合同分别管理、不得混用；`--criteria original` 保留历史兼容语义 |
 | **v11.2.1** | **合同纠偏**：按原始任务恢复 C2 正文（只承载 Dot 运行时解耦，去掉 v11.1 误并入的「历史文档与记录未被删除」），迁移前历史全集缺口独立登记为 H2（NOT VERIFIED，不改写 H1）；`references/conditions.md` §2 明确 C10 的执行完成与任务终态门是两件事；新增文档/代码合同漂移测试（解析 `### Cn` 逐条比对并复算 `CONTRACT-SHA256`）；`CONTRACT-SHA256` 更新为 `1c64ffac…`。分发范围仍 13 个文件 |

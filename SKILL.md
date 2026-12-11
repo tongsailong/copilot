@@ -1,6 +1,6 @@
 ---
 name: copilot
-description: "Copilot v11.3.1（按需独立评审）。①在任意工程阶段发起 SOL 现场 CONSULT（问题本质、根因、方案取舍、明确下一步）；②按需发起 FINAL REVIEW（可选，不是普通任务门禁；用户/ChatGPT 明确要求或重大风险时发起；绑定最终候选身份与完成条件，只出 CONTINUE/PASS/BLOCKED）。用户明确要求「问 SOL」「找 Copilot 咨询」「让 SOL 终审」时加载；ZCode 遇到根因不明、连续失败、重大技术分歧、实质风险或条件缺口时也可主动加载并发起 CONSULT。普通编码、修复、单步问答、UI 改动、只是提到 Copilot/SOL 不加载。Copilot 不接管任务、不登记 Task、不做工程执行。"
+description: "Copilot v11.4.0（按需独立评审）。①在任意工程阶段发起 SOL 现场 CONSULT（问题本质、根因、方案取舍、明确下一步）；②按需发起 FINAL REVIEW（可选，不是普通任务门禁；用户/ChatGPT 明确要求或重大风险时发起；绑定最终候选身份与完成条件，只出 PARTIAL/PASS/BLOCKED）。用户明确要求「问 SOL」「找 Copilot 咨询」「让 SOL 终审」时加载；ZCode 遇到根因不明、连续失败、重大技术分歧、实质风险或条件缺口时也可主动加载并发起 CONSULT。普通编码、修复、单步问答、UI 改动、只是提到 Copilot/SOL 不加载。Copilot 不接管任务、不登记 Task、不做工程执行。"
 when_to_use: >
   ①明确要求向 SOL/Copilot 咨询现场问题（「问一下 SOL」「让 Copilot 看看这个根因」「SOL
   觉得该走哪条路」）→ 加载，走 CONSULT；②用户/ChatGPT 明确要求 FINAL REVIEW / 最终独立裁定，
@@ -12,15 +12,23 @@ when_to_use: >
   不构成强制加载条件；任务生命周期归 ZCode 与用户，Copilot 不做任务登记与进度管理。
 ---
 
-# copilot：SOL 按需协作（v11.3.1）
+# copilot：SOL 按需协作（v11.4.0）
 
 Copilot 是 ZCode 内的一条**独立认知通道**，只做两件事：
 
 1. **CONSULT** — 工程过程中随时可以发起的一次现场咨询：给出问题本质、根因判断、当前方案的
    问题、可选路线与优先级、风险取舍、明确的下一步执行建议。
 2. **FINAL REVIEW** — 在确有必要时，对**最终候选**做的一次独立裁定：只允许
-   `CONTINUE` / `PASS` / `BLOCKED`。它是**可选能力**，不是普通工程任务的默认门禁；
+   `PARTIAL` / `PASS` / `BLOCKED`。它是**可选能力**，不是普通工程任务的默认门禁；
    没有发起就不存在 SOL 裁定。
+
+状态词只有三态：`PASS` / `PARTIAL` / `BLOCKED`（ZCode 工程状态、SOL 独立评审、ChatGPT 产品
+验收共用同一套词）。旧记录里的 `CONTINUE` 与 `PARTIAL` 同义、`ACCEPT` 与 `PASS` 同义，只在
+读取时归一，不改写原始记录；新提示词、新输出与新记录只产生三态。
+
+三态按范围隔离：SOL `PASS` 只表示本次独立评审通过，不等于 ZCode 工程 `PASS`，也不等于
+ChatGPT 产品验收 `PASS`；SOL `BLOCKED` 只针对具体候选与事项，ZCode 必须核实实际阻塞与替代
+路径，不据此冻结整个任务。
 
 除这两件事以外，Copilot 没有职责。它**不**登记任务、**不**维护状态机、**不**拆解计划、
 **不**管理进度、**不**执行工程、**不**替代技术决策、**不**替代用户授权、**不**发外部消息、
@@ -215,10 +223,11 @@ CONSULT 不自动触发 FINAL REVIEW。
 
 ### 4.3 三种裁定
 
-**CONTINUE** — 存在未满足的强制条件、关键证据不足、实质缺陷或未解决的重大风险，且存在可行
+**PARTIAL** — 存在未满足的强制条件、关键证据不足、实质缺陷或未解决的重大风险，且存在可行
 修复路径。必须给出可执行 `next_actions`（缺下一步的回复会被拒绝消费；由 `pass` 降级而来的
-continue 同样要求）。**CONTINUE 不是终态，也不是工程停止命令**：它只说明本次候选未获 PASS，
-未受影响且已授权的工作继续推进，ZCode 修复后在候选变化后重新提交。
+partial 同样要求）。**PARTIAL 不是终态，也不是工程停止命令**：它只说明本次候选未获 PASS，
+未受影响且已授权的工作继续推进，ZCode 修复后在候选变化后重新提交。旧版本写 `CONTINUE` 的
+记录与回复按 PARTIAL 读取，不改写原始内容。
 
 **PASS** — 同时满足：全部强制完成条件达成；候选与证据一致；证据充分、可追溯、适用于该候选；
 无实质未解决缺陷；模型身份与原始结果有效。**不构成阻塞的非强制建议不得单独阻止 PASS。**
@@ -233,9 +242,9 @@ continue 同样要求）。**CONTINUE 不是终态，也不是工程停止命令
 工具在解析回复后做单向收紧，只会把 `pass` 降级，永不升级：
 
 - **条件必须与请求清单逐项对应**：漏项、重复、清单外 id、任一项没有依据，都会让「全部 met」
-  不可信，`pass` 降级为 `continue`（问题写入 `criteria_problems` 与 `binding_problems`）。
-- 没有条件清单，或任一条不是 `met` → `continue`。
-- 存在 `blocking` / `major` 级别的 finding → `continue`。
+  不可信，`pass` 降级为 `partial`（问题写入 `criteria_problems` 与 `binding_problems`）。
+- 没有条件清单，或任一条不是 `met` → `partial`。
+- 存在 `blocking` / `major` 级别的 finding → `partial`。
 - `minor` / `info` 建议不阻止 PASS。
 
 同时记录 `identity_valid`（`requested_model == actual_model` 且 `fallback_used=false`）与
@@ -289,10 +298,10 @@ python3 scripts/copilot_sol.py preflight --materials review.md \
 
 ### 4.8 不发起 REVIEW 时的完成口径
 
-未发起 FINAL REVIEW 时，ZCode 只能报告自身的工程完成状态：`IMPLEMENTATION COMPLETE`、
-`TEST PASS`、`PARTIAL` 或 `BLOCKED`。不得把工程自评写成 SOL PASS/BLOCKED，也不得虚构
-SOL 裁定。ChatGPT 依据原始产品目标、完成条件与 ZCode 提供的证据进行产品验收；产品验收
-通过不等于 RELEASE / PUSH / MERGE / DEPLOY 授权。
+未发起 FINAL REVIEW 时，ZCode 只能报告自身的工程结果状态：`PASS`、`PARTIAL` 或 `BLOCKED`。
+工程 `PASS` 不等于产品验收 `PASS`，也不等于 SOL `PASS`。不得把工程自评写成 SOL PASS/BLOCKED，
+也不得虚构 SOL 裁定。ChatGPT 依据原始产品目标、完成条件与 ZCode 提供的证据进行产品验收；
+产品验收通过不等于 RELEASE / PUSH / MERGE / DEPLOY 授权。
 
 ## 5. 模型身份与调用纪律
 

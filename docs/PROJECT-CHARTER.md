@@ -1,10 +1,10 @@
-# 项目章程：Copilot × ZCode × SOL 协作系统（v11.3）
+# 项目章程：Copilot × ZCode × SOL 协作系统（v11.4）
 
 本文件固定协作职责，不随阶段推进变化；能力与进度见 `ROADMAP.md`、`STATUS.md`。
 现行协作基线是用户要求、ChatGPT 自定义指令与用户级 `AGENTS.md`；本仓库不保存其副本、
 不维护版本映射。
 
-## 角色分工（v11.3.1）
+## 角色分工（v11.4.0）
 
 | 角色 | 负责 | 边界 |
 |---|---|---|
@@ -12,7 +12,7 @@
 | **ChatGPT（用户侧）** | 在用户确定的产品方向内，负责需求理解、产品与业务判断、目标与完成条件定义、产品验收；判断是否需要额外独立技术审查 | 不自行改变产品方向；不假装拥有本地执行能力；不包办工程技术步骤；产品验收不冒充测试或独立审查 |
 | **ZCode 原生 Agent** | **唯一工程执行与技术决策主体**：现场调查、方案选择、实施、调试、测试、验证、交付；对技术路线与结果负责 | 不改变业务目标与规则；不扩大授权；高风险动作须授权；普通任务自主验证并向 ChatGPT 回报 |
 | **Copilot CONSULT** | 任意阶段的一次现场认知咨询：默认通用模式（不按关键词分类、不强制备选），按实际问题给出结论、根因/依据、风险与下一步；显式指定类型时按该类型最小必要字段输出 | 零工具、单轮、advisory；不执行工程、不做技术决策、不写状态、不产生授权；不为满足格式编造备选或根因；不自动触发 REVIEW |
-| **Copilot FINAL REVIEW（可选）** | 按需发起的独立审查：用户/ChatGPT 明确要求，或核心架构、安全/隐私/权限、数据迁移、支付/广告链路、重大稳定性兼容性等实质风险时，绑定最终候选身份与完成条件，只出 `CONTINUE`/`PASS`/`BLOCKED` | 不是普通任务默认门禁；未发起即无 SOL 裁定；不替代测试/构建/真机证据；`PASS` 不产生 COMMIT/PUSH/PR/MERGE/RELEASE/DEPLOY 授权 |
+| **Copilot FINAL REVIEW（可选）** | 按需发起的独立审查：用户/ChatGPT 明确要求，或核心架构、安全/隐私/权限、数据迁移、支付/广告链路、重大稳定性兼容性等实质风险时，绑定最终候选身份与完成条件，只出 `PASS`/`PARTIAL`/`BLOCKED` | 不是普通任务默认门禁；未发起即无 SOL 裁定；不替代测试/构建/真机证据；`PASS` 不产生 COMMIT/PUSH/PR/MERGE/RELEASE/DEPLOY 授权 |
 | **DesignWise** | 设计方法与设计质量规范 Skill | 不替用户或 ChatGPT 作业务取舍；Copilot 不重复建设其工作流 |
 
 **没有第三方治理角色。** Dot 协作与任务治理、G4 只读复核、原生多轮 Reviewer、Reviewer 固定
@@ -40,10 +40,15 @@
    停止条件，但 SOL 调用属任务运行成本，需遵守服务商门禁。
 8. 历史审计、裁决、证据与 SHA-256 只增不改；退役材料明确标注为历史，不因清理名称而删除。
 
-## 三种完成状态
+## 统一三态
+
+任务结果状态只有 `PASS` / `PARTIAL` / `BLOCKED` 三种，三层共用同一套词但按范围隔离。
 
 | 状态层 | 允许结论 | 说明 |
 |---|---|---|
-| **ZCode 工程完成** | `IMPLEMENTATION COMPLETE` / `TEST PASS` / `PARTIAL` / `BLOCKED` | 工程自评，不冒充独立裁定 |
-| **SOL 独立评审** | `PASS` / `CONTINUE` / `BLOCKED` | 仅真实发起 FINAL REVIEW 时产生；未调用不得虚构 |
-| **ChatGPT 产品验收** | `ACCEPT` / `CONTINUE` / `BLOCKED` | 普通任务无需先取得 SOL PASS；验收通过不等于交付授权 |
+| **ZCode 工程结果** | `PASS` / `PARTIAL` / `BLOCKED` | 工程自评，不冒充独立裁定；工程 PASS 不等于产品验收 PASS |
+| **SOL 独立评审** | `PASS` / `PARTIAL` / `BLOCKED` | 仅真实发起 FINAL REVIEW 时产生；未调用不得虚构；SOL PASS 不等于工程 PASS |
+| **ChatGPT 产品验收** | `PASS` / `PARTIAL` / `BLOCKED` | 普通任务无需先取得 SOL PASS；验收 PASS 不等于交付授权 |
+
+历史记录里的 `CONTINUE` 读作 `PARTIAL`、`ACCEPT` 读作 `PASS`；原始记录不改写。`CLOSED` 只作为
+任务记录关闭/归档字段，不是结果状态；`POST_PASS_REVIEW` 是复盘动作，不是状态。
