@@ -6,7 +6,7 @@
 > 旧名只作事实与审计记录，不代表当前角色、模型、命令或默认配置。
 
 > 本文件记录版本沿革与 SOL 通道变化过程，供追溯，**不是当前规则来源**。现行规则见
-> `SKILL.md`、`references/workflow.md`、`runtime.md`、`review.md`、`agent-bridge.md`。
+> `SKILL.md` 与 `references/{consult,final-review,evidence,runtime}.md`。
 > **SOL 决策通道已于 v6.0.0（2026-11-12）退役；v7.0.0（2026-11-17）只恢复一次性 REVIEW
 > （零工具、单轮、建议性）；v8.0.0（2026-11-17）正式退役 G4 原生只读复核；v8.1.0
 > （2026-11-18）升级 `gpt-6.2-sol` 并恢复建议性 CONSULT / PLAN；v8.2.0（2026-11-18）
@@ -23,6 +23,72 @@
 > v9.10.0–v9.19.0 的完整变更记录于 2026-12-02 从 `SKILL.md` 版本段迁入本文件**。
 
 <!-- v9.5.0–v9.7.1 条目于 2026-11-24 从 SKILL.md 版本段迁入，正文未改写；SKILL.md 只保留当前版本与跨版本不变量。 -->
+
+## v11.0.0（2026-12-10）去 Dot 化：SOL 直接协作
+
+**这是不兼容的大版本变更**：Copilot 不再是任务治理/协作层，只剩两条能力——SOL 现场
+CONSULT 与宣告终态前的 FINAL REVIEW。
+
+### 为什么改
+
+v10.x 的职责是「Dot 主导任务，Copilot 做通信与复核」。这与顶层协作模型冲突：任务生命周期
+本应由 ZCode 自主推进、由用户与 ChatGPT 定义目标，Copilot 不应持有第二套任务状态、桥、许可
+与收口门禁。v11 按「ZCode 执行 + SOL 独立裁定」重写：
+
+- 删除：Dot 通信与浏览器桥、任务登记/合同/状态机、PARTIAL 派生与续跑、POST_PASS_REVIEW、
+  CLOSED/PASS 治理收口、单次发送许可/租约/ACK/上下文同步、跨会话交接、G1–G3 门禁、
+  绑定 Hook、认知调度义务与授权闸门、Finding 台账、模型路由表、上下文引擎与提示召回。
+- 保留并重构：真实 SOL 调用通道（传输、身份回显核验、单次可归因兜底、脱敏、图片材料、
+  零工具与 high effort 契约）、候选身份摘要、记录核验。
+
+### 新结构
+
+| 文件 | 作用 |
+|---|---|
+| `scripts/sol_call.py` | 唯一调用实现：`run_consult` / `run_review` / `record_problem` |
+| `scripts/copilot_sol.py` | CLI：`consult` / `review` / `evidence` / `verify` / `doctor` |
+| `scripts/candidate_identity.py` | `copilot-candidate/v1` 候选摘要（Git 树/状态/文件/APK） |
+| `scripts/lib_common.py` | 脱敏与摘要 |
+| `scripts/copilot_stop_guard.py` | 兼容入口：全局 Hook 仍引用它，行为退场为 exit 0 空操作 |
+
+分发文件从 40+ 降为 5 个脚本 + `SKILL.md` + `references/{consult,final-review,evidence,runtime,design-review,history}.md`。
+
+### 新的确定性护栏
+
+- **候选绑定**：REVIEW 缺 `candidate_sha256` 或条件清单直接拒绝发送；回复必须逐字回显候选摘要，
+  不符即作废。非 Git 候选必须显式绑定证据文件；Git 采集失败不降级。
+- **条件逐项对账**：回复的 `criteria` 必须与请求清单 1:1——漏项、重复、清单外 id、无依据都会让
+  `pass` 降级为 `continue`。
+- **裁定硬化**：`pass` 在条件为空、条件有问题、任一条件非 `met`、或存在 `blocking`/`major`
+  发现时单向降级为 `continue`；`minor`/`info` 不阻止 PASS；CONTINUE 必须给 `next_actions`，
+  BLOCKED 必须有带说明的 `blocking` 发现。
+- **主模型专用**：REVIEW 只接受 `gpt-6.2-sol`；显式请求备用模型在发送前拒绝。
+- **失败不产生裁定，但保留原文**：失败记录 `ok=false`、不含 `verdict`；已收到的原文与
+  `reply_sha256`（原始字节）一并保存。
+- **身份与兜底**：`identity_valid`（`requested == actual` 且无 fallback）与 `ruling_valid`
+  （仅 REVIEW 且无绑定问题）分开记录；兜底结果不算有效裁定。
+- **旧结论不沿用**：`verify` 按记录里的候选重采集（含 APK/显式文件）报 `live:candidate-*`，
+  并重新解析原文核对 `verdict`/`criteria` 来源。
+- **复用只认完整指纹**：`request_key` 覆盖模式、材料、候选、模型、图片、`context`、`question`
+  与条件清单。
+
+### 分发文件与原文档的去向（保留映射）
+
+v11 删除的 6 份 references 与 34 个脚本**没有丢失原文**：删除动作尚未提交，全部内容仍可从
+基线提交 `c49b2377`（v10.3.0）读取；提交后仍可从该提交与 `docs/` 追溯。
+
+| 已删除 | 内容去向 |
+|---|---|
+| `references/agent-bridge.md`、`references/dot.md` | Dot 协议原文仍在 `c49b2377`；`docs/DOT-COLLABORATION.md`、`docs/dot-custom-instructions.md` 只读保留 |
+| `references/review.md`、`references/review-ledger.md` | 已由 `references/final-review.md` + `docs/DECISIONS.md` 历史条目取代；旧原文在 `c49b2377` |
+| `references/model-inference.md` | 模型身份取证并入 `references/evidence.md` §5 |
+| `references/workflow.md` | 阶段工作流随治理层退役；旧原文在 `c49b2377` |
+| `docs/CONTEXT-ENGINE.md`、`docs/RETROSPECTIVE-2026-12-01.md` 等 | 保留在 `docs/`，只读，不参与分发 |
+
+### 兼容性
+
+旧命令（`drive`、`start`、`bridge-*`、`cognition-*`、`dot_*`、`status` 等）全部移除，不提供别名。
+历史任务数据、`docs/`、本文件保留只读，不迁移、不改写。
 
 ## v10.1.0（2026-12-10）连接恢复、SessionStart 索引与 SKILL 减半
 

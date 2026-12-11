@@ -13,12 +13,15 @@
 
     python3 scripts-sync/sync_runtime.py --check
     python3 scripts-sync/sync_runtime.py --apply
-    python3 scripts-sync/sync_runtime.py --apply --prune
+    python3 scripts-sync/sync_runtime.py --apply --prune --prune-from OLD.sha256
     python3 scripts-sync/sync_runtime.py --baseline
 
 退出码：0 = 一致或写入成功；1 = 存在漂移或写入失败；2 = 参数、路径或安全校验错误。
 
-默认不删除运行时多出的文件；`--prune` 必须与 `--apply` 一起显式使用。
+默认不删除运行时多出的文件；`--prune` 必须与 `--apply` 和 `--prune-from`
+（旧版受管清单）一起显式使用，且只删除清单内、内容未被本地改动的退役文件。
+默认同步**只写受管文件**：不写 `__pycache__` 等构建产物，也不触碰运行时多出的未受管
+文件；同步的写入范围因此可以逐文件核对。
 
 分发范围：只允许 SKILL.md、scripts/、references/。
 tests/、docs/、manifests/、scripts-sync/、README.md、AGENTS.md 属于源码仓库的
@@ -30,7 +33,6 @@ tests/、docs/、manifests/、scripts-sync/、README.md、AGENTS.md 属于源码
 from __future__ import annotations
 
 import argparse
-import compileall
 import hashlib
 import os
 import re
@@ -155,6 +157,50 @@ def compare_maps(src: dict[str, str], dst: dict[str, str]):
     return missing, different, extra
 
 
+def load_managed_manifest(path: str) -> dict[str, str]:
+    """读取旧版受管清单（`<sha256>  <相对路径>` 每行一条）。
+
+    `--prune` 只按这份清单删除**已被新版取代的旧受管文件**：运行时里多出来的
+    未受管内容（用户文件、历史证据、扩展数据）不在此列，不能被“整树清理”带走。
+    """
+    try:
+        with open(os.path.abspath(os.path.expanduser(path)), "r",
+                  encoding="utf-8") as fh:
+            lines = [line.rstrip("\n") for line in fh]
+    except OSError as exc:
+        raise SyncError(f"无法读取旧受管清单 {path}：{exc}") from exc
+    recorded: dict[str, str] = {}
+    for line in lines:
+        if not line.strip():
+            continue
+        parts = line.split("  ", 1)
+        if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{64}", parts[0]) \
+                or not parts[1].strip():
+            raise SyncError(f"旧受管清单格式非法：{line!r}")
+        rel = _safe_rel(parts[1])
+        if rel in recorded:
+            raise SyncError(f"旧受管清单重复路径：{rel}")
+        recorded[rel] = parts[0]
+    if not recorded:
+        raise SyncError("旧受管清单为空：没有可核对的退役文件，拒绝删除任何运行时文件")
+    return recorded
+
+
+def prune_candidates(source: dict[str, str], target: dict[str, str],
+                     old_manifest: dict[str, str]) -> tuple[list[str], list[str]]:
+    """返回 (可安全删除的旧受管退役文件, 保留的未受管或已改动文件)。
+
+    删除条件同时满足：该路径在旧受管清单里、现在仍是“源码之外的多余文件”、
+    且运行时内容与旧清单摘要一致（说明它没有被本地改过）。只比路径会把用户
+    改过的旧文件一起删掉，所以内容摘要必须参与判定。
+    """
+    _, _, extra = compare_maps(source, target)
+    plan = [rel for rel in extra
+            if rel in old_manifest and target.get(rel) == old_manifest[rel]]
+    kept = [rel for rel in extra if rel not in plan]
+    return plan, kept
+
+
 def _safe_rel(rel: str) -> str:
     norm = os.path.normpath(rel).replace(os.sep, "/")
     if norm.startswith("/") or norm in ("", ".") or norm == ".." or norm.startswith("../"):
@@ -162,25 +208,42 @@ def _safe_rel(rel: str) -> str:
     return norm
 
 
+def _existing(path: str) -> str:
+    """向上找到第一个已存在的路径（不跟随末端，用于尚未创建的目标根）。"""
+    probe = path
+    while not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    return probe
+
+
 def _safe_dest(root: str, rel: str) -> str:
     rel = _safe_rel(rel)
     root_real = os.path.realpath(root)
     dest = os.path.join(root_real, *rel.split("/"))
-    parent = os.path.dirname(dest)
-    probe = parent
-    while not os.path.exists(probe):
-        probe = os.path.dirname(probe)
-    probe_real = os.path.realpath(probe)
-    try:
-        common = os.path.commonpath([probe_real, root_real])
-    except ValueError:
-        common = ""
-    # probe 必须是目标根（或其内部）或目标根的祖先：前者说明父目录已存在且在根内，
-    # 后者说明目标根尚未创建、沿现有祖先创建即可；两种都不允许符号链接把路径带出根外。
-    if common not in (probe_real, root_real):
-        raise SyncError(f"目标路径越出运行时目录：{dest}")
     if os.path.islink(dest):
         raise SyncError(f"目标文件是符号链接，拒绝写入：{dest}")
+    parent = os.path.dirname(dest)
+    probe = _existing(parent)
+    probe_real = os.path.realpath(probe)
+    if os.path.isdir(root_real):
+        # 目标根已存在：父路径解析后必须仍在根内。只接受 common == root_real；
+        # 不能再把"根的祖先"当作合法分支——否则根内某个父目录符号链接到根的
+        # 祖先时，dest 会落到根外，而 common == probe_real 恰好放行。
+        try:
+            common = os.path.commonpath([probe_real, root_real])
+        except ValueError:
+            common = ""
+        if common != root_real:
+            raise SyncError(f"目标路径越出运行时目录：{dest}")
+    else:
+        # 目标根尚未创建：dest 现有祖先必须与根的现有祖先解析到同一位置，
+        # 等价于"沿着根的真实路径创建"，不允许经由别处的符号链接落地。
+        root_probe_real = os.path.realpath(_existing(root_real))
+        if probe_real != root_probe_real:
+            raise SyncError(f"目标路径越出运行时目录：{dest}")
     return dest
 
 
@@ -212,9 +275,14 @@ def _assert_disjoint(source: str, target: str) -> None:
             f"源码与运行时目标相同或互为祖先/后代，拒绝同步：{source_real} ↔ {target_real}")
 
 
-def apply_tree(source_root: str, target_root: str, prune: bool = False) -> dict[str, int]:
+def apply_tree(source_root: str, target_root: str, prune: bool = False,
+               prune_from: dict[str, str] | None = None) -> dict[str, object]:
     source_root = os.path.abspath(source_root)
     target_root = os.path.abspath(target_root)
+    if prune and not prune_from:
+        raise SyncError(
+            "--prune 需要旧版受管清单（--prune-from）：只删除已核对的旧受管"
+            "退役文件，不按“运行时多出”整树清理未受管内容。")
     _assert_disjoint(source_root, target_root)
     src = source_manifest(source_root)
     if os.path.isdir(target_root):
@@ -222,63 +290,39 @@ def apply_tree(source_root: str, target_root: str, prune: bool = False) -> dict[
     else:
         dst = {}
     missing, different, extra = compare_maps(src, dst)
+    plan: list[str] = []
+    kept: list[str] = []
+    if prune:
+        plan, kept = prune_candidates(src, dst, prune_from or {})
+    # 未受管文件是运行时里不属于 Copilot 分发范围的内容（其它 Skill 的残留、
+    # 用户自己放的文件等）。除 `--prune` 已核对过的退役文件外，同步不得改动它们；
+    # 写入前记下字节摘要，写入后逐个复核，任何变化都中止并保留现场。
+    protected = {rel: sha256(_safe_dest(target_root, rel))
+                 for rel in extra if rel not in set(plan)
+                 and os.path.isfile(_safe_dest(target_root, rel))}
     for rel in missing + different:
         copy_atomic(os.path.join(source_root, rel),
                     _safe_dest(target_root, rel))
-    pruned = 0
-    if prune:
-        for rel in extra:
-            dest = _safe_dest(target_root, rel)
-            _ensure_regular(dest, "待清理的运行时文件")
-            os.remove(dest)
-            pruned += 1
+    for rel in plan:
+        dest = _safe_dest(target_root, rel)
+        _ensure_regular(dest, "待清理的运行时文件")
+        os.remove(dest)
+    for rel, digest in protected.items():
+        dest = _safe_dest(target_root, rel)
+        if not os.path.isfile(dest) or sha256(dest) != digest:
+            raise SyncError(
+                f"同步改动了未受管文件：{rel}；已中止，请检查同步实现，"
+                "不要删除该文件。")
     # 写入后必须重新校验，不允许“命令成功但内容不同”。
     src_after = source_manifest(source_root)
     dst_after = target_manifest(target_root) if os.path.isdir(target_root) else {}
     m2, d2, _ = compare_maps(src_after, dst_after)
     if m2 or d2:
         raise SyncError(f"同步后仍有漂移：缺失 {len(m2)}，不同 {len(d2)}")
-    return {"written": len(missing) + len(different), "pruned": pruned,
-            "extra": len(extra) - pruned}
-
-
-def precompile_bytecode(skill_dest: str,
-                        names: list[str] | None = None) -> dict[str, int]:
-    """预编译运行时的 Python 字节码（构建产物，不参与分发比对）。
-
-    文档里的命令统一使用 `python3 -B`：`-B` 只禁止**写入** `.pyc`，不禁止读取。
-    因此缺少有效 `.pyc` 时，每次调用都要重新编译约一万七千行源码（实测每次
-    ~130ms，占单命令耗时的大半）。同步后编译一次，后续命令直接复用；
-    解释器版本变化或源码被改动时 Python 会自行重新编译，不会用旧字节码。
-
-    `names` 给出受管理文件的相对路径时只编译这些文件：运行时里遗留的未受管理
-    脚本不应让同步失败。
-    """
-    scripts = os.path.join(skill_dest, "scripts")
-    if not os.path.isdir(scripts):
-        return {"compiled": 0, "failed": 0}
-    if names is None:
-        targets = [name for name in sorted(os.listdir(scripts))
-                   if name.endswith(".py")]
-    else:
-        targets = sorted(name[len("scripts/"):] for name in names
-                         if name.startswith("scripts/")
-                         and name.endswith(".py")
-                         and "/" not in name[len("scripts/"):])
-    compiled = failed = 0
-    for name in targets:
-        path = os.path.join(scripts, name)
-        if not os.path.isfile(path):
-            continue
-        try:
-            ok = compileall.compile_file(path, quiet=2, force=True)
-        except (OSError, SyntaxError):
-            ok = False
-        if ok:
-            compiled += 1
-        else:
-            failed += 1
-    return {"compiled": compiled, "failed": failed}
+    return {"written": len(missing) + len(different), "pruned": len(plan),
+            "prune_plan": plan, "prune_kept": kept,
+            "unmanaged_preserved": len(protected),
+            "extra": len(extra) - len(plan)}
 
 
 def _looks_like_copilot_skill(target: str) -> bool:
@@ -379,7 +423,7 @@ def _git(repo_root: str, *args: str) -> tuple[int, str]:
 
 
 def _read_version(path: str) -> str:
-    """从 copilot_dispatch.py 的 __version__ 或 SKILL.md 的 “Copilot vX.Y.Z” 读版本。"""
+    """从 copilot_sol.py 的 __version__ 或 SKILL.md 的 “Copilot vX.Y.Z” 读版本。"""
     try:
         with open(path, "r", encoding="utf-8") as fh:
             text = fh.read()
@@ -416,7 +460,7 @@ def source_identity(repo_root: str) -> dict:
         if rc == 0:
             dirty = bool([line for line in status.splitlines() if line.strip()])
     version = (_read_version(os.path.join(repo_root, "scripts",
-                                          "copilot_dispatch.py"))
+                                          "copilot_sol.py"))
                or _read_version(os.path.join(repo_root, "SKILL.md")))
     return {"head": head[:12], "branch": branch, "dirty": dirty,
             "version": version}
@@ -424,7 +468,7 @@ def source_identity(repo_root: str) -> dict:
 
 def target_version(skill_dest: str) -> str:
     return (_read_version(os.path.join(skill_dest, "scripts",
-                                       "copilot_dispatch.py"))
+                                       "copilot_sol.py"))
             or _read_version(os.path.join(skill_dest, "SKILL.md")))
 
 
@@ -447,7 +491,10 @@ def main(argv=None) -> int:
     mode.add_argument("--verify-baseline", action="store_true",
                       help=f"校验 {BASELINE_PATH} 与 Git 跟踪源码一致")
     ap.add_argument("--prune", action="store_true",
-                    help="配合 --apply：删除 Skill 运行时里源码不存在的文件（默认关闭）")
+                    help="配合 --apply 与 --prune-from：只删除旧版受管清单里、"
+                         "当前内容未被改动的退役文件（默认关闭）")
+    ap.add_argument("--prune-from", default="",
+                    help="旧版受管清单（`<sha256>  <相对路径>` 格式）；--prune 必填")
     ap.add_argument("--skill-dest", default=DEFAULT_SKILL_DEST,
                     help=f"Skill 运行时目录（默认 {DEFAULT_SKILL_DEST}）")
     ap.add_argument("--force", action="store_true",
@@ -465,6 +512,17 @@ def main(argv=None) -> int:
     if args.prune and not args.apply:
         print("错误：--prune 只能与 --apply 一起使用。", file=sys.stderr)
         return 2
+    prune_from: dict[str, str] = {}
+    if args.prune:
+        if not args.prune_from:
+            print("错误：--prune 必须同时给出 --prune-from（旧版受管清单）："
+                  "不允许按“运行时多出”删除未受管文件。", file=sys.stderr)
+            return 2
+        try:
+            prune_from = load_managed_manifest(args.prune_from)
+        except (SyncError, OSError) as exc:
+            print(f"错误：{exc}", file=sys.stderr)
+            return 2
 
     if args.verify_baseline:
         try:
@@ -536,7 +594,17 @@ def main(argv=None) -> int:
     for rel in different:
         print(f"  ~ {rel}")
     for rel in extra:
-        print(f"  - {rel}（未受管理，默认保留）")
+        print(f"  - {rel}（不在源码分发范围）")
+    prune_plan: list[str] = []
+    prune_kept: list[str] = []
+    if args.prune:
+        prune_plan, prune_kept = prune_candidates(src, dst, prune_from)
+        print(f"\n预检：旧受管清单 {len(prune_from)} 条；可清理 {len(prune_plan)} 个，"
+              f"保留 {len(prune_kept)} 个（未受管或已被本地改动）。")
+        for rel in prune_plan:
+            print(f"  prune: {rel}")
+        for rel in prune_kept:
+            print(f"  keep: {rel}")
 
     if not args.apply:
         if missing or different:
@@ -566,13 +634,18 @@ def main(argv=None) -> int:
         return 2
 
     try:
-        result = apply_tree(REPO_ROOT, skill_dest, prune=args.prune)
+        result = apply_tree(REPO_ROOT, skill_dest, prune=args.prune,
+                            prune_from=prune_from)
     except (SyncError, OSError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 2
 
     print(f"\n已写入 Skill：{result['written']} 个文件"
-          + (f"，清理 {result['pruned']} 个" if args.prune else "；未清理运行时多出文件"))
+          + (f"，清理旧受管退役文件 {result['pruned']} 个"
+             if args.prune else "；未清理运行时多出文件"))
+    if args.prune and result["prune_kept"]:
+        print(f"保留了 {len(result['prune_kept'])} 个未受管或已改动文件"
+              "（不在旧受管清单内，或内容与清单不一致）。")
     if result["extra"] and not args.prune:
         print(f"运行时仍有 {result['extra']} 个未受管理文件（默认保留）。")
 
@@ -590,19 +663,6 @@ def main(argv=None) -> int:
         return 1
     print("同步后复查：Skill 缺失 0、不同 0。")
 
-    # 字节码是运行时构建产物（__pycache__ 不在分发集合内），同步后编译一次，
-    # 让文档里的 `python3 -B` 命令不再每次重编译源码。
-    try:
-        bytecode = precompile_bytecode(skill_dest, sorted(src))
-    except OSError as exc:
-        print(f"提示：运行时字节码预编译失败（不影响源码一致性）：{exc}",
-              file=sys.stderr)
-        return 0
-    if bytecode["failed"]:
-        print(f"错误：字节码预编译失败 {bytecode['failed']} 个文件；"
-              "运行时脚本可能存在语法错误。", file=sys.stderr)
-        return 1
-    print(f"运行时字节码：已编译 {bytecode['compiled']} 个文件（-B 下复用，不参与分发比对）。")
     return 0
 
 

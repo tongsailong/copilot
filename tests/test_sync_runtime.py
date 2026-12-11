@@ -6,6 +6,7 @@ Reviewer 全局 Profile 已退役，不再参与分发。CLI 场景通过 --skil
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import os
 import stat
@@ -102,11 +103,14 @@ class ApplyTests(unittest.TestCase):
 
     def test_apply_writes_and_preserves_extra(self):
         write(os.path.join(self.target, "SKILL.md"), "old\n")
-        write(os.path.join(self.target, "junk.txt"), "keep\n")
+        junk = write(os.path.join(self.target, "junk.txt"), "keep\n")
+        before = S.sha256(junk)
         result = S.apply_tree(self.root, self.target)
         self.assertEqual(result["written"], 4)
         self.assertEqual(result["pruned"], 0)
-        self.assertTrue(os.path.exists(os.path.join(self.target, "junk.txt")))
+        self.assertTrue(os.path.exists(junk))
+        self.assertEqual(S.sha256(junk), before)
+        self.assertEqual(result["unmanaged_preserved"], 1)
         src = S.source_manifest(self.root)
         dst = S.target_manifest(self.target)
         for rel, digest in src.items():
@@ -117,24 +121,64 @@ class ApplyTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.target, "scripts", ".env")))
         self.assertFalse(os.path.exists(os.path.join(self.target, "README.md")))
 
+    def test_apply_aborts_if_unmanaged_file_changes(self):
+        """未受管文件只读：同步实现哪怕只是“顺带”改它，也必须中止而不是静默通过。"""
+        junk = write(os.path.join(self.target, "junk.txt"), "keep\n")
+        original = S.copy_atomic
+
+        def tampering(src: str, dest: str) -> None:
+            original(src, dest)
+            with open(junk, "a", encoding="utf-8") as fh:
+                fh.write("tampered\n")
+
+        S.copy_atomic = tampering
+        try:
+            with self.assertRaises(S.SyncError) as ctx:
+                S.apply_tree(self.root, self.target)
+        finally:
+            S.copy_atomic = original
+        self.assertIn("未受管文件", str(ctx.exception))
+        self.assertIn("junk.txt", str(ctx.exception))
+
     def test_apply_creates_missing_destination_tree(self):
         nested = os.path.join(self.target, "deep", "skill")
         result = S.apply_tree(self.root, nested)
         self.assertGreater(result["written"], 0)
         self.assertTrue(os.path.isfile(os.path.join(nested, "SKILL.md")))
 
-    def test_prune_removes_extra_but_never_audit_or_secret_files(self):
-        write(os.path.join(self.target, "SKILL.md"), "old\n")
-        write(os.path.join(self.target, "junk.txt"), "remove\n")
+    def test_prune_requires_old_managed_manifest(self):
+        """没有旧受管清单就不删任何东西：不能按“运行时多出”整树清理。"""
+        write(os.path.join(self.target, "junk.txt"), "keep\n")
+        with self.assertRaises(S.SyncError):
+            S.apply_tree(self.root, self.target, prune=True)
+        self.assertTrue(os.path.exists(os.path.join(self.target, "junk.txt")))
+
+    def test_prune_only_removes_verified_old_managed_files(self):
+        """只删旧受管清单内、内容未被本地改动的退役文件。"""
+        retired = "old_module.py"
+        write(os.path.join(self.target, retired), "old-module\n")
+        write(os.path.join(self.target, "scripts", "kept.py"), "本地改过\n")
+        write(os.path.join(self.target, "junk.txt"), "未受管\n")
         write(os.path.join(self.target, ".audit", "copilot.jsonl"), "audit\n")
         write(os.path.join(self.target, "state.json"), "{}\n")
         write(os.path.join(self.target, "scripts", ".env"), "TOKEN=secret\n")
-        result = S.apply_tree(self.root, self.target, prune=True)
+        manifest = {
+            retired: hashlib.sha256(b"old-module\n").hexdigest(),
+            "scripts/kept.py": hashlib.sha256("原始内容\n".encode("utf-8")).hexdigest(),
+        }
+        result = S.apply_tree(self.root, self.target, prune=True,
+                              prune_from=manifest)
+        self.assertEqual(result["prune_plan"], [retired])
         self.assertEqual(result["pruned"], 1)
-        self.assertFalse(os.path.exists(os.path.join(self.target, "junk.txt")))
-        self.assertTrue(os.path.exists(os.path.join(self.target, ".audit", "copilot.jsonl")))
+        self.assertFalse(os.path.exists(os.path.join(self.target, retired)))
+        self.assertTrue(os.path.exists(os.path.join(self.target, "junk.txt")))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.target, "scripts", "kept.py")))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.target, ".audit", "copilot.jsonl")))
         self.assertTrue(os.path.exists(os.path.join(self.target, "state.json")))
-        self.assertTrue(os.path.exists(os.path.join(self.target, "scripts", ".env")))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.target, "scripts", ".env")))
 
     def test_apply_rejects_same_or_nested_destination(self):
         with self.assertRaises(S.SyncError):
@@ -191,6 +235,27 @@ class SymlinkAndPathTests(unittest.TestCase):
         with self.assertRaises(S.SyncError):
             S._safe_dest(target, "scripts/a.py")
 
+    def test_symlinked_parent_to_root_ancestor_is_rejected(self):
+        """根内父目录链接到根的祖先时，旧实现会因 common == probe_real 放行。"""
+        target = os.path.join(self.tmp.name, "runtime")
+        os.makedirs(target)
+        os.symlink(self.tmp.name, os.path.join(target, "scripts"))
+        with self.assertRaises(S.SyncError):
+            S._safe_dest(target, "scripts/a.py")
+
+    def test_missing_root_is_created_along_existing_ancestor(self):
+        target = os.path.join(self.tmp.name, "new", "runtime")
+        dest = S._safe_dest(target, "SKILL.md")
+        self.assertEqual(dest, os.path.join(os.path.realpath(target), "SKILL.md"))
+        S.copy_atomic(os.path.join(self.root, "SKILL.md"), dest)
+        self.assertTrue(os.path.isfile(dest))
+
+    def test_nested_new_directory_inside_existing_root_is_allowed(self):
+        target = os.path.join(self.tmp.name, "runtime")
+        os.makedirs(target)
+        dest = S._safe_dest(target, "references/new.md")
+        self.assertTrue(dest.startswith(os.path.realpath(target) + os.sep))
+
 
 class CliTests(unittest.TestCase):
     def setUp(self):
@@ -229,10 +294,60 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("缺失 0，不同 0", out)
 
+    def test_apply_writes_only_managed_files_by_default(self):
+        """默认同步的写入范围必须等于受管文件集合：不产生清单外 __pycache__。"""
+        write(os.path.join(self.skill_dest, "SKILL.md"), "drifted\n")
+
+        def tree():
+            found = set()
+            for dirpath, dirnames, filenames in os.walk(self.skill_dest):
+                dirnames[:] = [name for name in dirnames if name != "__pycache__"]
+                for name in filenames:
+                    found.add(os.path.relpath(os.path.join(dirpath, name),
+                                              self.skill_dest))
+            return found
+
+        before = tree()
+        code, out, err = self.run_cli("--apply", "--skill-dest", self.skill_dest,
+                                      "--force", "--allow-dirty")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(tree(), before)
+        self.assertFalse(os.path.exists(
+            os.path.join(self.skill_dest, "scripts", "__pycache__")))
+        manifest = S.source_manifest(ROOT)
+        actual = {os.path.relpath(os.path.join(dirpath, name), self.skill_dest)
+                  for dirpath, _, filenames in os.walk(self.skill_dest)
+                  for name in filenames
+                  if "__pycache__" not in dirpath}
+        self.assertEqual(actual, set(manifest))
+
     def test_prune_requires_apply(self):
         code, _, err = self.run_cli("--prune", "--skill-dest", self.skill_dest)
         self.assertEqual(code, 2)
         self.assertIn("--prune", err)
+
+    def test_prune_without_manifest_refused(self):
+        code, _, err = self.run_cli("--apply", "--prune",
+                                    "--skill-dest", self.skill_dest,
+                                    "--force", "--allow-dirty")
+        self.assertEqual(code, 2)
+        self.assertIn("--prune-from", err)
+
+    def test_prune_from_limits_deletions(self):
+        retired = "scripts/old-module.py"
+        write(os.path.join(self.skill_dest, retired), "old\n")
+        write(os.path.join(self.skill_dest, "junk.txt"), "keep\n")
+        manifest = os.path.join(self.tmp_root, "old.sha256")
+        with open(manifest, "w", encoding="utf-8") as fh:
+            fh.write(hashlib.sha256(b"old\n").hexdigest() + "  " + retired + "\n")
+        code, out, err = self.run_cli("--apply", "--prune",
+                                      "--prune-from", manifest,
+                                      "--skill-dest", self.skill_dest,
+                                      "--force", "--allow-dirty")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("prune: " + retired, out)
+        self.assertFalse(os.path.exists(os.path.join(self.skill_dest, retired)))
+        self.assertTrue(os.path.exists(os.path.join(self.skill_dest, "junk.txt")))
 
     def test_apply_refuses_unknown_target_without_force(self):
         other = os.path.join(self.tmp_root, "other")
@@ -243,15 +358,14 @@ class CliTests(unittest.TestCase):
 
 
 class RealDistributionTests(unittest.TestCase):
-    """真实仓库的分发范围：v6 模块进入运行时，历史/测试目录不进入。"""
+    """真实仓库的分发范围：SOL 层进入运行时，历史/测试目录不进入。"""
 
-    def test_v6_modules_are_distributed_and_legacy_is_not(self):
+    def test_sol_layer_is_distributed_and_legacy_is_not(self):
         manifest = S.source_manifest(ROOT)
-        for rel in ("SKILL.md", "scripts/governance.py",
-                    "scripts/copilot_dispatch.py", "scripts/copilot_auto.py",
-                    "scripts/agent_policy.py", "scripts/native_bridge.py",
-                    "scripts/native_agent.py",
-                    "references/design-review.md"):
+        for rel in ("SKILL.md", "scripts/sol_call.py",
+                    "scripts/candidate_identity.py", "scripts/copilot_sol.py",
+                    "scripts/copilot_stop_guard.py", "scripts/lib_common.py",
+                    "references/final-review.md"):
             self.assertIn(rel, manifest)
         self.assertFalse([k for k in manifest if k.startswith("legacy/")])
         self.assertFalse([k for k in manifest if k.startswith("tests/")])
@@ -259,9 +373,15 @@ class RealDistributionTests(unittest.TestCase):
         # 工作区只读 Profile 由项目工作区加载，不分发。
         self.assertNotIn("agents/independent-readonly.md", manifest)
         self.assertFalse([k for k in manifest if k.startswith(".zcode/")])
-        for retired in ("scripts/call_gpt.py", "scripts/review_ledger.py",
-                        "scripts/reply_protocol.py"):
-            self.assertNotIn(retired, manifest)
+        # Dot / 治理层已退役，不得重新进入分发集合。
+        retired = ("scripts/dot_control.py", "scripts/dot_bridge.py",
+                   "scripts/governance.py", "scripts/cognition_call.py",
+                   "scripts/cognition_schedule.py", "scripts/copilot_dispatch.py",
+                   "scripts/review_policy.py", "scripts/native_bridge.py",
+                   "scripts/call_gpt.py", "scripts/review_ledger.py",
+                   "scripts/reply_protocol.py")
+        for rel in retired:
+            self.assertNotIn(rel, manifest)
 
     def test_real_manifest_matches_git_tracked_source(self):
         self.assertEqual(S.verify_baseline(ROOT), [])
@@ -303,7 +423,7 @@ class DowngradeAndDirtyGuardTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.repo = os.path.join(self.tmp.name, "repo")
         make_repo(self.repo)
-        write(os.path.join(self.repo, "scripts", "copilot_dispatch.py"),
+        write(os.path.join(self.repo, "scripts", "copilot_sol.py"),
               '__version__ = "9.29.0"\n')
         subprocess.run(["git", "init", "-q", self.repo], check=True)
         subprocess.run(["git", "-C", self.repo, "add", "-A"], check=True)
@@ -312,7 +432,7 @@ class DowngradeAndDirtyGuardTests(unittest.TestCase):
         self.target = os.path.join(self.tmp.name, "target")
         write(os.path.join(self.target, "SKILL.md"),
               "---\nname: copilot\n---\n")
-        write(os.path.join(self.target, "scripts", "copilot_dispatch.py"),
+        write(os.path.join(self.target, "scripts", "copilot_sol.py"),
               '__version__ = "9.29.0"\n')
         self._orig_repo = S.REPO_ROOT
         S.REPO_ROOT = self.repo
@@ -333,7 +453,7 @@ class DowngradeAndDirtyGuardTests(unittest.TestCase):
         self.assertIn("工作区干净", out)
 
     def test_apply_refuses_downgrade(self):
-        write(os.path.join(self.target, "scripts", "copilot_dispatch.py"),
+        write(os.path.join(self.target, "scripts", "copilot_sol.py"),
               '__version__ = "9.30.0"\n')
         code, out, err = self.run_cli("--apply", "--skill-dest", self.target)
         self.assertEqual(code, 2, err)
@@ -341,7 +461,7 @@ class DowngradeAndDirtyGuardTests(unittest.TestCase):
         self.assertIn("降级风险", out)
 
     def test_allow_downgrade_proceeds(self):
-        write(os.path.join(self.target, "scripts", "copilot_dispatch.py"),
+        write(os.path.join(self.target, "scripts", "copilot_sol.py"),
               '__version__ = "9.30.0"\n')
         code, _, err = self.run_cli("--apply", "--skill-dest", self.target,
                                     "--allow-downgrade")
@@ -361,7 +481,7 @@ class DowngradeAndDirtyGuardTests(unittest.TestCase):
 
     def test_apply_refuses_unknown_target_version(self):
         # 已安装（有 SKILL.md/name: copilot）但读不出版本：无法证明不是降级。
-        write(os.path.join(self.target, "scripts", "copilot_dispatch.py"),
+        write(os.path.join(self.target, "scripts", "copilot_sol.py"),
               "print('no version')\n")
         code, out, err = self.run_cli("--apply", "--skill-dest", self.target)
         self.assertEqual(code, 2, err)
@@ -369,14 +489,14 @@ class DowngradeAndDirtyGuardTests(unittest.TestCase):
         self.assertIn("无法证明不是降级", err)
 
     def test_apply_refuses_unknown_source_version(self):
-        write(os.path.join(self.repo, "scripts", "copilot_dispatch.py"),
+        write(os.path.join(self.repo, "scripts", "copilot_sol.py"),
               "print('no version')\n")
         code, _, err = self.run_cli("--apply", "--skill-dest", self.target)
         self.assertEqual(code, 2, err)
         self.assertIn("版本不可判定", err)
 
     def test_allow_unknown_version_proceeds(self):
-        write(os.path.join(self.repo, "scripts", "copilot_dispatch.py"),
+        write(os.path.join(self.repo, "scripts", "copilot_sol.py"),
               "print('no version')\n")
         code, _, err = self.run_cli("--apply", "--skill-dest", self.target,
                                     "--allow-dirty", "--allow-unknown-version")
@@ -390,7 +510,7 @@ class DowngradeAndDirtyGuardTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
 
     def test_allow_dirty_does_not_bypass_version_guard(self):
-        write(os.path.join(self.repo, "scripts", "copilot_dispatch.py"),
+        write(os.path.join(self.repo, "scripts", "copilot_sol.py"),
               "print('no version')\n")
         code, _, err = self.run_cli("--apply", "--skill-dest", self.target,
                                     "--allow-dirty")

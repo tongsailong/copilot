@@ -1,0 +1,3197 @@
+#!/usr/bin/env python3
+"""SOL 调用客户端：CONSULT（现场认知咨询）与 REVIEW（最终独立裁定）。
+
+本模块是 Copilot Skill 唯一的远程调用通道。它只做三件事：构建一次零工具请求、
+发送一次请求、校验并解析回复。它不读任务状态、不写任务登记、不调用 Dot、不启动
+浏览器、不派发子代理、不做任何工程实施。
+
+硬约束（能力级，不靠提示词自律）：
+
+* **零工具**：出站请求体永不包含 `tools` / `functions` / `parallel_tool_calls`
+  等工具定义，并显式 `tool_choice="none"`；上游回复出现 message/reasoning 之外
+  的非良性条目即判安全事件，拒绝消费。
+* **单轮**：一次调用只发一次请求；失败不重试、不换 Provider。唯一例外是一次
+  **可明确归因**的模型级/传输级故障（见 `fallback_decision`）由备用模型接管同
+  一次调用，且结果如实标记 `fallback_used=true`，不得当作主模型裁定。
+* **模型身份硬门**：默认 `gpt-6.2-sol`，`reasoning.effort="high"`、`mode=standard`。
+  上游回显的 `model` / `reasoning.effort` / `reasoning.mode` 必须与请求一致，否则
+  拒绝消费（退出码 9）。模型自述、配置名称都不算身份证据。
+* **原始结果完整保留**：`reply_text` 逐字节来自上游输出；记录同时保存
+  `requested_model` / `actual_model` / `fallback_used` / `reply_sha256`。
+
+本模块不写业务状态：调用记录由 `copilot_sol.py` 写到调用方指定的证据目录。
+"""
+from __future__ import annotations
+
+import base64
+import binascii
+import hashlib
+import json
+import os
+import re
+import time
+import urllib.parse
+
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+
+from lib_common import image_dimensions_bytes as _image_dimensions_bytes
+from lib_common import redact as _redact_text
+
+SCHEMA_VERSION = "copilot-sol/v1"
+CONSULT_SCHEMA = "copilot-sol-consult/v1"
+REVIEW_SCHEMA = "copilot-sol-final-review/v1"
+# 模型身份只在本模块定义：默认 SOL；Astra 是注册表内的显式可选模型，也是默认
+# 模型发生可归因故障时唯一允许的单次兜底目标。
+PROVIDER = "codex"
+DEFAULT_MODEL = "gpt-6.2-sol"
+EXPLICIT_MODELS = ("gpt-6.2-astra",)
+SUPPORTED_MODELS = (DEFAULT_MODEL,) + EXPLICIT_MODELS
+MODEL = DEFAULT_MODEL
+FALLBACK_MODEL = "gpt-6.2-astra"
+FALLBACK_ENV = "COPILOT_SOL_FALLBACK"
+MAX_MODEL_ATTEMPTS = 2
+MODEL_ENV = "COPILOT_SOL_MODEL"
+BASE_URL = "http://127.0.0.1:8317/v1"
+# 地址覆盖只认本机 CPA；旧名保留兼容，新名优先。
+BASE_URL_ENVS = ("COPILOT_SOL_BASE_URL", "COPILOT_COGNITION_BASE_URL")
+ENDPOINT = "/responses"
+REASONING_EFFORT = "high"
+REASONING_MODE = "standard"
+CALL_MODES = ("CONSULT", "REVIEW")
+COGNITIVE_MODES = ("CONSULT",)
+LEGACY_MODE_ALIASES = {"THINK": "CONSULT", "PLAN": "CONSULT"}
+API_KEY_ENV = "CUSTOM_127_API_KEY"
+ZCODE_PROVIDER_FILE = os.path.expanduser("~/.zcode/v2/provider_config.json")
+REASONIX_ENV_FILE = os.path.expanduser("~/.reasonix/.env")
+
+DEFAULT_TIMEOUT = 300.0
+DEFAULT_MAX_OUTPUT_TOKENS = 24000
+# 材料只接受调用方整理过的现场：目标、候选身份、已确认事实、已尝试方案、证据
+# 摘要与本次问题。超限直接拒绝，不静默截断（截断会悄悄丢掉关键约束）。
+MAX_MATERIALS_CHARS = 400_000
+WARN_MATERIALS_CHARS = 200_000
+CONSULT_MAX_MATERIALS_CHARS = 160_000
+CONSULT_WARN_MATERIALS_CHARS = 90_000
+MATERIALS_LIMITS = {"CONSULT": CONSULT_MAX_MATERIALS_CHARS,
+                    "REVIEW": MAX_MATERIALS_CHARS}
+MATERIALS_WARN = {"CONSULT": CONSULT_WARN_MATERIALS_CHARS,
+                  "REVIEW": WARN_MATERIALS_CHARS}
+
+IMAGE_MAX_COUNT = 6
+IMAGE_MAX_BYTES = 8 * 1024 * 1024
+IMAGE_MAX_TOTAL_BYTES = 24 * 1024 * 1024
+IMAGE_MIMES = ("image/png", "image/jpeg", "image/webp")
+
+BENIGN_OUTPUT_TYPES = {"message", "reasoning"}
+TOOL_KEYS = ("tools", "functions", "parallel_tool_calls", "tool_resources",
+             "tool_config")
+UNSUPPORTED_PARAMS = ("temperature", "top_p", "top_logprobs", "logprobs",
+                      "frequency_penalty", "presence_penalty")
+SEVERITIES = ("blocking", "major", "minor", "info")
+# 上游偶尔把最严重的发现写成 `critical`；它在这里只有一个含义：blocking。
+# 只做单向归并，绝不把 blocking 降级成别的级别。
+SEVERITY_ALIASES = {"critical": "blocking"}
+VERDICTS = ("continue", "pass", "blocked")
+CRITERION_STATUSES = ("met", "not_met", "unverified")
+
+_FENCE = re.compile(r"```[ \t]*[A-Za-z0-9_+.-]*[ \t]*\r?\n?(.*?)```", re.S)
+
+EXIT_OK, EXIT_USAGE, EXIT_UPSTREAM, EXIT_TIMEOUT, EXIT_TOOLCALL = 0, 2, 3, 4, 5
+EXIT_SHAPE, EXIT_AUDIT, EXIT_QUOTA, EXIT_IDENTITY = 6, 7, 8, 9
+
+# 错误详情进入 stderr 与记录：先脱敏再限长，绝不回显凭据或完整请求体。
+MAX_ERROR_DETAIL = 500
+
+
+
+
+def _safe_detail(value: object, limit: int = MAX_ERROR_DETAIL) -> str:
+    """脱敏并限长错误详情；用于上游正文、异常文本与非受控字段。"""
+    text = _redact_text(str(value or ""))
+    if len(text) > limit:
+        text = text[:limit] + "…(truncated)"
+    return text
+
+
+def _safe_url(raw: object) -> str:
+    """只保留 scheme/host/port；丢弃 userinfo、路径、查询参数与片段。"""
+    try:
+        parsed = urllib.parse.urlsplit(str(raw or ""))
+        port = f":{parsed.port}" if parsed.port else ""
+    except ValueError:
+        return "<invalid-url>"
+    return f"{parsed.scheme}://{parsed.hostname or ''}{port}"
+
+
+class CognitionError(Exception):
+    """认知调用错误基类；`exit_code` 是调用方应返回的进程退出码。
+
+    除错误码与详情外，错误对象还携带可机器判读的上游事实：HTTP 状态、上游错误码、
+    Retry-After、请求/追踪 ID 与稳定分类 `error_class`。这些字段只用于诊断与退避
+    判断，不改变"单次请求、不自动重试、不切换 Provider"的语义，也不构成成功证据。
+    """
+
+    exit_code = EXIT_UPSTREAM
+
+    def __init__(self, code: str, detail: str = "", *,
+                 http_status: int | None = None,
+                 retry_after: int | None = None,
+                 retry_after_raw: str = "",
+                 upstream_code: str = "",
+                 error_class: str = "",
+                 request_id: str = "",
+                 trace_id: str = "",
+                 response_received: bool = False):
+        super().__init__(detail or code)
+        self.code = code
+        self.detail = detail
+        self.http_status = http_status
+        self.retry_after = retry_after
+        # 原始 Retry-After 文本（可能是 HTTP-date）：数值化后仍保留原值供审计。
+        self.retry_after_raw = str(retry_after_raw or "")
+        self.upstream_code = str(upstream_code or "")
+        self.error_class = str(error_class or "")
+        self.request_id = str(request_id or "")
+        self.trace_id = str(trace_id or "")
+        # 收到过 HTTP 响应（哪怕是错误响应）时发送事实是确定的；只有客户端
+        # 超时/网络异常才保持 unknown。urllib 无法证明字节是否出站，但可以证明
+        # 是否读到了响应。
+        self.response_received = bool(response_received)
+        self.request_attempted = False
+        self.send_observed = ("response_received" if self.response_received
+                              else "not_attempted")
+
+
+class CognitionUsageError(CognitionError):
+    exit_code = EXIT_USAGE
+
+
+class CognitionUpstreamError(CognitionError):
+    exit_code = EXIT_UPSTREAM
+
+
+class CognitionTimeoutError(CognitionError):
+    exit_code = EXIT_TIMEOUT
+
+
+class CognitionToolCallError(CognitionError):
+    exit_code = EXIT_TOOLCALL
+
+
+class CognitionResponseError(CognitionError):
+    exit_code = EXIT_SHAPE
+
+
+class CognitionAuditError(CognitionError):
+    exit_code = EXIT_AUDIT
+
+
+class CognitionQuotaError(CognitionError):
+    exit_code = EXIT_QUOTA
+
+
+class CognitionIdentityError(CognitionError):
+    exit_code = EXIT_IDENTITY
+
+
+class CognitionReasoningError(CognitionError):
+    """上游回显的推理强度/模式与请求不一致：Provider 覆盖参数，拒绝消费。"""
+
+    exit_code = EXIT_IDENTITY
+
+
+# ── 上游失败分类（稳定、机器可读；只描述事实，不决定重试） ────────────────
+# 分类用于诊断与退避判断，不改变"一次调用一次请求、不自动重试、不切 Provider"。
+# 关键不变量：`auth_unavailable` 是 CPA 的调度结果（凭据冷却），不是认证失效；
+# 真正的认证失败是 401/403。因此过载/冷却永远不会被归入 `upstream_auth`。
+UPSTREAM_OVERLOADED = "upstream_overloaded"
+UPSTREAM_STREAM_TIMEOUT = "upstream_stream_timeout"
+UPSTREAM_CREDENTIAL_COOLING = "upstream_credential_cooling"
+UPSTREAM_AUTH = "upstream_auth"
+UPSTREAM_RATE_LIMIT = "upstream_rate_limit"
+UPSTREAM_SERVER = "upstream_server_error"
+UPSTREAM_CLIENT = "upstream_client_error"
+CLIENT_TIMEOUT = "client_timeout"
+NETWORK_ERROR = "network_error"
+RESPONSE_INCOMPLETE = "response_incomplete"
+
+ERROR_CLASS_CODE = {
+    UPSTREAM_OVERLOADED: "cognition_upstream_overloaded",
+    UPSTREAM_STREAM_TIMEOUT: "cognition_upstream_stream_timeout",
+    UPSTREAM_CREDENTIAL_COOLING: "cognition_upstream_credential_cooling",
+    UPSTREAM_AUTH: "cognition_upstream_auth",
+    UPSTREAM_RATE_LIMIT: "cognition_quota",
+    UPSTREAM_SERVER: "cognition_upstream_server_error",
+    UPSTREAM_CLIENT: "cognition_upstream_client_error",
+}
+
+ERROR_CLASS_LABEL = {
+    UPSTREAM_OVERLOADED: "上游模型容量过载",
+    UPSTREAM_STREAM_TIMEOUT: "上游流在完成前断开",
+    UPSTREAM_CREDENTIAL_COOLING: "CPA 凭据冷却窗口内本地拒绝",
+    UPSTREAM_AUTH: "上游认证失败",
+    UPSTREAM_RATE_LIMIT: "上游限流/配额",
+    UPSTREAM_SERVER: "上游 5xx 错误",
+    UPSTREAM_CLIENT: "上游拒绝请求本身（4xx）",
+    CLIENT_TIMEOUT: "客户端等待超时",
+    NETWORK_ERROR: "网络/传输错误",
+    RESPONSE_INCOMPLETE: "响应不完整或不可消费",
+}
+
+# 这些分类表示上游明确不可用：调度层应在 Retry-After 窗口内推迟新请求，
+# 而不是换一条同质请求制造更多无效调用（仍然不自动重试）。
+UPSTREAM_RETRYABLE_CLASSES = frozenset({
+    UPSTREAM_OVERLOADED, UPSTREAM_CREDENTIAL_COOLING, UPSTREAM_SERVER,
+})
+
+
+class CognitionOverloadedError(CognitionUpstreamError):
+    """上游容量过载（`server_is_overloaded` / 529 / 503 过载）。"""
+
+
+class CognitionStreamTimeoutError(CognitionUpstreamError):
+    """上游流在 `response.completed` 之前断开（HTTP 408 / `request_timeout`）。"""
+
+
+class CognitionCredentialCoolingError(CognitionUpstreamError):
+    """CPA 凭据冷却导致的本地 503（`auth_unavailable`）。
+
+    这是调度结果而不是认证失效：不得据此轮换凭据、更换 Provider 或判定账号
+    认证不可用；只按上游 Retry-After 推迟下一次请求。
+    """
+
+
+class CognitionAuthError(CognitionUpstreamError):
+    """上游认证失败（401/403）；需人工核实，不自动重试、不切换 Provider。"""
+
+
+class CognitionUpstreamClientError(CognitionUpstreamError):
+    """上游拒绝了请求本身（4xx，非认证/限流）；请求构造需要检查。"""
+
+
+_UPSTREAM_ERROR_CLASSES = {
+    UPSTREAM_OVERLOADED: CognitionOverloadedError,
+    UPSTREAM_STREAM_TIMEOUT: CognitionStreamTimeoutError,
+    UPSTREAM_CREDENTIAL_COOLING: CognitionCredentialCoolingError,
+    UPSTREAM_AUTH: CognitionAuthError,
+    UPSTREAM_RATE_LIMIT: CognitionQuotaError,
+    UPSTREAM_SERVER: CognitionUpstreamError,
+    UPSTREAM_CLIENT: CognitionUpstreamClientError,
+}
+
+
+# ── 单次自动兜底判定（只判定，不发送请求）──────────────────────────────────
+# 允许回退：可以明确归因到“模型实例/上游服务/传输”的一次性故障——同一材料换一个
+# 已注册模型有机会得到有效回复。禁止回退：认证、账户额度、凭据冷却（共享 CPA
+# 通道，换模型同样失败）、请求构造错误（4xx）、用户取消与回答质量/格式问题
+# （这些没有 error_class，属于“回复不可用”而不是“通道不可用”）。
+FALLBACK_ERROR_CLASSES = frozenset({
+    UPSTREAM_OVERLOADED,      # server_is_overloaded / 529
+    UPSTREAM_STREAM_TIMEOUT,  # 408 / 流在 response.completed 之前断开
+    UPSTREAM_SERVER,          # 500 / 502 / 503 / 504 等 5xx
+    CLIENT_TIMEOUT,           # 客户端等待超时（结果未知，按不确定性记录）
+    NETWORK_ERROR,            # 连接失败 / 连接重置 / 传输中断
+    RESPONSE_INCOMPLETE,      # 响应截断、非完整、协议层损坏
+})
+# 模型身份不符：回复不可消费，换同一材料的备用模型再取一次是安全的。
+FALLBACK_ERROR_CODES = frozenset({"cognition_model_identity_mismatch"})
+# 429 必须区分模型级限流与账户级额度：只有模型级冷却换模型有意义。
+MODEL_LEVEL_RATE_LIMIT_CODES = frozenset({"model_cooldown"})
+NO_FALLBACK_ERROR_CLASSES = frozenset({
+    UPSTREAM_AUTH, UPSTREAM_CREDENTIAL_COOLING, UPSTREAM_CLIENT,
+})
+# 账户额度/支付与认证类错误即使被上游包进 5xx 外壳，也仍然是账户或凭据问题：
+# 换模型掩盖不了它们，只会多花一次调用。按结构化错误码与精确 token 判定。
+ACCOUNT_QUOTA_ERROR_CODES = frozenset({
+    "usage_limit_reached", "insufficient_quota", "quota_exceeded",
+    "billing_hard_limit_reached", "billing_not_active",
+})
+AUTH_ERROR_CODES = frozenset({
+    "invalid_api_key", "invalid_organization", "account_deactivated",
+})
+# 安全终止与用户取消：不是通道故障，换模型只会把同一拒绝再执行一次。
+TERMINAL_REFUSAL_ERROR_CODES = frozenset({
+    "content_policy_violation", "content_filter", "moderation_blocked",
+    "safety_blocked", "user_canceled", "cancelled_by_user",
+    "request_canceled",
+})
+
+
+def fallback_enabled() -> bool:
+    """兜底开关（运维例外用）：`COPILOT_SOL_FALLBACK=off` 关闭。"""
+    value = str(os.environ.get(FALLBACK_ENV) or "").strip().lower()
+    return value not in ("off", "0", "false", "no")
+
+
+def fallback_model(requested: str = "") -> str:
+    """本次请求在合格故障发生时接管的模型；不可回退时返回空串。
+
+    只有“实际请求的是默认模型且兜底未关闭”才成立：显式选择备用模型
+    （`COPILOT_SOL_MODEL`）时不再反向回退，避免绕圈。
+    """
+    if not fallback_enabled():
+        return ""
+    if resolve_model(requested) != DEFAULT_MODEL:
+        return ""
+    return FALLBACK_MODEL
+
+
+def fallback_decision(exc: object) -> dict:
+    """一次失败是否允许换模型重试一次；返回事实与理由，不产生授权。
+
+    `reason` 是稳定的机器可读原因（`allowed:*` / `denied:*`），直接进入调用记录，
+    供审计判断“这次为什么没有回退”，而不是只能看到一句自然语言。
+    """
+    error_class = str(getattr(exc, "error_class", "") or "")
+    error_code = str(getattr(exc, "code", "") or "")
+    upstream_code = str(getattr(exc, "upstream_code", "") or "")
+    facts = {"error_class": error_class, "error_code": error_code,
+             "upstream_code": upstream_code, "http_status":
+             getattr(exc, "http_status", None)}
+    if not isinstance(exc, CognitionError):
+        return {**facts, "allow": False, "reason": "denied:not-a-cognition-error"}
+    if error_class in NO_FALLBACK_ERROR_CLASSES:
+        return {**facts, "allow": False, "reason": f"denied:{error_class}"}
+    if error_class == UPSTREAM_RATE_LIMIT:
+        if upstream_code in MODEL_LEVEL_RATE_LIMIT_CODES:
+            return {**facts, "allow": True,
+                    "reason": f"allowed:{UPSTREAM_RATE_LIMIT}:{upstream_code}"}
+        # 账户额度耗尽、支付问题或无法归因的 429 一律不回退：换模型掩盖不了
+        # 账户/公共通道问题。
+        return {**facts, "allow": False,
+                "reason": "denied:account-quota-or-unknown-rate-limit"}
+    if error_class in FALLBACK_ERROR_CLASSES:
+        return {**facts, "allow": True, "reason": f"allowed:{error_class}"}
+    if error_code in FALLBACK_ERROR_CODES:
+        return {**facts, "allow": True, "reason": f"allowed:{error_code}"}
+    if not error_class:
+        # 解析/质量/参数类失败：换模型不会改善，且可能把质量问题掩盖成通道问题。
+        return {**facts, "allow": False, "reason": "denied:reply-quality-or-request"}
+    return {**facts, "allow": False, "reason": f"denied:{error_class}"}
+
+def _read_env_value(path: str, key: str) -> str | None:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                name, value = line.split("=", 1)
+                if name.strip() != key:
+                    continue
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                    value = value[1:-1]
+                return value or None
+    except FileNotFoundError:
+        return None
+    return None
+
+
+def _is_local_cpa_url(raw: str) -> bool:
+    """严格判定本机 CPA 端点：http(s)、回环主机、无 userinfo、无 query/fragment。
+
+    `base_url` 会被原样拼到 `<base>/responses` 并写进任务状态与 `--json` 输出；
+    只允许裸端点或 `/v1`，拒绝其它 path 与 query/fragment，避免把
+    `?token=...` 之类的敏感内容带进持久化位置。
+    """
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    if parsed.username or parsed.password:
+        return False
+    if parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+        return False
+    if parsed.path.rstrip("/") not in ("", "/v1") or parsed.query \
+            or parsed.fragment:
+        return False
+    return port == 8317
+
+
+def _read_zcode_provider_key(path: str = "") -> str | None:
+    """从既有 ZCode Provider 配置中取本机 CPA（127.0.0.1:8317）的 apiKey。
+
+    只接受 baseUrl 严格指向本机 CPA 的规则，不读取、不迁移、不改写其他 Provider。
+    不做子串匹配（远端 URL 含 8317 字符串或描述含 "cpa" 都不算本机 CPA）。
+    """
+    target = path or ZCODE_PROVIDER_FILE
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            config = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    cfg = config.get("config") if isinstance(config, dict) else None
+    rules = ((cfg or {}).get("providerConfigRules") or {}).get("providerRules") or []
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        rule_config = rule.get("config") or {}
+        base_url = str((rule_config.get("api") or {}).get("baseUrl") or "")
+        if not _is_local_cpa_url(base_url):
+            continue
+        key = str((rule_config.get("access") or {}).get("apiKey") or "").strip()
+        if key:
+            return key
+    return None
+
+
+def resolve_api_key(env_name: str = API_KEY_ENV) -> str:
+    """沿用已有授权配置：环境变量 → Reasonix .env → ZCode 127 Provider。"""
+    key = (os.environ.get(env_name)
+           or _read_env_value(REASONIX_ENV_FILE, env_name)
+           or _read_zcode_provider_key())
+    if not key:
+        raise CognitionUsageError(
+            "cognition_credentials_missing",
+            f"没有找到本机 CPA 的 {env_name} 凭据（环境变量 / "
+            f"{REASONIX_ENV_FILE} / {ZCODE_PROVIDER_FILE} 均为空）。"
+            "不新增 Provider、账户或密钥；请先在既有授权配置中补齐。")
+    return key
+
+
+def resolve_base_url() -> str:
+    """只使用既有本机 CPA 出口；不提供任何外部 Provider 回退。
+
+    `COPILOT_SOL_BASE_URL` 优先；旧安装可能仍设置 `COPILOT_COGNITION_BASE_URL`，
+    二者都只允许本机 CPA 地址，非法地址直接拒绝而不回退到默认值。
+    """
+    raw = ""
+    for name in BASE_URL_ENVS:
+        raw = str(os.environ.get(name) or "").strip()
+        if raw:
+            break
+    raw = raw or BASE_URL
+    if not _is_local_cpa_url(raw):
+        raise CognitionUsageError(
+            "cognition_route_not_local",
+            f"认知只允许本机 CPA 出口（http(s)://127.0.0.1:8317，"
+            f"无 userinfo），拒绝 {_safe_url(raw)}；不新增或切换 Provider。")
+    return raw.rstrip("/")
+
+
+def normalize_context_text(text: object) -> str:
+    """复用键用的上下文归一：只消除空白差异，不改变实际发送内容。
+
+    行尾空白、制表符与连续空行不属于“新的认知对象”；把它们归一后，恢复上下文
+    或重新排版材料不会让同一问题再次付费。代码块缩进保留（只压缩单行内连续空白
+    与行首行尾），避免把结构不同的材料误判为同一对象。
+    """
+    value = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in value.split("\n")]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+REVIEW_REQUIRED_SECTIONS = ("评审范围", "关键证据", "未验证事项", "剩余风险")
+
+# 只有这些整体就是占位符的小节正文会被判为“没写”：一句“无”“不适用”是明确的
+# 事实陈述，允许；破折号、TODO、待补之类只是把空白换了写法。
+_SECTION_PLACEHOLDERS = {"-", "—", "——", "…", "...", "todo", "tbd",
+                         "待补", "待填", "待定", "略", "（空）", "(空)"}
+
+
+def _heading_label(text: str) -> str:
+    """把标题行归一成标签：去掉 markdown 标记、编号与尾部冒号。"""
+    value = text.strip()
+    while True:
+        trimmed = re.sub(r"^[#*_\s]+", "", value)
+        trimmed = re.sub(r"^[\d０-９]+[.．、)）:：]?\s*", "", trimmed)
+        if trimmed == value:
+            break
+        value = trimmed
+    return re.sub(r"^[：:]\s*", "", value).strip()
+
+
+_PAREN_SUFFIX = re.compile(r"[（(][^（()）]*[)）]\s*$")
+
+
+def _required_section(label: str) -> str:
+    """把「未验证事项（NOT VERIFIED）」这类带括号注释的标题归一为必需小节名。
+
+    文档模板允许在必需标题后加括号说明；机械识别不能因此把整份材料判为缺小节。
+    只去掉**尾部**括号组，避免把「评审范围之外」误配成「评审范围」。
+    """
+    base = _PAREN_SUFFIX.sub("", label).strip()
+    return base if base in REVIEW_REQUIRED_SECTIONS else ""
+
+
+def _sections(materials: str) -> dict[str, str]:
+    """按 `#` 标题切出材料小节正文；围栏代码块内的 `#` 不算标题。
+
+    返回 {标签: 正文}。更深层的子标题属于上一级小节正文的一部分，不会被当成
+    小节结束；同名标签以首次出现为准。
+    """
+    sections: dict[str, str] = {}
+    current: str | None = None
+    level = 0
+    buffer: list[str] = []
+    fenced = False
+    for line in materials.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            fenced = not fenced
+            if current is not None:
+                buffer.append(line)
+            continue
+        heading = None if fenced else re.match(r"^(#{1,6})\s+(.*)$", stripped)
+        if not heading:
+            if current is not None:
+                buffer.append(line)
+            continue
+        this_level = len(heading.group(1))
+        label = _heading_label(heading.group(2))
+        if current is not None and this_level > level:
+            buffer.append(line)  # 子标题属于当前小节正文
+            continue
+        if current is not None and current not in sections:
+            sections[current] = "\n".join(buffer).strip()
+        required = _required_section(label)
+        if required and required not in sections:
+            current, level, buffer = required, this_level, []
+        else:
+            current, level, buffer = None, this_level, []
+    if current is not None and current not in sections:
+        sections[current] = "\n".join(buffer).strip()
+    return sections
+
+
+CONSULT_QUESTION_SECTIONS = ("本次问题", "需要判断的事项", "判断事项", "待判断问题")
+
+
+def _section_key(label: str) -> str:
+    """小节标签的宽松键：忽略大小写、空格与「SOL」字样。
+
+    材料模板里写的是「需要 SOL 判断的事项」，而标签清单只写「需要判断的事项」；
+    不让模板和机械识别各说各话。
+    """
+    return re.sub(r"(?i)sol", "", label).replace(" ", "").replace("\u3000", "").strip()
+
+
+def _find_section(materials: str, labels: tuple[str, ...]) -> str:
+    """在材料标题里找指定小节；围栏代码块内的标题不算。"""
+    wanted = {_section_key(label): index for index, label in enumerate(labels)}
+    found: dict[int, str] = {}
+    current: int | None = None
+    level = 0
+    buffer: list[str] = []
+    fenced = False
+    for line in materials.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            fenced = not fenced
+            if current is not None:
+                buffer.append(line)
+            continue
+        heading = None if fenced else re.match(r"^(#{1,6})\s+(.*)$", stripped)
+        if not heading:
+            if current is not None:
+                buffer.append(line)
+            continue
+        this_level = len(heading.group(1))
+        label = _section_key(_heading_label(heading.group(2)))
+        if current is not None and this_level > level:
+            buffer.append(line)
+            continue
+        if current is not None and current not in found:
+            found[current] = "\n".join(buffer).strip()
+        if label in wanted and wanted[label] not in found:
+            current, level, buffer = wanted[label], this_level, []
+        else:
+            current, level, buffer = None, this_level, []
+    if current is not None and current not in found:
+        found[current] = "\n".join(buffer).strip()
+    for index in sorted(found):
+        body = found[index]
+        if body and re.sub(r"[\s*_`>|~-]", "", body):
+            return body
+    return ""
+
+
+def _check_review_sections(materials: str) -> list[str]:
+    """终审材料的必需小节；返回问题列表（空表示通过）。"""
+    sections = _sections(materials)
+    problems: list[str] = []
+    for label in REVIEW_REQUIRED_SECTIONS:
+        body = sections.get(label)
+        if body is None:
+            problems.append(f"缺少「{label}」小节")
+            continue
+        condensed = re.sub(r"[\s*_`>|~]", "", body)
+        # 「无」「不适用」「N/A」是明确的事实陈述；破折号、TODO、待补只是空白换写法。
+        if not condensed or condensed.lower() in _SECTION_PLACEHOLDERS:
+            problems.append(f"「{label}」小节没有实质内容（可写「不适用」或「无」，"
+                            "但不能只留空白或占位符）")
+    return problems
+
+
+def validate_materials(materials: object, mode: str = "CONSULT") -> str:
+    """材料前置校验：非空、字符上限、REVIEW 必需小节。
+
+    认知模式（CONSULT / PLAN）的上限比 REVIEW 更紧：它们只接收主代理整理过的
+    认知材料，完整仓库、冗长日志与重复报告应在本地消化，超限直接拒绝而不是
+    静默截断。REVIEW 还要能独立看出「审的是什么范围、依据是什么、哪些没验证、
+    还剩什么风险」——只有候选摘要和条件清单的材料不足以支撑裁定。
+    """
+    resolved = normalize_mode(mode)
+    limit = MATERIALS_LIMITS[resolved]
+    if not isinstance(materials, str) or not materials.strip():
+        raise CognitionUsageError("cognition_materials_empty", "认知材料为空。")
+    if len(materials) > limit:
+        raise CognitionUsageError(
+            "cognition_materials_too_large",
+            f"认知{resolved} 材料 {len(materials)} 字符超过上限 {limit}；"
+            + ("请精简为目标/基线/已确认事实/已尝试方案/证据摘要/本次问题后重试，"
+               "不静默截断。" if resolved in COGNITIVE_MODES else
+               "请主代理整理必要材料后重试，不静默截断。"))
+    if resolved == "REVIEW":
+        problems = _check_review_sections(materials)
+        if problems:
+            raise CognitionUsageError(
+                "cognition_materials_incomplete",
+                "终审材料缺少可核对的必需小节：" + "；".join(problems)
+                + "。请按「## 评审范围 / ## 关键证据 / ## 未验证事项 / ## 剩余风险」"
+                "组织材料；不适用也要明确写出，不能靠候选摘要和条件清单替代。")
+    return materials
+
+
+def validate_effort(effort: str) -> str:
+    """统一 high：拒绝缺失、xhigh/max 与任何静默降级。"""
+    value = str(effort or "").strip().lower()
+    if not value:
+        raise CognitionUsageError(
+            "cognition_effort_missing",
+            "未指定推理强度；SOL 调用统一使用 high，不允许缺失时回退到 medium。")
+    if value == "high":
+        return value
+    raise CognitionUsageError(
+        "cognition_effort_not_pinned",
+        f"推理强度 {effort!r} 被拒绝：统一 high，"
+        "不允许降级到 low/medium，也不使用 xhigh/max。")
+
+
+def probe_image_bytes(data: bytes) -> tuple[str, int | None, int | None]:
+    """按魔数识别 PNG / JPEG / WebP，并尽量读出显示尺寸；不解码像素。"""
+    if data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) >= 24:
+        width = int.from_bytes(data[16:20], "big")
+        height = int.from_bytes(data[20:24], "big")
+        return "image/png", width or None, height or None
+    if data.startswith(b"\xff\xd8\xff"):
+        index = 2
+        while index + 9 < len(data):
+            if data[index] != 0xFF:
+                index += 1
+                continue
+            marker = data[index + 1]
+            if marker in (0xD8, 0xD9):
+                index += 2
+                continue
+            if index + 4 > len(data):
+                break
+            length = int.from_bytes(data[index + 2:index + 4], "big")
+            if length < 2 or index + 2 + length > len(data):
+                break
+            # SOF0..SOF15（跳过 DHT/JPG/DAC 等非 SOF 标记）
+            if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                height = int.from_bytes(data[index + 5:index + 7], "big")
+                width = int.from_bytes(data[index + 7:index + 9], "big")
+                return "image/jpeg", width or None, height or None
+            index += 2 + length
+        return "image/jpeg", None, None
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP" and len(data) >= 30:
+        fourcc = data[12:16]
+        if fourcc == b"VP8X":
+            width = int.from_bytes(data[24:27], "little") + 1
+            height = int.from_bytes(data[27:30], "little") + 1
+            return "image/webp", width, height
+        if fourcc == b"VP8 " and data[23:26] == b"\x9d\x01\x2a":
+            width = int.from_bytes(data[26:28], "little") & 0x3FFF
+            height = int.from_bytes(data[28:30], "little") & 0x3FFF
+            return "image/webp", width or None, height or None
+        if fourcc == b"VP8L" and len(data) >= 25 and data[20] == 0x2F:
+            bits = int.from_bytes(data[21:25], "little")
+            width = (bits & 0x3FFF) + 1
+            height = ((bits >> 14) & 0x3FFF) + 1
+            return "image/webp", width, height
+        return "image/webp", None, None
+    raise CognitionUsageError(
+        "cognition_image_format_unsupported",
+        "只接受真实 PNG / JPEG / WebP 文件；不按扩展名猜测，也不用 OCR 或文字描述代替像素。")
+
+
+def load_images(paths: list[str], *, labels: list[str] | None = None) -> list[dict]:
+    """读取本地图片为 Responses API 的 input_image 内容块。
+
+    返回项含 `data_url`（仅用于请求体，绝不写审计）与可公开的元数据。
+    任何一张不可读、超限或格式不符都整体失败，不静默跳过。
+    """
+    if not paths:
+        return []
+    if len(paths) > IMAGE_MAX_COUNT:
+        raise CognitionUsageError(
+            "cognition_image_count_exceeded",
+            f"一次最多 {IMAGE_MAX_COUNT} 张图片，收到 {len(paths)} 张；"
+            "请只给代表性页面/状态，不整包上传。")
+    if labels is not None and len(labels) != len(paths):
+        raise CognitionUsageError(
+            "cognition_image_label_mismatch",
+            f"--image 有 {len(paths)} 个，--image-note 有 {len(labels)} 个；"
+            "两者必须一一对应。")
+    images = []
+    total = 0
+    for index, path in enumerate(paths, start=1):
+        resolved = os.path.abspath(os.path.expanduser(str(path)))
+        if not os.path.isfile(resolved):
+            raise CognitionUsageError(
+                "cognition_image_missing",
+                f"第 {index} 张图片不存在：{resolved}")
+        # 只读一次：之后的体积上限、摘要、完整性校验与出站载荷都用这同一份字节，
+        # 避免“校验的是重新打开的文件、发送的是先读到的内容”。
+        with open(resolved, "rb") as fh:
+            data = fh.read(IMAGE_MAX_BYTES + 1)
+        size = len(data)
+        if size <= 0:
+            raise CognitionUsageError(
+                "cognition_image_empty", f"第 {index} 张图片为空文件：{resolved}")
+        if size > IMAGE_MAX_BYTES:
+            raise CognitionUsageError(
+                "cognition_image_too_large",
+                f"第 {index} 张图片超过单张上限 {IMAGE_MAX_BYTES} 字节"
+                f"（读到 {size} 字节即截断）；请先导出适合评审的尺寸，不静默压缩。")
+        total += size
+        if total > IMAGE_MAX_TOTAL_BYTES:
+            raise CognitionUsageError(
+                "cognition_image_total_too_large",
+                f"图片总量 {total} 字节超过上限 {IMAGE_MAX_TOTAL_BYTES}；"
+                "请减少数量或尺寸。")
+        mime, width, height = probe_image_bytes(data)
+        if mime not in IMAGE_MIMES:
+            raise CognitionUsageError(
+                "cognition_image_format_unsupported",
+                f"第 {index} 张图片格式 {mime!r} 不在允许范围 {IMAGE_MIMES}。")
+        # 魔术字节只能证明“开头像图片”；截断或结构损坏要靠解码器读遍整份文件才能发现，
+        # 否则坏图会被当成有效像素发给模型。Pillow 缺失时这里失败关闭，不放行未校验像素。
+        _, _, image_error = _image_dimensions_bytes(data)
+        if image_error:
+            raise CognitionUsageError(
+                "cognition_image_integrity_failed",
+                f"第 {index} 张图片未通过完整性校验（{resolved}）：{image_error}")
+        import base64
+        images.append({
+            "path": resolved,
+            "name": os.path.basename(resolved),
+            "mime": mime,
+            "bytes": size,
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "width": width,
+            "height": height,
+            "label": (labels[index - 1] if labels else "").strip(),
+            "data_url": "data:%s;base64,%s" % (
+                mime, base64.b64encode(data).decode("ascii")),
+        })
+    return images
+
+
+def validate_images(images: object) -> list[dict]:
+    """请求构造前的图像校验：结构、数量与内容块形状。"""
+    if images in (None, []):
+        return []
+    if not isinstance(images, list):
+        raise CognitionUsageError("cognition_image_invalid", "images 必须是列表。")
+    if len(images) > IMAGE_MAX_COUNT:
+        raise CognitionUsageError(
+            "cognition_image_count_exceeded",
+            f"一次最多 {IMAGE_MAX_COUNT} 张图片，收到 {len(images)} 张。")
+    checked = []
+    for index, item in enumerate(images, start=1):
+        if not isinstance(item, dict):
+            raise CognitionUsageError(
+                "cognition_image_invalid", f"第 {index} 张图片元数据不是对象。")
+        data_url = item.get("data_url")
+        mime = str(item.get("mime") or "")
+        if not isinstance(data_url, str) or not data_url.startswith("data:"):
+            raise CognitionUsageError(
+                "cognition_image_invalid", f"第 {index} 张图片缺少 data_url。")
+        if mime not in IMAGE_MIMES:
+            raise CognitionUsageError(
+                "cognition_image_format_unsupported",
+                f"第 {index} 张图片格式 {mime!r} 不在允许范围。")
+        checked.append(item)
+    return checked
+
+
+def image_public_metadata(images: list[dict] | None) -> list[dict]:
+    """可写入状态/审计的图片元数据；不含 path 与 base64。"""
+    public = []
+    for item in images or []:
+        public.append({
+            "name": item.get("name") or "",
+            "mime": item.get("mime") or "",
+            "bytes": int(item.get("bytes") or 0),
+            "sha256": item.get("sha256") or "",
+            "width": item.get("width"),
+            "height": item.get("height"),
+            "label": item.get("label") or "",
+        })
+    return public
+
+
+def images_digest(images: list[dict] | None) -> str:
+    """图片集合摘要：用于判断“同一问题是否换了图”，不含像素本体。"""
+    payload = [
+        {"sha256": item.get("sha256") or "", "label": item.get("label") or ""}
+        for item in images or []
+    ]
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
+# ── 视觉准入：没有像素证据不得产出视觉判断 ─────────────────────────────────
+# 只有“视觉对象 + 判断动作”同时出现才要求真实图片。只看问题与任务背景，
+# 不扫材料全文——材料里的历史截图路径与文档标题常含视觉词，扫描会把普通
+# 文字咨询误判成视觉评审。
+_VISUAL_NOUNS = ("ui", "ux", "icon", "screenshot", "layout", "render",
+                 "css", "color", "contrast", "figma", "mockup", "prototype",
+                 "visual", "界面", "图标", "截图", "布局", "渲染", "视觉",
+                 "配色", "字体", "间距", "对比度", "原型", "样式", "像素",
+                 "组件", "页面", "动效", "设计稿", "视觉资产")
+_VISUAL_ACTIONS = ("评审", "评估", "检查", "判断", "质量", "效果", "优化",
+                   "对比", "差异", "是否", "问题", "验收", "打分", "review",
+                   "evaluate", "assess", "compare", "critique", "audit")
+_IMAGE_PATH_RE = re.compile(
+    r"[^\s\"'<>()\[\]{}，。；：、,;]+?\.(?:png|jpe?g|webp)", re.IGNORECASE)
+
+
+def _visual_token_hit(blob: str, token: str) -> bool:
+    if token.isascii():
+        return re.search(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])",
+                         blob) is not None
+    return token in blob
+
+
+def visual_intent(question: str, context: str = "") -> dict:
+    """判定本次咨询是否属于视觉判断（true → 必须有真实图片）。
+
+    纯文字材料不能冒充“已看画面”：视觉判断缺像素证据时拒绝调用，除非调用方
+    显式降级并给出理由（该次记录 `satisfied=false`，不算视觉评审）。
+    """
+    blob = " ".join([str(context or ""), str(question or "")]).lower()
+    nouns = [token for token in _VISUAL_NOUNS if _visual_token_hit(blob, token)]
+    actions = [token for token in _VISUAL_ACTIONS
+               if _visual_token_hit(blob, token)]
+    required = bool(nouns and actions)
+    signals = ([f"noun:{token}" for token in nouns]
+               + [f"action:{token}" for token in actions])
+    return {"schema": "copilot-visual-review/v1", "required": required,
+            "images_required": required, "signals": signals,
+            "image_count": 0, "satisfied": False, "downgrade": {}}
+
+
+def auto_image_paths(materials: str, bases: list[str],
+                     *, limit: int = 6) -> tuple[list[str], list[str]]:
+    """从材料解析真实存在的图片路径（出现顺序，最多 limit 张）。
+
+    只接受真实存在的 PNG/JPEG/WebP；相对路径按给定基准目录依次解析。未命中
+    的写法记入 skipped，供调用记录说明为什么没有自动附加。
+    """
+    seen: set[str] = set()
+    found: list[str] = []
+    skipped: list[str] = []
+    for match in _IMAGE_PATH_RE.finditer(materials or ""):
+        raw = match.group(0).strip().strip("`\"'<>()[]{}*")
+        if not raw:
+            continue
+        candidates = ([raw] if os.path.isabs(raw) else
+                      [os.path.join(base, raw) for base in bases if base])
+        resolved = ""
+        for candidate in candidates:
+            if os.path.isfile(candidate):
+                resolved = os.path.realpath(candidate)
+                break
+        if not resolved:
+            skipped.append(raw)
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if len(found) >= limit:
+            skipped.append(raw)
+            continue
+        found.append(resolved)
+    return found, skipped
+
+
+def visual_review_facts(intent: dict, images: list[dict] | None,
+                        *, downgrade_reason: str = "") -> dict:
+    """把视觉准入结论与真实附加的图片合成落盘事实。
+
+    `satisfied` 只在“判定需要视觉 + 确实带图”时为 true；文字降级必须带理由，
+    并显式留下 `downgrade`，不能悄悄把文字结论记成视觉评审。
+    """
+    facts = dict(intent or {})
+    facts["schema"] = "copilot-visual-review/v1"
+    facts["image_count"] = len(images or [])
+    facts["images"] = image_public_metadata(images)
+    facts["images_sha256"] = images_digest(images) if images else ""
+    if facts.get("required") and images:
+        facts["satisfied"] = True
+    else:
+        facts["satisfied"] = False
+    if downgrade_reason:
+        facts["downgrade"] = {"allowed": True, "reason": downgrade_reason}
+    return facts
+
+
+def _payload_input(materials: str, images: list[dict] | None) -> object:
+    """文本时保持字符串；有图片时用 Responses API 的 content 块数组。"""
+    if not images:
+        return materials
+    content = [{"type": "input_text", "text": materials}]
+    for item in images:
+        content.append({"type": "input_image",
+                        "image_url": item["data_url"]})
+    return [{"role": "user", "content": content}]
+
+
+IMAGE_DELIVERY_SCHEMA = "copilot-image-delivery/v1"
+
+
+def _data_url_bytes(value: object) -> bytes | None:
+    """从 data URL 还原图片字节；格式不合法时返回 None（不猜测）。"""
+    if not isinstance(value, str) or not value.startswith("data:"):
+        return None
+    head, sep, data = value.partition(",")
+    if not sep or ";base64" not in head:
+        return None
+    try:
+        return base64.b64decode(data, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+
+
+def payload_image_facts(payload: object) -> dict:
+    """直接从**最终出站请求体**统计 input_image 块及其真实字节指纹。
+
+    只校验调用前构造的 payload 不能证明“发给上游的请求带了图”：本函数对即将
+    交给传输层的同一个对象逐块解码 base64、重算 SHA-256，并与登记图片按顺序
+    对照。任何数量、顺序、字节不一致都判 `verified=false`，不降级为“有图即可”。
+    """
+    blocks: list[dict] = []
+    raw_input = payload.get("input") if isinstance(payload, dict) else None
+    if isinstance(raw_input, list):
+        for message in raw_input:
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") != "input_image":
+                    continue
+                data = _data_url_bytes(block.get("image_url"))
+                blocks.append({
+                    "type": "input_image",
+                    "decoded": data is not None,
+                    "bytes": len(data or b""),
+                    "sha256": (hashlib.sha256(data).hexdigest()
+                               if data is not None else ""),
+                })
+    return {
+        "count": len(blocks),
+        "sha256": [block["sha256"] for block in blocks],
+        "blocks_decodable": all(block["decoded"] for block in blocks),
+    }
+
+
+def verify_payload_images(payload: object, images: list[dict] | None) -> dict:
+    """对照登记图片与最终 payload：数量、顺序、字节摘要必须完全一致。"""
+    facts = payload_image_facts(payload)
+    expected = [str(item.get("sha256") or "") for item in images or []]
+    reasons: list[str] = []
+    if not expected:
+        reasons.append("no-images-registered")
+    if not facts["blocks_decodable"]:
+        reasons.append("image-block-undecodable")
+    if facts["count"] != len(expected):
+        reasons.append("image-count-mismatch")
+    if facts["sha256"] != expected:
+        reasons.append("image-sha-mismatch")
+    verified = bool(expected) and not reasons
+    return {
+        "schema": IMAGE_DELIVERY_SCHEMA,
+        "payload_image_count": facts["count"],
+        "payload_images_sha256": facts["sha256"],
+        "expected_images_sha256": expected,
+        "verified": verified,
+        "reason": ",".join(reasons),
+    }
+
+
+def image_delivery(images: list[dict] | None, payload: object | None, *,
+                   received: bool = False, basis: str = "",
+                   failure: dict | None = None) -> dict:
+    """图片交付三态：登记路径 → 请求附着 → 上游成功响应（不是“模型看见”）。
+
+    - `path_registered`：调用方给出的文件被读取并算出指纹；只有路径或文件名
+      不算交付。
+    - `payload_attached`：最终出站请求体里确有同数量、同顺序、同字节的
+      `input_image` 块；未校验通过时调用不得发送。
+    - `received_by_model`：仅在同一次尝试“带图请求 + 上游返回成功响应”时为真，
+      basis 明确写成上游接受并响应，不宣称模型解析了像素或给出了视觉判断。
+    """
+    public = image_public_metadata(images)
+    attached = (verify_payload_images(payload, images)
+                if payload is not None else {
+                    "schema": IMAGE_DELIVERY_SCHEMA,
+                    "payload_image_count": 0,
+                    "payload_images_sha256": [],
+                    "expected_images_sha256": [item["sha256"] for item in public],
+                    "verified": False,
+                    "reason": "payload-not-built",
+                })
+    confirmed = bool(received and attached.get("verified") and public)
+    return {
+        "schema": IMAGE_DELIVERY_SCHEMA,
+        "path_registered": {
+            "count": len(public),
+            "names": [item["name"] for item in public],
+            "sha256": [item["sha256"] for item in public],
+        },
+        "payload_attached": attached,
+        "received_by_model": {
+            "confirmed": confirmed,
+            "basis": (str(basis) if confirmed and basis else
+                      ("no-image-payload" if not public else
+                       "not-confirmed")),
+            "note": ("仅表示上游接受了带图请求并返回成功响应；不证明模型解析了"
+                     "像素，也不代替审查结论。"),
+        },
+        "failure": failure or None,
+    }
+
+def assert_responses_api_compat(payload: dict) -> None:
+    """GPT-6.2 推理模型不接受采样参数；出现即视为请求构造错误。"""
+    for key in UNSUPPORTED_PARAMS:
+        if key in payload:
+            raise CognitionUsageError(
+                "cognition_unsupported_param",
+                f"请求体包含推理模型不支持的参数 {key}；不要发送采样参数。")
+    include = payload.get("include")
+    if isinstance(include, list) and any("logprobs" in str(item) for item in include):
+        raise CognitionUsageError(
+            "cognition_unsupported_param",
+            "请求体 include 含 logprobs；认知不请求 token 概率。")
+
+
+def assert_zero_tool(payload: object, _path: str = "payload") -> None:
+    """能力级零工具校验：任何工具定义键都视为安全事件。"""
+    if isinstance(payload, dict):
+        for key, value in payload.items():
+            if str(key) in TOOL_KEYS:
+                raise CognitionUsageError(
+                    "cognition_tools_in_payload",
+                    f"请求体 {_path}.{key} 含工具定义；零工具不变量被破坏。")
+            assert_zero_tool(value, f"{_path}.{key}")
+    elif isinstance(payload, list):
+        for index, value in enumerate(payload):
+            assert_zero_tool(value, f"{_path}[{index}]")
+    if _path == "payload" and payload.get("tool_choice") != "none":
+        raise CognitionUsageError(
+            "cognition_tool_choice_invalid",
+            "请求体必须显式 tool_choice=\"none\"。")
+
+
+# ── 响应校验 ───────────────────────────────────────────────────────────────
+def extract_text(payload: dict) -> str:
+    return _raw_output_text(payload).strip()
+
+
+def _raw_output_text(payload: dict) -> str:
+    """按上游原样拼接 output_text（不裁剪、不改写）。"""
+    parts = []
+    for item in payload.get("output") or []:
+        if not isinstance(item, dict) or item.get("type") != "message":
+            continue
+        for chunk in item.get("content") or []:
+            if isinstance(chunk, dict) and chunk.get("type") == "output_text":
+                parts.append(chunk.get("text") or "")
+    return "".join(parts)
+
+
+def find_unexpected_output(payload: dict) -> list[dict]:
+    """`message` / `reasoning` 之外的一切 output 类型都按非良性处理。"""
+    found = []
+    output = payload.get("output")
+    if isinstance(output, list):
+        for item in output:
+            if isinstance(item, dict) and item.get("type") not in BENIGN_OUTPUT_TYPES:
+                found.append({"type": item.get("type"),
+                              "name": item.get("name")})
+    if payload.get("tool_choice") not in (None, "none"):
+        found.append({"type": "unexpected_tool_choice",
+                      "name": str(payload.get("tool_choice"))})
+    return found
+
+
+def _activity_nonzero(value: object) -> bool:
+    """递归判断工具用量是否真的发生：全零计数视为未使用。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value > 0
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, dict):
+        return any(_activity_nonzero(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_activity_nonzero(item) for item in value)
+    return bool(value)
+
+
+def find_tool_activity(payload: dict) -> list[dict]:
+    """上游回显的工具定义或真实工具用量；全零用量（如 image_gen/web_search）不算。
+
+    GPT-6.2 响应固定回显 `tools` 与 `tool_usage` 计数（全零）；只有出现工具定义或
+    非零用量时才说明 Provider 侧可能启用了工具，按安全事件拒绝。
+    """
+    found: list[dict] = []
+    tools = payload.get("tools")
+    if isinstance(tools, list) and tools:
+        found.append({"type": "tools_echo", "name": str(len(tools))})
+    usage = payload.get("tool_usage")
+    if isinstance(usage, dict):
+        for name, stats in usage.items():
+            if _activity_nonzero(stats):
+                found.append({"type": "tool_usage", "name": str(name)})
+    elif _activity_nonzero(usage):
+        found.append({"type": "tool_usage", "name": type(usage).__name__})
+    return found
+
+
+def response_problem(payload: dict) -> str | None:
+    status = str(payload.get("status") or "").lower()
+    err = payload.get("error")
+    if err:
+        detail = err.get("message") if isinstance(err, dict) else str(err)
+        return f"response error: {_safe_detail(detail)}"
+    if not status:
+        return "response status missing"
+    if status not in ("completed", "succeeded"):
+        inc = payload.get("incomplete_details")
+        return (f"response status={status}"
+                + (f" incomplete_details={inc}" if inc else ""))
+    if payload.get("incomplete_details"):
+        return f"response incomplete_details={payload.get('incomplete_details')}"
+    output = payload.get("output")
+    if not isinstance(output, list) or not output:
+        return "response output missing"
+    for item in output:
+        if not isinstance(item, dict):
+            return f"malformed output item: {type(item).__name__}"
+        if item.get("type") != "message":
+            continue
+        message_status = str(item.get("status") or "").lower()
+        if message_status and message_status != "completed":
+            return f"message status={message_status}"
+        content = item.get("content")
+        if content is not None and not isinstance(content, list):
+            return "malformed message content"
+        for chunk in content or []:
+            if not isinstance(chunk, dict):
+                return f"malformed content item: {type(chunk).__name__}"
+            if chunk.get("type") == "output_text" and not isinstance(
+                    chunk.get("text", ""), str):
+                return "output_text is not a string"
+    return None
+
+
+def _quota_signal(status: int, payload: object) -> dict | None:
+    code = ""
+    if isinstance(payload, dict):
+        err = payload.get("error")
+        if isinstance(err, dict):
+            code = str(err.get("code") or err.get("type") or "")
+        else:
+            code = str(payload.get("code") or "")
+    if status == 429 or code in ("usage_limit_reached", "model_cooldown"):
+        return {"status": status, "code": code or "unknown"}
+    return None
+
+
+def _header_lookup(headers, name: str) -> str:
+    """大小写不敏感地读取单个响应头；只返回值，不记录整组头。"""
+    if headers is None:
+        return ""
+    try:
+        value = headers.get(name)
+        if value:
+            return str(value).strip()
+    except (AttributeError, TypeError):
+        pass
+    try:
+        items = headers.items()
+    except (AttributeError, TypeError):
+        return ""
+    target = name.lower()
+    for key, value in items:
+        if str(key).lower() == target and value:
+            return str(value).strip()
+    return ""
+
+
+def _parse_retry_after_date(value: str) -> int | None:
+    """RFC 7231 HTTP-date → 距现在的秒数（≥1）。
+
+    时区缺失按 UTC 解释（HTTP-date 规定为 GMT）；已过去的时间或无法解析的值返回
+    None，由本地退避策略兜底——不把过去时间当成"立即重试"，也不猜时区。
+    """
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    try:
+        delta = (parsed - datetime.now(timezone.utc)).total_seconds()
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if delta <= 0:
+        return None
+    return max(1, int(round(delta)))
+
+
+def _retry_after_seconds(headers, payload: object,
+                         raw_out: dict | None = None) -> int | None:
+    """提取 Retry-After（秒），优先响应头，其次错误体里的 headers。
+
+    支持三种形式：数值秒、`retry-after-ms`（毫秒）、RFC 7231 HTTP-date（换算为
+    剩余秒数）。HTTP-date 已过期或取值无法解析时返回 None —— 由本地退避策略兜底，
+    不猜测、不把过去时间当作"可以立刻重试"。
+
+    `raw_out` 只用于保留原始头部值供审计追溯，不参与判定。
+    """
+    sources = [headers]
+    if isinstance(payload, dict):
+        err = payload.get("error")
+        if isinstance(err, dict):
+            sources.append(err.get("headers"))
+        sources.append(payload.get("headers"))
+    seconds = None
+    for source in sources:
+        if source is None:
+            continue
+        try:
+            items = list(source.items())
+        except (AttributeError, TypeError):
+            continue
+        for key, value in items:
+            key = str(key).lower()
+            if key not in ("retry-after", "retry-after-ms"):
+                continue
+            text = str(value).strip()
+            if raw_out is not None and key == "retry-after" and text \
+                    and not raw_out.get("retry_after_raw"):
+                raw_out["retry_after_raw"] = text
+            try:
+                number = float(text)
+            except (TypeError, ValueError):
+                if key == "retry-after":
+                    dated = _parse_retry_after_date(text)
+                    if dated is not None:
+                        return dated
+                continue
+            if number <= 0:
+                continue
+            if key == "retry-after":
+                return max(1, int(round(number)))
+            if seconds is None:
+                seconds = max(1, int(round(number / 1000.0)))
+    return seconds
+
+
+def _payload_error_message(payload: object) -> str:
+    if isinstance(payload, dict):
+        err = payload.get("error")
+        if isinstance(err, dict):
+            return str(err.get("message") or "")
+        if err:
+            return str(err)
+        return str(payload.get("message") or "")
+    return ""
+
+
+def _payload_error_code(payload: object) -> str:
+    if isinstance(payload, dict):
+        err = payload.get("error")
+        if isinstance(err, dict):
+            return str(err.get("code") or "")
+        return str(payload.get("code") or "")
+    return ""
+
+
+def classify_upstream_failure(status: int, payload: object) -> str:
+    """把一次上游 HTTP 错误映射成稳定分类；只描述事实，不决定重试。
+
+    顺序很重要：`auth_unavailable` 先于 5xx 判定，避免 CPA 冷却被当成认证失效；
+    账户额度/认证/安全终止类结构化错误码先于 5xx 判定，避免被包在 502 里的账户或
+    终止语义触发换模型；408/`request_timeout` 先于过载判定，保留"流在完成前断开"的语义。
+    """
+    code = _payload_error_code(payload).lower()
+    message = (_payload_error_message(payload)
+               + " " + (str((payload or {}).get("error") or "")
+                        if isinstance(payload, dict) else "")).lower()
+    text = f"{code} {message}"
+    status = int(status or 0)
+    if status == 429 or code in ("usage_limit_reached", "model_cooldown"):
+        return UPSTREAM_RATE_LIMIT
+    if "auth_unavailable" in text or "no auth available" in text:
+        # 凭据冷却 / 调度结果：不是认证失效，不得据此轮换凭据或换 Provider。
+        return UPSTREAM_CREDENTIAL_COOLING
+    if code in ACCOUNT_QUOTA_ERROR_CODES or any(
+            token in text for token in ACCOUNT_QUOTA_ERROR_CODES):
+        # 被 5xx 外壳包裹的账户额度/支付错误仍是账户问题，不得换模型。
+        return UPSTREAM_RATE_LIMIT
+    if code in AUTH_ERROR_CODES or any(
+            token in text for token in AUTH_ERROR_CODES):
+        # 同理：包在 5xx 里的凭据/账户失效不是瞬时容量问题。
+        return UPSTREAM_AUTH
+    if code in TERMINAL_REFUSAL_ERROR_CODES or any(
+            token in text for token in TERMINAL_REFUSAL_ERROR_CODES):
+        # 安全终止/用户取消：请求本身被拒，换模型只会重复同一拒绝。
+        return UPSTREAM_CLIENT
+    if status == 408 or code == "request_timeout" \
+            or "stream disconnected before completion" in text \
+            or "stream closed before response.completed" in text:
+        return UPSTREAM_STREAM_TIMEOUT
+    if "server_is_overloaded" in text or "overloaded" in text or status == 529:
+        return UPSTREAM_OVERLOADED
+    if status in (401, 403):
+        return UPSTREAM_AUTH
+    if status in (400, 404, 405, 409, 422):
+        return UPSTREAM_CLIENT
+    return UPSTREAM_SERVER
+
+
+def _upstream_failure_detail(status: int, upstream_code: str,
+                             retry_after: int | None, payload: object,
+                             error_class: str) -> str:
+    """构造脱敏、限长的失败说明；保留诊断所需的原始状态与上游错误码。"""
+    parts = [f"HTTP {status}",
+             f"upstream_code={upstream_code or 'unknown'}",
+             f"class={error_class}"]
+    if retry_after:
+        parts.append(f"Retry-After={retry_after}s")
+    message = _payload_error_message(payload)
+    if message:
+        parts.append("upstream_message=" + _safe_detail(message, 160))
+    hint = {
+        UPSTREAM_OVERLOADED: "上游瞬时容量不足，不是本地认证或配置故障",
+        UPSTREAM_STREAM_TIMEOUT: "上游流在 response.completed 之前断开，本次无有效回复",
+        UPSTREAM_CREDENTIAL_COOLING: "CPA 凭据冷却窗口内的本地拒绝，不是认证失效，不轮换凭据",
+        UPSTREAM_AUTH: "上游认证失败，需人工核实凭据",
+        UPSTREAM_RATE_LIMIT: "上游限流/配额，按 Retry-After 等待",
+        UPSTREAM_SERVER: "上游 5xx 错误",
+        UPSTREAM_CLIENT: "上游拒绝请求本身，需检查请求构造",
+    }.get(error_class, "上游错误")
+    return f"{hint}（{'；'.join(parts)}）；未自动重试、未切换 Provider。"
+
+
+# ── 请求构建与提示词 ───────────────────────────────────────────────────────
+_COMMON_RULES = """- 你没有、也不能使用任何工具；不能读取文件、执行命令、访问网络或修改代码。
+- 只基于本轮材料作答；不得虚构文件、行号、测试结果或工程事实。
+- 无法从材料确认的内容写入 unverified，不得假装已经检查。
+- 你的输出只是判断与建议；ZCode 是工程执行与技术决策主体，不要代替它执行。
+- 只输出一个 JSON 对象（可放在单个 ```json 围栏内），不要输出其他文字。"""
+
+CONSULT_INSTRUCTIONS = """你是 Copilot 的 SOL 现场认知顾问（CONSULT）。你只做一次性高价值判断：
+""" + _COMMON_RULES + """
+
+- 你不承担工程工作：不写代码、不阅读仓库、不跑测试、不做机械式逐行审查。
+- 不要输出逐文件改动清单或实施流水账；只给判断、依据与可执行的下一步。
+- 严格区分三种信息：材料中标注为已采集/已核对的是确定性事实；主代理写下的描述是
+  “声明”（可能已过时或不准）；你的推断属于“推断”。不得把声明或推断当成已验证证据。
+- 对当前方案保持独立：主动挑战未证实的前提、不必要的复杂度、边界条件、回归面与
+  测试缺口，但只在有价值时提出，不为形式完整制造异议。
+
+JSON 结构（所有字段都必须出现；不适用的数组用空数组）：
+{
+  "schema": "copilot-sol-consult/v1",
+  "judgment": "核心判断（一句话结论）",
+  "essence": "问题本质、现状与关键矛盾",
+  "root_cause": "根因判断（依据不足时写“材料不足以判断根因”并说明缺什么）",
+  "root_cause_evidence": "支持根因判断的具体事实/证据",
+  "approach_problems": "当前做法或方案的具体问题（为什么不够）",
+  "strategy": "推荐方向与适用条件",
+  "alternatives": ["至少两个可选路线及其与推荐方案的差别"],
+  "tradeoffs": ["关键取舍：选择什么、放弃什么、代价是什么（必须非空）"],
+  "risks": ["主要风险、隐含依赖与可能遗漏"],
+  "priority": ["优先级与下一步重点"],
+  "next_steps": ["明确的下一步执行指令（可执行、可验证）"],
+  "investigation": ["建议优先核实的调查方向"],
+  "assumptions": ["结论依赖但尚未证实的假设"],
+  "challenges": ["对当前方案/隐含前提的挑战；没有可挑战处给空数组"],
+  "decisions": ["需要用户决定的事项（产品方向/优先级/授权）"],
+  "verify": ["需要重点关注的验证结果或信号"],
+  "reconsult": ["出现哪些新事实时应重新咨询"],
+  "unverified": ["无法从材料确认的事项"]
+}"""
+
+REVIEW_INSTRUCTIONS = """你是 Copilot 的最终独立裁定者（FINAL REVIEW）。你只做一次性独立审查：
+""" + _COMMON_RULES + """
+
+- 你独立判断：最终候选身份与证据是否匹配、证据是否充分、强制完成条件是否逐项满足。
+- 材料里 ZCode 的执行报告是“声明”，不是你的独立验证；你不得宣称自己执行了材料之外
+  的测试，也不得仅凭结论性报告无条件宣布 pass。
+- 非阻塞建议（minor / info）和可选优化不得单独阻止 pass，可写入 residual_risks。
+- 必须逐字复制材料“候选身份”中的 candidate_sha256；不一致的审查无效。
+
+JSON 结构（所有字段都必须出现；不适用的数组用空数组）：
+{
+  "schema": "copilot-sol-final-review/v1",
+  "verdict": "continue" | "pass" | "blocked",
+  "summary": "总体结论（一句话）",
+  "candidate_sha256": "材料中的候选身份摘要，逐字复制",
+  "scope": ["本次审查覆盖的范围"],
+  "criteria": [
+    {"id": "C1", "status": "met" | "not_met" | "unverified",
+     "evidence": "材料中支持该状态的依据"}
+  ],
+  "findings": [
+    {"id": "F1", "severity": "blocking" | "major" | "minor" | "info",
+     "file": "相对路径", "line": 123,
+     "summary": "问题", "evidence": "材料中的依据", "suggestion": "修复建议",
+     "impact": "blocked 时问题的影响（blocking 发现必填）",
+     "release_conditions": ["blocked 时问题在什么条件下解除"]}
+  ],
+  "unverified": ["无法从材料确认、但不属于强制条件的观察"],
+  "residual_risks": ["剩余风险（不阻止 pass 的也列在这里）"],
+  "next_actions": ["continue 时的修复指令；blocked 时的用户待决事项"],
+  "materials_reviewed": ["实际读过的材料章节"]
+}
+
+判定口径：
+- continue：强制条件存在 not_met / unverified，或关键证据不足，或存在 blocking/major
+  缺陷，且存在可执行的修复路径。必须给出具体缺口与 next_actions。
+- pass：全部强制条件 met，候选与证据一致，证据充分可追溯，不存在 blocking/major
+  缺陷。minor/info 建议不阻止 pass。
+- blocked：缺少必要用户授权或重大决策、必要资源无法获得、真实外部限制，且没有安全
+  可行的替代路径。必须说明原因、影响、解除条件（blocking 发现的
+  `release_conditions`）与待决事项（`next_actions`）。"""
+
+MODE_INSTRUCTIONS = {"CONSULT": CONSULT_INSTRUCTIONS,
+                     "REVIEW": REVIEW_INSTRUCTIONS}
+
+
+def normalize_mode(mode: str) -> str:
+    """归一大写并校验模式；未知模式失败关闭。历史 PLAN/THINK 归一到 CONSULT。
+
+    新流程只产生 CONSULT 与 REVIEW 两种模式：CONSULT 是 ZCode 在工程任意阶段主动
+    发起的现场咨询；REVIEW 是任务结束前的最终独立裁定。
+    """
+    value = str(mode or "").strip().upper()
+    if value in CALL_MODES:
+        return value
+    if value in LEGACY_MODE_ALIASES:
+        return LEGACY_MODE_ALIASES[value]
+    raise CognitionUsageError(
+        "cognition_mode_invalid",
+        f"未知模式 {mode!r}；只接受 " + " / ".join(CALL_MODES) + "。")
+
+
+def resolve_model(model: str = "") -> str:
+    """模型解析：显式参数 > `COPILOT_SOL_MODEL` > 默认 SOL；拒绝注册表外模型。
+
+    显式通道只用于选择已注册模型（`gpt-6.2-astra`）。默认仍是 SOL；SOL 发生可
+    归因故障时由调用层用 `FALLBACK_MODEL` 接管**同一次**调用，不写默认值、不切换
+    Provider；显式选择 Astra 时不存在反向回退。
+    """
+    value = str(model or "").strip()
+    if not value:
+        value = str(os.environ.get(MODEL_ENV, "") or "").strip()
+    if not value:
+        value = DEFAULT_MODEL
+    if value not in SUPPORTED_MODELS:
+        raise CognitionUsageError(
+            "cognition_model_unsupported",
+            f"模型 {value!r} 不在支持列表（{', '.join(SUPPORTED_MODELS)}）；"
+            f"默认模型是 {DEFAULT_MODEL}，未发送请求。")
+    return value
+
+
+def model_key(model: str = "", provider: str = "") -> str:
+    """统计/隔离键：`provider:model`。"""
+    return f"{str(provider or PROVIDER).strip()}:{resolve_model(model)}"
+
+
+def primary_model_identity() -> str:
+    """规范主模型标识：部署的默认主模型（经注册表校验）。"""
+    return resolve_model(DEFAULT_MODEL)
+
+
+def build_payload(materials: str, *, mode: str = "CONSULT",
+                  model: str = "", effort: str = REASONING_EFFORT,
+                  max_output_tokens: int | None = DEFAULT_MAX_OUTPUT_TOKENS,
+                  instructions: str = "",
+                  images: list[dict] | None = None) -> dict:
+    """构建 Responses API 请求体；工具字段一律不存在、推理强度固定 high。"""
+    resolved_mode = normalize_mode(mode)
+    validate_materials(materials, resolved_mode)
+    resolved_effort = validate_effort(effort)
+    checked_images = validate_images(images)
+    resolved_model = resolve_model(model)
+    payload = {
+        "model": resolved_model,
+        "input": _payload_input(materials, checked_images),
+        "store": False,
+        "stream": False,
+        "tool_choice": "none",
+        "reasoning": {"effort": resolved_effort},
+    }
+    if max_output_tokens is not None:
+        payload["max_output_tokens"] = int(max_output_tokens)
+    text = instructions or MODE_INSTRUCTIONS[resolved_mode]
+    if text.strip():
+        payload["instructions"] = text
+    assert_zero_tool(payload)
+    assert_responses_api_compat(payload)
+    return payload
+
+
+# ── 材料组织（候选身份、完成条件与证据摘要） ──────────────────────────────
+def candidate_lines(candidate: dict | None) -> list[str]:
+    """把候选身份事实渲染成提示词段落；没有候选时返回空列表。"""
+    if not candidate:
+        return []
+    ordered = ("candidate_sha256", "kind", "git_head", "git_branch",
+               "git_status_sha256", "git_diff_sha256", "tracked_sha256",
+               "changed_files", "apk_sha256", "files", "captured_at",
+               "workspace")
+    lines = ["## 候选身份（由调用方现场计算，只读事实）", ""]
+    for key in ordered:
+        value = candidate.get(key)
+        if value in (None, "", [], {}):
+            continue
+        if isinstance(value, (list, dict)):
+            lines.append(f"- {key}:")
+            lines.append("")
+            lines.append("```json")
+            lines.append(json.dumps(value, ensure_ascii=False, indent=1))
+            lines.append("```")
+        else:
+            lines.append(f"- {key}: {value}")
+    if not candidate.get("candidate_sha256"):
+        lines.append("- candidate_sha256: （缺失：本次调用不能用于最终裁定）")
+    lines.append("")
+    return lines
+
+
+def criteria_lines(criteria: list[dict] | None) -> list[str]:
+    """完成条件清单：最终裁定的逐项对象。"""
+    rows = [item for item in criteria or [] if isinstance(item, dict)]
+    if not rows:
+        return []
+    lines = ["## 强制完成条件（逐项裁定）", ""]
+    for index, item in enumerate(rows, start=1):
+        cid = str(item.get("id") or f"C{index}")
+        text = str(item.get("text") or item.get("description") or "").strip()
+        status = str(item.get("status") or "").strip()
+        suffix = f"（调用方记录状态：{status}）" if status else ""
+        lines.append(f"- {cid}: {text}{suffix}")
+    lines.append("")
+    return lines
+
+
+def validate_criteria(criteria: list[dict] | None) -> list[dict]:
+    """发送前校验强制完成条件清单：id 唯一非空、说明非空。
+
+    没有稳定 id 的条件无法逐项对账，模型漏项或换 id 都会被误当成“全部满足”，
+    因此在发送前就拒绝，而不是事后猜测。
+    """
+    rows: list[dict] = []
+    seen: dict[str, int] = {}
+    for index, item in enumerate(criteria or [], start=1):
+        if not isinstance(item, dict):
+            raise CognitionUsageError("cognition_criteria_invalid",
+                                      f"第 {index} 项不是对象")
+        cid = str(item.get("id") or "").strip()
+        if not cid:
+            raise CognitionUsageError("cognition_criteria_invalid",
+                                      f"第 {index} 项缺少 id")
+        key = cid.casefold()
+        if key in seen:
+            raise CognitionUsageError(
+                "cognition_criteria_duplicate",
+                f"条件 id 重复：{cid!r}（第 {seen[key]} 与第 {index} 项）")
+        seen[key] = index
+        text = str(item.get("text") or item.get("description") or "").strip()
+        if not text:
+            raise CognitionUsageError("cognition_criteria_invalid",
+                                      f"{cid} 缺少条件说明（text）")
+        # 调用方若声明了状态，就原样保留并计入请求指纹：同一条件改状态是另一个请求，
+        # 不能被复用键当成同一个。
+        status = str(item.get("status") or "").strip().lower()
+        if status and status not in CRITERION_STATUSES:
+            raise CognitionUsageError(
+                "cognition_criteria_invalid",
+                f"{cid}: status={status!r} 不在 {CRITERION_STATUSES}")
+        row = {"id": cid, "text": text}
+        if status:
+            row["status"] = status
+        rows.append(row)
+    if not rows:
+        raise CognitionUsageError("cognition_criteria_missing",
+                                  "最终裁定必须提供强制完成条件清单；未提供，未发送请求。")
+    return rows
+
+
+def criteria_identity(criteria: list[dict] | None) -> str:
+    """条件清单的稳定摘要（复用键与记录核对都用它）。"""
+    rows = [[str(item.get("id") or "").strip(),
+             str(item.get("text") or item.get("description") or "").strip(),
+             str(item.get("status") or "").strip().lower()]
+            for item in criteria or [] if isinstance(item, dict)]
+    return hashlib.sha256(
+        _canonical_text(rows).encode("utf-8")).hexdigest()
+
+
+def _canonical_text(payload: object) -> str:
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"))
+
+
+# ── 原始验收合同（C1–C10 单一来源） ────────────────────────────────────────
+# 这十条是原始授权任务的强制完成条件：编号、顺序与文本都不得改写、缩写、重排，
+# 也不得用历史事件顶替。历史事件（H1：首次 `--prune` 删除了 4 个未受管文件）
+# 只在 references/conditions.md 与本仓库文档中单独登记，不占用任何条件编号，
+# 并且不改变 C9 的语义——C9 始终是「通过官方受管机制安全同步运行时」。
+#
+# C2 的清洗（2026-12-11）：v11.1 曾把原始任务 C2「处理原则」第 4 条
+# （历史文档/记录/证据不擅自删除）拼进 C2 正文，形成「历史文档与记录未被删除」，
+# 使它从处理原则变成 C2 的验收子项。原文 C2 的完成要求只有运行时解耦
+# （「最终必须证明：正常 CONSULT 和 FINAL REVIEW 不需要任何 Dot 状态」）。
+# 迁移前历史全集缺失属独立历史风险（H2），在 conditions.md 单独登记，
+# 不并入 C2；C8 仍保留「历史文档与其它能力未被破坏」。
+ORIGINAL_CONDITIONS = (
+    ("C1", "三方架构",
+     "三方职责清晰且代码不越界：ChatGPT 定目标/条件/授权；ZCode 唯一工程执行与技术决策；"
+     "Copilot+SOL 仅提供 CONSULT 建议与 FINAL REVIEW 裁定，不接管执行、技术决策、"
+     "任务计划或进度管理"),
+    ("C2", "完全解除 Dot 运行依赖",
+     "Dot 运行时依赖已被完整移除：路由/浏览器通信、任务登记与 Task ID、合同、"
+     "PLAN/CONSULT/PARTIAL 接管、POST_PASS_REVIEW、CLOSED/PASS 治理闭环、发送许可/租约/"
+     "ACK/上下文同步、跨会话交接、G1–G3 与 Hook 状态机；CONSULT 与 FINAL REVIEW 无需"
+     "任何 Dot 状态即可完成"),
+    ("C3", "直接 SOL CONSULT",
+     "Copilot 支持任意阶段可发起 SOL 现场 CONSULT，材料包含目标与条件、当前状态/候选、"
+     "尝试与结果、代码/日志/测试证据、问题与分歧、具体问题；SOL 输出问题本质、根因与"
+     "依据、当前方案问题、可选路线与优先级、风险取舍、明确下一步；CONSULT 是建议而非"
+     "审批，ZCode 核实后自主决定"),
+    ("C4", "FINAL REVIEW 独立裁定",
+     "宣告 PASS/BLOCKED 前必须 FINAL REVIEW，绑定最终候选身份、评审范围、强制条件、"
+     "测试/构建证据、SHA-256、未验证项与剩余风险；只能输出 CONTINUE（含缺口与修复"
+     "方向）、PASS（全部强制条件 met、证据适用于该候选、无实质缺陷且非阻塞建议不阻止 "
+     "PASS）、BLOCKED（真实阻塞、无安全替代、含原因/证据/影响/解除条件）"),
+    ("C5", "主模型身份与可靠性",
+     "使用当前配置的指定 SOL 主模型且不替换模型/不新增 Provider；每次正式调用核验 "
+     "requested_model、actual_model、fallback 与原始结果；有效主模型调用要求 "
+     "requested==actual 且 fallback=false，以运行期回显而非配置名或模型自述为证；"
+     "失败如实报告、兜底标记为无效裁定、原文完整保留、解析失败不伪造裁定、不重复"
+     "相同请求冒充成功"),
+    ("C6", "候选与证据绑定",
+     "候选/证据绑定：旧 PASS 不沿用到新 commit/APK 或实质变化代码；执行报告不得被"
+     "描述为独立验证；未验证条件不得标记为已通过；候选变化时须判断既有评审是否仍适用"),
+    ("C7", "不建立替代治理",
+     "未新建治理系统：无任务台账/Task ID/状态机、无默认 PLAN、无固定 Reviewer 或审批"
+     "角色、无任务调度/进度管理、无浏览器桥、无自动提醒/Hook/Dot 替代代理、无 "
+     "POST_PASS_REVIEW、无重复状态同步；仅保留 SOL CONSULT、FINAL REVIEW 与必要的调用"
+     "可靠性"),
+    ("C8", "测试与回归",
+     "测试覆盖：直接 CONSULT；真实指定 SOL 调用；requested==actual；fallback=false；"
+     "原始结果完整；CONSULT 输出有效分析与下一步；FINAL REVIEW 正确返回 CONTINUE/PASS/"
+     "BLOCKED；候选变化使旧评审失效；调用失败不产生假 PASS；兜底不被当作有效裁定；"
+     "非阻塞建议不阻止 PASS；SOL PASS 不产生额外授权；所有正常调用不含 Dot 依赖；"
+     "历史文档与其它能力未被破坏"),
+    ("C9", "运行时安全同步",
+     "经受管的现有同步机制下发到官方运行时：只动 Copilot 受管文件、不改其它 Skill/"
+     "全局配置/凭据；下发前核对目标与差异；下发后逐文件 SHA-256 复核并做运行时一致性"
+     "检查；运行时版本等于源码版本"),
+    ("C10", "真实 SOL 最终裁定",
+     "Copilot 实际调用指定 SOL 主模型对最终候选做独立 FINAL REVIEW，提供候选身份/版本/"
+     "改动文件/条件逐项结果/测试与运行证据/requested_model/actual_model/fallback/"
+     "原始结果/裁定；可修缺口回 CONTINUE 而非提前结束；只有全部强制条件满足且真实 "
+     "SOL PASS 才可结束"),
+)
+ORIGINAL_CONDITION_IDS = tuple(item[0] for item in ORIGINAL_CONDITIONS)
+ORIGINAL_CONDITION_TITLES = {cid: title for cid, title, _t in ORIGINAL_CONDITIONS}
+ORIGINAL_CONDITION_TEXTS = {cid: text for cid, _t, text in ORIGINAL_CONDITIONS}
+ORIGINAL_CONDITIONS_SHA256 = hashlib.sha256(
+    _canonical_text([[cid, text] for cid, _t, text in ORIGINAL_CONDITIONS]
+                    ).encode("utf-8")).hexdigest()
+CONTRACT_MODE = "original"
+
+
+def original_criteria() -> list[dict]:
+    """原始合同的调用清单；status 由调用方按现场事实另行填写，不在合同里预填。"""
+    return [{"id": cid, "text": text} for cid, _t, text in ORIGINAL_CONDITIONS]
+
+
+def _contract_text(value: object) -> str:
+    """合同文本比较口径：折叠空白，避免换行/缩进差异被当成改写，但词句必须一致。"""
+    return " ".join(str(value or "").split())
+
+
+def criteria_contract_problems(criteria: list[dict] | None) -> list[str]:
+    """条件清单与原始合同的差异：空列表表示一致（或完全不含 C1–C10）。
+
+    C1–C10 是保留编号：任何传入清单只要使用其中任一编号，就必须整体、按原顺序、
+    逐字使用原始文本。这样历史上把 C9 改写成事故叙述、或把 C10 提前标成完成，
+    都会在发送前被拒绝，而不是靠事后人工比对。
+    """
+    rows = [item for item in criteria or [] if isinstance(item, dict)]
+    ids = [str(item.get("id") or "").strip().upper() for item in rows]
+    if not any(cid in ORIGINAL_CONDITION_TEXTS for cid in ids):
+        return []
+    problems: list[str] = []
+    if not all(cid in ORIGINAL_CONDITION_TEXTS for cid in ids):
+        problems.append("contract-mixed-ids")
+    if ids != list(ORIGINAL_CONDITION_IDS):
+        problems.append("contract-id-set-mismatch")
+    for row, cid in zip(rows, ids):
+        want = ORIGINAL_CONDITION_TEXTS.get(cid)
+        if want is None:
+            continue
+        got = _contract_text(row.get("text") or row.get("description"))
+        if got != _contract_text(want):
+            problems.append(f"contract-text-drift:{cid}")
+    return problems
+
+
+def validate_contract_criteria(criteria: list[dict] | None) -> list[dict]:
+    """contract 模式发送前的硬校验：不一致直接拒绝，不发送请求。"""
+    problems = criteria_contract_problems(criteria)
+    if problems:
+        raise CognitionUsageError(
+            "criteria_contract_mismatch",
+            "条件清单与原始合同不一致（" + ", ".join(problems) + "）：C1–C10 是保留"
+            "编号，只能整体按原顺序使用原始文本（`--criteria original`）；不得改写、"
+            "缩写、重排，也不得用历史事件替换某个条件。未发送请求。")
+    return list(criteria or [])
+
+
+
+REQUEST_INPUT_FIELDS = ("mode", "materials_sha256", "candidate_sha256", "model",
+                        "images_sha256", "context_sha256", "question_sha256",
+                        "criteria_sha256")
+
+
+def request_input_facts(*, mode: str, materials_sha256: str,
+                        candidate_sha256: str, model: str,
+                        images_sha256: str = "", context: str = "",
+                        question: str = "", criteria: list[dict] | None = None
+                        ) -> dict:
+    """把一次请求的全部输入折成可持久化的字段（不含原文，只留摘要）。
+
+    背景与问题是材料之外的判断条件：同一份材料换了问题就是另一个请求。
+    """
+    return {
+        "mode": normalize_mode(mode),
+        "materials_sha256": str(materials_sha256 or ""),
+        "candidate_sha256": str(candidate_sha256 or ""),
+        "model": str(model or ""),
+        "images_sha256": str(images_sha256 or ""),
+        "context_sha256": hashlib.sha256(
+            str(context or "").strip().encode("utf-8")).hexdigest(),
+        "question_sha256": hashlib.sha256(
+            str(question or "").strip().encode("utf-8")).hexdigest(),
+        "criteria_sha256": criteria_identity(criteria),
+    }
+
+
+def request_key_from_inputs(inputs: dict) -> str:
+    """从持久化的输入字段重算请求指纹（记录复核与首次调用同一算法）。"""
+    payload = {key: str((inputs or {}).get(key) or "")
+               for key in REQUEST_INPUT_FIELDS}
+    payload["mode"] = normalize_mode(payload["mode"])
+    return hashlib.sha256(
+        _canonical_text(payload).encode("utf-8")).hexdigest()
+
+
+def request_identity(**kwargs) -> str:
+    """一次请求的完整有效指纹：材料、候选、模型、图片、背景、问题、条件。"""
+    return request_key_from_inputs(request_input_facts(**kwargs))
+
+
+def build_prompt(materials: str, *, mode: str = "CONSULT",
+                 question: str = "", candidate: dict | None = None,
+                 criteria: list[dict] | None = None,
+                 context: str = "") -> str:
+    """拼装一次完整上下文：可选背景 + 候选身份 + 完成条件 + 材料 + 本次问题。"""
+    resolved = normalize_mode(mode)
+    lines = [f"# Copilot SOL {resolved} 材料", ""]
+    if str(context or "").strip():
+        lines += ["## 任务背景（调用方声明）", "", str(context).strip(), ""]
+    lines += candidate_lines(candidate)
+    if resolved == "REVIEW":
+        lines += criteria_lines(criteria)
+        lines += [
+            "## 主代理提交的最终候选材料",
+            "",
+            "以下内容由 ZCode 整理，属于执行报告与证据摘要，不是你的独立验证。",
+            "",
+            str(materials).strip(),
+            "",
+            "## 裁定要求",
+            "",
+            "逐项对照强制完成条件给出 met/not_met/unverified；`criteria` 必须与上方条件"
+            "清单逐一对应（不增、不减、不重复），每项都要写依据；判断候选身份与证据是否"
+            "一致；非阻塞建议不得单独阻止 pass。",
+            "",
+            "**一次评审给全**：请在本次回复里一次性给出裁定、全部发现与全部下一步，"
+            "不要把这份材料已经能判断的问题留到下一轮“逐步发现”。只有材料本身缺少"
+            "可供独立核验的原始件时，才把它写进 `unverified` 并明确指出缺什么，"
+            "不得据此推断“已验证”，也不得据此虚构 blocking 之外的新证据。",
+            "",
+            REVIEW_OUTPUT_CONTRACT,
+            "",
+        ]
+        return "\n".join(lines)
+    lines += [
+        "## 本次需要判断的事项",
+        "",
+        str(question or "").strip()
+        or "(未指定：请围绕材料给出本次最需要判断的事项)",
+        "",
+        "## 主代理整理的现场材料",
+        "",
+        str(materials).strip(),
+        "",
+        "## 输入要求",
+        "",
+        "材料应包含：原始目标与完成条件、当前工程状态与候选身份、已确认事实、"
+        "已尝试方案及结果、必要证据摘要、当前问题与约束。不要附完整仓库、冗长日志、"
+        "重复报告或无关历史；已确认的事实不要重复调查。",
+        "",
+        "## 输出要求",
+        "",
+        "给出问题本质、根因判断、方案比较、风险与明确的下一步执行指令。"
+        "未知项写入 unverified。你的输出是认知输入，由 ZCode 主 agent 决定是否采纳"
+        "以及如何实现。",
+        "",
+        CONSULT_OUTPUT_CONTRACT,
+        "",
+    ]
+    return "\n".join(lines)
+
+
+CONSULT_OUTPUT_CONTRACT = """## 输出契约（CONSULT）
+
+只输出**单个 JSON 对象**（可放在一个 ```json 围栏内），不要附加任何叙述。字段：
+
+- `schema`: 固定为 `copilot-sol-consult/v1`
+- `judgment`（字符串，必填）：本次核心判断
+- `essence`（字符串，必填）：问题本质
+- `root_cause`（字符串，必填）：根因判断
+- `root_cause_evidence`（字符串，必填）：根因依据（哪条已核实事实支持它）
+- `approach_problems`（字符串，必填）：当前做法/方案的具体问题
+- `goal_understanding`：对目标与完成条件的理解
+- `strategy`：推荐路线（`priority` 为空时必填）
+- `alternatives`（字符串数组，必填）：至少两个可选路线及差别
+- `tradeoffs`（字符串数组，必填）：代价与权衡（非空）
+- `risks`（字符串数组，必填）：风险与失败模式
+- `priority`：优先级排序（`strategy` 为空时必填）
+- `next_steps`（字符串数组，必填）：**可执行的下一步**（做什么、怎么验证）
+- `investigation`：还需要什么证据/调查
+- `assumptions`：你依据的假设
+- `challenges`：值得挑战的前提
+- `decisions`：需要 ZCode 决定的事项
+- `verify`：如何验证本轮结论
+- `reconsult`：什么情况下应再次咨询
+- `unverified`：无法从材料确认的项
+
+硬性要求：`judgment`、`essence`、`root_cause`、`root_cause_evidence`、`approach_problems`
+必须非空；`alternatives` **至少两项**、`tradeoffs` 非空、`risks`、`next_steps` 各至少一项；
+`strategy` 与 `priority` 至少有一项非空（推荐路线或排序依据）。
+缺少任一项的回复会被
+拒绝消费（原文仍会进失败记录）。证据不足时把结论写进 `unverified` 并说明需要什么
+证据；`root_cause` 若确实无法判断，写"材料不足以判断根因"并在 `unverified` 说明
+缺什么——不要编造根因，也不要留空。"""
+
+REVIEW_OUTPUT_CONTRACT = """## 输出契约（FINAL REVIEW）
+
+只输出**单个 JSON 对象**（可放在一个 ```json 围栏内），不要附加任何叙述。字段：
+
+- `schema`: 固定为 `copilot-sol-final-review/v1`
+- `candidate_sha256`（必填）：**逐字复制**上方候选身份中的 `candidate_sha256`
+- `verdict`（必填）：`continue` / `pass` / `blocked` 之一
+- `summary`：裁定理由摘要
+- `scope`（字符串数组）：实际审查的范围
+- `criteria`（对象数组，必填）：**与上方条件清单逐项对应**，
+  `{"id": "C1", "status": "met|not_met|unverified", "evidence": "依据"}`
+- `findings`（对象数组）：`{"id": "F1", "severity": "blocking|major|minor|info", "file": "...", "line": 0, "summary": "...", "evidence": "...", "suggestion": "...", "impact": "blocking 时的影响", "release_conditions": ["解除条件"]}`
+- `unverified`（字符串数组）：无法验证的事项
+- `residual_risks`（字符串数组）：剩余风险
+- `next_actions`（字符串数组）：CONTINUE 时**必须**给出可执行修复方向；BLOCKED 时必须列出需要用户决定或提供的事项
+- `materials_reviewed`（字符串数组）：实际阅读的材料项
+
+硬性要求：`criteria` 不得漏项、重复或出现清单外的 id，**每项都要写依据**；
+`summary` 与 `scope` 必须非空；`continue` 必须有 `next_actions`（包括由 pass 降级而来的
+continue）；`blocked` 必须有 blocking 发现，且同时写明摘要、材料依据、`impact`（影响）与
+`release_conditions`（缺任一项即拒绝消费）。
+判定口径：所有强制完成条件 met、证据适用于该候选、无 blocking/major 实质缺陷才可
+`pass`；`minor`/`info` 建议不阻止 pass；存在可行修复路径时用 `continue`；只有缺少授权/
+决策、必要资源不可得或真实外部限制且无安全替代时才 `blocked`。
+
+能力边界（先说明再裁定）：你是零工具、单轮评审者，不能执行命令、读取仓库、重算
+哈希或复算 HTTP 信封。材料给出的候选身份、逐文件 SHA-256、测试输出与调用记录是
+你的全部依据。凡是必须由执行者现场复算才能确认的结论，写进 `unverified` 并说明需要
+哪一份原始件；不得把“材料声称”写成“已独立验证”。`severity` 只接受
+`blocking|major|minor|info`（`critical` 按 blocking 处理）。
+
+一次给全：同一份材料的全部发现、全部 `next_actions` 与全部 `unverified` 必须在
+本次回复内一次性给出，不得分批保留。"""
+
+
+def prompt_digest(prompt: str) -> str:
+    """完整提示词的摘要（审计与去重用）。"""
+    return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+
+
+# ── 输出解析（严格 JSON，允许单个围栏；不做叙述猜测） ──────────────────────
+def _agenda_normalize_placeholder() -> None:  # pragma: no cover - 占位
+    pass
+
+
+CONSULT_TEXT_FIELDS = ("judgment", "essence", "root_cause", "root_cause_evidence",
+                       "approach_problems", "strategy", "goal_understanding")
+CONSULT_LIST_FIELDS = ("alternatives", "tradeoffs", "risks", "priority",
+                       "next_steps", "investigation", "assumptions",
+                       "challenges", "decisions", "verify", "reconsult",
+                       "unverified")
+
+
+def normalize_consult(data: dict) -> dict:
+    """校验并归一化 CONSULT 输出。
+
+    有效咨询必须同时给出核心判断与**可执行下一步**；只有空泛结论、没有根因/本质/
+    路线依据的回复不构成有效输入，直接拒绝消费（原文仍会进失败记录）。
+    """
+    if data.get("schema") != CONSULT_SCHEMA:
+        raise CognitionResponseError("cognition_schema_mismatch",
+                                     f"schema={data.get('schema')!r}")
+    result: dict = {}
+    for key in CONSULT_TEXT_FIELDS:
+        value = data.get(key)
+        if value is None:
+            result[key] = ""
+        elif isinstance(value, str):
+            result[key] = value.strip()
+        else:
+            raise CognitionResponseError(
+                "cognition_consult_field_invalid", f"{key} 必须是字符串")
+    for key in CONSULT_LIST_FIELDS:
+        result[key] = _string_list(data.get(key), key)
+    if not result["judgment"]:
+        raise CognitionResponseError(
+            "cognition_consult_incomplete", "judgment 为空：回复没有核心判断。")
+    if not result["essence"]:
+        raise CognitionResponseError(
+            "cognition_consult_incomplete",
+            "essence 为空：CONSULT 必须说明问题的本质，不能只给做法。")
+    if not result["next_steps"]:
+        raise CognitionResponseError(
+            "cognition_consult_incomplete",
+            "next_steps 为空：CONSULT 必须给出可执行的下一步。")
+    missing = [key for key in ("root_cause", "root_cause_evidence",
+                               "approach_problems") if not result[key]]
+    if missing:
+        raise CognitionResponseError(
+            "cognition_consult_incomplete",
+            f"{'/'.join(missing)} 为空：CONSULT 必须给出根因、根因依据与当前做法的"
+            "问题；依据不足时写明未知，但不能留空。")
+    if len(result["alternatives"]) < 2:
+        raise CognitionResponseError(
+            "cognition_consult_incomplete",
+            "alternatives 少于两项：CONSULT 必须给出至少两个可选路线及取舍，"
+            "只给单一路线不构成方案比较。")
+    if not result["tradeoffs"]:
+        raise CognitionResponseError(
+            "cognition_consult_incomplete",
+            "tradeoffs 为空：CONSULT 必须写明各路线的关键取舍（代价/收益/失败模式）。")
+    if not result["risks"]:
+        raise CognitionResponseError(
+            "cognition_consult_incomplete",
+            "risks 为空：CONSULT 必须给出风险与失败模式。")
+    if not result["strategy"] and not result["priority"]:
+        raise CognitionResponseError(
+            "cognition_consult_incomplete",
+            "strategy 与 priority 都为空：CONSULT 必须指出推荐路线，或给出可选"
+            "路线的优先级排序依据。")
+    return result
+
+
+def parse_consult_output(text: str) -> dict:
+    cleaned = str(text or "").lstrip("\ufeff").strip()
+    if not cleaned:
+        raise CognitionResponseError("cognition_output_empty", "输出为空")
+    return normalize_consult(_parse_json_text(cleaned, CONSULT_SCHEMA))
+
+
+def _criteria_normalize(value: object) -> list[dict]:
+    """完成条件逐项结果：严格结构，未知状态拒绝消费。"""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise CognitionResponseError("cognition_criteria_invalid",
+                                     "criteria 必须是对象数组")
+    rows: list[dict] = []
+    for index, item in enumerate(value, start=1):
+        if not isinstance(item, dict):
+            raise CognitionResponseError("cognition_criteria_invalid",
+                                         f"第 {index} 项不是对象")
+        cid = _text(item.get("id"))
+        if not cid:
+            raise CognitionResponseError("cognition_criteria_invalid",
+                                         f"第 {index} 项缺少 id")
+        status = _text(item.get("status")).lower()
+        if status not in CRITERION_STATUSES:
+            raise CognitionResponseError(
+                "cognition_criteria_invalid",
+                f"{cid}: status={status!r} 不在 {CRITERION_STATUSES}")
+        rows.append({"id": cid, "status": status,
+                     "evidence": _text(item.get("evidence"))})
+    return rows
+
+
+def normalize_review(data: dict, *, expected_ids: list[str] | None = None) -> dict:
+    """校验并归一化 FINAL REVIEW 输出，并对 pass 做确定性 fail-closed 收窄。
+
+    - verdict 只能是 continue / pass / blocked；
+    - `criteria` 必须与请求条件逐项对应：不得漏项、重复或出现未知 id，每项要有依据；
+    - pass 额外要求：全部 met、没有 blocking/major；
+    - CONTINUE 必须给出可执行下一步；BLOCKED 必须有 blocking 发现（缺说明即拒绝消费）；
+    - 不满足时把 pass 降级为 continue（`verdict_adjusted` 留痕），绝不反过来升格；
+    - minor/info 建议不阻止 pass（非阻塞建议不是缺陷）。
+    """
+    if data.get("schema") != REVIEW_SCHEMA:
+        raise CognitionResponseError("cognition_schema_mismatch",
+                                     f"schema={data.get('schema')!r}")
+    verdict = _text(data.get("verdict")).lower()
+    if verdict not in VERDICTS:
+        raise CognitionResponseError("cognition_verdict_invalid",
+                                     repr(data.get("verdict")))
+    # 原始裁词单独留痕：降级后 verdict 变成 continue，报告仍需如实展示“模型原本
+    # 说了什么”和“为什么无效”，否则人读报告可能把降级结果误当模型结论。
+    verdict_original = verdict
+    findings_raw = data.get("findings")
+    if findings_raw is None:
+        findings_raw = []
+    if not isinstance(findings_raw, list) or any(
+            not isinstance(item, dict) for item in findings_raw):
+        raise CognitionResponseError("cognition_findings_invalid",
+                                     "findings 必须是对象数组")
+    findings: list[dict] = []
+    used_ids: set[str] = set()
+    for index, item in enumerate(findings_raw, start=1):
+        raw_id = item.get("id")
+        if raw_id is not None and not isinstance(raw_id, str):
+            raise CognitionResponseError("cognition_finding_field_invalid",
+                                         f"第 {index} 项 id 必须是字符串")
+        severity = _text(item.get("severity")).lower()
+        severity = SEVERITY_ALIASES.get(severity, severity)
+        if severity not in SEVERITIES:
+            raise CognitionResponseError("cognition_severity_invalid",
+                                         f"{item.get('id') or index}: {severity!r}")
+        finding_id = _text(raw_id).upper() or f"F{index}"
+        if finding_id in used_ids:
+            suffix = 1
+            candidate = f"F{index}"
+            while candidate in used_ids:
+                suffix += 1
+                candidate = f"F{index}-{suffix}"
+            finding_id = candidate
+        used_ids.add(finding_id)
+        findings.append({
+            "id": finding_id,
+            "severity": severity,
+            "file": _optional_string(item, "file", finding_id),
+            "line": _line(item.get("line")),
+            "summary": _optional_string(item, "summary", finding_id),
+            "evidence": _optional_string(item, "evidence", finding_id),
+            "impact": _optional_string(item, "impact", finding_id),
+            "suggestion": _optional_string(item, "suggestion", finding_id),
+            "release_conditions": _string_list(
+                item.get("release_conditions"), "release_conditions"),
+        })
+    findings.sort(key=lambda item: SEVERITIES.index(item["severity"]))
+    criteria = _criteria_normalize(data.get("criteria"))
+    next_actions = _string_list(data.get("next_actions"), "next_actions")
+
+    # 条件对账：漏项/重复/未知 id/空依据都会让“全部 met”变得不可信。
+    criteria_problems: list[str] = []
+    seen: set[str] = set()
+    for row in criteria:
+        key = row["id"].casefold()
+        if key in seen:
+            criteria_problems.append(f"criterion-duplicated:{row['id']}")
+        seen.add(key)
+        if not row["evidence"]:
+            criteria_problems.append(f"criterion-without-evidence:{row['id']}")
+    expected = [str(item).strip() for item in expected_ids or [] if str(item).strip()]
+    if expected:
+        expected_keys = {item.casefold(): item for item in expected}
+        for row in criteria:
+            if row["id"].casefold() not in expected_keys:
+                criteria_problems.append(f"criterion-unknown:{row['id']}")
+        for want in expected:
+            if want.casefold() not in seen:
+                criteria_problems.append(f"criterion-missing:{want}")
+    if not criteria:
+        criteria_problems.append("criteria-empty")
+
+    if verdict == "blocked":
+        blocking = [item for item in findings
+                    if item["severity"] == "blocking"
+                    and item["summary"] and item["evidence"] and item["impact"]
+                    and item["release_conditions"]]
+        if not blocking:
+            raise CognitionResponseError(
+                "cognition_review_incomplete",
+                "BLOCKED 必须给出 blocking 发现，并同时写明问题摘要、材料依据、影响与"
+                "解除条件（release_conditions）；缺任一项即拒绝消费。")
+        if not next_actions:
+            raise CognitionResponseError(
+                "cognition_review_incomplete",
+                "BLOCKED 没有列出需要用户决定或提供的事项（next_actions 为空）。")
+    if not _text(data.get("summary")):
+        raise CognitionResponseError(
+            "cognition_review_incomplete",
+            "summary 为空：裁定必须给出一句话结论。")
+    if not _string_list(data.get("scope"), "scope"):
+        raise CognitionResponseError(
+            "cognition_review_incomplete",
+            "scope 为空：终审必须写明实际审查的范围（改了哪些文件/路径）。")
+
+    adjusted: list[str] = []
+    hardened = [item["id"] for item in findings
+                if item["severity"] in ("blocking", "major")]
+    if verdict == "pass":
+        if criteria_problems:
+            verdict = "continue"
+            adjusted.append("pass_with_criteria_problems")
+        elif any(item["status"] != "met" for item in criteria):
+            verdict = "continue"
+            adjusted.append("pass_with_unmet_or_unverified_criteria")
+        if hardened:
+            verdict = "continue"
+            adjusted.append("pass_with_blocking_or_major")
+    # 降级发生在上面，因此“continue 必须给下一步”要在降级之后判：被降级的 pass
+    # 同样是 continue，不能借原有条件状态绕过 next_actions 要求。
+    if verdict == "continue" and not next_actions:
+        raise CognitionResponseError(
+            "cognition_review_incomplete",
+            "CONTINUE 没有给出可执行下一步（next_actions 为空）。")
+    return {
+        "verdict": verdict,
+        "verdict_original": verdict_original,
+        "summary": _text(data.get("summary")),
+        "scope": _string_list(data.get("scope"), "scope"),
+        "criteria": criteria,
+        "criteria_problems": criteria_problems,
+        "findings": findings,
+        "unverified": _string_list(data.get("unverified"), "unverified"),
+        "residual_risks": _string_list(data.get("residual_risks"),
+                                       "residual_risks"),
+        "next_actions": next_actions,
+        "materials_reviewed": _string_list(data.get("materials_reviewed"),
+                                           "materials_reviewed"),
+        "candidate_sha256_echo": _text(data.get("candidate_sha256")),
+        "verdict_adjusted": adjusted,
+    }
+
+
+def parse_review_output(text: str,
+                        expected_ids: list[str] | None = None) -> dict:
+    cleaned = str(text or "").lstrip("\ufeff").strip()
+    if not cleaned:
+        raise CognitionResponseError("cognition_output_empty", "输出为空")
+    return normalize_review(_parse_json_text(cleaned, REVIEW_SCHEMA),
+                            expected_ids=expected_ids)
+
+def _no_duplicates(pairs):
+    seen = {}
+    for key, value in pairs:
+        if key in seen:
+            raise ValueError(f"duplicate key {key!r}")
+        seen[key] = value
+    return seen
+
+
+def _loads(text: str) -> dict:
+    try:
+        value = json.loads(text, object_pairs_hook=_no_duplicates)
+    except ValueError as exc:
+        raise CognitionResponseError("cognition_output_unparseable", str(exc)) from None
+    if not isinstance(value, dict):
+        raise CognitionResponseError("cognition_output_not_object",
+                               f"top level is {type(value).__name__}")
+    return value
+
+
+def _balanced_objects(text: str) -> list[str]:
+    """提取文本中所有顶层平衡的花括号对象（字符串内括号不计）。"""
+    out: list[str] = []
+    depth = 0
+    start = -1
+    in_string = False
+    escape = False
+    for index, char in enumerate(text):
+        if in_string:
+            if escape:
+                escape = False
+            elif char == "\\":
+                escape = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            if depth == 0:
+                start = index
+            depth += 1
+        elif char == "}":
+            if depth:
+                depth -= 1
+                if depth == 0 and start >= 0:
+                    out.append(text[start:index + 1])
+                    start = -1
+    return out
+
+
+def _parse_json_text(cleaned: str, schema: str = REVIEW_SCHEMA) -> dict:
+    try:
+        return _loads(cleaned)
+    except CognitionResponseError as direct:
+        if direct.code == "cognition_output_not_object":
+            raise
+        first_error = direct
+    fences = list(_FENCE.finditer(cleaned))
+    if len(fences) == 1:
+        outside = _FENCE.sub("", cleaned).strip()
+        if not outside:
+            return _loads(fences[0].group(1).strip())
+    # 容忍模型在 JSON 前后写少量说明：只接受恰好一个带本契约 schema 的对象。
+    candidates = []
+    for blob in _balanced_objects(cleaned):
+        try:
+            value = _loads(blob)
+        except CognitionResponseError:
+            continue
+        if value.get("schema") == schema:
+            candidates.append(value)
+    if len(candidates) == 1:
+        return candidates[0]
+    if len(candidates) > 1:
+        raise CognitionResponseError("cognition_output_ambiguous",
+                               f"{len(candidates)} 个符合契约的对象")
+    raise CognitionResponseError("cognition_output_unparseable", first_error.detail)
+
+
+def _text(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _line(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value > 0:
+        return value
+    try:
+        parsed = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _string_list(value: object, name: str) -> list[str]:
+    """严格字符串数组：非数组或含非字符串元素一律拒绝，不静默丢弃。"""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise CognitionResponseError(f"cognition_{name}_invalid",
+                               f"{name} 必须是字符串数组")
+    out: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise CognitionResponseError(
+                f"cognition_{name}_invalid",
+                f"{name} 含非字符串元素：{type(item).__name__}")
+        if item.strip():
+            out.append(item.strip())
+    return out
+
+
+def _optional_string(item: dict, key: str, finding_id: str) -> str:
+    value = item.get(key)
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise CognitionResponseError(
+            "cognition_finding_field_invalid",
+            f"{finding_id}: {key} 必须是字符串")
+    return value.strip()
+
+
+def _network():
+    """惰性导入网络栈：只有真正发请求时才付出 urllib/ssl/email 的导入成本。
+
+    `urllib.request` 会连带 `ssl`、`http.client`、`email`（实测约 40–45 ms）。
+    生命周期命令（`start`/`drive`/`record`/`closure` 等）和 Stop/SessionStart
+    钩子每次都要启动进程，但绝大多数不调用认知；把这些导入放在请求路径内，
+    只读/回填命令少付一次网络栈开销，而认知调用本身的行为与异常语义不变。
+    """
+    import http.client
+    import socket
+    import urllib.error
+    import urllib.request
+    return http.client, socket, urllib.error, urllib.request
+
+
+_NO_REDIRECT: type | None = None
+
+
+def _no_redirect_class():
+    """3xx 一律失败的 opener handler；类按需构建，避免模块级导入网络栈。"""
+    global _NO_REDIRECT
+    if _NO_REDIRECT is None:
+        _, _, _, request_module = _network()
+
+        class _NoRedirect(request_module.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        _NO_REDIRECT = _NoRedirect
+    return _NO_REDIRECT
+
+
+def __getattr__(name: str):
+    # `_NoRedirect` 对外仍是可取的模块属性（历史测试与外部调用直接构造它），
+    # 只是延迟到首次访问时才真正导入 urllib.request。
+    if name == "_NoRedirect":
+        return _no_redirect_class()
+    raise AttributeError(name)
+
+
+def _read_response_body(stream) -> tuple[bytes, str]:
+    """分块读取响应体；中断时返回已收到的字节与错误说明。
+
+    响应读到一半中断时，已收到的字节仍要带出去：否则一次“部分回复”在失败记录里
+    只剩错误码，无法核对上游究竟返回了什么。
+    """
+    http_client, _, _, _ = _network()
+    chunks: list[bytes] = []
+    try:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    except (http_client.HTTPException, OSError) as exc:
+        # http.client 在长度不足时把已读到的字节放在 `.partial` 里；不取出来，
+        # “部分回复”就只剩一个异常名。
+        partial = getattr(exc, "partial", b"") or b""
+        if isinstance(partial, bytes) and partial:
+            chunks.append(partial)
+        return b"".join(chunks), f"{type(exc).__name__}: {exc}"
+    return b"".join(chunks), ""
+
+
+def _post_once(url: str, key: str, body: dict, timeout: float) -> dict:
+    http_client, socket, urllib_error, urllib_request = _network()
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    request = urllib_request.Request(
+        url, data=data, method="POST",
+        headers={"Authorization": "Bearer " + key,
+                 "Content-Type": "application/json"})
+    # 显式空 ProxyHandler：本机 CPA 请求不经过环境代理，避免凭据转发到第三方。
+    opener = urllib_request.build_opener(
+        urllib_request.ProxyHandler({}), _no_redirect_class())
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            raw, read_error = _read_response_body(response)
+            status = response.status
+            headers = getattr(response, "headers", None)
+            if read_error:
+                partial = CognitionUpstreamError(
+                    "cognition_transport_error",
+                    _safe_detail(f"响应读取中断：{read_error}"),
+                    error_class=NETWORK_ERROR, response_received=True)
+                partial.reply_text = raw.decode("utf-8", errors="replace")
+                partial.reply_sha256 = hashlib.sha256(
+                    partial.reply_text.encode("utf-8")).hexdigest()
+                partial.reply_source = "http_body"
+                raise partial
+    except urllib_error.HTTPError as exc:
+        try:
+            raw = exc.read()
+        except (OSError, http_client.HTTPException):
+            raw = b""
+        payload = None
+        try:
+            payload = json.loads(raw.decode("utf-8", errors="replace"))
+        except ValueError:
+            pass
+        error_headers = getattr(exc, "headers", None)
+        request_id = (_header_lookup(error_headers, "X-Request-Id")
+                      or _header_lookup(error_headers, "OpenAI-Request-Id"))
+        trace_id = _header_lookup(error_headers, "X-Cpa-Trace-Id")
+        retry_raw: dict = {}
+        retry_after = _retry_after_seconds(error_headers, payload, retry_raw)
+        retry_after_raw = str(retry_raw.get("retry_after_raw") or "")
+        upstream_code = _payload_error_code(payload)
+        quota = _quota_signal(exc.code, payload)
+        if quota:
+            raise CognitionQuotaError(
+                "cognition_quota",
+                f"上游限流/冷却（HTTP {exc.code}，code={quota['code']}"
+                + (f"，Retry-After={retry_after}s" if retry_after else "")
+                + "）；未自动重试、未切换 Provider。",
+                http_status=int(exc.code), retry_after=retry_after,
+                retry_after_raw=retry_after_raw,
+                upstream_code=upstream_code or str(quota["code"]),
+                error_class=UPSTREAM_RATE_LIMIT, request_id=request_id,
+                trace_id=trace_id, response_received=True) from None
+        error_class = classify_upstream_failure(exc.code, payload)
+        error_cls = _UPSTREAM_ERROR_CLASSES[error_class]
+        raise error_cls(
+            ERROR_CLASS_CODE[error_class],
+            _upstream_failure_detail(exc.code, upstream_code, retry_after,
+                                     payload, error_class),
+            http_status=int(exc.code), retry_after=retry_after,
+            retry_after_raw=retry_after_raw,
+            upstream_code=upstream_code, error_class=error_class,
+            request_id=request_id, trace_id=trace_id,
+            response_received=True) from None
+    except (socket.timeout, TimeoutError):
+        raise CognitionTimeoutError(
+            "cognition_timeout",
+            f"请求在 {timeout:g}s 内未完成；结果未知，未自动重试。",
+            error_class=CLIENT_TIMEOUT) from None
+    except urllib_error.URLError as exc:
+        reason = getattr(exc, "reason", exc)
+        if isinstance(reason, (socket.timeout, TimeoutError)):
+            raise CognitionTimeoutError(
+                "cognition_timeout",
+                f"请求在 {timeout:g}s 内未完成；结果未知，未自动重试。",
+                error_class=CLIENT_TIMEOUT) from None
+        raise CognitionUpstreamError("cognition_transport_error",
+                               _safe_detail(reason),
+                               error_class=NETWORK_ERROR) from None
+    except (http_client.HTTPException, OSError) as exc:
+        # 响应读到一半中断、连接重置、Content-Length 不足等：请求已发出，
+        # 结果未知。显式映射为 CognitionError，确保进入失败审计与状态登记。
+        raise CognitionUpstreamError(
+            "cognition_transport_error",
+            _safe_detail(f"{type(exc).__name__}: {exc}"),
+            error_class=NETWORK_ERROR) from None
+    response_text = raw.decode("utf-8", errors="replace")
+
+    def _unparseable(exc_cls: type, code: str, detail: str) -> None:
+        """响应体不是预期的 JSON 对象：原文仍要带出，不能只留一个解析错误。"""
+        failure = exc_cls(code, detail, error_class=RESPONSE_INCOMPLETE,
+                          response_received=True)
+        failure.reply_text = response_text
+        failure.reply_sha256 = hashlib.sha256(
+            response_text.encode("utf-8")).hexdigest()
+        failure.reply_source = "http_body"
+        raise failure from None
+
+    try:
+        payload = json.loads(response_text)
+    except ValueError as exc:
+        _unparseable(CognitionResponseError, "cognition_response_json_invalid",
+                     str(exc))
+    if not isinstance(payload, dict):
+        _unparseable(CognitionResponseError, "cognition_response_not_object",
+                     type(payload).__name__)
+    payload["_http_status"] = status
+    # 只保留追踪标识：请求 ID 用于取证，不回显任何响应头或凭据。
+    try:
+        request_id = (headers.get("X-Request-Id")
+                      or headers.get("OpenAI-Request-Id") or "") if headers else ""
+        trace_id = (headers.get("X-Cpa-Trace-Id") or "") if headers else ""
+    except (AttributeError, TypeError):
+        request_id = trace_id = ""
+    payload["_request_id"] = str(request_id or "")
+    payload["_trace_id"] = str(trace_id or "")
+    return payload
+
+
+def post_responses(url: str, key: str, body: dict, timeout: float) -> dict:
+    """底层 Responses API 传输（认知与通用推理共用）。
+
+    只做 HTTP 发送与响应解析，不包含认知模式、提示词、身份或 fallback 语义；
+    通用推理层（model_inference.py）通过这个公开入口复用同一条已授权通道。
+    """
+    return _post_once(url, key, body, timeout)
+
+
+def _usage_summary(usage: object) -> dict | None:
+    """保留顶层数值用量与 reasoning tokens，去掉冗长的 per-item attribution。"""
+    if not isinstance(usage, dict):
+        return None
+    summary = {key: value for key, value in usage.items()
+               if isinstance(value, (int, float)) and not isinstance(value, bool)}
+    details = usage.get("output_tokens_details")
+    if isinstance(details, dict) and isinstance(details.get("reasoning_tokens"), int):
+        summary["reasoning_tokens"] = details["reasoning_tokens"]
+    return summary
+
+# ── 一次调用（含一次可归因兜底） ───────────────────────────────────────────
+def _attempt_facts(exc: object, model: str) -> dict:
+    """单次尝试的事实快照：失败也要带出已收到的原文与身份回显。
+
+    兜底接管时前一次尝试的回复必须留在最终记录里，否则「首轮拿到过什么」只有
+    错误码可查，无法核对它是否本来就能解析。原文/摘要只在该次尝试确实收到回复时
+    才写入，不伪造空证据。
+    """
+    facts = {
+        "model": model,
+        "ok": False,
+        "error": str(getattr(exc, "code", "") or ""),
+        "error_class": str(getattr(exc, "error_class", "") or ""),
+        "http_status": getattr(exc, "http_status", None),
+        "upstream_code": str(getattr(exc, "upstream_code", "") or ""),
+        "detail": _safe_detail(getattr(exc, "detail", "")),
+        "request_attempted": bool(getattr(exc, "request_attempted", False)),
+        "send_observed": str(getattr(exc, "send_observed", "") or ""),
+        "model_resolved": str(getattr(exc, "model_resolved", "") or ""),
+        "response_id": str(getattr(exc, "response_id", "") or ""),
+        "reply_source": str(getattr(exc, "reply_source", "") or ""),
+    }
+    reply_text = getattr(exc, "reply_text", "")
+    if isinstance(reply_text, str) and reply_text:
+        facts["reply_text"] = reply_text
+        facts["reply_sha256"] = str(
+            getattr(exc, "reply_sha256", "")
+            or hashlib.sha256(reply_text.encode("utf-8")).hexdigest())
+        facts["reply_chars"] = len(reply_text)
+    return facts
+
+
+def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
+             timeout: float, transport, api_key: str | None,
+             base_url: str | None, instructions: str,
+             max_output_tokens: int | None, effort: str,
+             expected_criteria: list[str] | None = None) -> dict:
+    """发送一次请求并校验回复；任何异常都显式抛出，不静默降级。"""
+    resolved_mode = normalize_mode(mode)
+    payload = build_payload(
+        prompt, mode=resolved_mode, model=model, effort=effort,
+        max_output_tokens=max_output_tokens, instructions=instructions,
+        images=images)
+    if images:
+        attached = verify_payload_images(payload, images)
+        if not attached["verified"]:
+            raise CognitionUsageError(
+                "cognition_image_payload_mismatch",
+                f"最终请求体中的图片与登记图片不一致（{attached['reason']}）："
+                "不得以文字请求冒充视觉评审。")
+    delivery = image_delivery(images, payload)
+    resolved_effort = str(payload["reasoning"]["effort"])
+    base = (base_url or resolve_base_url()).rstrip("/")
+    if not _is_local_cpa_url(base):
+        raise CognitionUsageError(
+            "cognition_route_not_local",
+            f"SOL 调用只允许本机 CPA 出口（http(s)://127.0.0.1:8317，"
+            f"无 userinfo），拒绝 {_safe_url(base)}；未解析凭据、未发送请求。")
+    url = base + ENDPOINT
+    key = api_key if api_key is not None else resolve_api_key()
+    body_sha = hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    started = time.monotonic()
+    public_images = image_public_metadata(images)
+    transport_entered = False
+    try:
+        transport_entered = True
+        response = (transport or _post_once)(url, key, payload, timeout)
+        if isinstance(response, dict):
+            response.setdefault("_request_attempted", True)
+            response.setdefault("_send_observed", "response_received")
+    except CognitionError as exc:
+        exc.image_delivery = image_delivery(
+            images, payload, failure={"code": str(getattr(exc, "code", "") or "")})
+        exc.request_attempted = transport_entered
+        exc.send_observed = ("response_received"
+                             if getattr(exc, "response_received", False)
+                             else ("unknown" if transport_entered
+                                   else "not_attempted"))
+        raise
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    status = response.pop("_http_status", 0)
+    request_attempted = bool(response.pop("_request_attempted", True))
+    send_observed = str(response.pop("_send_observed", "response_received"))
+    request_id = str(response.pop("_request_id", "") or "")
+    trace_id = str(response.pop("_trace_id", "") or "")
+    quota = _quota_signal(int(status or 0), response)
+    if quota:
+        raise CognitionQuotaError(
+            "cognition_quota",
+            f"HTTP 200 携带限流/冷却（code={quota['code']}）；未自动重试。",
+            http_status=int(status or 0), error_class=UPSTREAM_RATE_LIMIT,
+            upstream_code=str(quota["code"]), request_id=request_id,
+            trace_id=trace_id, response_received=True)
+    try:
+        unexpected = find_unexpected_output(response)
+        problem = response_problem(response)
+        # 即使回复不完整，也要先把已收到的原文取出来：失败记录必须能对账，
+        # 不能因为“状态不完整”就把证据一起丢掉。
+        try:
+            raw_text = _raw_output_text(response)
+        except (AttributeError, TypeError, ValueError, KeyError):
+            raw_text = ""
+    except (AttributeError, TypeError, ValueError, KeyError) as exc:
+        failure = CognitionResponseError(
+            "cognition_malformed_response", str(exc),
+            http_status=int(status or 0), error_class=RESPONSE_INCOMPLETE,
+            response_received=True)
+        try:
+            failure.reply_text = json.dumps(response, ensure_ascii=False,
+                                            sort_keys=True, default=str)
+        except (TypeError, ValueError):
+            failure.reply_text = ""
+        failure.reply_sha256 = hashlib.sha256(
+            failure.reply_text.encode("utf-8")).hexdigest()
+        failure.reply_source = "response_envelope"
+        failure.request_attempted = transport_entered
+        failure.send_observed = "response_received"
+        raise failure from None
+    # 原文摘要按**收到的字节**计算，不先裁剪：strip 后再哈希会让“原文完整性”
+    # 变成“裁剪后文本的完整性”，无法与上游答复对账。
+    raw_sha = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
+    text = raw_text.strip()
+    model_resolved = response.get("model")
+    identity_ok = (isinstance(model_resolved, str)
+                   and model_resolved.strip() == model)
+    usage_raw = (response.get("usage")
+                 if isinstance(response.get("usage"), dict) else None)
+    usage = _usage_summary(usage_raw)
+    reasoning_resolved = (response.get("reasoning")
+                          if isinstance(response.get("reasoning"), dict) else {})
+    echoed_effort = _text(reasoning_resolved.get("effort")).lower()
+    echoed_mode = _text(reasoning_resolved.get("mode")).lower()
+    reasoning_verified = bool(echoed_effort and echoed_mode)
+    unexpected.extend(find_tool_activity(response))
+    result_id = str(response.get("id") or "")
+
+    def _reject(exc: CognitionError) -> None:
+        """失败也要把已收到的原文、身份与发送事实带上，供失败记录保全。
+
+        响应已收到之后的拒绝（身份、推理回显、结构、解析）都属于“请求确实发出
+        并拿到了回复”：这些事实必须写进异常，否则失败记录无法还原现场。
+        """
+        exc.reply_text = raw_text
+        exc.reply_sha256 = raw_sha
+        exc.reply_source = "upstream_text"
+        exc.response_id = result_id
+        exc.model_resolved = (model_resolved
+                              if isinstance(model_resolved, str) else "")
+        exc.request_attempted = transport_entered
+        exc.send_observed = "response_received"
+        if not getattr(exc, "image_delivery", None):
+            exc.image_delivery = image_delivery(
+                images, payload, failure={"code": str(exc.code)})
+        raise exc
+
+    if unexpected:
+        _reject(CognitionToolCallError(
+            "cognition_unexpected_output_item",
+            f"上游返回非良性条目 {unexpected}；已拒绝处理且未执行。"))
+    if not identity_ok:
+        _reject(CognitionIdentityError(
+            "cognition_model_identity_mismatch",
+            f"请求模型 {model!r}，上游回显 "
+            f"{_safe_detail(model_resolved, 200)!r}；该回复不得被消费。"))
+    if not reasoning_verified:
+        _reject(CognitionReasoningError(
+            "cognition_reasoning_echo_missing",
+            f"上游未回显 reasoning.effort/mode（effort={echoed_effort!r}，"
+            f"mode={echoed_mode!r}）：无法确认推理强度与模式，该回复不得被消费。"))
+    if echoed_effort != resolved_effort:
+        _reject(CognitionReasoningError(
+            "cognition_reasoning_effort_mismatch",
+            f"请求 reasoning.effort={resolved_effort!r}，上游回显 "
+            f"{echoed_effort!r}；推理强度被覆盖，该回复不得被消费。"))
+    if echoed_mode != REASONING_MODE:
+        _reject(CognitionReasoningError(
+            "cognition_reasoning_mode_mismatch",
+            f"请求 reasoning.mode={REASONING_MODE!r}（默认 standard），上游回显 "
+            f"{echoed_mode!r}；该回复不得被消费。"))
+    if problem:
+        _reject(CognitionResponseError(
+            "cognition_response_incomplete", problem,
+            http_status=int(status or 0),
+            error_class=RESPONSE_INCOMPLETE,
+            request_id=request_id, trace_id=trace_id,
+            response_received=True))
+    text_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    try:
+        if resolved_mode == "REVIEW":
+            parsed = parse_review_output(text, expected_ids=expected_criteria)
+        else:
+            parsed = parse_consult_output(text)
+    except CognitionError as exc:
+        _reject(exc)
+        raise  # pragma: no cover - _reject 必定抛出
+    final_delivery = image_delivery(
+        images, payload,
+        received=(request_attempted
+                  and send_observed == "response_received"
+                  and 200 <= int(status or 0) < 300),
+        basis=(f"上游接受带图请求并返回成功响应（HTTP {status or 0}"
+               f"，response_id={'present' if result_id else 'absent'}）"))
+    result = {
+        "schema": (REVIEW_SCHEMA if resolved_mode == "REVIEW"
+                   else CONSULT_SCHEMA),
+        "request_attempted": request_attempted,
+        "send_observed": send_observed,
+        "mode": resolved_mode,
+        "provider": PROVIDER,
+        "model": model,
+        "model_key": model_key(model),
+        "model_resolved": model_resolved,
+        "reasoning_effort": resolved_effort,
+        "reasoning_mode": REASONING_MODE,
+        "reasoning_resolved": reasoning_resolved,
+        "reasoning_verified": reasoning_verified,
+        "zero_tool": True,
+        "attempts_count": 1,
+        "request_id": request_id,
+        "trace_id": trace_id,
+        "response_id": result_id,
+        "materials_sha256": hashlib.sha256(
+            prompt.encode("utf-8")).hexdigest(),
+        "prompt_sha256": hashlib.sha256(
+            prompt.encode("utf-8")).hexdigest(),
+        "images": public_images,
+        "image_count": len(public_images),
+        "images_sha256": images_digest(images),
+        "input_type": "content_blocks" if public_images else "text",
+        "image_delivery": final_delivery,
+        "request_sha256": body_sha,
+        "reply_text": raw_text,
+        "reply_sha256": raw_sha,
+        "reply_source": "upstream_text",
+        "reply_normalized_sha256": text_sha,
+        "reply_chars": len(raw_text),
+        "usage": usage,
+        "usage_available": usage_raw is not None,
+        "latency_ms": elapsed_ms,
+        "completed_at": _now_iso(),
+    }
+    result.update(parsed)
+    return result
+
+
+def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
+            candidate: dict | None = None,
+            criteria: list[dict] | None = None, context: str = "",
+            model: str = "", effort: str = REASONING_EFFORT,
+            max_output_tokens: int | None = DEFAULT_MAX_OUTPUT_TOKENS,
+            timeout: float = DEFAULT_TIMEOUT, transport=None,
+            api_key: str | None = None, base_url: str | None = None,
+            instructions: str = "", images: list[dict] | None = None) -> dict:
+    """发起一次 SOL 调用（CONSULT 或 REVIEW）；任何异常都显式失败。
+
+    REVIEW 额外要求候选身份、逐项对账的条件清单与**指定主模型**：没有
+    `candidate.candidate_sha256` 的最终裁定没有对象；条件清单不合法直接拒绝发送；
+    显式选择备用模型（`gpt-6.2-astra`）不能产生有效裁定；模型回复必须逐字回显候选
+    摘要，否则视为审查了别的候选。
+    """
+    resolved_mode = normalize_mode(mode)
+    # 材料本身先校验：空材料/超限在发送前就拒绝，不能靠拼装后的提示词长度兜底。
+    validate_materials(materials, resolved_mode)
+    requested = resolve_model(model)
+    # 正式调用一律只认指定主模型：显式换模型不是“另一种意见”，而是另一个模型的
+    # 结果，不能冒充 SOL 的判断或裁定。备用模型只允许由兜底路径接管同一次调用。
+    if requested != DEFAULT_MODEL:
+        raise CognitionUsageError(
+            "cognition_model_not_primary",
+            f"正式 SOL 调用必须使用指定主模型 {DEFAULT_MODEL}；本次请求是 "
+            f"{requested!r}，未发送。")
+    if resolved_mode == "CONSULT":
+        # 判断事项要说清楚：没有明确问题就给出“建议”，等于让模型自己挑题目，
+        # 结论无从核对。问题可以来自 --question，也可以是材料里的显式小节。
+        question = (str(question or "").strip()
+                    or _find_section(materials, CONSULT_QUESTION_SECTIONS))
+        if not question:
+            raise CognitionUsageError(
+                "cognition_question_missing",
+                "CONSULT 缺判断事项：用 --question 写明本次要判断什么，或在材料里"
+                "加一个「## 本次问题」小节。未发送请求。")
+    expected_criteria: list[str] = []
+    if resolved_mode == "REVIEW":
+        expected = str((candidate or {}).get("candidate_sha256") or "").strip()
+        if not expected:
+            raise CognitionUsageError(
+                "cognition_candidate_missing",
+                "最终裁定必须绑定候选身份（candidate_sha256）；未提供候选，未发送请求。")
+        criteria = validate_criteria(criteria)
+        expected_criteria = [item["id"] for item in criteria]
+    prompt = build_prompt(materials, mode=resolved_mode, question=question,
+                          candidate=candidate, criteria=criteria,
+                          context=context)
+    attempts: list[dict] = []
+    fallback = fallback_model(requested)
+    try:
+        result = _attempt(requested, prompt, mode=resolved_mode,
+                          images=images, timeout=timeout, transport=transport,
+                          api_key=api_key, base_url=base_url,
+                          instructions=instructions,
+                          max_output_tokens=max_output_tokens, effort=effort,
+                          expected_criteria=expected_criteria)
+    except CognitionError as first:
+        attempts.append(_attempt_facts(first, requested))
+        decision = fallback_decision(first)
+        reason = str(decision.get("reason") or "")
+        if not fallback or not decision.get("allow"):
+            first.attempts = attempts
+            first.fallback_allowed = False
+            first.fallback_reason = reason
+            raise
+        try:
+            result = _attempt(fallback, prompt, mode=resolved_mode,
+                              images=images, timeout=timeout,
+                              transport=transport, api_key=api_key,
+                              base_url=base_url, instructions=instructions,
+                              max_output_tokens=max_output_tokens, effort=effort,
+                              expected_criteria=expected_criteria)
+        except CognitionError as second:
+            attempts.append(_attempt_facts(second, fallback))
+            second.attempts = attempts
+            second.fallback_allowed = True
+            second.fallback_reason = reason
+            raise
+        result["fallback_used"] = True
+        result["fallback_reason"] = reason
+    else:
+        result["fallback_used"] = False
+        result["fallback_reason"] = ""
+    result["materials_sha256"] = hashlib.sha256(
+        materials.encode("utf-8")).hexdigest()
+    attempts.append({
+        "model": result["model"],
+        "ok": True,
+        "response_id": result["response_id"],
+        "latency_ms": result["latency_ms"],
+        "request_attempted": result["request_attempted"],
+        "send_observed": result["send_observed"],
+        "model_resolved": str(result.get("model_resolved") or ""),
+        "reply_sha256": str(result.get("reply_sha256") or ""),
+        "reply_source": str(result.get("reply_source") or ""),
+        "reply_chars": len(str(result.get("reply_text") or "")),
+    })
+    result["requested_model"] = requested
+    result["actual_model"] = str(result.get("model_resolved") or "")
+    result["ok"] = True
+    result["attempts"] = attempts
+    result["attempts_count"] = len(attempts)
+    result["schema_version"] = SCHEMA_VERSION
+    result["prompt_sha256"] = prompt_digest(prompt)
+    if resolved_mode == "REVIEW":
+        expected = str((candidate or {}).get("candidate_sha256") or "").strip()
+        echo = str(result.get("candidate_sha256_echo") or "").strip()
+        if echo != expected:
+            # 回显不符说明它审的是别的候选；已收到的原文仍要保全，供失败记录对账。
+            exc = CognitionResponseError(
+                "cognition_candidate_binding_mismatch",
+                f"请求候选 {expected!r}，回复回显 {echo!r}；该裁定不得被消费。")
+            exc.reply_text = str(result.get("reply_text") or "")
+            exc.reply_sha256 = str(result.get("reply_sha256") or "")
+            exc.response_id = str(result.get("response_id") or "")
+            exc.model_resolved = str(result.get("model_resolved") or "")
+            # 异常在 attempts 组装之后抛出：必须把逐尝试事实一起带走，否则失败
+            # 记录既看不到已收到的原文，也无法据尝试列表推导兜底状态。
+            exc.attempts = attempts
+            exc.fallback_allowed = bool(result.get("fallback_used"))
+            exc.fallback_reason = str(result.get("fallback_reason") or "")
+            raise exc
+        result["candidate"] = candidate
+        result["candidate_sha256"] = expected
+        # 保存原请求清单：事后复核要以“当时的条件”重放原文，而不是只比存储字段。
+        result["criteria_requested"] = [
+            {"id": item["id"], "text": item.get("text") or "",
+             "status": item.get("status") or ""} for item in criteria or []]
+    elif candidate:
+        result["candidate"] = candidate
+        result["candidate_sha256"] = str(
+            candidate.get("candidate_sha256") or "")
+    # 身份比较两边都按同一口径裁剪：`_attempt` 已 strip 后接受回显，这里不能因为
+    # 尾随空白的差异把同一次调用判成“身份不符”，也不能反过来放宽。
+    identity_valid = bool(
+        _text(result.get("requested_model"))
+        and _text(result.get("requested_model")) == _text(result.get("actual_model"))
+        and not result.get("fallback_used"))
+    result["identity_valid"] = identity_valid
+    binding_problems = list(result.get("criteria_problems") or [])
+    if _text(result.get("requested_model")) != DEFAULT_MODEL:
+        binding_problems.append("model-not-primary")
+    result["binding_problems"] = binding_problems
+    # 只有 REVIEW 产生“裁定”；CONSULT 是建议，没有裁定有效性可言。
+    result["ruling_valid"] = bool(
+        resolved_mode == "REVIEW" and identity_valid
+        and result.get("verdict") in VERDICTS
+        and not binding_problems)
+    # 保存输入摘要并据此算请求指纹：事后复核能从记录本身重算，而不是只能采信
+    # 记录里写着的 request_key。
+    result["request_inputs"] = request_input_facts(
+        mode=resolved_mode,
+        materials_sha256=result["materials_sha256"],
+        candidate_sha256=str(result.get("candidate_sha256") or ""),
+        model=requested,
+        images_sha256=str(result.get("images_sha256") or ""),
+        context=context, question=question, criteria=criteria)
+    result["request_key"] = request_key_from_inputs(result["request_inputs"])
+    return result
+
+
+def run_consult(materials: str, **kwargs) -> dict:
+    """一次 SOL CONSULT（工程现场认知咨询）。"""
+    return run_sol(materials, mode="CONSULT", **kwargs)
+
+
+def run_review(materials: str, **kwargs) -> dict:
+    """一次 SOL FINAL REVIEW（最终独立裁定）。"""
+    return run_sol(materials, mode="REVIEW", **kwargs)
+
+
+# ── 记录核验（不发送请求；只读判定） ───────────────────────────────────────
+RECORD_FIELDS = ("schema_version", "mode", "requested_model", "actual_model",
+                 "fallback_used", "reply_sha256", "reply_text")
+
+
+def record_problem(record: dict, *, candidate: dict | None = None,
+                   materials: str | None = None) -> list[str]:
+    """检查一条调用记录能否作为有效 SOL 结果；返回问题列表（空表示有效）。
+
+    只做确定性核对：模型身份、fallback、原始结果完整性、候选与材料是否仍与记录
+    一致。它不重新判断工程质量，也不把记录升级成通过。
+    """
+    problems: list[str] = []
+    if not isinstance(record, dict):
+        return ["record-not-object"]
+    mode = str(record.get("mode") or "").strip().upper()
+    if mode not in CALL_MODES:
+        problems.append(f"mode-invalid:{mode or '(missing)'}")
+    requested = str(record.get("requested_model") or "").strip()
+    actual = str(record.get("actual_model") or "").strip()
+    if not requested or not actual:
+        problems.append("model-identity-missing")
+    elif requested != actual:
+        problems.append(f"model-identity-mismatch:{requested}!={actual}")
+    # fallback 必须是显式布尔 false：'false'、0、null 这类“存在但不是 false”的值
+    # 既不能证明主模型成功，也不能证明没发生兜底。
+    if "fallback_used" not in record:
+        problems.append("fallback-flag-missing")
+    elif record.get("fallback_used") is not False:
+        problems.append("fallback-used:not-a-primary-model-result")
+    if requested and requested != DEFAULT_MODEL:
+        problems.append("model-not-primary")
+    # 推理强度/模式也必须能从记录本身复核：回显缺失或与固定参数不符，就不是本工具
+    # 约定的那次调用。
+    if str(record.get("reasoning_effort") or "") != REASONING_EFFORT:
+        problems.append("reasoning-effort-mismatch")
+    reason_echo = record.get("reasoning_resolved")
+    if not isinstance(reason_echo, dict):
+        problems.append("reasoning-echo-missing")
+    else:
+        if _text(reason_echo.get("effort")).lower() != REASONING_EFFORT:
+            problems.append("reasoning-echo-effort-mismatch")
+        if _text(reason_echo.get("mode")).lower() != REASONING_MODE:
+            problems.append("reasoning-echo-mode-mismatch")
+    reply_text = record.get("reply_text")
+    raw_digest = ""
+    if not isinstance(reply_text, str) or not reply_text.strip():
+        problems.append("raw-reply-missing")
+    else:
+        raw_digest = hashlib.sha256(reply_text.encode("utf-8")).hexdigest()
+        if raw_digest != str(record.get("reply_sha256") or ""):
+            problems.append("raw-reply-digest-mismatch")
+    if mode == "REVIEW":
+        verdict = str(record.get("verdict") or "").strip().lower()
+        if verdict not in VERDICTS:
+            problems.append(f"verdict-invalid:{verdict or '(missing)'}")
+        if not record.get("candidate_sha256"):
+            problems.append("candidate-missing")
+        if str(record.get("candidate_sha256_echo") or "") != \
+                str(record.get("candidate_sha256") or ""):
+            problems.append("candidate-echo-mismatch")
+        # 原请求条件清单是回放的唯一依据：没有它就无法证明“当时的条件”与存储
+        # 结论一致，这样的记录不能标记为可复核。
+        requested_rows = [item for item in record.get("criteria_requested") or []
+                          if isinstance(item, dict)]
+        requested_ids = [str(item.get("id") or "") for item in requested_rows
+                         if item.get("id")]
+        if not requested_rows or not requested_ids:
+            problems.append("criteria-request-missing")
+        stored_problems = [str(item) for item in record.get("criteria_problems") or []]
+        problems.extend(f"criteria:{item}" for item in stored_problems)
+        # 输入指纹必须能在记录内部重算，并与存储字段交叉一致；条件摘要要覆盖
+        # 存下来的原请求清单，而不是任意一份清单。
+        inputs = record.get("request_inputs")
+        if not isinstance(inputs, dict) or not inputs:
+            problems.append("request-fingerprint-missing")
+        else:
+            if request_key_from_inputs(inputs) != str(record.get("request_key") or ""):
+                problems.append("request-key-not-recomputed")
+            for key, value in (("mode", mode),
+                               ("materials_sha256", record.get("materials_sha256")),
+                               ("candidate_sha256", record.get("candidate_sha256")),
+                               ("model", record.get("requested_model")),
+                               ("images_sha256", record.get("images_sha256"))):
+                got = str(inputs.get(key) or "")
+                want = str(value or "")
+                if key == "mode":
+                    got, want = normalize_mode(got), normalize_mode(want)
+                if got != want:
+                    problems.append(f"request-input-mismatch:{key}")
+            if requested_rows and str(inputs.get("criteria_sha256") or "") != \
+                    criteria_identity(requested_rows):
+                problems.append("criteria-request-not-fingerprinted")
+        replayed_problems: list[str] | None = None
+        # 存储的裁定必须来自存储的原文，而且必须是对**原请求条件清单**的回复：
+        # 用记录里的 criteria_requested 重放；重放得到的绑定问题还要和记录逐条
+        # 对账，不能直接采信记录里写的 criteria_problems。
+        if raw_digest:
+            try:
+                reparsed = parse_review_output(
+                    reply_text, expected_ids=requested_ids or None)
+            except CognitionError as exc:
+                problems.append(
+                    f"reply-not-parseable:{str(getattr(exc, 'code', '') or exc)}")
+                reparsed = None
+            if reparsed is not None:
+                if reparsed["verdict"] != verdict:
+                    problems.append("verdict-not-derived-from-reply")
+                recorded = [(str(item.get("id") or ""),
+                             str(item.get("status") or ""),
+                             str(item.get("evidence") or ""))
+                            for item in record.get("criteria") or []]
+                replayed = [(row["id"], row["status"], row["evidence"])
+                            for row in reparsed["criteria"]]
+                if recorded != replayed:
+                    # 只比 id 不够：同一 id 被改写状态或依据，就等于改写了结论。
+                    problems.append("criteria-not-derived-from-reply")
+                replayed_problems = [str(item)
+                                     for item in reparsed["criteria_problems"]]
+                if replayed_problems != stored_problems:
+                    problems.append("criteria-problems-not-recomputed")
+                # 回显必须是**原文里的**候选摘要，而不只是两个记录字段彼此相等。
+                parsed_echo = str(reparsed.get("candidate_sha256_echo") or "")
+                if parsed_echo != str(record.get("candidate_sha256") or ""):
+                    problems.append("candidate-echo-not-from-reply")
+                # 记录里的条件行必须覆盖原请求清单，不能被删减后仍算“逐项对应”。
+                if requested_ids:
+                    recorded_ids = {str(item.get("id") or "").casefold()
+                                    for item in record.get("criteria") or []}
+                    want_ids = {item.casefold() for item in requested_ids}
+                    if recorded_ids != want_ids:
+                        problems.append("criteria-not-matching-request")
+        # 调用期间现场漂移：远程调用返回后现场已变，说明这份裁定审的是过去的候选，
+        # 不能作为当前候选的终态。
+        if record.get("candidate_drift"):
+            problems.append("candidate-drift-during-call")
+        # 绑定有效性与 review 时的计算走同一条规则重算：身份、主模型、重放出的
+        # 条件问题、裁定词与调用期间漂移全部纳入，避免“记录里写着 valid”与
+        # “按当前字段重算无效”两种口径并存。
+        recomputed_identity = bool(
+            requested and requested == actual
+            and record.get("fallback_used") is False)
+        recomputed_binding = list(
+            replayed_problems if replayed_problems is not None
+            else stored_problems)
+        if requested and requested != DEFAULT_MODEL:
+            recomputed_binding.append("model-not-primary")
+        recomputed_ruling = bool(
+            recomputed_identity
+            and verdict in VERDICTS
+            and not recomputed_binding
+            and not record.get("candidate_drift"))
+        if "identity_valid" not in record:
+            problems.append("identity-flag-missing")
+        elif bool(record.get("identity_valid")) != recomputed_identity:
+            problems.append("identity-flag-not-recomputed")
+        if "ruling_valid" not in record:
+            problems.append("ruling-flag-missing")
+        elif bool(record.get("ruling_valid")) != recomputed_ruling:
+            problems.append("ruling-flag-not-recomputed")
+    elif raw_digest:
+        # CONSULT 是建议，没有 ruling；但记录里展示的结论必须能从原文重放出来，
+        # 否则“记录说推荐了 X”无法证明是 SOL 说的。
+        try:
+            reparsed_consult = parse_consult_output(reply_text)
+        except CognitionError as exc:
+            problems.append(
+                f"reply-not-parseable:{str(getattr(exc, 'code', '') or exc)}")
+        else:
+            for key in CONSULT_TEXT_FIELDS:
+                if str(record.get(key) or "") != reparsed_consult[key]:
+                    problems.append("consult-not-derived-from-reply")
+                    break
+            else:
+                for key in CONSULT_LIST_FIELDS:
+                    stored = record.get(key)
+                    if stored is None:
+                        continue
+                    if [str(item) for item in stored] != reparsed_consult[key]:
+                        problems.append("consult-not-derived-from-reply")
+                        break
+    if candidate is not None:
+        expected = str(record.get("candidate_sha256") or "")
+        current = str(candidate.get("candidate_sha256") or "")
+        if expected != current:
+            problems.append("candidate-changed")
+    if materials is not None:
+        if str(record.get("materials_sha256") or "") != \
+                hashlib.sha256(materials.encode("utf-8")).hexdigest():
+            problems.append("materials-changed")
+    return problems
+
+def _now_iso() -> str:
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def _audit(path: str, record: dict) -> None:
+    if not path:
+        return
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False,
+                                sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+    except OSError as exc:
+        raise CognitionAuditError("cognition_audit_write_failed",
+                            f"无法写入审计日志 {path}：{exc}") from None
+
+
+def _audit_safe(path: str, record: dict) -> str | None:
+    """审计写入失败不掩盖已经发生的远程结果；返回错误码供调用方记录。"""
+    try:
+        _audit(path, record)
+    except CognitionAuditError as exc:
+        return exc.code
+    return None
+

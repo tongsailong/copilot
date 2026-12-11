@@ -38,6 +38,11 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Install test dependencies
+        # Pillow 是图片完整性校验的必需依赖（生产侧缺失时失败关闭，不放行未校验像素）。
+        # 只在 CI 测试环境安装，不进入分发运行时。
+        run: python3 -m pip install --disable-pip-version-check Pillow
+
       - name: Show interpreter
         run: python3 -VV
 

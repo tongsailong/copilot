@@ -10,6 +10,180 @@
 已确认 = 当前执行依据；建议 = 尚未采纳，需要用户授权；待决 = 需要业务或授权决定。
 本文件不把建议或规划写成既成事实。
 
+## v11.2.0 新增决策（2026-12-11）
+
+1. **同步入口不保留任何写清单外文件的能力。** `sync_runtime.py` 的字节码预编译已整体移除：
+   删除 `--precompile`、`precompile_bytecode` 与 `compileall` 依赖，`--apply` 只写 13 个受管
+   文件。依据：C9 原文「只动 Copilot 受管文件」，以及 SOL CONSULT 指出的「显式开关只说明
+   风险可选，不说明正式路径已避开风险」。代价是运行时命令每次可能多一次编译（`-B` 不写
+   `.pyc`）；正确性与 C9 边界优先。
+
+2. **重复评审只提示，不设门禁。** `review-duplicate` 只扫描当前 `--out` 内候选与条件合同
+   均匹配、完整性与裁决有效性检查均通过的记录，命中时打印提示并优先复用；不退出 2、不
+   改变发送资格。依据：C7 禁止替代治理，SOL CONSULT 指出拒发会让本地历史记录事实上控制
+   新请求。流程规则仍要求：同一候选同一合同不重复完整评审，实质变化才用 `--force --reason`
+   做定向复核，且不覆盖旧记录。
+
+3. **主动 CONSULT 的边界。** ZCode 在根因不明、连续失败、重大技术分歧、实质风险或强制条件
+   缺口时可直接加载并发起 CONSULT，不需要用户逐次批准、不等待、不把建议当审批；采纳、
+   继续、测试与修复的决定权仍在 ZCode。主动 CONSULT 不扩大授权、不发送无关敏感材料，
+   CONSULT 输出不替代用户授权。依据：C1/C3/C7 与 SOL CONSULT。
+
+4. **历史保留以「可直接访问的副本 + 独立快照对账」为准。** 6 份退役 Dot 协议文档归档到
+   `docs/archive/retired-dot/`（含索引与 SHA-256），逐字节等于 `HEAD c49b2377`，不参与分发；
+   不采用「Git 可取回即算保留」。`.copilot-tasks/` 用 v10.3 生成的独立只读索引
+   （`updated_at=2026-12-10T18:38:58+08:00`）作迁移前快照：115 个索引内任务目录全部存在、
+   `state.json` 字节大小 115/115 相符；一级目录共 121 个，其余 6 个为两个 Dot 基础设施目录
+   与 4 个快照后新建任务目录（无 `state.json`），计数口径以逐项枚举为准；mtime 只作补充
+   信号，**不作为保留证据**。`backups/` 用自带 `SHA256SUMS.before` 自校验；HEAD 文档点名的
+   14 个具体历史路径全部存在。`.audit/`、`reports/` 没有独立迁移前内容清单，只证明迁移窗口
+   未改写与点名路径存在，内容完整性标 NOT VERIFIED，独立登记为 H2。
+   依据：原始任务 C2「处理原则」第 4 条与 SOL CONSULT；**不作为 C2 的验收子项**（见第 9 条）。
+
+5. **正常工作回报就是材料。** CONSULT/FINAL REVIEW 材料由现有工作回报、测试输出、候选身份
+   与必要原始记录组成，不重建巨型证据包、不做逐轮全量历史重建；只在影响判断的缺口上补
+   最小证据。依据：任务的四条效率规则与奥卡姆精简。
+
+6. **BLOCKED 即时止损。** 解除条件明确依赖用户决定时，立即停止该事项的重复咨询、完整评审与
+   材料生成，报告原因、证据、影响、解除条件与待决事项；不受影响的其他授权内工作继续。
+   技术困难、测试失败、方案不成熟不是 BLOCKED。
+
+7. **版本 11.2.0。** 行为与分发内容变更（同步入口、去重语义、Skill 定位、退役文档归档）按
+   项目规则升次版本；未改 Provider、模型路由、兜底策略、条件正文或分发范围（仍 13 个文件）。
+
+8. **无效裁定的显示以有效性为先。** 人读报告与 CLI 主结论先看 `ruling_valid`：无效时标题为
+   「无有效裁定（原因）」，正文把 `verdict` 标注为「原始回复裁词（无效，不作为裁定）」；
+   `verdict_original` 单独留痕，`reply_text`/`reply_sha256` 与原始摘要不变。CLI 次级输出
+   同样受限：无效记录只打印 `original_summary（无效，不作为结论）`，且不打印正式
+   `SOL PASS 仅为…` 提示；报告页脚改为「本记录无有效裁定…不产生任何操作授权」。依据：C4
+   要求三态硬化不能被展示层抵消（第三轮 F4），以及第四轮 F5 指出的次级摘要措辞残留。
+
+## v11.2.1 合同纠偏（2026-12-11）
+
+9. **条件映射回归原始任务。** v11.1 把原始任务 C2 的「处理原则」第 4 条（历史文档/记录/证据
+   不擅自删除）拼进 C2 正文，形成「历史文档与记录未被删除」，使一条行为约束变成了 C2 的
+   验收子项；第八轮 FINAL REVIEW 据此把 C2 判为 unverified 并给出 blocking。原始任务 C2 的
+   完成要求只有运行时解耦（「最终必须证明：正常 CONSULT 和 FINAL REVIEW 不需要任何 Dot
+   状态」）。本轮恢复 C2 标题与正文，把迁移前历史全集缺口独立登记为 H2（NOT VERIFIED，
+   不改写 H1），并在 `references/conditions.md` §2 明确 C10 的两层含义：**执行完成**（真实
+   主模型 + 候选绑定 + 字段完整 + 原文封存 + `verify` 复算）与**任务终态门**（C1–C9 全 met
+   且真实 PASS）不是同一件事，不得互相替代。依据：原始任务原文（本地原始件
+   `original-v11-task-2026-12-10.md`，sha256 `94f2e1cf…`，仓外证据，不入库）与用户 2026-12-11
+   任务书第三节授权；`CONTRACT-SHA256` 更新为
+   `1c64ffacf812774805c949c6471776a6398793878cd052d808b08d5d9ef9edf7`。
+
+10. **文档与代码合同同一份。** 新增漂移测试直接解析 `references/conditions.md` 的 `### Cn`
+    小节，逐条与 `ORIGINAL_CONDITIONS` 比较，并核对 `CONTRACT-SHA256` 行可复算；C2 另加
+    「不得再含历史/未删除字样」回归断言，防止同一漂移再次发生。依据：合同单一来源要求。
+
+11. **版本 11.2.1（补丁）。** 合同正文修正 + 文档/测试；分发范围仍 13 个文件，未改 Provider、
+    模型路由、兜底策略或运行时同步机制。
+
+## v11.1.0 新增决策（2026-12-10）
+
+1. **原始 C1–C10 是单一契约来源，编号/顺序/正文不可改写。** 机器来源为
+   `scripts/sol_call.py` 的 `ORIGINAL_CONDITIONS`，文档镜像为 `references/conditions.md`，
+   摘要 `CONTRACT-SHA256` 可由 `criteria --json` 复算；保留编号出现在自定义条件文件里时
+   正文必须逐字一致，否则发送前退出 2。合同变更须用户明确授权并同步更新来源、文档、摘要与
+   漂移测试；SOL 建议或自动化流程不得自行升级、放宽或重编号条件。依据：2026-12-10 任务
+   C12，以及「不得把 C9 改写成历史事件」的纠正。
+
+2. **H1 单独登记为历史事件，不占用也不改写 C9。** 首次 `--prune` 删除 4 个未受管文件的
+   事实、恢复与残余风险记在 `references/conditions.md` §3；ZCode 不宣布其「已消除/已豁免」，
+   是否影响终审由第二阶段真实 SOL 判断。依据：任务 C14 与用户对 C9 的纠正。
+
+3. **评审一次给全，能力边界显式披露。** 评审提示词要求同一份材料一次给出全部 findings /
+   next_actions / unverified；零工具单轮评审者不能执行命令、读仓库、重算哈希或复算 HTTP
+   信封，材料声称不等于独立验证。发送前用离线的 `preflight` 自检候选、小节、条件与请求指纹。
+   依据：任务 C11。
+
+4. **重问必须说明变化点。** `--force` 必须带 `--reason`，缺理由发送前退出 2；理由写入记录
+   `force_reason`。依据：任务 C13 的去重与效率要求。
+
+5. **同步工具对未受管文件等价于只读。** `apply_tree` 写入前后对每个未受管文件做字节快照，
+   任何变化即中止；`--prune` 仍要求旧清单逐文件 SHA-256 核验，本任务不使用 `--prune`。
+   依据：任务 C15 与 H1 的机制教训。
+
+6. **版本 11.1.0。** 新增 `preflight` / `criteria` 两个子命令、合同执行、同步不变量属于功能
+   变更，按项目规则升次版本；未改 Provider、模型路由、兜底策略或分发边界。
+
+## v11.0.0 当前基线（2026-12-10）
+
+以下条目是当前执行依据；文件更早的条目只作为历史决策记录。
+
+1. **Copilot 只保留两条能力：CONSULT 与 FINAL REVIEW。** 不重建任务台账、状态机、默认计划、
+   Reviewer 固定角色、阶段门禁、自动提醒/钩子、浏览器桥、POST_PASS_REVIEW、双状态同步或交接。
+   依据：用户 2026-12-10 任务合同 C1/C2/C7；顶层协作模型只有用户、ChatGPT、ZCode、Copilot+SOL。
+
+2. **Dot 层整体退役，历史只读保留。** 33 个 `dot_*`/`bridge_*`/`governance`/`cognition_*`/
+   `review_policy`/`task_index`/`context_engine`/`prompt_recall`/`native_*`/`agent_policy`/
+   `host_records` 等脚本删除，`cognition_call.py` 改名迁移为 `sol_call.py`（1 个），对应旧测试
+   一并删除；`docs/`、`references/history.md`、历史任务数据不改写、
+   不迁移、不作为当前授权或状态依据。
+
+3. **全局 Hook 配置不改，入口退化为空操作。** `~/.zcode/cli/config.json` 在本任务授权范围外，
+   `scripts/copilot_stop_guard.py` 保留为只读 stdin、exit 0、无输出的兼容入口；不注入提示、
+   不阻断会话。彻底移除需用户自行修改全局配置。
+
+4. **模型身份以运行期回显为准，兜底不算有效裁定，正式调用只认指定主模型。** 默认
+   `gpt-6.2-sol`；`gpt-6.2-astra` 仅作唯一单次兜底目标（可归因的模型级/传输级故障，最多
+   两次请求，同 Provider、零工具、`effort=high`），不能显式选择；CONSULT 与 REVIEW 显式
+   请求 Astra 都在发送前拒绝（`cognition_model_not_primary`，并进入 `binding_problems`）；
+   `identity_valid` 与 `ruling_valid` 分开记录，`fallback_used=true` 的记录不得作为最终裁定。
+
+5. **REVIEW 必须绑定候选、条件逐项对账、逐字回显。** 缺 `candidate_sha256` 或条件清单直接
+   拒绝发送；发送前在候选的 `workspace` 上重采集一次，传入候选与现场不一致即拒绝（退出码 9），
+   旧候选无法复用；**裁定返回后再次重采集，调用期间现场变化即 `candidate-drift`，记录保留但
+   `ruling_valid=false`、退出码 9**；回复必须与请求条件 1:1（漏项/重复/清单外/无依据都让
+   `pass` 降级为 `continue`），并保存 `criteria_requested` 供事后重放；回显不一致即作废；
+   `pass` 在条件为空/任一非 `met`/存在 `blocking`/`major` 时单向降级；`minor`/`info` 不阻止
+   PASS；任何裁定都要有非空 `summary` 与 `scope`；CONTINUE（含降级而来）必须给
+   `next_actions`，BLOCKED 必须有带 `summary`/`evidence`/`impact`/`release_conditions` 的
+   `blocking` 发现并给 `next_actions`。
+
+6. **失败不产生裁定，但保留原文。** 失败记录 `ok=false`、不含 `verdict`；已收到的原始回复、
+   `reply_sha256`、`response_id` 与 `request_key` 一并保存，**每一次尝试**（含被兜底接管的失败
+   尝试）都带自己的 `reply_sha256`/`reply_chars`/`model_resolved`；不得据失败或兜底结果声称
+   PASS/BLOCKED；CONSULT 的兜底结果同样以退出码 9 返回并在报告中标明。
+
+7. **复用只认完整请求指纹。** `request_key` = 模式 + 材料 + 候选 + 模型 + 图片 + `context` +
+   `question` + 条件清单指纹；任何一项变化都必须重新提问，不能拿旧裁定顶替新问题。
+
+8. **`verify` 同时核对记录与现场。** 按记录里的候选重新采集（Git 工作区、APK、显式证据文件），
+   报告 `live:candidate-*` 差异；用 `criteria_requested` 重放记录原文核对 `verdict` 与每行
+   `criteria` 是否确实由该原文推出、回显是否出现在原文里、条件行是否覆盖原请求，并按同一规则
+   重算 `identity_valid`/`ruling_valid`，手工改记录会被判无效。
+
+9. **视觉判断必须有真实像素。** 问题/背景同时含视觉对象与判断动作时，`consult` 无图即拒绝
+   （`cognition_visual_images_required`，退出码 2）；`--image-auto` 只附加材料中真实存在的图片；
+   显式降级必须 `--allow-text-visual --reason`，记录 `visual_review.satisfied=false`。同一份
+   图片字节同时用于完整性校验与出站 `input_image`（逐块解码比对 SHA-256）。
+
+10. **PASS 不产生操作授权。** COMMIT/PUSH/PR/MERGE/RELEASE/DEPLOY 仍需用户分别授权，
+   SOL 裁定与历史授权都不得被扩展解释。
+
+11. **终审材料有发送前硬准入。** REVIEW 材料必须含「评审范围 / 关键证据 / 未验证事项 /
+   剩余风险」四个标题且有实质内容（「无」「不适用」允许；破折号、TODO、待补不放行；
+   围栏代码块内的同名标题不算），缺失即 `cognition_materials_incomplete`（退出码 2）。
+    依据：v11 终审 F1；没有范围与未验证声明的「通过」无法核对。
+
+12. **请求指纹与记录校验只有一条路径。** 记录保存 `request_inputs`（模式、材料、候选、模型、
+   图片、现场、问题、条件的八项摘要），`request_key` 必须能由它重算；`review`/复用/`verify`
+   共用 `record_problem`，缺指纹、键不可重算、任一输入项不符都判无效。CONSULT 记录带原文时
+   重放 `parse_consult_output` 并逐字段比对，结论不是由原文推出的记录不得复用。依据：F2。
+
+13. **传输失败也保全原文并标注来源。** HTTP 响应体截断时按已收到字节保存，响应信封可读但
+   结构不符时保存信封序列化，两者都带 `request_attempted`/`send_observed`，`reply_source` 区分
+   `upstream_text`/`http_body`/`response_envelope`；CONSULT 同样要求 `identity_valid` 才以 0
+   退出。依据：F3。
+
+14. **候选指纹包含文件模式。** Git 候选的逐文件摘要纳入文件类型与权限位（`f:0755`、`l:`），
+   `covers` 写明 `worktree-mode`；只改可执行位也算候选变化。依据：F4。
+
+15. **CONSULT 必须有明确题目与路线优先级。** `--question` 或材料小节（本次问题 / 需要判断的
+   事项 / 需要 SOL 判断的事项 / 判断事项 / 待判断问题）二选一，缺失即拒绝发送；输出
+   `strategy` 与 `priority` 至少一项非空，推荐方向与优先级必须可执行。依据：F5。
+
 ## 已确认
 
 1. **唯一源码是 `<repo>`。**
@@ -27,8 +201,10 @@
 3. **每次同步只覆盖 Skill。** 阶段九起不再分发 Reviewer 全局 Profile；`--check` 只比较
    Skill 受管理文件，漂移返回 1。
 
-4. **默认只检查、不写入。** `--apply` 才写入；`--prune` 必须与 `--apply` 同时显式使用。
-   首次同步不清理运行时文件。
+4. **默认只检查、不写入。** `--apply` 才写入；`--prune` 必须与 `--apply` 同时显式使用，
+   且**必须**用 `--prune-from OLD.sha256` 指定旧版本受管清单。删除范围只限「旧清单内有、
+   按清单 SHA-256 核验一致」的退役文件；未受管、已修改、状态目录与凭据一律保留
+   （v11 终审 F6 后收紧，取代早期「删除全部 extra」的行为）。
 
 5. **写入必须原子且可验证。** 同目录临时文件 + `os.replace`，复制源文件权限；
    写后重新计算 SHA-256，缺失或不同不为 0 视为失败。
@@ -1482,6 +1658,14 @@
 ## 待决
 
 > 以下为 v5 时期记录；SOL/Native Bridge C4 相关事项已随第 28 条退役，不再待决。
+
+- **[当前] 首次迁移越界删除是否接受（v11 C9 偏差，2026-12-10）**：v11 首次下发用
+  `--apply --prune` 时，旧实现把运行时里 4 个**未受管**文件一并删除（`hm.txt`、
+  `docs/CONTEXT-ENGINE.md`、`docs/DECISIONS.md`、`scripts/.copilot-tasks/.dot/session.json`）。
+  4 项已从备份逐字节还原并核对 SHA-256，但「曾经删除过受管范围外文件」是不可改写的历史执行
+  事实，不能由后续收紧 `--prune`（现要求 `--prune-from` 且只删已核验旧受管文件）或补证抵消。
+  C9 的「只改受管文件」按当前状态成立、按历史执行不成立。**用户 2026-12-10 决定：保持待决，
+  交由 SOL 终审判断该未决事项对 PASS 的影响**；ZCode 不自行判 C9 满足，也不伪装历史越界未发生。
 
 
 - **[历史] Phase 3.6 真实 SOL 端到端调用（Native Bridge C4）**：2026-11-08 在用户授权下完成
