@@ -6406,3 +6406,42 @@ Bash 白名单、rollout 强依赖与重复校验入口退役。
 - **评审在途**：对最终候选的定向增量 FINAL REVIEW 记录写在仓外
   `consult9/`/`records9/`，不回写本文件（回写会改变已审候选）；上文任何“待评审”表述不构成
   工程 PASS。
+
+## v11.4.0 统一三态（2026-12-11）
+
+**任务**：将 ZCode 自定义指令 V4.2 的统一状态规则落到 ZCode 全局指令、Copilot 提示词/解析/校验
+与官方运行时。唯一结果状态 **PASS / PARTIAL / BLOCKED**：SOL `CONTINUE` → `PARTIAL`，
+产品验收 `ACCEPT` → `PASS`；`CLOSED` 只作记录关闭/归档字段，`POST_PASS_REVIEW` 是复盘动作。
+
+**现场**：源码 `/media/vdb/projects/copilot`，分支 `main`，HEAD `d15dd14c3fff`（v11.3.1），
+工作区改动为本次任务；用户级 `~/.zcode/AGENTS.md` V10.2.0 → V10.3.0；运行时
+`~/.zcode/skills/copilot` 由 11.3.1 同步到 11.4.0。
+
+**修改**：
+
+- 源码：`scripts/sol_call.py`（`VERDICTS` 三态、`LEGACY_VERDICT_ALIASES`、`normalize_verdict`、
+  REVIEW 提示词与输出契约、记录读取归一）、`scripts/copilot_sol.py`（`__version__` 11.4.0）、
+  `SKILL.md`、`references/{final-review,runtime,conditions}.md`、`AGENTS.md`、`README.md`、
+  `docs/{PROJECT-CHARTER,ROADMAP}.md`、`manifests/source-baseline.sha256`、
+  `tests/{test_sol_call,test_collaboration_policy,test_sol_cli}.py`。
+- 历史合同 C1–C10 与 V113-01–V113-06 正文、`CONTRACT-SHA256`、`V113-CONTRACT-SHA256` 未改动；
+  `references/conditions.md` 只增加一段状态词映射说明。
+- 旧记录只在读取时归一（`verdict` 旧值 `continue` → `partial`，`verdict_original` 保留原文裁词），
+  不回写记录、不改写 `reply_text`。
+
+**证据**：
+
+- 全量测试 `Ran 294 tests` `OK`，Python 3.12.3 与本机 3.10（`venv310`，含 Pillow）各一次；
+  `python3 -m compileall scripts scripts-sync tests` 退出 0。
+- 定向：`test_sol_call` + `test_collaboration_policy` 163 项、`test_sol_cli` +
+  `test_contract_preflight` + `test_call_journal` + `test_candidate_identity` 92 项全绿；
+  新增旧词归一、旧记录 `record_problem` 有效、三态唯一性、提示词不含旧状态断言。
+- 历史兼容实测：`.copilot-sol/` 内 9 条 `verdict=continue` 的 11.3.0 记录经新
+  `SC.record_problem` 复核均为 `problems=[]`，记录文件未修改。
+- 运行时：`--baseline` 13 文件 → `--verify-baseline` 通过；`--apply --allow-dirty` 只写 6 个改动
+  文件（未用 `--prune`）；`--check` 缺失 0 / 不同 0；13/13 逐文件 SHA-256 与源码一致；4 个运行
+  时未受管文件（`hm.txt`、`docs/CONTEXT-ENGINE.md`、`docs/DECISIONS.md`、
+  `scripts/.copilot-tasks/.dot/session.json`）同步前后 SHA-256 不变；运行时 `doctor` 版本 11.4.0。
+
+**未验证 / 未执行**：未发起真实 SOL CONSULT / FINAL REVIEW（本轮无技术分歧，非任务要求）；
+未 COMMIT / PUSH / PR / MERGE / RELEASE / DEPLOY（未授权）；CI 未运行（本地等价测试为证）。

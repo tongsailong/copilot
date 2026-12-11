@@ -611,7 +611,7 @@ class VerifyTests(unittest.TestCase):
             sys.path.pop(0)
         base = self._record()
         text = json.dumps({"schema": "copilot-sol-final-review/v1",
-                           "verdict": "continue", "summary": "缺 C2",
+                           "verdict": "partial", "summary": "缺 C2",
                            "candidate_sha256": base["candidate_sha256"],
                            "scope": ["scripts/"],
                            "criteria": [{"id": "C1", "status": "met",
@@ -808,7 +808,7 @@ class PairedPassConsumptionTests(unittest.TestCase):
         code, record, path, cli_out = self._review(root, reply)
         self.assertEqual(code, 9)
         self.assertFalse(record["ruling_valid"])
-        self.assertEqual(record["verdict"], "continue")
+        self.assertEqual(record["verdict"], "partial")
         self.assertIn("pass_with_criteria_problems", record["verdict_adjusted"])
         raw = json.dumps(reply, ensure_ascii=False)
         self.assertEqual(record["reply_text"], raw)

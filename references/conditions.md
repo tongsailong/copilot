@@ -6,6 +6,10 @@
 > 当前调用策略见 `SKILL.md` §4 与 `references/final-review.md`；V11.3.0 自己的验收要求见
 > 本文件 §6 的 V113-01–V113-06。所有合同正文按下文规则逐字保留，不改写、不重编号。
 
+> **状态词说明（v11.4.0）**：下文合同正文属历史原文，其中的 `CONTINUE` 按现行统一三态读作
+> `PARTIAL`、`ACCEPT` 读作 `PASS`。合同正文逐字保留，`CONTRACT-SHA256` 与
+> `V113-CONTRACT-SHA256` 均不变；工具在读取旧回复与旧记录时自动归一。
+
 本文件是 v11 任务的**原始完成条件**与相关历史事件的唯一文档出处。条件正文的机器唯一来源是
 `scripts/sol_call.py` 的 `ORIGINAL_CONDITIONS`；两者必须逐字一致，由
 `tests/test_contract_preflight.py` 做漂移测试。

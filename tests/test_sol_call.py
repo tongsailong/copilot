@@ -301,22 +301,22 @@ class ReviewNormalizationTests(unittest.TestCase):
         self.assertEqual(parsed["verdict"], "pass")
         self.assertEqual(parsed["verdict_adjusted"], [])
 
-    def test_pass_with_unmet_criterion_is_continue(self):
+    def test_pass_with_unmet_criterion_is_partial(self):
         data = json.loads(json.dumps(REVIEW_OK))
         data["criteria"][0]["status"] = "not_met"
         data["next_actions"] = ["修复未满足条件后重跑"]
         parsed = SC.normalize_review(data)
-        self.assertEqual(parsed["verdict"], "continue")
+        self.assertEqual(parsed["verdict"], "partial")
         self.assertIn("pass_with_unmet_or_unverified_criteria",
                       parsed["verdict_adjusted"])
 
-    def test_pass_with_major_finding_is_continue(self):
+    def test_pass_with_major_finding_is_partial(self):
         data = json.loads(json.dumps(REVIEW_OK))
         data["findings"] = [{"id": "F1", "severity": "major",
                              "summary": "证据不足"}]
         data["next_actions"] = ["补齐证据后重跑"]
         parsed = SC.normalize_review(data)
-        self.assertEqual(parsed["verdict"], "continue")
+        self.assertEqual(parsed["verdict"], "partial")
         self.assertIn("pass_with_blocking_or_major", parsed["verdict_adjusted"])
 
     def test_minor_findings_do_not_block_pass(self):
@@ -328,14 +328,14 @@ class ReviewNormalizationTests(unittest.TestCase):
         parsed = SC.normalize_review(data)
         self.assertEqual(parsed["verdict"], "pass")
 
-    def test_pass_without_criteria_is_continue(self):
+    def test_pass_without_criteria_is_partial(self):
         data = json.loads(json.dumps(REVIEW_OK))
         data["criteria"] = []
         data["next_actions"] = ["补齐条件清单后重跑"]
-        self.assertEqual(SC.normalize_review(data)["verdict"], "continue")
+        self.assertEqual(SC.normalize_review(data)["verdict"], "partial")
 
     def test_pass_downgrade_still_requires_next_actions(self):
-        # 被降级的 pass 也是 continue：不能靠原本的 pass 语义绕过 next_actions 要求。
+        # 被降级的 pass 也是 partial：不能靠原本的 pass 语义绕过 next_actions 要求。
         data = json.loads(json.dumps(REVIEW_OK))
         data["criteria"][0]["status"] = "unverified"
         data["next_actions"] = []
@@ -345,16 +345,33 @@ class ReviewNormalizationTests(unittest.TestCase):
 
     def test_unknown_verdict_rejected(self):
         data = json.loads(json.dumps(REVIEW_OK))
-        data["verdict"] = "partial"
+        data["verdict"] = "approve"
         with self.assertRaises(SC.CognitionResponseError):
             SC.normalize_review(data)
 
-    def test_continue_is_never_upgraded(self):
+    def test_partial_is_never_upgraded(self):
+        data = json.loads(json.dumps(REVIEW_OK))
+        data["verdict"] = "partial"
+        data["next_actions"] = ["修 F1 后重跑测试"]
+        parsed = SC.normalize_review(data)
+        self.assertEqual(parsed["verdict"], "partial")
+
+    def test_legacy_continue_reads_as_partial(self):
+        """旧回复把 PARTIAL 写成 continue：读取时归一，原文裁词另存留痕。"""
         data = json.loads(json.dumps(REVIEW_OK))
         data["verdict"] = "continue"
         data["next_actions"] = ["修 F1 后重跑测试"]
         parsed = SC.normalize_review(data)
-        self.assertEqual(parsed["verdict"], "continue")
+        self.assertEqual(parsed["verdict"], "partial")
+        self.assertEqual(parsed["verdict_original"], "continue")
+
+    def test_legacy_continue_still_requires_next_actions(self):
+        data = json.loads(json.dumps(REVIEW_OK))
+        data["verdict"] = "CONTINUE"
+        data["next_actions"] = []
+        with self.assertRaises(SC.CognitionResponseError) as ctx:
+            SC.normalize_review(data)
+        self.assertEqual(ctx.exception.code, "cognition_review_incomplete")
 
     def test_blocked_is_never_upgraded(self):
         data = json.loads(json.dumps(REVIEW_OK))
@@ -393,9 +410,9 @@ class ReviewNormalizationTests(unittest.TestCase):
             SC.normalize_review(data)
         self.assertEqual(ctx.exception.code, "cognition_review_incomplete")
 
-    def test_continue_without_next_actions_rejected(self):
+    def test_partial_without_next_actions_rejected(self):
         data = json.loads(json.dumps(REVIEW_OK))
-        data["verdict"] = "continue"
+        data["verdict"] = "partial"
         data["next_actions"] = []
         with self.assertRaises(SC.CognitionResponseError) as ctx:
             SC.normalize_review(data)
@@ -441,7 +458,7 @@ class ReviewNormalizationTests(unittest.TestCase):
         data = json.loads(json.dumps(REVIEW_OK))
         data["next_actions"] = ["补齐缺失条件后重跑"]
         parsed = SC.normalize_review(data, expected_ids=["C1", "C2"])
-        self.assertEqual(parsed["verdict"], "continue")
+        self.assertEqual(parsed["verdict"], "partial")
         self.assertIn("criterion-missing:C2", parsed["criteria_problems"])
 
     def test_duplicate_criterion_is_not_trusted(self):
@@ -450,7 +467,7 @@ class ReviewNormalizationTests(unittest.TestCase):
                                  "evidence": "重复项"})
         data["next_actions"] = ["修正重复条件后重跑"]
         parsed = SC.normalize_review(data, expected_ids=["C1"])
-        self.assertEqual(parsed["verdict"], "continue")
+        self.assertEqual(parsed["verdict"], "partial")
         self.assertTrue(any(item.startswith("criterion-duplicated:")
                             for item in parsed["criteria_problems"]))
 
@@ -460,7 +477,7 @@ class ReviewNormalizationTests(unittest.TestCase):
                                  "evidence": "清单外"})
         data["next_actions"] = ["移除清单外条件后重跑"]
         parsed = SC.normalize_review(data, expected_ids=["C1"])
-        self.assertEqual(parsed["verdict"], "continue")
+        self.assertEqual(parsed["verdict"], "partial")
         self.assertIn("criterion-unknown:C9", parsed["criteria_problems"])
 
     def test_criterion_without_evidence_is_not_trusted(self):
@@ -468,7 +485,7 @@ class ReviewNormalizationTests(unittest.TestCase):
         data["criteria"][0]["evidence"] = ""
         data["next_actions"] = ["补齐每项依据后重跑"]
         parsed = SC.normalize_review(data, expected_ids=["C1"])
-        self.assertEqual(parsed["verdict"], "continue")
+        self.assertEqual(parsed["verdict"], "partial")
         self.assertIn("criterion-without-evidence:C1",
                       parsed["criteria_problems"])
 
@@ -755,7 +772,9 @@ class PromptContractTests(unittest.TestCase):
         self.assertIn("copilot-sol-final-review/v1", prompt)
         self.assertIn("candidate_sha256", prompt)
         self.assertIn("逐字", prompt)
-        self.assertIn("continue", prompt)
+        self.assertIn("`partial` / `pass` / `blocked`", prompt)
+        self.assertIn("PARTIAL 时**必须**给出可执行修复方向", prompt)
+        self.assertNotIn("`verdict`（必填）：`continue`", prompt)
         self.assertIn("blocked", prompt)
         self.assertIn("C1", prompt)
         self.assertIn("deadbeef", prompt)
@@ -827,7 +846,7 @@ class ReviewBindingTests(unittest.TestCase):
             SC.run_consult("材料", question="如何修？", model="gpt-6.2-astra", api_key="test")
         self.assertEqual(ctx.exception.code, "cognition_model_not_primary")
 
-    def test_review_missing_criterion_degrades_to_continue(self):
+    def test_review_missing_criterion_degrades_to_partial(self):
         text = json.dumps({**REVIEW_OK,
                            "next_actions": ["补齐 C2 后重跑"]},
                           ensure_ascii=False)
@@ -835,7 +854,7 @@ class ReviewBindingTests(unittest.TestCase):
             REVIEW_MATERIALS, candidate={"candidate_sha256": "abc123"},
             criteria=[{"id": "C1", "text": "x"}, {"id": "C2", "text": "y"}],
             api_key="test", transport=transport_for(text))
-        self.assertEqual(result["verdict"], "continue")
+        self.assertEqual(result["verdict"], "partial")
         self.assertFalse(result["ruling_valid"])
         self.assertIn("criterion-missing:C2", result["binding_problems"])
 
@@ -972,6 +991,23 @@ class RecordProblemTests(unittest.TestCase):
     def test_valid_record(self):
         self.assertEqual(SC.record_problem(self._record()), [])
 
+    def test_legacy_continue_record_still_verifies(self):
+        """11.4.0 前的记录把 PARTIAL 存成 continue：原样复核仍应有效。"""
+        legacy = json.loads(json.dumps(REVIEW_OK))
+        legacy["verdict"] = "continue"
+        legacy["next_actions"] = ["补齐 C1 后重跑"]
+        text = json.dumps(legacy, ensure_ascii=False)
+        record = SC.run_review(
+            REVIEW_MATERIALS, candidate={"candidate_sha256": "abc123"},
+            criteria=[{"id": "C1", "text": "x"}],
+            api_key="test", transport=transport_for(text))
+        # 模拟旧记录的存储形态：verdict 字段仍是 continue，原文不改写。
+        record["verdict"] = "continue"
+        record["verdict_original"] = "continue"
+        self.assertEqual(SC.record_problem(record), [])
+        self.assertTrue(record["ruling_valid"])
+        self.assertIn('"verdict": "continue"', record["reply_text"])
+
     def test_fallback_record_invalid(self):
         problems = SC.record_problem(self._record(fallback_used=True))
         self.assertTrue(any("fallback" in item for item in problems))
@@ -1082,7 +1118,7 @@ class RecordProblemTests(unittest.TestCase):
 
     def test_faithful_but_noncompliant_original_reply_is_invalid(self):
         """原文与记录完全一致，但原文漏了条件：记录仍不得作为有效裁定。"""
-        text = json.dumps({**REVIEW_OK, "verdict": "continue",
+        text = json.dumps({**REVIEW_OK, "verdict": "partial",
                            "next_actions": ["补齐 C2"]}, ensure_ascii=False)
         record = SC.run_review(
             REVIEW_MATERIALS, candidate={"candidate_sha256": "abc123"},

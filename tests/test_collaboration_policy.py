@@ -1,4 +1,4 @@
-"""协作策略 v11.3.1：FINAL REVIEW 可选化、CONSULT 通用契约与版本化验收合同。"""
+"""协作策略 v11.4.0：FINAL REVIEW 可选化、CONSULT 通用契约与版本化验收合同。"""
 from __future__ import annotations
 
 import copy
@@ -64,11 +64,11 @@ def consult_data(**overrides) -> dict:
 
 class VersionTests(unittest.TestCase):
     def test_source_and_skill_versions_match(self):
-        self.assertEqual(CS.__version__, "11.3.1")
-        self.assertIn("Copilot v11.3.1", read("SKILL.md"))
+        self.assertEqual(CS.__version__, "11.4.0")
+        self.assertIn("Copilot v11.4.0", read("SKILL.md"))
 
     def test_project_rules_version_is_current(self):
-        self.assertIn("v11.3.1", read("AGENTS.md"))
+        self.assertIn("v11.4.0", read("AGENTS.md"))
         self.assertNotIn("v11.2.0", read("AGENTS.md"))
 
 
@@ -110,10 +110,11 @@ class OptionalReviewDocTests(unittest.TestCase):
 
     def test_three_completion_states_are_separated(self):
         skill = read("SKILL.md")
-        self.assertIn("IMPLEMENTATION COMPLETE", skill)
+        self.assertIn("ZCode 只能报告自身的工程结果状态", skill)
+        self.assertIn("`PASS`、`PARTIAL` 或 `BLOCKED`", skill)
         self.assertIn("ChatGPT", skill)
         charter = read("docs/PROJECT-CHARTER.md")
-        for word in ("IMPLEMENTATION COMPLETE", "SOL 独立评审", "ChatGPT 产品验收"):
+        for word in ("ZCode 工程结果", "SOL 独立评审", "ChatGPT 产品验收"):
             self.assertIn(word, charter)
 
     def test_blocked_does_not_freeze_unrelated_work(self):
@@ -180,11 +181,41 @@ class OptionalReviewDocTests(unittest.TestCase):
         self.assertIn("只有分歧、审查不能降险", read("references/final-review.md"))
 
     def test_ruling_and_consult_failures_do_not_stop_work(self):
-        """CONTINUE 不是停工命令；CONSULT 失败也不是执行门禁。"""
+        """PARTIAL 不是停工命令；CONSULT 失败也不是执行门禁。"""
         skill = read("SKILL.md")
-        self.assertIn("CONTINUE 不是终态，也不是工程停止命令", skill)
+        self.assertIn("PARTIAL 不是终态，也不是工程停止命令", skill)
         self.assertIn("调用失败也不构成执行门禁", skill)
         self.assertIn("不受影响的其他授权内工作", skill)
+
+    def test_status_vocabulary_is_unified_three_state(self):
+        """三态是唯一结果状态词；新提示词只要求 partial / pass / blocked。"""
+        self.assertEqual(SC.VERDICTS, ("partial", "pass", "blocked"))
+        self.assertIn('"verdict": "partial" | "pass" | "blocked"',
+                      SC.REVIEW_INSTRUCTIONS)
+        self.assertNotIn('"verdict": "continue"', SC.REVIEW_INSTRUCTIONS)
+        self.assertIn("`partial` / `pass` / `blocked`",
+                      SC.REVIEW_OUTPUT_CONTRACT)
+        self.assertIn("PASS / PARTIAL / BLOCKED", SC.REVIEW_OUTPUT_CONTRACT)
+        # 范围隔离：SOL 三态不等于 ZCode 工程状态或产品验收状态。
+        skill = read("SKILL.md")
+        self.assertIn("不等于 ZCode 工程 `PASS`", skill)
+        self.assertIn("ChatGPT 产品验收 `PASS`", skill)
+        charter = read("docs/PROJECT-CHARTER.md")
+        self.assertIn("`PASS` / `PARTIAL` / `BLOCKED`", charter)
+        self.assertIn("`CLOSED` 只作为", charter)
+
+    def test_legacy_continue_is_read_as_partial(self):
+        """旧词只在读取时归一：新记录写 partial，原文裁词留痕。"""
+        self.assertEqual(SC.normalize_verdict("continue"), "partial")
+        self.assertEqual(SC.normalize_verdict("CONTINUE"), "partial")
+        self.assertEqual(SC.normalize_verdict("accept"), "")
+        data = {"schema": "copilot-sol-final-review/v1", "verdict": "continue",
+                "summary": "有问题", "candidate_sha256": "abc",
+                "scope": ["scripts/"], "criteria": [],
+                "findings": [], "next_actions": ["修完重跑"]}
+        parsed = SC.normalize_review(data)
+        self.assertEqual(parsed["verdict"], "partial")
+        self.assertEqual(parsed["verdict_original"], "continue")
 
 
 class HistoricalContractTests(unittest.TestCase):

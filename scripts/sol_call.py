@@ -92,8 +92,19 @@ SEVERITIES = ("blocking", "major", "minor", "info")
 # 上游偶尔把最严重的发现写成 `critical`；它在这里只有一个含义：blocking。
 # 只做单向归并，绝不把 blocking 降级成别的级别。
 SEVERITY_ALIASES = {"critical": "blocking"}
-VERDICTS = ("continue", "pass", "blocked")
+VERDICTS = ("partial", "pass", "blocked")
+# 旧回复与旧记录把「有可修复缺口」写成 continue；它与 partial 同义，只在读取时归一，
+# 不回写记录、不改写原始回复。
+LEGACY_VERDICT_ALIASES = {"continue": "partial"}
 CRITERION_STATUSES = ("met", "not_met", "unverified")
+
+
+def normalize_verdict(value: object) -> str:
+    """把小写裁定词归一到三态；未知值与空值返回空串（由调用方失败关闭）。"""
+    text = str(value or "").strip().lower()
+    text = LEGACY_VERDICT_ALIASES.get(text, text)
+    return text if text in VERDICTS else ""
+
 
 _FENCE = re.compile(r"```[ \t]*[A-Za-z0-9_+.-]*[ \t]*\r?\n?(.*?)```", re.S)
 
@@ -1457,7 +1468,7 @@ REVIEW_INSTRUCTIONS = """你是 Copilot 的最终独立裁定者（FINAL REVIEW�
 JSON 结构（所有字段都必须出现；不适用的数组用空数组）：
 {
   "schema": "copilot-sol-final-review/v1",
-  "verdict": "continue" | "pass" | "blocked",
+  "verdict": "partial" | "pass" | "blocked",
   "summary": "总体结论（一句话）",
   "candidate_sha256": "材料中的候选身份摘要，逐字复制",
   "scope": ["本次审查覆盖的范围"],
@@ -1474,12 +1485,12 @@ JSON 结构（所有字段都必须出现；不适用的数组用空数组）：
   ],
   "unverified": ["无法从材料确认、但不属于强制条件的观察"],
   "residual_risks": ["剩余风险（不阻止 pass 的也列在这里）"],
-  "next_actions": ["continue 时的修复指令；blocked 时的用户待决事项"],
+  "next_actions": ["partial 时的修复指令；blocked 时的用户待决事项"],
   "materials_reviewed": ["实际读过的材料章节"]
 }
 
-判定口径：
-- continue：强制条件存在 not_met / unverified，或关键证据不足，或存在 blocking/major
+判定口径（统一三态，不得使用 continue / accept 等旧词）：
+- partial：强制条件存在 not_met / unverified，或关键证据不足，或存在 blocking/major
   缺陷，且存在可执行的修复路径。必须给出具体缺口与 next_actions。
 - pass：全部强制条件 met，候选与证据一致，证据充分可追溯，不存在 blocking/major
   缺陷。minor/info 建议不阻止 pass。
@@ -2325,7 +2336,7 @@ REVIEW_OUTPUT_CONTRACT = """## 输出契约（FINAL REVIEW）
 
 - `schema`: 固定为 `copilot-sol-final-review/v1`
 - `candidate_sha256`（必填）：**逐字复制**上方候选身份中的 `candidate_sha256`
-- `verdict`（必填）：`continue` / `pass` / `blocked` 之一
+- `verdict`（必填）：`partial` / `pass` / `blocked` 之一
 - `summary`：裁定理由摘要
 - `scope`（字符串数组）：实际审查的范围
 - `criteria`（对象数组，必填）：**与上方条件清单逐项对应**，
@@ -2333,16 +2344,17 @@ REVIEW_OUTPUT_CONTRACT = """## 输出契约（FINAL REVIEW）
 - `findings`（对象数组）：`{"id": "F1", "severity": "blocking|major|minor|info", "file": "...", "line": 0, "summary": "...", "evidence": "...", "suggestion": "...", "impact": "blocking 时的影响", "release_conditions": ["解除条件"]}`
 - `unverified`（字符串数组）：无法验证的事项
 - `residual_risks`（字符串数组）：剩余风险
-- `next_actions`（字符串数组）：CONTINUE 时**必须**给出可执行修复方向；BLOCKED 时必须列出需要用户决定或提供的事项
+- `next_actions`（字符串数组）：PARTIAL 时**必须**给出可执行修复方向；BLOCKED 时必须列出需要用户决定或提供的事项
 - `materials_reviewed`（字符串数组）：实际阅读的材料项
 
 硬性要求：`criteria` 不得漏项、重复或出现清单外的 id，**每项都要写依据**；
-`summary` 与 `scope` 必须非空；`continue` 必须有 `next_actions`（包括由 pass 降级而来的
-continue）；`blocked` 必须有 blocking 发现，且同时写明摘要、材料依据、`impact`（影响）与
+`summary` 与 `scope` 必须非空；`partial` 必须有 `next_actions`（包括由 pass 降级而来的
+partial）；`blocked` 必须有 blocking 发现，且同时写明摘要、材料依据、`impact`（影响）与
 `release_conditions`（缺任一项即拒绝消费）。
 判定口径：所有强制完成条件 met、证据适用于该候选、无 blocking/major 实质缺陷才可
-`pass`；`minor`/`info` 建议不阻止 pass；存在可行修复路径时用 `continue`；只有缺少授权/
-决策、必要资源不可得或真实外部限制且无安全替代时才 `blocked`。
+`pass`；`minor`/`info` 建议不阻止 pass；存在可行修复路径时用 `partial`；只有缺少授权/
+决策、必要资源不可得或真实外部限制且无安全替代时才 `blocked`。**状态词只用
+PASS / PARTIAL / BLOCKED**，`continue`、`accept` 等旧词不再被接受为独立状态。
 
 能力边界（先说明再裁定）：你是零工具、单轮评审者，不能执行命令、读取仓库、重算
 哈希或复算 HTTP 信封。材料给出的候选身份、逐文件 SHA-256、测试输出与调用记录是
@@ -2489,23 +2501,24 @@ def _criteria_normalize(value: object) -> list[dict]:
 def normalize_review(data: dict, *, expected_ids: list[str] | None = None) -> dict:
     """校验并归一化 FINAL REVIEW 输出，并对 pass 做确定性 fail-closed 收窄。
 
-    - verdict 只能是 continue / pass / blocked；
+    - verdict 只能是 partial / pass / blocked（旧 CONTINUE 读取时归一为 partial）；
     - `criteria` 必须与请求条件逐项对应：不得漏项、重复或出现未知 id，每项要有依据；
     - pass 额外要求：全部 met、没有 blocking/major；
-    - CONTINUE 必须给出可执行下一步；BLOCKED 必须有 blocking 发现（缺说明即拒绝消费）；
-    - 不满足时把 pass 降级为 continue（`verdict_adjusted` 留痕），绝不反过来升格；
+    - PARTIAL 必须给出可执行下一步；BLOCKED 必须有 blocking 发现（缺说明即拒绝消费）；
+    - 不满足时把 pass 降级为 partial（`verdict_adjusted` 留痕），绝不反过来升格；
     - minor/info 建议不阻止 pass（非阻塞建议不是缺陷）。
     """
     if data.get("schema") != REVIEW_SCHEMA:
         raise CognitionResponseError("cognition_schema_mismatch",
                                      f"schema={data.get('schema')!r}")
-    verdict = _text(data.get("verdict")).lower()
-    if verdict not in VERDICTS:
+    raw_verdict = _text(data.get("verdict")).lower()
+    verdict = normalize_verdict(raw_verdict)
+    if not verdict:
         raise CognitionResponseError("cognition_verdict_invalid",
                                      repr(data.get("verdict")))
-    # 原始裁词单独留痕：降级后 verdict 变成 continue，报告仍需如实展示“模型原本
+    # 原始裁词单独留痕：降级后 verdict 变成 partial，报告仍需如实展示“模型原本
     # 说了什么”和“为什么无效”，否则人读报告可能把降级结果误当模型结论。
-    verdict_original = verdict
+    verdict_original = raw_verdict
     findings_raw = data.get("findings")
     if findings_raw is None:
         findings_raw = []
@@ -2600,20 +2613,20 @@ def normalize_review(data: dict, *, expected_ids: list[str] | None = None) -> di
                 if item["severity"] in ("blocking", "major")]
     if verdict == "pass":
         if criteria_problems:
-            verdict = "continue"
+            verdict = "partial"
             adjusted.append("pass_with_criteria_problems")
         elif any(item["status"] != "met" for item in criteria):
-            verdict = "continue"
+            verdict = "partial"
             adjusted.append("pass_with_unmet_or_unverified_criteria")
         if hardened:
-            verdict = "continue"
+            verdict = "partial"
             adjusted.append("pass_with_blocking_or_major")
-    # 降级发生在上面，因此“continue 必须给下一步”要在降级之后判：被降级的 pass
-    # 同样是 continue，不能借原有条件状态绕过 next_actions 要求。
-    if verdict == "continue" and not next_actions:
+    # 降级发生在上面，因此“partial 必须给下一步”要在降级之后判：被降级的 pass
+    # 同样是 partial，不能借原有条件状态绕过 next_actions 要求。
+    if verdict == "partial" and not next_actions:
         raise CognitionResponseError(
             "cognition_review_incomplete",
-            "CONTINUE 没有给出可执行下一步（next_actions 为空）。")
+            "PARTIAL 没有给出可执行下一步（next_actions 为空）。")
     return {
         "verdict": verdict,
         "verdict_original": verdict_original,
@@ -3540,9 +3553,13 @@ def record_problem(record: dict, *, candidate: dict | None = None,
         if raw_digest != str(record.get("reply_sha256") or ""):
             problems.append("raw-reply-digest-mismatch")
     if mode == "REVIEW":
-        verdict = str(record.get("verdict") or "").strip().lower()
-        if verdict not in VERDICTS:
-            problems.append(f"verdict-invalid:{verdict or '(missing)'}")
+        # 旧记录把 PARTIAL 写成 continue：读取时归一，不回写记录、不改写原文，
+        # 因此历史记录仍可照常复核。
+        verdict = normalize_verdict(record.get("verdict"))
+        if not verdict:
+            problems.append(
+                "verdict-invalid:"
+                f"{str(record.get('verdict') or '').strip().lower() or '(missing)'}")
         if not record.get("candidate_sha256"):
             problems.append("candidate-missing")
         if str(record.get("candidate_sha256_echo") or "") != \

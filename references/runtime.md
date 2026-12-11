@@ -148,7 +148,7 @@ REVIEW 返回后还会再采一次现场：候选在调用期间变化时报 `ca
                      "question_sha256": "<sha256>", "criteria_sha256": "<sha256>"},
   "request_key": "<完整请求指纹>",
   "reply_source": "upstream_text",
-  "copilot_version": "11.3.1",
+  "copilot_version": "11.4.0",
   "attempts": [{"model": "gpt-6.2-sol", "ok": true, "latency_ms": 12345,
                 "request_attempted": true, "send_observed": "response_received",
                 "model_resolved": "gpt-6.2-sol", "reply_sha256": "<sha256>",
@@ -224,6 +224,10 @@ REVIEW 记录还要过请求指纹关：缺 `request_inputs` 报 `request-finger
 `parse_consult_output` 并逐字段比对，结论、本质、根因、路线、下一步等任一项不是由该原文推出即
 `consult-not-derived-from-reply`；原文不可解析时报 `reply-not-parseable:<code>`。
 
+裁定词读取时归一为三态：记录或原文里的 `continue` 按 `partial` 处理（`verdict` 字段的旧值
+同理），`verdict_original` 仍保留原文裁词；归一不回写记录、不改写 `reply_text`，因此 11.4.0
+之前的记录仍可原样 `verify`。
+
 ## 9. 配置自检
 
 ```bash
@@ -281,7 +285,7 @@ python3 scripts-sync/sync_runtime.py --check
   字段、默认通用模式、legacy 严格九项契约）、显式类型与未知类型拒绝、兜底判定、
   传输契约（身份/超时/无第三次尝试）、传输失败原文保全（截断与不可解析信封）、
   候选绑定、记录核验与请求指纹重算。
-- `test_collaboration_policy.py`：版本 11.3.1、V113 合同编号/摘要/漂移与 C1–C10 逐字对照、
+- `test_collaboration_policy.py`：版本 11.4.0、V113 合同编号/摘要/漂移与 C1–C10 逐字对照、
   两份合同不得混用、`--criteria v113` 与 `criteria --contract v113`、默认通用模式不做关键词
   分类、显式类型仍生效、各类型正向/负向校验、架构不强制备选、比较判定只用于历史重放、
   显式类型进入指纹而默认通用不改变旧八项指纹、普通任务不自动触发 REVIEW、BLOCKED 不冻结
