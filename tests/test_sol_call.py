@@ -182,6 +182,25 @@ class PayloadTests(unittest.TestCase):
                           ("cognition_image_integrity_failed",
                            "cognition_image_format_unsupported"))
 
+    def test_missing_pillow_fails_closed(self):
+        """Pillow 缺失时不得放行未校验的像素：必须失败关闭，不能静默跳过校验。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "a.png")
+            with open(path, "wb") as fh:
+                fh.write(PNG_1X1)
+            saved = sys.modules.get("PIL")
+            sys.modules["PIL"] = None  # 让 `from PIL import Image` 抛 ImportError
+            try:
+                with self.assertRaises(SC.CognitionUsageError) as ctx:
+                    SC.load_images([path])
+            finally:
+                if saved is None:
+                    sys.modules.pop("PIL", None)
+                else:
+                    sys.modules["PIL"] = saved
+            self.assertEqual(ctx.exception.code,
+                             "cognition_image_integrity_failed")
+
     def test_oversized_image_rejected_on_read_length(self):
         """单张上限按实际读取长度施加，超限直接拒绝而不进入解码。"""
         with tempfile.TemporaryDirectory() as tmp:

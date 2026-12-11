@@ -721,6 +721,9 @@ class PairedPassConsumptionTests(unittest.TestCase):
 
         def fake(materials_text, **kwargs):
             kwargs.pop("transport", None)
+            # 测试只替换运输层：显式注入固定测试 Key，避免读取本机 Provider 凭据。
+            # 生产 CLI 不传该参数，仍走 resolve_api_key() 的失败关闭路径。
+            kwargs["api_key"] = "test"
             return real(materials_text, transport=transport, **kwargs)
 
         SC.run_review = fake
