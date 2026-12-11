@@ -10,6 +10,44 @@
 已确认 = 当前执行依据；建议 = 尚未采纳，需要用户授权；待决 = 需要业务或授权决定。
 本文件不把建议或规划写成既成事实。
 
+## v11.5.0 新增决策（2026-12-11，三方协作接口 V5.0）
+
+1. **CONSULT 回复契约升级为 `copilot-sol-consult/v2`（V5.0 九项）。** 字段为 `assessment` /
+   `root_cause` / `challenges` / `options` / `recommendation` / `risks` / `evidence_gaps` /
+   `next_actions` / `user_decision`。默认 `general` 只强制 `assessment` + `next_actions`；
+   显式类型（`root_cause` / `option_choice` / `architecture` / `security` / `simple`）在同一
+   九项里追加各自必填子集，`option_choice` 是唯一以比较为前提的类型，`options` 一旦给出至少
+   两项。依据：ChatGPT 自定义指令 V5.0 的 CONSULT_RESPONSE 定义，以及 ZCode 全局规范
+   V10.4.0 §5 对「问题本质/根因/备选/风险/下一步/用户决定」的要求。
+
+2. **REVIEW 回复契约升级为 `copilot-sol-final-review/v2`（V5.0 九项）。** 字段为 `status` /
+   `review_scope` / `candidate` / `findings` / `must_fix` / `recommendations` /
+   `not_verified` / `residual_risks` / `SOL_IDENTITY`。`must_fix`（必须修复）与
+   `recommendations`（不阻塞建议）分开：`partial`（含由 `pass` 降级）必须有 `must_fix`，
+   `recommendations` 与 `minor`/`info` 不得单独阻止 `PASS`；`not_verified` 不得写成已通过。
+   记录保留旧键别名（`must_fix`=`next_actions`、`not_verified`=`unverified`、
+   `review_scope`=`scope`），裁定硬化逻辑不变。依据：V5.0 的 REVIEW_RESPONSE，以及
+   V10.4.0 §5 对 MUST_FIX / RECOMMENDATIONS 分层的硬约束。
+
+3. **`SOL_IDENTITY` 由工具侧记录，不由模型自述。** 它由记录里的 `requested_model` /
+   `actual_model` / `fallback_used` / `reply_sha256` 四项组成；模型在 JSON 里自报的身份不构成
+   证据。有效主模型裁定仍要求 `requested_model == actual_model` 且 `fallback_used == false`，
+   SOL 调用机制、模型注册表与兜底策略一行未改。
+
+4. **材料直接复用 ZCode 工作回报。** CONSULT_REQUEST 六段（TASK / QUESTION / CONTEXT /
+   CURRENT_HYPOTHESIS / CONSTRAINTS / EXPECTED_OUTPUT）与 REVIEW_REQUEST 五段（CANDIDATE /
+   REVIEW_SCOPE / ACCEPTANCE / EVIDENCE / FOCUS）都不要求另做材料包：REPORT 九项与已有证据
+   直接搬入。材料小节标题同时接受 V5.0 命名与既有中文命名（`REVIEW_SCOPE` 等别名）。
+
+5. **任务书自定义条件不再套历史合同。** V5.0 ACCEPTANCE 的 `C1..Cn` 按任务书解析，不触发
+   `criteria_contract_mismatch`；只有显式 `--criteria original` / `--criteria v113` 才逐字
+   校验 C1–C10 / V113 正文。历史合同正文、编号与 `CONTRACT-SHA256` 一律不变。依据：保留编号
+   规则原本只约束历史合同复验，V5.0 的 `C1..Cn` 是任务书自身编号，二者不同源。
+
+6. **旧 schema 与历史记录逐字保留，`verify` 按回复实际 schema 重放。** v1 回复（含无
+   `schema` 的历史原文）仍按当时字段集解析；重放比较的字段集由原文推断，不把 v1 原文当缺项。
+   不迁移、不改写任何历史记录。
+
 ## v11.3.1 新增决策（2026-12-11）
 
 1. **CONSULT 默认回到通用咨询。** 默认 `problem_type=general`，工具不再按关键词给问题

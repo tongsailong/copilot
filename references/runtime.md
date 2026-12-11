@@ -133,6 +133,11 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
   "binding_problems": [],
   "ruling_valid": true,
   "verdict": "pass",
+  "verdict_original": "pass",
+  "review_scope": "scripts/sol_call.py, scripts/copilot_sol.py",
+  "must_fix": [],
+  "not_verified": [],
+  "recommendations": [],
   "criteria": [{"id": "C1", "status": "met", "evidence": "..."}],
   "criteria_requested": [{"id": "C1", "text": "...", "status": "met"}],
   "criteria_problems": [],
@@ -151,7 +156,7 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
                      "question_sha256": "<sha256>", "criteria_sha256": "<sha256>"},
   "request_key": "<完整请求指纹>",
   "reply_source": "upstream_text",
-  "copilot_version": "11.4.2",
+  "copilot_version": "11.5.0",
   "attempts": [{"model": "gpt-6.2-sol", "ok": true, "latency_ms": 12345,
                 "request_attempted": true, "send_observed": "response_received",
                 "model_resolved": "gpt-6.2-sol", "reply_sha256": "<sha256>",
@@ -173,6 +178,19 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
 `auto` 也非默认 `general`）时额外包含 `problem_type` 一项，默认通用模式与历史记录仍是八项，
 旧记录的 `request_key` 逐字节可复算。
 `copilot_version` 标明产出该记录的制品版本，历史记录与当前制品因此可区分。
+
+11.5.0 起解析按**回复实际 schema** 分派，记录字段随之为对应形态：
+
+| 回复 schema | 解析 | 记录字段 |
+|---|---|---|
+| `copilot-sol-consult/v2` | `_normalize_consult_v2` | `assessment` / `root_cause` / `challenges` / `options` / `recommendation` / `risks` / `evidence_gaps` / `next_actions` / `user_decision` |
+| `copilot-sol-final-review/v2` | `normalize_review` v2 分支 | `verdict`（= `status`）、`review_scope`、`must_fix`、`recommendations`、`not_verified`、`residual_risks` |
+| `copilot-sol-consult/v1`、`copilot-sol-final-review/v1` 或无 `schema` | 旧 v1 规则 | 旧字段逐字保留（`judgment` / `next_steps` / `unverified` / `scope` / `next_actions` 等） |
+
+`must_fix` / `not_verified` / `recommendations` / `review_scope` 是 v2 别名：v1 记录只有旧键，
+`verify` 重放时按原文实际 schema 判断字段集，不会把 v1 原文当缺项。`SOL_IDENTITY` 不存在于
+记录里，它是报告层对 `requested_model` / `actual_model` / `fallback_used` / `reply_sha256`
+四字段的组合展示。
 
 同名 `.md` 是给人看的摘要：模式、模型与身份、候选、裁定、条件表、发现、原始回复。
 
@@ -286,16 +304,19 @@ python3 scripts-sync/sync_runtime.py --check
 ```
 
 - `test_sol_call.py`：零工具载荷、采样参数、材料上限、终审材料必需小节、CONSULT 判断事项与
-  路线优先级、effort 固定、模型注册表、本机路由、裁定解析与硬化、CONSULT 解析（按类型必填
-  字段、默认通用模式、legacy 严格九项契约）、显式类型与未知类型拒绝、兜底判定、
+  路线优先级、effort 固定、模型注册表、本机路由、裁定解析与硬化、CONSULT 解析（v2 按类型必填
+  字段、默认通用模式、v1 回复按旧规则重放、无 `schema` 回复按 v1 兼容）、显式类型与未知类型
+  拒绝、兜底判定、
   传输契约（身份/超时/无第三次尝试）、传输失败原文保全（截断与不可解析信封）、
   候选绑定、记录核验与请求指纹重算、`core.fileMode=false` 模式别名与子模块
   一致性（未暂存指针移动、`ignore=all` 隐藏的指针/脏工作区、目录缺失、未初始化、
   子模块内部暂存/未暂存/未跟踪/隐藏改动与嵌套 gitlink）。
-- `test_collaboration_policy.py`：版本 11.4.2、V113 合同编号/摘要/漂移与 C1–C10 逐字对照、
-  两份合同不得混用、`--criteria v113` 与 `criteria --contract v113`、默认通用模式不做关键词
+- `test_collaboration_policy.py`：版本 11.5.0、V113 合同编号/摘要/漂移与 C1–C10 逐字对照、
+  两份合同不得混用、自定义 `C1..Cn` 条件文件不被当历史合同校验、显式 `--criteria original`
+  仍逐字校验、`--criteria v113` 与 `criteria --contract v113`、默认通用模式不做关键词
   分类、显式类型仍生效、各类型正向/负向校验、架构不强制备选、比较判定只用于历史重放、
-  显式类型进入指纹而默认通用不改变旧八项指纹、普通任务不自动触发 REVIEW、BLOCKED 不冻结
+  显式类型进入指纹而默认通用不改变旧八项指纹、v1 回复无 `schema` 时按旧规则解析、
+  普通任务不自动触发 REVIEW、BLOCKED 不冻结
   无关工作、Stop guard 无隐式门禁、CONSULT 记录无 `verdict`/`ruling_valid`。
 - `test_call_journal.py`：拿到原文但未写出记录时保持 `in_flight`、日志不存凭据、未收敛
   journal 阻止自动重发（退出码 9）且不覆盖已有原文、`completed` 但记录缺失同样阻止、

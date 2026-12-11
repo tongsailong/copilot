@@ -213,15 +213,29 @@ class CriteriaCliTests(unittest.TestCase):
         self.assertEqual(facts["contract_sha256"],
                          SC.ORIGINAL_CONDITIONS_SHA256)
 
-    def test_drifted_file_is_rejected_before_send(self):
+    def test_task_criteria_may_use_c_numbers(self):
+        """V5.0 ACCEPTANCE 用 C1..Cn：自定义文件按任务书解析，不套历史合同正文。"""
         with tempfile.TemporaryDirectory() as tmp:
             path = write(os.path.join(tmp, "c.txt"),
-                         "C1: 三方职责清晰\n")
+                         "C1: 三方职责清晰\nC2: 接口字段与 V5.0 一致\n")
             proc = run_cli(["criteria", "--file", path, "--json"])
-            self.assertEqual(proc.returncode, 2)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             facts = json.loads(proc.stdout)
-            self.assertFalse(facts["contract_ok"])
-            self.assertTrue(facts["problems"])
+            self.assertTrue(facts["contract_ok"])
+            self.assertEqual(facts["ids"], ["C1", "C2"])
+            # 自定义条件不等于 C1–C10 合同：不得显示历史合同摘要。
+            self.assertEqual(facts["contract"], "custom")
+            self.assertEqual(facts["contract_sha256"], "")
+
+    def test_explicit_contract_is_still_validated(self):
+        """显式选择历史合同仍按合同正文校验；自定义文件不受影响。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write(os.path.join(tmp, "c.txt"), "C1: 三方职责清晰\n")
+            proc = run_cli(["criteria", "--file", path, "--json"])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            proc = run_cli(["criteria", "--contract", "original", "--json"])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertTrue(json.loads(proc.stdout)["contract_ok"])
 
     def test_custom_file_is_accepted(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -296,6 +310,32 @@ class PreflightTests(unittest.TestCase):
             facts = json.loads(proc.stdout)
             self.assertEqual(facts["criteria"]["mode"], "none")
             self.assertEqual(facts["criteria"]["count"], 0)
+            self.assertEqual(facts["criteria"]["contract_sha256"], "")
+
+    def test_custom_task_criteria_with_v5_aliases_are_ready(self):
+        """V5.0：REVIEW_SCOPE / EVIDENCE / NOT_VERIFIED / RESIDUAL_RISKS 小节
+        加自定义 C1..Cn 条件应当 ready，且不冒充历史合同摘要。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = make_repo(tmp)
+            materials = write(
+                os.path.join(tmp, "m.md"),
+                "## REVIEW_SCOPE\nscripts/sol_call.py\n"
+                "## EVIDENCE\nRan 385 tests OK\n"
+                "## NOT_VERIFIED\n真实 SOL 调用\n"
+                "## RESIDUAL_RISKS\n无\n")
+            criteria = write(os.path.join(tmp, "criteria.json"),
+                             json.dumps([{"id": "C1", "text": "接口字段",
+                                          "status": "met"}],
+                                        ensure_ascii=False))
+            proc = run_cli(["preflight", "--materials", materials,
+                            "--candidate",
+                            self._candidate_file(tmp, candidate),
+                            "--criteria", criteria, "--json"])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            facts = json.loads(proc.stdout)
+            self.assertTrue(facts["ready"], facts.get("problems"))
+            self.assertEqual(facts["criteria"]["mode"], "custom")
+            self.assertEqual(facts["criteria"]["count"], 1)
             self.assertEqual(facts["criteria"]["contract_sha256"], "")
 
     def test_parenthetical_required_headings_are_accepted(self):

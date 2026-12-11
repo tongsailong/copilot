@@ -24,7 +24,7 @@ import sys
 import candidate_identity as CI
 import sol_call as SC
 
-__version__ = "11.4.2"
+__version__ = "11.5.0"
 
 DEFAULT_OUT = ".copilot-sol"
 TIMEOUT_DEFAULT = SC.DEFAULT_TIMEOUT
@@ -95,9 +95,10 @@ def load_criteria(path: str) -> list[dict]:
     """完成条件文件：JSON 数组 / `{"criteria": [...]}` / 逐行 `C1: 文本`。
 
     特殊值 `original` 表示原始合同 C1–C10，`v113` 表示 V11.3.0 版本化合同
-    （两者唯一合法来源都在 `sol_call.py`，分别管理）。文件里若出现任一保留编号，
-    文本必须与对应合同逐字一致：这是防止把某个条件改写成历史事件、缩写或重新
-    排序的硬门。
+    （两者唯一合法来源都在 `sol_call.py`，分别管理）。自定义文件的编号由任务
+    自行定义：V5.0 的 ACCEPTANCE 就按 C1、C2、C3 编号，因此文件里的 C1..Cn 不再
+    被当作保留编号比对；只有显式 `--criteria original` / `--criteria v113` 才绑定
+    历史合同正文，并由 `validate_contract_criteria` 逐字校验。
     """
     mode = str(path or "").strip().lower()
     if mode == SC.CONTRACT_MODE:
@@ -126,7 +127,7 @@ def load_criteria(path: str) -> list[dict]:
                              "status": str(item.get("status") or "")})
             else:
                 raise SystemExit("--criteria 元素必须是字符串或对象")
-        return _check_criteria_contract(rows, path)
+        return rows
     rows = []
     for line in text.splitlines():
         item = line.strip().lstrip("-*").strip()
@@ -139,20 +140,6 @@ def load_criteria(path: str) -> list[dict]:
             rows.append({"id": f"A{len(rows) + 1}", "text": item})
     if not rows:
         raise SystemExit("--criteria 为空：最终裁定必须逐项对照强制完成条件")
-    return _check_criteria_contract(rows, path)
-
-
-def _check_criteria_contract(rows: list[dict], path: str) -> list[dict]:
-    problems = SC.criteria_contract_problems(rows)
-    if problems:
-        label = os.path.basename(path) or path
-        print(
-            f"sol-error: criteria_contract_mismatch: --criteria（{label}）与保留合同"
-            f"不一致（{'、'.join(problems)}）：C1–C10 与 V113-xx 是保留编号，只能"
-            "整体按原顺序使用对应合同正文；请改用 `--criteria original` / "
-            "`--criteria v113`，或为自定义条件使用其它编号（如 A1、A2）。"
-            "未发送请求。", file=sys.stderr)
-        raise SystemExit(2)
     return rows
 
 
@@ -583,10 +570,15 @@ def render_markdown(record: dict) -> str:
                     lines.append(f"  - 解除条件：{condition}")
         else:
             lines.append("（无）")
-        lines += ["", "## 下一步 / 待决事项", ""]
-        lines += _bullets(record.get("next_actions") or [])
+        lines += ["", "## MUST_FIX / 下一步 / 待决事项", ""]
+        lines += _bullets(record.get("must_fix") or record.get("next_actions")
+                          or [])
+        if record.get("recommendations"):
+            lines += ["", "## 建议（不阻塞 PASS）", ""]
+            lines += _bullets(record.get("recommendations") or [])
         lines += ["", "## 未验证", ""]
-        lines += _bullets(record.get("unverified") or [])
+        lines += _bullets(record.get("not_verified")
+                          or record.get("unverified") or [])
         lines += ["", "## 剩余风险", ""]
         lines += _bullets(record.get("residual_risks") or [])
         lines += ["", "## 审查范围", ""]
@@ -598,6 +590,39 @@ def render_markdown(record: dict) -> str:
                           "SOL PASS 提示不适用，且不产生任何操作授权；任何操作仍须由"
                           "用户单独授权。", ""]
     else:
+        if "assessment" in record:
+            # V5.0 CONSULT_RESPONSE 形态（11.5.0 起）。
+            lines += ["", f"**独立判断**：{record.get('assessment') or ''}", "",
+                      f"**根因**：{record.get('root_cause') or ''}", "",
+                      f"**推荐方案**：{record.get('recommendation') or ''}", ""]
+            lines += ["## 建议的下一步（next_actions）", ""]
+            lines += _bullets(record.get("next_actions") or [])
+            for key, label in (("challenges", "对现有假设与方案的挑战"),
+                               ("options", "可行方案（收益 / 代价）"),
+                               ("risks", "风险"),
+                               ("evidence_gaps", "证据缺口（NOT_VERIFIED）"),
+                               ("user_decision", "需要用户决定的事项")):
+                items = record.get(key) or []
+                if items:
+                    lines += ["", f"## {label}", ""]
+                    lines += _bullets(items)
+            visual = record.get("visual_review") or {}
+            if visual:
+                lines += ["", "## 视觉评审", ""]
+                lines.append(
+                    f"- 需要真实图片：{visual.get('required')}；"
+                    f"带图：{visual.get('image_count', 0)} 张；"
+                    f"满足：{visual.get('satisfied')}")
+                if visual.get("signals"):
+                    lines.append(f"- 判定信号：{'、'.join(visual['signals'])}")
+                downgrade = visual.get("downgrade") or {}
+                if downgrade:
+                    lines.append(f"- 文字降级理由：{downgrade.get('reason') or ''}")
+            lines += ["", "> 结论是认知输入，不是工程决策；由 ZCode 核实并决定是否采纳。"
+                          "技术取舍由 ZCode 自主决定，确需用户授权的事项须单独取得授权。", ""]
+            lines += ["", "## 原始回复", "", "```text", record.get("reply_text") or "",
+                      "```", ""]
+            return "\n".join(lines)
         lines += ["", f"**判断**：{record.get('judgment') or ''}", "",
                   f"**问题本质**：{record.get('essence') or ''}", "",
                   f"**根因**：{record.get('root_cause') or ''}", "",
@@ -759,20 +784,29 @@ def print_summary(record: dict, paths: tuple[str, str]) -> None:
     else:
         if record.get("problem_type"):
             print(f"problem_type={record.get('problem_type')}")
-        print(f"judgment: {record.get('judgment') or ''}")
-        if record.get("essence"):
-            print(f"essence: {record['essence']}")
-        if record.get("root_cause"):
-            print(f"root_cause: {record['root_cause']}")
+        v2 = "assessment" in record
+        if v2:
+            print(f"assessment: {record.get('assessment') or ''}")
+            if record.get("root_cause"):
+                print(f"root_cause: {record['root_cause']}")
+            if record.get("recommendation"):
+                print(f"recommendation: {record['recommendation']}")
+        else:
+            print(f"judgment: {record.get('judgment') or ''}")
+            if record.get("essence"):
+                print(f"essence: {record['essence']}")
+            if record.get("root_cause"):
+                print(f"root_cause: {record['root_cause']}")
         visual = record.get("visual_review") or {}
         if visual.get("required"):
             print(f"visual_review: satisfied={visual.get('satisfied')} "
                   f"images={visual.get('image_count', 0)}")
         if record.get("fallback_used"):
             print("fallback: 本次 CONSULT 由备用模型兜底，结论无效。")
-        if record.get("next_steps"):
-            print("next_steps:")
-            for item in record["next_steps"]:
+        steps_key = "next_actions" if v2 else "next_steps"
+        if record.get(steps_key):
+            print(f"{steps_key}:")
+            for item in record[steps_key]:
                 print(f"  - {item}")
     print(f"record: {paths[0]}")
     print(f"report: {paths[1]}")
@@ -1156,13 +1190,17 @@ def cmd_criteria(args: argparse.Namespace) -> int:
             print(json.dumps(facts, ensure_ascii=False, indent=1))
             return 2
         contract = {"name": "custom", "titles": {},
-                    "sha256": SC.ORIGINAL_CONDITIONS_SHA256}
+                    # 自定义条件不属于任何保留合同：不冒充 C1–C10 的摘要。
+                    "sha256": ""}
+        # 自定义条件（任务书 ACCEPTANCE）只做结构校验：编号由任务定义，正文不套
+        # 历史合同（C1–C10 / V113-xx 只在显式选择合同时逐字校验）。
+        problems = []
     else:
         contract = SC.contract_by_name(getattr(args, "contract", "") or
                                        SC.CONTRACT_MODE)
         rows = (SC.release_criteria() if contract["name"] == SC.RELEASE_CONTRACT_ID
                 else SC.original_criteria())
-    problems = SC.criteria_contract_problems(rows)
+        problems = SC.criteria_contract_problems(rows)
     facts = {
         "schema": "copilot-sol-criteria/v1",
         "contract_mode": not args.file,
@@ -1185,7 +1223,10 @@ def cmd_criteria(args: argparse.Namespace) -> int:
         print("")
         print(f"count={facts['count']} contract_ok={facts['contract_ok']}")
         print(f"criteria_sha256={facts['criteria_sha256']}")
-        print(f"contract_sha256={facts['contract_sha256']}")
+        if facts["contract_sha256"]:
+            print(f"contract_sha256={facts['contract_sha256']}")
+        else:
+            print(f"contract={facts['contract']}（自定义条件，无保留合同摘要）")
         if problems:
             print("problems: " + ", ".join(problems))
     return 0 if not problems else 2
@@ -1273,7 +1314,9 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         except SC.CognitionError as exc:
             problems.append(f"{exc.code}: {exc.detail}")
             rows = []
-        if rows:
+        # 只有显式选择历史合同（original / v113）才逐字校验正文；任务自定义条件
+        # 文件（如 V5.0 ACCEPTANCE 的 C1..Cn）由任务书定义，不套用历史合同文本。
+        if rows and criteria_arg.lower() in SC.CONTRACT_MODES:
             problems += [f"criteria: {item}"
                          for item in SC.criteria_contract_problems(rows)]
     requested_mode = criteria_arg.lower() if criteria_arg else "none"
@@ -1283,10 +1326,10 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         "mode": contract_name,
         "count": len(rows),
         "criteria_sha256": SC.criteria_identity(rows) if rows else "",
+        # 只有显式选择保留合同才有合同摘要；自定义条件（V5.0 ACCEPTANCE 的
+        # C1..Cn）由任务书定义，不能显示成 C1–C10 的摘要。
         "contract_sha256": (SC.contract_by_name(contract_name)["sha256"]
-                            if contract_name in SC.CONTRACT_MODES
-                            else (SC.ORIGINAL_CONDITIONS_SHA256
-                                  if criteria else "")),
+                            if contract_name in SC.CONTRACT_MODES else ""),
     }
     try:
         model = SC.resolve_model(args.model)
@@ -1326,9 +1369,13 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(facts, ensure_ascii=False, indent=1))
     else:
+        contract_sha = facts.get("criteria", {}).get("contract_sha256", "")
+        contract_label = (contract_sha[:16] + "…" if contract_sha
+                          else f"{facts.get('criteria', {}).get('mode', 'none')}"
+                               "（无保留合同摘要）")
         print(f"ready={facts['ready']} model={model} "
               f"criteria={facts.get('criteria', {}).get('count', 0)} "
-              f"contract={facts.get('criteria', {}).get('contract_sha256', '')[:16]}…")
+              f"contract={contract_label}")
         if facts.get("candidate"):
             cand = facts["candidate"]
             print(f"candidate equal={cand['equal']} dirty={cand['dirty']} "

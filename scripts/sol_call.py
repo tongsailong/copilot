@@ -39,8 +39,20 @@ from lib_common import image_dimensions_bytes as _image_dimensions_bytes
 from lib_common import redact as _redact_text
 
 SCHEMA_VERSION = "copilot-sol/v1"
-CONSULT_SCHEMA = "copilot-sol-consult/v1"
-REVIEW_SCHEMA = "copilot-sol-final-review/v1"
+# v11.5.0 起输出契约对齐 ChatGPT 自定义指令 V5.0 与 ZCode 全局规范 V10.4.0：
+# CONSULT 用 CONSULT_RESPONSE 九项（assessment / root_cause / challenges / options /
+# recommendation / risks / evidence_gaps / next_actions / user_decision），REVIEW 用
+# REVIEW_RESPONSE 九项（status / review_scope / candidate / findings / must_fix /
+# recommendations / not_verified / residual_risks / sol_identity）。v1 契约逐字保留，
+# 只用于重放 11.5.0 之前的记录；新调用一律产出 v2。
+CONSULT_SCHEMA_V1 = "copilot-sol-consult/v1"
+REVIEW_SCHEMA_V1 = "copilot-sol-final-review/v1"
+CONSULT_SCHEMA = "copilot-sol-consult/v2"
+REVIEW_SCHEMA = "copilot-sol-final-review/v2"
+CONSULT_SCHEMAS = (CONSULT_SCHEMA, CONSULT_SCHEMA_V1)
+REVIEW_SCHEMAS = (REVIEW_SCHEMA, REVIEW_SCHEMA_V1)
+# 记录版本达到该值后按 V5.0 接口契约生成与校验；更早的记录按 v1 契约重放。
+INTERFACE_V5_SINCE = (11, 5, 0)
 # 模型身份只在本模块定义：默认 SOL；Astra 是注册表内的显式可选模型，也是默认
 # 模型发生可归因故障时唯一允许的单次兜底目标。
 PROVIDER = "codex"
@@ -498,6 +510,19 @@ def normalize_context_text(text: object) -> str:
 
 
 REVIEW_REQUIRED_SECTIONS = ("评审范围", "关键证据", "未验证事项", "剩余风险")
+# V5.0 的 REVIEW_REQUEST 用 REVIEW_SCOPE / EVIDENCE / NOT_VERIFIED / RESIDUAL_RISKS
+# 命名；两种写法都接受，映射到同一必需小节（ACCEPTANCE 由 --criteria 机器绑定、
+# CANDIDATE 由 --candidate 绑定，FOCUS 可选，不单独占用必需小节）。
+REVIEW_SECTION_ALIASES = {
+    "评审范围": "评审范围",
+    "review_scope": "评审范围",
+    "关键证据": "关键证据",
+    "evidence": "关键证据",
+    "未验证事项": "未验证事项",
+    "not_verified": "未验证事项",
+    "剩余风险": "剩余风险",
+    "residual_risks": "剩余风险",
+}
 
 # 只有这些整体就是占位符的小节正文会被判为“没写”：一句“无”“不适用”是明确的
 # 事实陈述，允许；破折号、TODO、待补之类只是把空白换了写法。
@@ -521,13 +546,15 @@ _PAREN_SUFFIX = re.compile(r"[（(][^（()）]*[)）]\s*$")
 
 
 def _required_section(label: str) -> str:
-    """把「未验证事项（NOT VERIFIED）」这类带括号注释的标题归一为必需小节名。
+    """把「未验证事项（NOT VERIFIED）」「REVIEW_SCOPE」等标题归一为必需小节名。
 
-    文档模板允许在必需标题后加括号说明；机械识别不能因此把整份材料判为缺小节。
-    只去掉**尾部**括号组，避免把「评审范围之外」误配成「评审范围」。
+    文档模板允许在必需标题后加括号说明、也允许 V5.0 的英文小节名；机械识别不能
+    因此把一整份材料判为缺小节。只去掉**尾部**括号组，避免把「评审范围之外」
+    误配成「评审范围」。
     """
     base = _PAREN_SUFFIX.sub("", label).strip()
-    return base if base in REVIEW_REQUIRED_SECTIONS else ""
+    key = re.sub(r"[\s\-]+", "_", base).casefold()
+    return REVIEW_SECTION_ALIASES.get(key, "")
 
 
 def _sections(materials: str) -> dict[str, str]:
@@ -570,16 +597,19 @@ def _sections(materials: str) -> dict[str, str]:
     return sections
 
 
-CONSULT_QUESTION_SECTIONS = ("本次问题", "需要判断的事项", "判断事项", "待判断问题")
+CONSULT_QUESTION_SECTIONS = ("本次问题", "需要判断的事项", "判断事项", "待判断问题",
+                             "需要解决的具体问题", "question")
 
 
 def _section_key(label: str) -> str:
     """小节标签的宽松键：忽略大小写、空格与「SOL」字样。
 
     材料模板里写的是「需要 SOL 判断的事项」，而标签清单只写「需要判断的事项」；
-    不让模板和机械识别各说各话。
+    不让模板和机械识别各说各话。V5.0 的英文小节名（QUESTION 等）同样按大小写
+    无关匹配。
     """
-    return re.sub(r"(?i)sol", "", label).replace(" ", "").replace("\u3000", "").strip()
+    return re.sub(r"(?i)sol", "", label).replace(" ", "").replace(
+        "\u3000", "").strip().casefold()
 
 
 def _find_section(materials: str, labels: tuple[str, ...]) -> str:
@@ -665,6 +695,7 @@ def validate_materials(materials: object, mode: str = "CONSULT") -> str:
                 "cognition_materials_incomplete",
                 "终审材料缺少可核对的必需小节：" + "；".join(problems)
                 + "。请按「## 评审范围 / ## 关键证据 / ## 未验证事项 / ## 剩余风险」"
+                "（或 V5.0 的 REVIEW_SCOPE / EVIDENCE / NOT_VERIFIED / RESIDUAL_RISKS）"
                 "组织材料；不适用也要明确写出，不能靠候选摘要和条件清单替代。")
     return materials
 
@@ -1417,61 +1448,62 @@ def _upstream_failure_detail(status: int, upstream_code: str,
 
 
 # ── 请求构建与提示词 ───────────────────────────────────────────────────────
+# 输出契约对齐 ChatGPT 自定义指令 V5.0 与 ZCode 全局规范 V10.4.0：
+# CONSULT 回答 CONSULT_RESPONSE 九项、REVIEW 回答 REVIEW_RESPONSE 九项，字段语义
+# 与 ZCode 的工作回报（REPORT 九项）一致；ZCode 可直接用 REPORT 作为材料。
 _COMMON_RULES = """- 你没有、也不能使用任何工具；不能读取文件、执行命令、访问网络或修改代码。
 - 只基于本轮材料作答；不得虚构文件、行号、测试结果或工程事实。
-- 无法从材料确认的内容写入 unverified，不得假装已经检查。
+- 无法从材料确认的内容写进未验证字段，不得假装已经检查。
 - 你的输出只是判断与建议；ZCode 是工程执行与技术决策主体，不要代替它执行。
+- 证据性质要区分并标明：EXECUTED（材料里的原始执行输出）、REPORTED（执行者的结论性
+  描述）、INFERENCE（你的推断）、ASSUMPTION（未证实的假设）、NOT_VERIFIED（无法确认）。
 - 只输出一个 JSON 对象（可放在单个 ```json 围栏内），不要输出其他文字。"""
 
-CONSULT_INSTRUCTIONS = """你是 Copilot 的 SOL 现场认知顾问（CONSULT）。你只做一次性高价值判断：
+CONSULT_INSTRUCTIONS = """你是 Copilot 的 SOL 现场认知顾问（CONSULT）。材料是 ZCode 的现场
+报告（通常直接复用其 REPORT 九项），你只做一次性独立认知判断：
 """ + _COMMON_RULES + """
 
 - 你不承担工程工作：不写代码、不阅读仓库、不跑测试、不做机械式逐行审查。
 - 不要输出逐文件改动清单或实施流水账；只给判断、依据与可执行的下一步。
-- 严格区分三种信息：材料中标注为已采集/已核对的是确定性事实；主代理写下的描述是
-  “声明”（可能已过时或不准）；你的推断属于“推断”。不得把声明或推断当成已验证证据。
-- 对当前方案保持独立：主动挑战未证实的前提、不必要的复杂度、边界条件、回归面与
-  测试缺口，但只在有价值时提出，不为形式完整制造异议。
+- 优先引用材料里已有的报告与证据，只补真正影响判断的缺失信息；不要要求重述完整背景。
+- 主动挑战未证实的前提、不必要的复杂度、边界条件、回归面与测试缺口，但只在有价值时
+  提出，不为形式完整制造异议。
+- CONSULT 不是审批，不产生授权；推荐方案由 ZCode 核实后自主决定采纳、修改或拒绝。
 
-JSON 结构（所有字段都必须出现；不适用的数组用空数组）：
+JSON 结构（字段名与 CONSULT_RESPONSE 一致；所有字段都必须出现，不适用的数组用空数组）：
 {
-  "schema": "copilot-sol-consult/v1",
-  "judgment": "核心判断（一句话结论）",
-  "essence": "问题本质、现状与关键矛盾",
-  "root_cause": "根因判断（依据不足时写“材料不足以判断根因”并说明缺什么）",
-  "root_cause_evidence": "支持根因判断的具体事实/证据",
-  "approach_problems": "当前做法或方案的具体问题（为什么不够）",
-  "strategy": "推荐方向与适用条件",
-  "alternatives": ["至少两个可选路线及其与推荐方案的差别"],
-  "tradeoffs": ["关键取舍：选择什么、放弃什么、代价是什么（必须非空）"],
-  "risks": ["主要风险、隐含依赖与可能遗漏"],
-  "priority": ["优先级与下一步重点"],
-  "next_steps": ["明确的下一步执行指令（可执行、可验证）"],
-  "investigation": ["建议优先核实的调查方向"],
-  "assumptions": ["结论依赖但尚未证实的假设"],
-  "challenges": ["对当前方案/隐含前提的挑战；没有可挑战处给空数组"],
-  "decisions": ["需要用户决定的事项（产品方向/优先级/授权）"],
-  "verify": ["需要重点关注的验证结果或信号"],
-  "reconsult": ["出现哪些新事实时应重新咨询"],
-  "unverified": ["无法从材料确认的事项"]
+  "schema": "copilot-sol-consult/v2",
+  "assessment": "独立判断（一句话结论）",
+  "root_cause": "根因及依据（依据不足时写“材料不足以判断根因”并说明缺什么）",
+  "challenges": ["对现有假设、方案与证据的挑战；没有可挑战处给空数组"],
+  "options": ["可行方案及收益、代价（需要比较时至少两项；单一路线可省略）"],
+  "recommendation": "推荐方案及理由",
+  "risks": ["潜在风险、隐含依赖与可能遗漏"],
+  "evidence_gaps": ["尚未验证的事项及缺哪份原始件（NOT_VERIFIED）"],
+  "next_actions": ["建议 ZCode 采取的可执行、可验证的下一步"],
+  "user_decision": ["必须由用户决定的重大事项；没有给空数组"]
 }"""
 
-REVIEW_INSTRUCTIONS = """你是 Copilot 的最终独立裁定者（FINAL REVIEW）。你只做一次性独立审查：
+REVIEW_INSTRUCTIONS = """你是 Copilot 的最终独立裁定者（FINAL REVIEW）。材料是 ZCode 的
+工作回报与工程证据，你只做一次性独立审查：
 """ + _COMMON_RULES + """
 
 - 你独立判断：最终候选身份与证据是否匹配、证据是否充分、强制完成条件是否逐项满足。
-- 材料里 ZCode 的执行报告是“声明”，不是你的独立验证；你不得宣称自己执行了材料之外
-  的测试，也不得仅凭结论性报告无条件宣布 pass。
-- 非阻塞建议（minor / info）和可选优化不得单独阻止 pass，可写入 residual_risks。
+- 材料里 ZCode 的执行报告是 REPORTED 性质，不是你的独立验证；你不得宣称自己执行了
+  材料之外的测试，也不得仅凭结论性报告无条件宣布 pass。
+- 严格区分 MUST_FIX（必须修复）与 RECOMMENDATIONS（不阻塞的建议）；非阻塞建议不得
+  单独阻止 pass，也不得把评审范围外的建议擅自升级为强制完成条件。
 - 必须逐字复制材料“候选身份”中的 candidate_sha256；不一致的审查无效。
+- 不要声称自己的模型身份、调用参数或 fallback 状态：SOL_IDENTITY 由调用工具按上游
+  回显记录，不来自你的自述。
 
-JSON 结构（所有字段都必须出现；不适用的数组用空数组）：
+JSON 结构（字段名与 REVIEW_RESPONSE 一致；所有字段都必须出现，不适用的数组用空数组）：
 {
-  "schema": "copilot-sol-final-review/v1",
-  "verdict": "partial" | "pass" | "blocked",
+  "schema": "copilot-sol-final-review/v2",
+  "status": "pass" | "partial" | "blocked",
   "summary": "总体结论（一句话）",
   "candidate_sha256": "材料中的候选身份摘要，逐字复制",
-  "scope": ["本次审查覆盖的范围"],
+  "review_scope": ["本次审查覆盖的文件/路径/行为"],
   "criteria": [
     {"id": "C1", "status": "met" | "not_met" | "unverified",
      "evidence": "材料中支持该状态的依据"}
@@ -1483,20 +1515,21 @@ JSON 结构（所有字段都必须出现；不适用的数组用空数组）：
      "impact": "blocked 时问题的影响（blocking 发现必填）",
      "release_conditions": ["blocked 时问题在什么条件下解除"]}
   ],
-  "unverified": ["无法从材料确认、但不属于强制条件的观察"],
+  "must_fix": ["必须修复项（partial 时必须非空；blocked 时为需要用户决定或提供的事项）"],
+  "recommendations": ["不阻塞的建议（minor/info 级优化）"],
+  "not_verified": ["无法从材料确认、但不属于强制条件的观察"],
   "residual_risks": ["剩余风险（不阻止 pass 的也列在这里）"],
-  "next_actions": ["partial 时的修复指令；blocked 时的用户待决事项"],
   "materials_reviewed": ["实际读过的材料章节"]
 }
 
 判定口径（统一三态，不得使用 continue / accept 等旧词）：
 - partial：强制条件存在 not_met / unverified，或关键证据不足，或存在 blocking/major
-  缺陷，且存在可执行的修复路径。必须给出具体缺口与 next_actions。
+  缺陷，且存在可执行的修复路径。必须给出具体缺口与 must_fix。
 - pass：全部强制条件 met，候选与证据一致，证据充分可追溯，不存在 blocking/major
-  缺陷。minor/info 建议不阻止 pass。
+  缺陷。minor/info 建议与 recommendations 不阻止 pass。
 - blocked：缺少必要用户授权或重大决策、必要资源无法获得、真实外部限制，且没有安全
   可行的替代路径。必须说明原因、影响、解除条件（blocking 发现的
-  `release_conditions`）与待决事项（`next_actions`）。"""
+  `release_conditions`）与待决事项（must_fix）。"""
 
 MODE_INSTRUCTIONS = {"CONSULT": CONSULT_INSTRUCTIONS,
                      "REVIEW": REVIEW_INSTRUCTIONS}
@@ -2123,6 +2156,39 @@ CONSULT_FIELD_DOCS = {
     "unverified": "无法从材料确认的项（含根因依据不足时缺什么）",
 }
 
+# ── V5.0 接口契约（v11.5.0 起）：CONSULT_RESPONSE 九项 ──────────────────────
+# 字段名与 ChatGPT 自定义指令 V5.0 的 CONSULT_RESPONSE 一致，语义与 ZCode REPORT
+# 一致。v1 的 judgment/strategy/alternatives/next_steps 等旧字段仍可解析，但只用于
+# 重放 11.5.0 之前的记录。
+CONSULT_V5_FIELDS = ("assessment", "root_cause", "challenges", "options",
+                     "recommendation", "risks", "evidence_gaps",
+                     "next_actions", "user_decision")
+CONSULT_V5_TEXT_FIELDS = ("assessment", "root_cause", "recommendation")
+CONSULT_V5_LIST_FIELDS = ("challenges", "options", "risks", "evidence_gaps",
+                          "next_actions", "user_decision")
+CONSULT_V5_FIELD_DOCS = {
+    "assessment": "独立判断（一句话结论）",
+    "root_cause": "根因及依据（依据不足时写“材料不足以判断根因”并说明缺什么）",
+    "challenges": "对现有假设、方案与证据的挑战",
+    "options": "可行方案及收益、代价（需要比较时至少两项）",
+    "recommendation": "推荐方案及理由",
+    "risks": "潜在风险、隐含依赖与可能遗漏",
+    "evidence_gaps": "尚未验证的事项及缺哪份原始件（NOT_VERIFIED）",
+    "next_actions": "建议 ZCode 采取的可执行、可验证的下一步",
+    "user_decision": "必须由用户决定的重大事项",
+}
+# 各类型的必填项：通用/简单只要判断与下一步；根因、方案选择、架构、安全在此之上
+# 追加各自必要字段。不要求九项全部非空——没有内容就留空，不得编造。
+CONSULT_V5_REQUIRED = {
+    GENERAL_CONSULT_TYPE: ("assessment", "next_actions"),
+    "root_cause": ("assessment", "root_cause", "next_actions"),
+    "option_choice": ("assessment", "options", "recommendation", "next_actions"),
+    "architecture": ("assessment", "recommendation", "risks", "next_actions"),
+    "security": ("assessment", "risks", "next_actions"),
+    "simple": ("assessment", "next_actions"),
+}
+CONSULT_V5_LIST_MINIMUM = {"options": 1, "next_actions": 1, "risks": 1}
+
 
 def resolve_consult_problem_type(problem_type: str = "", question: str = "",
                                  context: str = "") -> str:
@@ -2286,83 +2352,88 @@ def _needs_comparison_for(problem_type: str, question: str = "",
 
 def consult_output_contract(problem_type: str = "", needs_comparison=None,
                             question: str = "", context: str = "") -> str:
-    """按问题类型生成输出契约：只列该类型的必填项，其余字段可留空。"""
-    resolved = (problem_type if problem_type in CONSULT_TYPE_FIELDS
-                else LEGACY_CONSULT_TYPE)
+    """按问题类型生成 V5.0 输出契约：列出本类型必填项，其余字段可留空。"""
+    resolved = (problem_type if problem_type in CONSULT_V5_REQUIRED
+                else GENERAL_CONSULT_TYPE)
     if needs_comparison is None:
-        compare = resolved in ("option_choice", LEGACY_CONSULT_TYPE)
+        compare = resolved == "option_choice"
     else:
         compare = bool(needs_comparison)
-    required = consult_required_fields(resolved, compare)
-    optional = [key for key in CONSULT_FIELD_DOCS if key not in required]
+    required = CONSULT_V5_REQUIRED[resolved]
+    optional = [key for key in CONSULT_V5_FIELDS if key not in required]
     label = CONSULT_PROBLEM_LABELS[resolved]
     lines = [
-        f"## 输出契约（CONSULT / {label}）",
+        f"## 输出契约（CONSULT_RESPONSE / {label}）",
         "",
-        "只输出**单个 JSON 对象**（可放在一个 ```json 围栏内），不要附加任何叙述。",
+        "只输出**单个 JSON 对象**（可放在一个 ```json 围栏内），不要附加任何叙述；"
+        "字段名与 CONSULT_RESPONSE 九项一致。",
         "",
-        "- `schema`: 固定为 `copilot-sol-consult/v1`",
+        "- `schema`: 固定为 `copilot-sol-consult/v2`",
         "",
         "**本类型必填字段**：",
         "",
     ]
-    lines += [f"- `{key}`：{CONSULT_FIELD_DOCS[key]}" for key in required]
+    lines += [f"- `{key}`：{CONSULT_V5_FIELD_DOCS[key]}" for key in required]
     lines += ["", "**可选字段（可省略或给空数组；不要为凑格式编造内容）**：", ""]
-    lines += [f"- `{key}`：{CONSULT_FIELD_DOCS[key]}" for key in optional]
-    if resolved in ("option_choice", LEGACY_CONSULT_TYPE):
-        lines += ["", "**本类型以比较为前提**：`alternatives` 至少两项，"
-                      "`tradeoffs` 至少一项。"]
+    lines += [f"- `{key}`：{CONSULT_V5_FIELD_DOCS[key]}" for key in optional]
+    if resolved == "option_choice" or compare:
+        lines += ["", "**本类型以比较为前提**：`options` 至少两项，并给出推荐方案与理由。"]
     else:
         lines += ["", "**只有确实需要比较时才给多条路线**：单一路线可行时直接给"
-                      "推荐结论，`alternatives` 可省略；若给出备选，必须至少两项，"
+                      "推荐方案，`options` 可省略；若给出备选，必须至少两项，"
                       "不要为满足格式虚构备选。"]
     lines += [
         "",
         "硬性要求：",
-        "- 结论要区分事实（材料中已采集/已核对）、推断与未知；未知项写进 `unverified`。",
-        "- 简单问题直接给结论与下一步即可；复杂问题按需补充根因、证据、风险与方案，"
-        "不为满足格式编造方案、根因、风险或依据。",
-        "- 根因无法判断时写“材料不足以判断根因”，并在 `unverified` 说明缺什么证据；"
+        "- 判断要区分事实（材料中已采集/已核对）、执行报告（REPORTED）、推断（INFERENCE）"
+        "与未知（NOT_VERIFIED）；未知项写进 `evidence_gaps`。",
+        "- 简单问题直接给 `assessment` 与 `next_actions` 即可；复杂问题按需补充根因、"
+        "方案、风险与证据缺口，不为满足格式编造内容。",
+        "- 根因无法判断时写“材料不足以判断根因”，并在 `evidence_gaps` 说明缺什么证据；"
         "不要编造根因，也不要留空。",
-        "- `next_steps` 必须可执行、可验证。",
+        "- `next_actions` 必须可执行、可验证；需要用户授权或决策的事项写进 `user_decision`。",
         "",
         "缺少本类型必填字段的回复会被拒绝消费（原文仍会进失败记录）。",
     ]
     return "\n".join(lines)
 
-REVIEW_OUTPUT_CONTRACT = """## 输出契约（FINAL REVIEW）
+REVIEW_OUTPUT_CONTRACT = """## 输出契约（REVIEW_RESPONSE）
 
-只输出**单个 JSON 对象**（可放在一个 ```json 围栏内），不要附加任何叙述。字段：
+只输出**单个 JSON 对象**（可放在一个 ```json 围栏内），不要附加任何叙述。字段名与
+REVIEW_RESPONSE 九项一致：
 
-- `schema`: 固定为 `copilot-sol-final-review/v1`
-- `candidate_sha256`（必填）：**逐字复制**上方候选身份中的 `candidate_sha256`
-- `verdict`（必填）：`partial` / `pass` / `blocked` 之一
+- `schema`: 固定为 `copilot-sol-final-review/v2`
+- `candidate_sha256`（必填）：**逐字复制**上方候选身份中的 `candidate_sha256`（即 CANDIDATE）
+- `status`（必填）：`pass` / `partial` / `blocked` 之一
 - `summary`：裁定理由摘要
-- `scope`（字符串数组）：实际审查的范围
+- `review_scope`（字符串数组）：实际审查的范围（REVIEW_SCOPE）
 - `criteria`（对象数组，必填）：**与上方条件清单逐项对应**，
   `{"id": "C1", "status": "met|not_met|unverified", "evidence": "依据"}`
 - `findings`（对象数组）：`{"id": "F1", "severity": "blocking|major|minor|info", "file": "...", "line": 0, "summary": "...", "evidence": "...", "suggestion": "...", "impact": "blocking 时的影响", "release_conditions": ["解除条件"]}`
-- `unverified`（字符串数组）：无法验证的事项
-- `residual_risks`（字符串数组）：剩余风险
-- `next_actions`（字符串数组）：PARTIAL 时**必须**给出可执行修复方向；BLOCKED 时必须列出需要用户决定或提供的事项
+- `must_fix`（字符串数组，MUST_FIX）：`partial` 时**必须**给出可执行修复方向；`blocked` 时必须列出需要用户决定或提供的事项
+- `recommendations`（字符串数组）：不阻塞的建议（minor/info 级优化）
+- `not_verified`（字符串数组，NOT_VERIFIED）：无法验证的事项
+- `residual_risks`（字符串数组，RESIDUAL_RISKS）：剩余风险
 - `materials_reviewed`（字符串数组）：实际阅读的材料项
 
 硬性要求：`criteria` 不得漏项、重复或出现清单外的 id，**每项都要写依据**；
-`summary` 与 `scope` 必须非空；`partial` 必须有 `next_actions`（包括由 pass 降级而来的
+`summary` 与 `review_scope` 必须非空；`partial` 必须有 `must_fix`（包括由 pass 降级而来的
 partial）；`blocked` 必须有 blocking 发现，且同时写明摘要、材料依据、`impact`（影响）与
-`release_conditions`（缺任一项即拒绝消费）。
+`release_conditions`（缺任一项即拒绝消费）。`SOL_IDENTITY` 由调用工具按上游回显记录
+（requested_model / actual_model / fallback / reply_sha256），不要自己声称模型身份。
+不把评审范围外的建议升级为 MUST_FIX；非阻塞建议写进 `recommendations`。
 判定口径：所有强制完成条件 met、证据适用于该候选、无 blocking/major 实质缺陷才可
-`pass`；`minor`/`info` 建议不阻止 pass；存在可行修复路径时用 `partial`；只有缺少授权/
-决策、必要资源不可得或真实外部限制且无安全替代时才 `blocked`。**状态词只用
-PASS / PARTIAL / BLOCKED**，`continue`、`accept` 等旧词不再被接受为独立状态。
+`pass`；`minor`/`info` 建议与 `recommendations` 不阻止 pass；存在可行修复路径时用
+`partial`；只有缺少授权/决策、必要资源不可得或真实外部限制且无安全替代时才 `blocked`。
+**状态词只用 PASS / PARTIAL / BLOCKED**，`continue`、`accept` 等旧词不再被接受为独立状态。
 
 能力边界（先说明再裁定）：你是零工具、单轮评审者，不能执行命令、读取仓库、重算
 哈希或复算 HTTP 信封。材料给出的候选身份、逐文件 SHA-256、测试输出与调用记录是
-你的全部依据。凡是必须由执行者现场复算才能确认的结论，写进 `unverified` 并说明需要
-哪一份原始件；不得把“材料声称”写成“已独立验证”。`severity` 只接受
+你的全部依据。凡是必须由执行者现场复算才能确认的结论，写进 `not_verified` 并说明需要
+哪一份原始件；不得把“材料声称”（REPORTED）写成“已独立验证”。`severity` 只接受
 `blocking|major|minor|info`（`critical` 按 blocking 处理）。
 
-一次给全：同一份材料的全部发现、全部 `next_actions` 与全部 `unverified` 必须在
+一次给全：同一份材料的全部发现、全部 `must_fix` 与全部 `not_verified` 必须在
 本次回复内一次性给出，不得分批保留。"""
 
 
@@ -2387,18 +2458,79 @@ CONSULT_LIST_FIELDS = ("alternatives", "tradeoffs", "risks", "priority",
 def normalize_consult(data: dict, problem_type: str = LEGACY_CONSULT_TYPE,
                       needs_comparison: bool = True, *,
                       legacy_style: bool = False) -> dict:
-    """校验并归一化 CONSULT 输出。
+    """校验并归一化 CONSULT 输出（v2 为主，v1 仅用于历史记录重放）。
 
-    必填项按问题类型取最小必要集合（`CONSULT_TYPE_FIELDS`）：通用咨询只要结论与
-    下一步，根因分析要根因与依据，方案选择才要求多个备选与取舍。当前契约里架构
-    问题不再强制备选/取舍——需要比较时模型可自行给多条路线，工具只在给了备选时
-    要求至少两项；`legacy_style=True` 用于 v11.3.0 记录重放，按当时的字段表逐字还原。
+    新调用（`copilot-sol-consult/v2`）按 V5.0 的 CONSULT_RESPONSE 九项校验：
+    `assessment` 与 `next_actions` 必填，其余按问题类型追加必要字段，不适用的字段
+    可以为空，但不得为凑格式编造内容。
 
-    `legacy` 保留 v11.2.1 的严格九项契约，专用于重放历史记录；新调用不用它。
+    `copilot-sol-consult/v1` 是 11.5.0 之前的契约，逐字保留用于重放旧记录：
+    通用咨询只要结论与下一步，根因分析要根因与依据，方案选择才要求多个备选与取舍；
+    `legacy_style=True` 对应 v11.3.0 记录，按当时的字段表还原。
     """
-    if data.get("schema") != CONSULT_SCHEMA:
-        raise CognitionResponseError("cognition_schema_mismatch",
-                                     f"schema={data.get('schema')!r}")
+    schema = data.get("schema")
+    if schema == CONSULT_SCHEMA:
+        return _normalize_consult_v2(data, problem_type)
+    if schema == CONSULT_SCHEMA_V1:
+        return _normalize_consult_v1(data, problem_type, needs_comparison,
+                                     legacy_style=legacy_style)
+    raise CognitionResponseError("cognition_schema_mismatch",
+                                 f"schema={schema!r}")
+
+
+def _normalize_consult_v2(data: dict, problem_type: str = "") -> dict:
+    """V5.0 CONSULT_RESPONSE 九项：只强制本类型必要字段，其余可空。"""
+    resolved = (problem_type if problem_type in CONSULT_V5_REQUIRED
+                else GENERAL_CONSULT_TYPE)
+    result: dict = {}
+    for key in CONSULT_V5_TEXT_FIELDS:
+        value = data.get(key)
+        if value is None:
+            result[key] = ""
+        elif isinstance(value, str):
+            result[key] = value.strip()
+        else:
+            raise CognitionResponseError(
+                "cognition_consult_field_invalid", f"{key} 必须是字符串")
+    for key in CONSULT_V5_LIST_FIELDS:
+        result[key] = _string_list(data.get(key), key)
+    required = CONSULT_V5_REQUIRED[resolved]
+    missing: list[str] = []
+    for key in required:
+        if key in CONSULT_V5_LIST_FIELDS:
+            minimum = 2 if key == "options" else 1
+            if len(result[key]) < minimum:
+                suffix = f"（至少 {minimum} 项）" if minimum > 1 else ""
+                missing.append(f"{key}{suffix}")
+        elif not result[key]:
+            missing.append(key)
+    if missing:
+        raise CognitionResponseError(
+            "cognition_consult_incomplete",
+            f"CONSULT（{CONSULT_PROBLEM_LABELS[resolved]}）缺少必填项："
+            + "、".join(missing)
+            + "。只要求本类型必要字段；其余字段可留空，但不得为凑格式编造内容。")
+    # 一旦给出备选就必须是真正的比较：单项备选既不是比较，也无法核对取舍。
+    if result["options"] and len(result["options"]) < 2:
+        raise CognitionResponseError(
+            "cognition_consult_incomplete",
+            "options 只有一项：要么给出至少两项可比较的路线，要么省略备选"
+            "直接给单项推荐。")
+    if resolved == "root_cause" and any(
+            marker in result["root_cause"]
+            for marker in CONSULT_INSUFFICIENT_MARKERS) \
+            and not result["evidence_gaps"]:
+        raise CognitionResponseError(
+            "cognition_consult_incomplete",
+            "root_cause 声明无法判断，但 evidence_gaps 为空：必须写明缺什么证据或"
+            "材料，否则无法判断本身没有依据。")
+    return result
+
+
+def _normalize_consult_v1(data: dict, problem_type: str = LEGACY_CONSULT_TYPE,
+                          needs_comparison: bool = True, *,
+                          legacy_style: bool = False) -> dict:
+    """11.5.0 之前的 CONSULT 契约：仅用于重放历史记录，规则逐字保留。"""
     resolved = str(problem_type or LEGACY_CONSULT_TYPE).strip().lower()
     if resolved not in CONSULT_TYPE_FIELDS:
         raise CognitionUsageError(
@@ -2459,14 +2591,13 @@ def normalize_consult(data: dict, problem_type: str = LEGACY_CONSULT_TYPE,
     return result
 
 
-
 def parse_consult_output(text: str, problem_type: str = LEGACY_CONSULT_TYPE,
                          needs_comparison: bool = True, *,
                          legacy_style: bool = False) -> dict:
     cleaned = str(text or "").lstrip("\ufeff").strip()
     if not cleaned:
         raise CognitionResponseError("cognition_output_empty", "输出为空")
-    return normalize_consult(_parse_json_text(cleaned, CONSULT_SCHEMA),
+    return normalize_consult(_parse_json_text(cleaned, CONSULT_SCHEMAS),
                              problem_type=problem_type,
                              needs_comparison=needs_comparison,
                              legacy_style=legacy_style)
@@ -2501,21 +2632,37 @@ def _criteria_normalize(value: object) -> list[dict]:
 def normalize_review(data: dict, *, expected_ids: list[str] | None = None) -> dict:
     """校验并归一化 FINAL REVIEW 输出，并对 pass 做确定性 fail-closed 收窄。
 
-    - verdict 只能是 partial / pass / blocked（旧 CONTINUE 读取时归一为 partial）；
+    - 状态只能是 partial / pass / blocked（旧 CONTINUE 读取时归一为 partial）；
     - `criteria` 必须与请求条件逐项对应：不得漏项、重复或出现未知 id，每项要有依据；
     - pass 额外要求：全部 met、没有 blocking/major；
-    - PARTIAL 必须给出可执行下一步；BLOCKED 必须有 blocking 发现（缺说明即拒绝消费）；
+    - PARTIAL 必须给出 MUST_FIX；BLOCKED 必须有 blocking 发现（缺说明即拒绝消费）；
     - 不满足时把 pass 降级为 partial（`verdict_adjusted` 留痕），绝不反过来升格；
-    - minor/info 建议不阻止 pass（非阻塞建议不是缺陷）。
+    - minor/info 建议与 recommendations 不阻止 pass（非阻塞建议不是缺陷）。
+
+    v2（`copilot-sol-final-review/v2`）按 V5.0 的 REVIEW_RESPONSE 九项读取：
+    `status` / `review_scope` / `candidate_sha256` / `findings` / `must_fix` /
+    `recommendations` / `not_verified` / `residual_risks`；`sol_identity` 由调用工具
+    按上游回显记录，不在模型回复里。v1 字段名（verdict / scope / next_actions /
+    unverified）逐字保留，只用于重放 11.5.0 之前的记录。
     """
-    if data.get("schema") != REVIEW_SCHEMA:
+    schema = data.get("schema")
+    if schema == REVIEW_SCHEMA:
+        contract = "v2"
+    elif schema == REVIEW_SCHEMA_V1:
+        contract = "v1"
+    else:
         raise CognitionResponseError("cognition_schema_mismatch",
-                                     f"schema={data.get('schema')!r}")
-    raw_verdict = _text(data.get("verdict")).lower()
+                                     f"schema={schema!r}")
+    raw_verdict = _text(data.get("status") if contract == "v2"
+                        else data.get("verdict")).lower()
+    if contract == "v2" and not raw_verdict:
+        # 容忍模型沿用旧字段名：内容仍是同一个裁定，不因键名差异丢弃原文。
+        raw_verdict = _text(data.get("verdict")).lower()
     verdict = normalize_verdict(raw_verdict)
     if not verdict:
-        raise CognitionResponseError("cognition_verdict_invalid",
-                                     repr(data.get("verdict")))
+        raise CognitionResponseError(
+            "cognition_verdict_invalid",
+            repr(data.get("status") if contract == "v2" else data.get("verdict")))
     # 原始裁词单独留痕：降级后 verdict 变成 partial，报告仍需如实展示“模型原本
     # 说了什么”和“为什么无效”，否则人读报告可能把降级结果误当模型结论。
     verdict_original = raw_verdict
@@ -2561,7 +2708,24 @@ def normalize_review(data: dict, *, expected_ids: list[str] | None = None) -> di
         })
     findings.sort(key=lambda item: SEVERITIES.index(item["severity"]))
     criteria = _criteria_normalize(data.get("criteria"))
-    next_actions = _string_list(data.get("next_actions"), "next_actions")
+    # MUST_FIX 与 next_actions 是同一件事：v2 用 V5.0 名字，v1 用旧名字；
+    # 记录里两个键都保留，报告与下游都读得到。
+    if contract == "v2":
+        scope = (data.get("review_scope") if data.get("review_scope") is not None
+                 else data.get("scope"))
+        next_actions = _string_list(
+            data.get("must_fix") if data.get("must_fix") is not None
+            else data.get("next_actions"), "must_fix")
+        not_verified = (data.get("not_verified")
+                        if data.get("not_verified") is not None
+                        else data.get("unverified"))
+        recommendations = _string_list(data.get("recommendations"),
+                                       "recommendations")
+    else:
+        scope = data.get("scope")
+        next_actions = _string_list(data.get("next_actions"), "next_actions")
+        not_verified = data.get("unverified")
+        recommendations = None
 
     # 条件对账：漏项/重复/未知 id/空依据都会让“全部 met”变得不可信。
     criteria_problems: list[str] = []
@@ -2598,15 +2762,15 @@ def normalize_review(data: dict, *, expected_ids: list[str] | None = None) -> di
         if not next_actions:
             raise CognitionResponseError(
                 "cognition_review_incomplete",
-                "BLOCKED 没有列出需要用户决定或提供的事项（next_actions 为空）。")
+                "BLOCKED 没有列出需要用户决定或提供的事项（must_fix 为空）。")
     if not _text(data.get("summary")):
         raise CognitionResponseError(
             "cognition_review_incomplete",
             "summary 为空：裁定必须给出一句话结论。")
-    if not _string_list(data.get("scope"), "scope"):
+    if not _string_list(scope, "review_scope"):
         raise CognitionResponseError(
             "cognition_review_incomplete",
-            "scope 为空：终审必须写明实际审查的范围（改了哪些文件/路径）。")
+            "review_scope 为空：终审必须写明实际审查的范围（改了哪些文件/路径）。")
 
     adjusted: list[str] = []
     hardened = [item["id"] for item in findings
@@ -2622,20 +2786,20 @@ def normalize_review(data: dict, *, expected_ids: list[str] | None = None) -> di
             verdict = "partial"
             adjusted.append("pass_with_blocking_or_major")
     # 降级发生在上面，因此“partial 必须给下一步”要在降级之后判：被降级的 pass
-    # 同样是 partial，不能借原有条件状态绕过 next_actions 要求。
+    # 同样是 partial，不能借原有条件状态绕过 MUST_FIX 要求。
     if verdict == "partial" and not next_actions:
         raise CognitionResponseError(
             "cognition_review_incomplete",
-            "PARTIAL 没有给出可执行下一步（next_actions 为空）。")
-    return {
+            "PARTIAL 没有给出可执行下一步（must_fix 为空）。")
+    result = {
         "verdict": verdict,
         "verdict_original": verdict_original,
         "summary": _text(data.get("summary")),
-        "scope": _string_list(data.get("scope"), "scope"),
+        "scope": _string_list(scope, "review_scope"),
         "criteria": criteria,
         "criteria_problems": criteria_problems,
         "findings": findings,
-        "unverified": _string_list(data.get("unverified"), "unverified"),
+        "unverified": _string_list(not_verified, "not_verified"),
         "residual_risks": _string_list(data.get("residual_risks"),
                                        "residual_risks"),
         "next_actions": next_actions,
@@ -2644,6 +2808,12 @@ def normalize_review(data: dict, *, expected_ids: list[str] | None = None) -> di
         "candidate_sha256_echo": _text(data.get("candidate_sha256")),
         "verdict_adjusted": adjusted,
     }
+    if contract == "v2":
+        # V5.0 字段名同时保留，报告与产品验收可直接读取；语义与旧键相同。
+        result["must_fix"] = list(next_actions)
+        result["not_verified"] = list(result["unverified"])
+        result["recommendations"] = list(recommendations or [])
+    return result
 
 
 def parse_review_output(text: str,
@@ -2651,7 +2821,7 @@ def parse_review_output(text: str,
     cleaned = str(text or "").lstrip("\ufeff").strip()
     if not cleaned:
         raise CognitionResponseError("cognition_output_empty", "输出为空")
-    return normalize_review(_parse_json_text(cleaned, REVIEW_SCHEMA),
+    return normalize_review(_parse_json_text(cleaned, REVIEW_SCHEMAS),
                             expected_ids=expected_ids)
 
 def _no_duplicates(pairs):
@@ -2705,7 +2875,9 @@ def _balanced_objects(text: str) -> list[str]:
     return out
 
 
-def _parse_json_text(cleaned: str, schema: str = REVIEW_SCHEMA) -> dict:
+def _parse_json_text(cleaned: str, schema=REVIEW_SCHEMAS) -> dict:
+    """解析回复 JSON；`schema` 可给单个契约名或契约名元组（含历史契约）。"""
+    wanted = (schema,) if isinstance(schema, str) else tuple(schema)
     try:
         return _loads(cleaned)
     except CognitionResponseError as direct:
@@ -2724,7 +2896,7 @@ def _parse_json_text(cleaned: str, schema: str = REVIEW_SCHEMA) -> dict:
             value = _loads(blob)
         except CognitionResponseError:
             continue
-        if value.get("schema") == schema:
+        if value.get("schema") in wanted:
             candidates.append(value)
     if len(candidates) == 1:
         return candidates[0]
@@ -3728,12 +3900,20 @@ def record_problem(record: dict, *, candidate: dict | None = None,
             problems.append(
                 f"reply-not-parseable:{str(getattr(exc, 'code', '') or exc)}")
         else:
-            for key in CONSULT_TEXT_FIELDS:
+            # 按原文实际使用的契约比对存储字段：v2 记录比 assessment 九项，v1
+            # 记录比旧字段（含 11.2.1 的严格九项与 11.3.x 类型化契约）。
+            if "assessment" in reparsed_consult:
+                text_fields = CONSULT_V5_TEXT_FIELDS
+                list_fields = CONSULT_V5_LIST_FIELDS
+            else:
+                text_fields = CONSULT_TEXT_FIELDS
+                list_fields = CONSULT_LIST_FIELDS
+            for key in text_fields:
                 if str(record.get(key) or "") != reparsed_consult[key]:
                     problems.append("consult-not-derived-from-reply")
                     break
             else:
-                for key in CONSULT_LIST_FIELDS:
+                for key in list_fields:
                     stored = record.get(key)
                     if stored is None:
                         continue

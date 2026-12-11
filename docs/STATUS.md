@@ -9,6 +9,86 @@
 > 仍没有 `--model` 开关。历史段落里的旧名只作事实与审计记录，不代表当前角色、模型、命令或
 > 默认配置。
 
+## v11.5.0 现场（2026-12-11，三方协作接口 V5.0 适配）
+
+按 ChatGPT 自定义指令 V5.0 / ZCode 全局规范 V10.4.0 做**接口适配**：CONSULT 与 FINAL REVIEW
+的请求/回复结构、材料复用方式与条件来源口径对齐 V5.0；不改 SOL 调用机制、模型路由、候选绑定
+与裁定硬化。仓库 `main`，HEAD `1cec4124`（v11.4.2）+ **未提交**的 v11.5.0 改动；
+**未 COMMIT / PUSH / PR / MERGE / RELEASE / DEPLOY / Tag**；未修改用户级全局 `AGENTS.md`
+（V10.4.0）、ChatGPT 自定义指令、其它 Skill、Provider、模型路由与凭据。
+
+**本轮改动**
+
+- **CONSULT 输出契约 v2**（`scripts/sol_call.py`）：`CONSULT_SCHEMA = "copilot-sol-consult/v2"`，
+  九项 `assessment` / `root_cause` / `challenges` / `options` / `recommendation` / `risks` /
+  `evidence_gaps` / `next_actions` / `user_decision`；`CONSULT_V5_REQUIRED` 按类型定义必填
+  子集（`general` 只强制 `assessment` + `next_actions`），`options` 一旦出现至少两项，
+  `root_cause` 材料不足时要求 `evidence_gaps` 说明缺什么。`CONSULT_INSTRUCTIONS`、
+  `consult_output_contract` 同步改写；v1 常量（`CONSULT_SCHEMA_V1`）与 `_normalize_consult_v1`
+  逐字保留。
+- **REVIEW 输出契约 v2**：`REVIEW_INSTRUCTIONS` / `REVIEW_OUTPUT_CONTRACT` 改为
+  `status` / `review_scope` / `candidate` / `findings` / `must_fix` / `recommendations` /
+  `not_verified` / `residual_risks` / `materials_reviewed`；解析在 `normalize_review` 内按 schema
+  分派，记录保留别名 `must_fix`=`next_actions`、`not_verified`=`unverified`、
+  `review_scope`=`scope`、`recommendations`。单向硬化（pass→partial）逻辑未改。
+- **版本感知重放**：`record_problem` 重放时按原文实际 schema 推断字段集（`"assessment" in
+  reparsed_consult`），v1 原文不被当缺项；无 `schema` 的历史回复按 v1 规则解析。
+- **材料与条件**：REVIEW 必需小节接受 V5.0 别名（`REVIEW_SCOPE` / `EVIDENCE` /
+  `NOT_VERIFIED` / `RESIDUAL_RISKS`）；CONSULT 判断事项接受 `需要解决的具体问题` / `QUESTION`。
+  `preflight` 与 `cmd_criteria --file` 只在显式 `--criteria original|v113` 时逐字校验历史合同，
+  V5.0 ACCEPTANCE 的 `C1..Cn` 自定义条件按任务书解析（`tests/test_contract_preflight.py`
+  两条用例覆盖）。
+- **渲染与文档**：`print_summary` / `render_markdown` 增加 v2 分支（must_fix / recommendations /
+  not_verified、v2 CONSULT 的独立判断/根因/推荐方案/next_actions）；`SKILL.md` 重写 §1.1
+  三方协作接口、§3.2/§3.3、§4.2/§4.3、§4.6、§5、§7、§8；`references/{consult,final-review,
+  evidence,conditions,runtime}.md` 同步；`AGENTS.md`、`README.md`、`docs/{ROADMAP,DECISIONS,
+  PROJECT-CHARTER,STATUS}.md` 版本与接口段同步。
+
+**验证（实际执行）**
+
+- 全量测试：`python3 -B -m unittest discover -s tests -p 'test_*.py'` → **Ran 386 tests，OK**
+  （v11.4.2 基线为 384；新增 `test_legacy_v1_reply_still_parses_for_replay`、
+  `test_custom_task_criteria_with_v5_aliases_are_ready`，另有两处用例从「漂移文件被拒」改为
+  「自定义 C1..Cn 放行 + 显式合同仍校验」，并在 `criteria --file` 用例里断言自定义条件不显示
+  历史合同摘要）。
+- 编译检查：`python3 -m compileall -q scripts` → 通过。
+- 运行时同步：`sync_runtime.py --apply --allow-dirty`（工作区脏，工具默认拒绝，显式放行；
+  仅写 13 个受管文件）→ 首次写入 8 个文件；代码冻结后又补同步 1 个文件
+  （`scripts/copilot_sol.py`）。`--check` 缺失 0、不同 0；`--baseline` 重建 13 个 Git
+  跟踪文件；`--verify-baseline` 通过。独立逐文件 SHA-256 复核：**13/13 MATCH**
+  （SKILL.md `bc7c037a…`、sol_call.py `eddc7659…`、copilot_sol.py `dc82860f…`、
+  consult.md `38ba832d…`、final-review.md `dde1b836…`、runtime.md `69aa8218…`、
+  conditions.md `ad46563a…` 等）。运行时 4 个未受管文件未被触碰、未执行 `--prune`。
+- 运行时版本：`/home/ctyun/.zcode/skills/copilot` 由 11.4.2 升至 **11.5.0**。
+- **接口结构抽查（直接调用解析函数，10 例）**：v2 CONSULT 完整回复 ACCEPT；缺 `assessment`
+  → `cognition_consult_incomplete`；`options` 单项 → 拒（要求 ≥2）；`options` 两项 ACCEPT；
+  `root_cause` 类型声明「材料不足以判断」但 `evidence_gaps` 为空 → 拒。v2 REVIEW：pass 且
+  条件有依据 ACCEPT；pass 但条件 `unverified` → 先降级 partial，再因缺 `must_fix` 拒绝；
+  partial 无 `must_fix` → 拒；partial 带 `must_fix` ACCEPT；blocked 无 blocking 发现 → 拒。
+  说明硬化与「must_fix 不得为空」在 v2 下仍生效。
+- **CLI 端到端抽查（`/var/tmp/v115-interface-probe`）**：`criteria --file` 读自定义 `C1..C3`
+  → `contract_ok=True`、`contract=custom（自定义条件，无保留合同摘要）`（修复前会误报
+  `contract_sha256=1c64ffac…`，即把自定义条件显示成 C1–C10 合同摘要）；`preflight` 用 V5.0
+  别名小节（`REVIEW_SCOPE` / `EVIDENCE` / `NOT_VERIFIED` / `RESIDUAL_RISKS`）+ 自定义条件
+  → `ready=True criteria=3 contract=custom（无保留合同摘要）`、`candidate equal=True`。
+- **新会话加载（headless 实测）**：`COPILOT_STOP_GUARD=0 node /opt/ZCode/resources/glm/zcode.cjs -p
+  "…" --cwd /media/vdb/projects/copilot --disallowed-tools Write Edit MultiEdit Agent TaskStop`
+  → 全新会话用 Skill 工具加载到 `/home/ctyun/.zcode/skills/copilot/SKILL.md`，报告版本
+  `v11.5.0`、CONSULT_RESPONSE 九字段、REVIEW_RESPONSE 九字段，并给出
+  `sha256sum = bc7c037aec7022d037adc1f30e37ab34328bbdad2594249bec559614e24afebd`、`42803` 字节
+  ——与本机独立复算一致（`LOAD_CHECK: v11.5.0 bc7c037aec7022d0 42803`）。注意：`CreateSession`
+  在此宿主返回 `Target is outside the trusted scope`，因此用 headless CLI 作等效验证。
+
+**未验证（NOT VERIFIED）**
+
+- 真实 ChatGPT 六段 TASK / 九项 REPORT 往返：本轮任务书本身就是 V5.0 形态的输入，但**未与
+  ChatGPT 做一次闭环往返**（无产品验收回合）。
+- 真实 SOL CONSULT / FINAL REVIEW 调用：本轮**零 SOL 调用**，v2 提示词、解析与硬化只经单元
+  测试与本地桩验证，未取得真实主模型对 v2 契约的回复；`SOL_IDENTITY` 的真实上游回显亦未经
+  一次真实调用核对。
+- v2 契约在真实模型上的服从性（是否真按九项 JSON 回复）未验证；仅验证了工具侧契约、解析与
+  拒绝路径。
+
 ## v11.3.1 现场（2026-12-11，轻量化与调用可靠性）
 
 本轮按用户任务书做四项轻量化：CONSULT 默认回到通用咨询（取消关键词分类、取消由关键词推导
