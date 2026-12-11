@@ -33,7 +33,7 @@ CONSULT 是 Copilot 在任意工程阶段提供的一次认知咨询。它解决
 
 ## 3. 材料模板（CONSULT_REQUEST 六段）
 
-一次合格的 CONSULT 材料至少包含六段（V5.0 的 CONSULT_REQUEST）。ZCode 的 REPORT 九项已经
+一次合格的 CONSULT 材料至少包含六段（V5.3 的 CONSULT_REQUEST）。ZCode 的 REPORT 九项已经
 覆盖大部分内容，整段复用即可，不另做大型材料包。
 
 | 段 | 内容 | 可复用的 REPORT |
@@ -123,7 +123,7 @@ python3 scripts/copilot_sol.py consult --materials m.md \
 
 ## 4. 合格答复的判据（CONSULT_RESPONSE 九项 + 按需类型）
 
-11.5.0 起，新调用按 V5.0 的 CONSULT_RESPONSE 九项校验（`copilot-sol-consult/v2`）：
+11.5.0 起，新调用按 V5.3 的 CONSULT_RESPONSE 九项校验（`copilot-sol-consult/v2`）：
 `assessment` / `root_cause` / `challenges` / `options` / `recommendation` / `risks` /
 `evidence_gaps` / `next_actions` / `user_decision`。默认是**通用咨询**
 （`problem_type=general`）：工具不按关键词给问题分类，也不由关键词推导「要不要比较」；
@@ -150,13 +150,14 @@ python3 scripts/copilot_sol.py consult --materials m.md \
 - **不强制备选**：只在确实需要比较方案时才给多条路线；单一路线可行时直接给推荐结论。
   一旦给出 `options` 就至少两项——单项「备选」既不是比较，也无法核对取舍。
   **不得为满足格式编造方案、根因、风险或依据**。
-- `next_actions` 必须可执行、可验证；技术取舍由 ZCode 决定，需用户授权的事项写进
-  `user_decision`。建议不得改变产品目标、业务规则、完成条件或授权范围。
+- `next_actions` 必须可执行、可验证，语义与 ChatGPT 的 `NEXT_ACTIONS` 一致；技术取舍由 ZCode
+  决定，需用户授权的事项写进 `user_decision`。建议不得改变产品目标、业务规则、完成条件或授权范围。
+  没有实际价值的挑战、风险与备选不写，不为形式完整制造内容。
 - **采纳留痕**：ZCode 核实后对每条重要建议记录 `ADOPTED` / `MODIFIED` / `REJECTED` 及理由
   与验证结果；CONSULT 是建议不是审批，也不自动触发 FINAL REVIEW。
 - 视觉问题仍必须有真实像素（§3「视觉问题必须有真实像素」），文字材料不得冒充「已看画面」。
 - 历史重放只用于复验，不影响新调用：v11.2.1 记录按严格九项契约；v11.3.0 记录按当时的类型化
-  契约（含关键词比较判定）；11.3.1 起的记录按通用契约；11.5.0 起按 V5.0 九项契约。
+  契约（含关键词比较判定）；11.3.1 起的记录按通用契约；11.5.0 起按九项契约（V5.3 字段一致）。
   `copilot-sol-consult/v1` 回复仍按原规则解析，v1 字段名（`judgment` / `next_steps` /
   `unverified` 等）只在重放旧记录时出现。记录里的 `problem_type` / `needs_comparison` 与
   原文摘要绑定，`verify` 会从原请求重算；实现细节见 `references/runtime.md`。

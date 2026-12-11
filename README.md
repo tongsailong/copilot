@@ -23,8 +23,8 @@ CONSULT——不需要用户批准，咨询不是审批；收到建议后自行�
 | 角色 | 职责 | 边界 |
 |---|---|---|
 | **用户** | **产品方向**、目标、优先级、重大取舍、**全部操作授权**、最终业务接受 | Copilot 的 PASS 不产生任何授权 |
-| **ChatGPT（用户侧）** | 在用户确定的产品方向内，负责产品研究与目标/业务规则/完成条件定义、产品验收 | Copilot 不重新定义目标、不改写条件；不自行改变产品方向 |
-| **ZCode 主代理** | **唯一工程执行与技术决策主体**：调查、方案、实现、构建、测试、验证、交付 | 不擅自改变产品目标或授权范围 |
+| **ChatGPT（用户侧）** | 在用户确定的产品方向内，负责产品与市场研究、目标/业务规则/完成条件定义、方案与风险判断、传达用户已授予的授权，并按 PRODUCT ACCEPTANCE 七项做产品验收 | Copilot 不重新定义目标、不改写条件；不自行改变产品方向；不冒充工程执行者 |
+| **ZCode 主代理** | **唯一工程执行者与技术决策主体**：自主整体规划、连续执行、调查、方案、实现、构建、测试、修复、验证、交付 | 不擅自改变产品目标或授权范围；普通任务自主验证并按九项 REPORT 回报 |
 | **Copilot + SOL** | 按需 CONSULT 建议与可选 FINAL REVIEW 裁定 | 零工具、单轮；不执行、不决策、不治理；未发起即无裁定 |
 
 三条不可混淆的边界：
@@ -177,6 +177,7 @@ python3 -B scripts-sync/sync_runtime.py --check     # 复查：缺失 0、不同
 
 | 版本 | 要点 |
 |---|---|
+| **v11.5.1** | **三方协作接口 V5.3 / ZCode V10.5.0 同步**：TASK 六段、REPORT 九项、CONSULT_REQUEST 六段 / CONSULT_RESPONSE 九项、REVIEW_REQUEST 五段 / REVIEW_RESPONSE 九项与 V5.3 逐项对齐，Schema 与历史记录不变；明确 PRODUCT ACCEPTANCE 七项（STATUS / TASK / CANDIDATE / ACCEPTANCE_RESULTS / EVIDENCE_ASSESSMENT / REMAINING / DECISION）由 ChatGPT 负责；ZCode 统一为「唯一工程执行者与技术决策主体」并强调自主整体规划、连续执行、修复与一次性交付；最小充分与风险驱动落地（评审范围按风险、不重跑仍有效测试、`MUST_FIX`/`RECOMMENDATIONS` 严格区分、非阻塞建议不阻止 PASS、不制造无实际价值的挑战与风险）；`next_actions` 与 ChatGPT `NEXT_ACTIONS` 语义一致；Global Hook 仅保留兼容空操作入口，不新增 Hook、不恢复自动治理 |
 | **v11.5.0** | **三方协作接口 V5.0 适配**：按 ChatGPT 自定义指令 V5.0 / ZCode 全局规范 V10.4.0 调整三条接口——①CONSULT 回复改用 `copilot-sol-consult/v2` 九项（`assessment` / `root_cause` / `challenges` / `options` / `recommendation` / `risks` / `evidence_gaps` / `next_actions` / `user_decision`），默认 `general` 只强制 `assessment` + `next_actions`，显式类型才追加各自最小字段，`options` 一旦给出至少两项；②FINAL REVIEW 回复改用 `copilot-sol-final-review/v2` 九项（`status` / `review_scope` / `candidate` / `findings` / `must_fix` / `recommendations` / `not_verified` / `residual_risks` / `SOL_IDENTITY`），`must_fix` 与 `recommendations` 分离，`SOL_IDENTITY` 由工具按上游回显记录；③材料与条件直接复用 ZCode 九项 REPORT 与 CONSULT_REQUEST 六段 / REVIEW_REQUEST 五段，V5.0 ACCEPTANCE 的 `C1..Cn` 按任务书解析，只有显式 `--criteria original|v113` 才逐字校验历史合同正文。v1 schema、历史记录与裁定硬化逻辑逐字保留，`verify` 按回复实际 schema 重放；SOL 调用机制、身份核验与 `fallback` 判据不变 |
 | **v11.4.2** | **候选身份边界补齐**：`core.fileMode=false` 时暂存模式只能以 HEAD 同路径模式（已有路径）或 `100644`（新增文件）为基准，其他暂存模式（如 `--chmod=+x` 写入的 `100755`）在 `review`/`preflight` 失败关闭——否则同一工作区会为不同提交内容产生同一 `candidate_sha256`；子模块改为「指针 + 内部状态」核对：父 HEAD gitlink / index gitlink / 子模块 HEAD 三路必须一致，并直接在子模块仓库内检查暂存/未暂存修改、未跟踪非忽略文件、隐藏标志与嵌套 gitlink（深度上限 4），任何 `submodule.<name>.ignore=all`/`dirty`/`untracked` 隐藏的脏工作区、未初始化、缺失或不可证明的嵌套指针都拒绝，干净且内部一致的子模块与正常稀疏检出放行；隐藏标志下与 index 不一致的跟踪文件（主仓库与子模块）同样失败关闭；非删除条目取不到 stage-0 时失败关闭（`D ` 保持放行）。评审缺陷修复轮再补：`core.symlinks=false` 的 `120000` 占位只在 HEAD 同路径也是 `120000` 时放行（新增路径、类型变更失败关闭）；`EACCES`/`ENOTDIR`/`ELOOP` 等不可读路径不再当成稀疏缺失（只有 `ENOENT` 放行）；`review` 返回后重跑完整 `index_worktree_mixed`，调用窗口内的混合态报 `candidate-index-mixed-during-call`；`preflight` 与 `review` 的 `--criteria` 缺省、`--image` 口径统一。`copilot-candidate/v1` Schema、历史 `verify`、C1–C10/V113 合同不变 |
 | **v11.4.1** | **候选身份可靠性加固**：`--apk` / `--file` 的相对路径改以候选基准目录解析（Git 仓库根、非 Git 给定工作区目录），不再回退进程当前目录而静默绑错同名文件；绝对路径与历史记录保持原样；非 Git 目录允许 `--apk` 单独绑定（APK 内容进入 `candidate_sha256`），`--file` 与 `--apk` 都为空仍失败关闭；暂存区内容既不是 HEAD 也不是工作区（`git status` 的 `MM` 一类）时，`review` 与 `preflight` 在发送前失败关闭，避免评审内容与提交内容之间出现未被摘要绑定的第三份内容；`ACCEPT` 明确只属于已退役的 ChatGPT 产品验收记录，SOL 解析器只接受三态与 `continue`→`partial` 别名。`copilot-candidate/v1` Schema、历史 `verify` 与 C1–C10/V113 合同不变；被忽略产物仍只在显式 `--apk` 时进入身份 |

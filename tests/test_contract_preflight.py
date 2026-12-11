@@ -214,10 +214,10 @@ class CriteriaCliTests(unittest.TestCase):
                          SC.ORIGINAL_CONDITIONS_SHA256)
 
     def test_task_criteria_may_use_c_numbers(self):
-        """V5.0 ACCEPTANCE 用 C1..Cn：自定义文件按任务书解析，不套历史合同正文。"""
+        """V5.3 ACCEPTANCE 用 C1..Cn：自定义文件按任务书解析，不套历史合同正文。"""
         with tempfile.TemporaryDirectory() as tmp:
             path = write(os.path.join(tmp, "c.txt"),
-                         "C1: 三方职责清晰\nC2: 接口字段与 V5.0 一致\n")
+                         "C1: 三方职责清晰\nC2: 接口字段与 V5.3 一致\n")
             proc = run_cli(["criteria", "--file", path, "--json"])
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             facts = json.loads(proc.stdout)
@@ -313,7 +313,7 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual(facts["criteria"]["contract_sha256"], "")
 
     def test_custom_task_criteria_with_v5_aliases_are_ready(self):
-        """V5.0：REVIEW_SCOPE / EVIDENCE / NOT_VERIFIED / RESIDUAL_RISKS 小节
+        """V5.3：REVIEW_SCOPE / EVIDENCE / NOT_VERIFIED / RESIDUAL_RISKS 小节
         加自定义 C1..Cn 条件应当 ready，且不冒充历史合同摘要。"""
         with tempfile.TemporaryDirectory() as tmp:
             candidate = make_repo(tmp)

@@ -14,17 +14,21 @@ Copilot 是运行于 ZCode 内的**独立认知通道**，只提供两条能力�
 它不登记任务、不维护状态机、不做计划与进度管理、不执行工程、不做技术决策、不替代用户授权、
 不发外部消息、不启动浏览器、不保存聊天记录。Copilot 不拥有第二套治理系统。
 
-当前基线 **v11.5.0**（三方协作接口 V5.0 + 按需独立评审 + 统一三态 + 通用咨询默认 + 调用日志 +
-候选身份加固）。v11.5.0 按 ChatGPT 自定义指令 V5.0 / ZCode 全局规范 V10.4.0 只做接口适配：
-CONSULT 回复走 `copilot-sol-consult/v2` 九项（`assessment` / `root_cause` / `challenges` /
-`options` / `recommendation` / `risks` / `evidence_gaps` / `next_actions` / `user_decision`），
-REVIEW 回复走 `copilot-sol-final-review/v2` 九项（`status` / `review_scope` / `candidate` /
-`findings` / `must_fix` / `recommendations` / `not_verified` / `residual_risks` / `SOL_IDENTITY`），
-材料直接复用 ZCode 九项 REPORT 与 CONSULT_REQUEST 六段 / REVIEW_REQUEST 五段；`SOL_IDENTITY`
-由工具侧记录（`requested_model` / `actual_model` / `fallback_used` / `reply_sha256`），模型自述
-不是身份证据；任务书条件（V5.0 ACCEPTANCE 的 `C1..Cn`）按任务书解析，只有显式
-`--criteria original|v113` 才逐字校验历史合同正文。`copilot-sol-consult/v1` 与
+当前基线 **v11.5.1**（三方协作接口 V5.3 / ZCode V10.5.0 + 按需独立评审 + 统一三态 + 通用咨询默认
++ 调用日志 + 候选身份加固）。v11.5.1 按 ChatGPT 自定义指令 V5.3 / ZCode 全局规范 V10.5.0 对齐
+接口与职责：CONSULT 回复走 `copilot-sol-consult/v2` 九项（`assessment` / `root_cause` /
+`challenges` / `options` / `recommendation` / `risks` / `evidence_gaps` / `next_actions` /
+`user_decision`），REVIEW 回复走 `copilot-sol-final-review/v2` 九项（`status` / `review_scope` /
+`candidate` / `findings` / `must_fix` / `recommendations` / `not_verified` / `residual_risks` /
+`SOL_IDENTITY`），材料直接复用 ZCode 九项 REPORT 与 CONSULT_REQUEST 六段 / REVIEW_REQUEST 五段；
+PRODUCT ACCEPTANCE 七项（`STATUS` / `TASK` / `CANDIDATE` / `ACCEPTANCE_RESULTS` /
+`EVIDENCE_ASSESSMENT` / `REMAINING` / `DECISION`）由 ChatGPT 负责，Copilot 不实现产品验收；
+`SOL_IDENTITY` 由工具侧记录（`requested_model` / `actual_model` / `fallback_used` /
+`reply_sha256`），模型自述不是身份证据；任务书条件（V5.3 ACCEPTANCE 的 `C1..Cn`）按任务书解析，
+只有显式 `--criteria original|v113` 才逐字校验历史合同正文。`copilot-sol-consult/v1` 与
 `copilot-sol-final-review/v1` 回复及历史记录逐字保留，`verify` 按回复实际 schema 重放。
+最小充分与风险驱动同样约束 Copilot：评审范围按风险、不重跑仍有效测试、不扩大范围，
+`MUST_FIX` 与 `RECOMMENDATIONS` 严格区分，非阻塞建议不阻止 PASS，`NOT_VERIFIED` 不得写成通过。
 CONSULT 仍默认通用咨询（不按关键词分类、不强制备选与比较），调用可靠性由
 `.copilot-sol/journal/` 的发送前登记与原文优先落盘保证；细节分别见 `SKILL.md` §1.1/§3/§4/§8 与
 `references/{consult,final-review,runtime}.md`。此前 v11.4.2 在 v11.4.1 的暂存区 gate 上补齐未被摘要覆盖的边界：`core.fileMode=false`
@@ -72,8 +76,8 @@ v10.3.0 及更早的 Dot 协作/治理层已整体退役：
 | 角色 | 职责 | 关键限制 |
 |---|---|---|
 | 用户 | **产品方向**、目标、优先级、重大取舍、**全部操作授权**、最终业务接受 | 授权只来自用户；PASS 不带来新授权 |
-| ChatGPT（用户侧） | 在用户确定的产品方向内，负责产品研究与目标/业务规则/完成条件定义、产品验收 | Copilot 不重新定义目标、不改写条件；不自行改变产品方向 |
-| ZCode 主代理 | 唯一工程执行与技术决策主体：调查、方案、实现、构建、测试、验证、交付 | 不擅自改变产品目标、业务规则或授权范围 |
+| ChatGPT（用户侧） | 在用户确定的产品方向内，负责产品与市场研究、目标/业务规则/完成条件定义、方案与风险判断、传达用户已授予的授权，并按 PRODUCT ACCEPTANCE 七项做产品验收 | Copilot 不重新定义目标、不改写条件；不自行改变产品方向；不冒充工程执行者 |
+| ZCode 主代理 | **唯一工程执行者与技术决策主体**：自主整体规划、连续执行、调查、方案、实现、构建、测试、修复、验证、交付 | 不擅自改变产品目标、业务规则或授权范围；普通任务自主验证并按九项 REPORT 回报 |
 | 内置 `Explore` | 独立只读调查 | 含 `Bash`，不是只读沙箱；不注入 AGENTS.md，必须给范围与背景 |
 | 内置 `general-purpose` | 边界清晰的独立交付物 | `tools=["*"]` 并继承 MCP；不能当只读复核者 |
 | Copilot SOL | 按需 CONSULT 与可选 FINAL REVIEW 的认知顾问/裁定者 | 零工具、单轮；不执行工程、不做技术决策、不产生授权 |

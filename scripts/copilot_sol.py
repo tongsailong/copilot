@@ -24,7 +24,7 @@ import sys
 import candidate_identity as CI
 import sol_call as SC
 
-__version__ = "11.5.0"
+__version__ = "11.5.1"
 
 DEFAULT_OUT = ".copilot-sol"
 TIMEOUT_DEFAULT = SC.DEFAULT_TIMEOUT
@@ -96,7 +96,7 @@ def load_criteria(path: str) -> list[dict]:
 
     特殊值 `original` 表示原始合同 C1–C10，`v113` 表示 V11.3.0 版本化合同
     （两者唯一合法来源都在 `sol_call.py`，分别管理）。自定义文件的编号由任务
-    自行定义：V5.0 的 ACCEPTANCE 就按 C1、C2、C3 编号，因此文件里的 C1..Cn 不再
+    自行定义：V5.3 的 ACCEPTANCE 就按 C1、C2、C3 编号，因此文件里的 C1..Cn 不再
     被当作保留编号比对；只有显式 `--criteria original` / `--criteria v113` 才绑定
     历史合同正文，并由 `validate_contract_criteria` 逐字校验。
     """
@@ -591,7 +591,7 @@ def render_markdown(record: dict) -> str:
                           "用户单独授权。", ""]
     else:
         if "assessment" in record:
-            # V5.0 CONSULT_RESPONSE 形态（11.5.0 起）。
+            # V5.3 CONSULT_RESPONSE 形态（11.5.0 起）。
             lines += ["", f"**独立判断**：{record.get('assessment') or ''}", "",
                       f"**根因**：{record.get('root_cause') or ''}", "",
                       f"**推荐方案**：{record.get('recommendation') or ''}", ""]
@@ -1315,7 +1315,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
             problems.append(f"{exc.code}: {exc.detail}")
             rows = []
         # 只有显式选择历史合同（original / v113）才逐字校验正文；任务自定义条件
-        # 文件（如 V5.0 ACCEPTANCE 的 C1..Cn）由任务书定义，不套用历史合同文本。
+        # 文件（如 V5.3 ACCEPTANCE 的 C1..Cn）由任务书定义，不套用历史合同文本。
         if rows and criteria_arg.lower() in SC.CONTRACT_MODES:
             problems += [f"criteria: {item}"
                          for item in SC.criteria_contract_problems(rows)]
@@ -1326,7 +1326,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         "mode": contract_name,
         "count": len(rows),
         "criteria_sha256": SC.criteria_identity(rows) if rows else "",
-        # 只有显式选择保留合同才有合同摘要；自定义条件（V5.0 ACCEPTANCE 的
+        # 只有显式选择保留合同才有合同摘要；自定义条件（V5.3 ACCEPTANCE 的
         # C1..Cn）由任务书定义，不能显示成 C1–C10 的摘要。
         "contract_sha256": (SC.contract_by_name(contract_name)["sha256"]
                             if contract_name in SC.CONTRACT_MODES else ""),

@@ -39,7 +39,7 @@ from lib_common import image_dimensions_bytes as _image_dimensions_bytes
 from lib_common import redact as _redact_text
 
 SCHEMA_VERSION = "copilot-sol/v1"
-# v11.5.0 起输出契约对齐 ChatGPT 自定义指令 V5.0 与 ZCode 全局规范 V10.4.0：
+# v11.5.0 起输出契约对齐 ChatGPT 自定义指令 V5.3 与 ZCode 全局规范 V10.5.0：
 # CONSULT 用 CONSULT_RESPONSE 九项（assessment / root_cause / challenges / options /
 # recommendation / risks / evidence_gaps / next_actions / user_decision），REVIEW 用
 # REVIEW_RESPONSE 九项（status / review_scope / candidate / findings / must_fix /
@@ -51,7 +51,7 @@ CONSULT_SCHEMA = "copilot-sol-consult/v2"
 REVIEW_SCHEMA = "copilot-sol-final-review/v2"
 CONSULT_SCHEMAS = (CONSULT_SCHEMA, CONSULT_SCHEMA_V1)
 REVIEW_SCHEMAS = (REVIEW_SCHEMA, REVIEW_SCHEMA_V1)
-# 记录版本达到该值后按 V5.0 接口契约生成与校验；更早的记录按 v1 契约重放。
+# 记录版本达到该值后按 V5.3 接口契约生成与校验；更早的记录按 v1 契约重放。
 INTERFACE_V5_SINCE = (11, 5, 0)
 # 模型身份只在本模块定义：默认 SOL；Astra 是注册表内的显式可选模型，也是默认
 # 模型发生可归因故障时唯一允许的单次兜底目标。
@@ -510,7 +510,7 @@ def normalize_context_text(text: object) -> str:
 
 
 REVIEW_REQUIRED_SECTIONS = ("评审范围", "关键证据", "未验证事项", "剩余风险")
-# V5.0 的 REVIEW_REQUEST 用 REVIEW_SCOPE / EVIDENCE / NOT_VERIFIED / RESIDUAL_RISKS
+# V5.3 的 REVIEW_REQUEST 用 REVIEW_SCOPE / EVIDENCE / NOT_VERIFIED / RESIDUAL_RISKS
 # 命名；两种写法都接受，映射到同一必需小节（ACCEPTANCE 由 --criteria 机器绑定、
 # CANDIDATE 由 --candidate 绑定，FOCUS 可选，不单独占用必需小节）。
 REVIEW_SECTION_ALIASES = {
@@ -548,7 +548,7 @@ _PAREN_SUFFIX = re.compile(r"[（(][^（()）]*[)）]\s*$")
 def _required_section(label: str) -> str:
     """把「未验证事项（NOT VERIFIED）」「REVIEW_SCOPE」等标题归一为必需小节名。
 
-    文档模板允许在必需标题后加括号说明、也允许 V5.0 的英文小节名；机械识别不能
+    文档模板允许在必需标题后加括号说明、也允许 V5.3 的英文小节名；机械识别不能
     因此把一整份材料判为缺小节。只去掉**尾部**括号组，避免把「评审范围之外」
     误配成「评审范围」。
     """
@@ -605,7 +605,7 @@ def _section_key(label: str) -> str:
     """小节标签的宽松键：忽略大小写、空格与「SOL」字样。
 
     材料模板里写的是「需要 SOL 判断的事项」，而标签清单只写「需要判断的事项」；
-    不让模板和机械识别各说各话。V5.0 的英文小节名（QUESTION 等）同样按大小写
+    不让模板和机械识别各说各话。V5.3 的英文小节名（QUESTION 等）同样按大小写
     无关匹配。
     """
     return re.sub(r"(?i)sol", "", label).replace(" ", "").replace(
@@ -695,7 +695,7 @@ def validate_materials(materials: object, mode: str = "CONSULT") -> str:
                 "cognition_materials_incomplete",
                 "终审材料缺少可核对的必需小节：" + "；".join(problems)
                 + "。请按「## 评审范围 / ## 关键证据 / ## 未验证事项 / ## 剩余风险」"
-                "（或 V5.0 的 REVIEW_SCOPE / EVIDENCE / NOT_VERIFIED / RESIDUAL_RISKS）"
+                "（或 V5.3 的 REVIEW_SCOPE / EVIDENCE / NOT_VERIFIED / RESIDUAL_RISKS）"
                 "组织材料；不适用也要明确写出，不能靠候选摘要和条件清单替代。")
     return materials
 
@@ -1448,7 +1448,7 @@ def _upstream_failure_detail(status: int, upstream_code: str,
 
 
 # ── 请求构建与提示词 ───────────────────────────────────────────────────────
-# 输出契约对齐 ChatGPT 自定义指令 V5.0 与 ZCode 全局规范 V10.4.0：
+# 输出契约对齐 ChatGPT 自定义指令 V5.3 与 ZCode 全局规范 V10.5.0：
 # CONSULT 回答 CONSULT_RESPONSE 九项、REVIEW 回答 REVIEW_RESPONSE 九项，字段语义
 # 与 ZCode 的工作回报（REPORT 九项）一致；ZCode 可直接用 REPORT 作为材料。
 _COMMON_RULES = """- 你没有、也不能使用任何工具；不能读取文件、执行命令、访问网络或修改代码。
@@ -2156,8 +2156,8 @@ CONSULT_FIELD_DOCS = {
     "unverified": "无法从材料确认的项（含根因依据不足时缺什么）",
 }
 
-# ── V5.0 接口契约（v11.5.0 起）：CONSULT_RESPONSE 九项 ──────────────────────
-# 字段名与 ChatGPT 自定义指令 V5.0 的 CONSULT_RESPONSE 一致，语义与 ZCode REPORT
+# ── V5.3 接口契约（v11.5.0 起）：CONSULT_RESPONSE 九项 ──────────────────────
+# 字段名与 ChatGPT 自定义指令 V5.3 的 CONSULT_RESPONSE 一致，语义与 ZCode REPORT
 # 一致。v1 的 judgment/strategy/alternatives/next_steps 等旧字段仍可解析，但只用于
 # 重放 11.5.0 之前的记录。
 CONSULT_V5_FIELDS = ("assessment", "root_cause", "challenges", "options",
@@ -2352,7 +2352,7 @@ def _needs_comparison_for(problem_type: str, question: str = "",
 
 def consult_output_contract(problem_type: str = "", needs_comparison=None,
                             question: str = "", context: str = "") -> str:
-    """按问题类型生成 V5.0 输出契约：列出本类型必填项，其余字段可留空。"""
+    """按问题类型生成 V5.3 输出契约：列出本类型必填项，其余字段可留空。"""
     resolved = (problem_type if problem_type in CONSULT_V5_REQUIRED
                 else GENERAL_CONSULT_TYPE)
     if needs_comparison is None:
@@ -2460,7 +2460,7 @@ def normalize_consult(data: dict, problem_type: str = LEGACY_CONSULT_TYPE,
                       legacy_style: bool = False) -> dict:
     """校验并归一化 CONSULT 输出（v2 为主，v1 仅用于历史记录重放）。
 
-    新调用（`copilot-sol-consult/v2`）按 V5.0 的 CONSULT_RESPONSE 九项校验：
+    新调用（`copilot-sol-consult/v2`）按 V5.3 的 CONSULT_RESPONSE 九项校验：
     `assessment` 与 `next_actions` 必填，其余按问题类型追加必要字段，不适用的字段
     可以为空，但不得为凑格式编造内容。
 
@@ -2479,7 +2479,7 @@ def normalize_consult(data: dict, problem_type: str = LEGACY_CONSULT_TYPE,
 
 
 def _normalize_consult_v2(data: dict, problem_type: str = "") -> dict:
-    """V5.0 CONSULT_RESPONSE 九项：只强制本类型必要字段，其余可空。"""
+    """V5.3 CONSULT_RESPONSE 九项：只强制本类型必要字段，其余可空。"""
     resolved = (problem_type if problem_type in CONSULT_V5_REQUIRED
                 else GENERAL_CONSULT_TYPE)
     result: dict = {}
@@ -2639,7 +2639,7 @@ def normalize_review(data: dict, *, expected_ids: list[str] | None = None) -> di
     - 不满足时把 pass 降级为 partial（`verdict_adjusted` 留痕），绝不反过来升格；
     - minor/info 建议与 recommendations 不阻止 pass（非阻塞建议不是缺陷）。
 
-    v2（`copilot-sol-final-review/v2`）按 V5.0 的 REVIEW_RESPONSE 九项读取：
+    v2（`copilot-sol-final-review/v2`）按 V5.3 的 REVIEW_RESPONSE 九项读取：
     `status` / `review_scope` / `candidate_sha256` / `findings` / `must_fix` /
     `recommendations` / `not_verified` / `residual_risks`；`sol_identity` 由调用工具
     按上游回显记录，不在模型回复里。v1 字段名（verdict / scope / next_actions /
@@ -2708,7 +2708,7 @@ def normalize_review(data: dict, *, expected_ids: list[str] | None = None) -> di
         })
     findings.sort(key=lambda item: SEVERITIES.index(item["severity"]))
     criteria = _criteria_normalize(data.get("criteria"))
-    # MUST_FIX 与 next_actions 是同一件事：v2 用 V5.0 名字，v1 用旧名字；
+    # MUST_FIX 与 next_actions 是同一件事：v2 用 V5.3 名字，v1 用旧名字；
     # 记录里两个键都保留，报告与下游都读得到。
     if contract == "v2":
         scope = (data.get("review_scope") if data.get("review_scope") is not None
@@ -2809,7 +2809,7 @@ def normalize_review(data: dict, *, expected_ids: list[str] | None = None) -> di
         "verdict_adjusted": adjusted,
     }
     if contract == "v2":
-        # V5.0 字段名同时保留，报告与产品验收可直接读取；语义与旧键相同。
+        # V5.3 字段名同时保留，报告与产品验收可直接读取；语义与旧键相同。
         result["must_fix"] = list(next_actions)
         result["not_verified"] = list(result["unverified"])
         result["recommendations"] = list(recommendations or [])

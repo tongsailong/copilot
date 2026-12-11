@@ -9,6 +9,69 @@
 > 仍没有 `--model` 开关。历史段落里的旧名只作事实与审计记录，不代表当前角色、模型、命令或
 > 默认配置。
 
+## v11.5.1 现场（2026-12-11，三方协作接口 V5.3 / ZCode V10.5.0 同步）
+
+按 ChatGPT 自定义指令 V5.3 与 ZCode 全局规范 V10.5.0 做接口与职责同步：只补齐真实存在的
+文档与行为表述缺口，不改 SOL 调用机制、模型路由、候选绑定、裁定硬化与任何 Schema。仓库
+`main`，HEAD `dd850698`（v11.5.0，与 `origin/main` 一致）+ **未提交**的 v11.5.1 改动；
+**未 COMMIT / PUSH / PR / MERGE / RELEASE / DEPLOY / Tag**；未修改用户级全局 `AGENTS.md`
+（V10.5.0）、ChatGPT 自定义指令、其它 Skill、Provider、模型路由与凭据；未修改
+`~/.zcode/cli/config.json`。
+
+**本轮改动**
+
+- **接口基线**：`SKILL.md` §1.1、`references/{consult,final-review,evidence,conditions,runtime}.md`、
+  项目 `AGENTS.md`、`docs/PROJECT-CHARTER.md` 的当前基线由 V5.0 / V10.4.0 改为 V5.3 / V10.5.0。
+  TASK 六段、REPORT 九项、CONSULT_REQUEST 六段 / CONSULT_RESPONSE 九项、REVIEW_REQUEST 五段 /
+  REVIEW_RESPONSE 九项字段集与 V5.3 逐项一致；`copilot-sol-consult/v2` /
+  `copilot-sol-final-review/v2` Schema 不变，v1/v2 历史记录逐字保留并按原 schema 重放。
+- **产品验收结构**：`SKILL.md` §1.1 明确 PRODUCT ACCEPTANCE 七项（`STATUS` / `TASK` /
+  `CANDIDATE` / `ACCEPTANCE_RESULTS` / `EVIDENCE_ASSESSMENT` / `REMAINING` / `DECISION`）由
+  ChatGPT 负责，Copilot 不实现产品验收；`AGENTS.md`、`docs/PROJECT-CHARTER.md` 同步。
+- **职责表述**：ZCode 统一为「唯一工程执行者与技术决策主体」，明确自主整体规划、连续执行、
+  调查、修复、验证与一次性交付；ChatGPT 增加产品与市场研究、方案与风险判断、传达用户已授予
+  的授权；用户保留产品方向、重大取舍、全部操作授权与最终业务接受。
+- **最小充分与风险驱动**：`SKILL.md` §4.1 增加「评审范围按实际风险选择，不扩大范围、不重跑
+  仍有效的测试或另做材料包」；§3.3 与 `references/consult.md` 禁止为满足格式编造备选、根因或
+  没有实际价值的挑战与风险；`next_actions` 明确与 ChatGPT `NEXT_ACTIONS` 同义；§5 增加 SOL
+  不可用或身份无法核验时继续其它已授权工作、不伪造裁定。
+- **版本**：`scripts/copilot_sol.py` `__version__ = "11.5.1"`；`SKILL.md` 标题与 description、
+  `AGENTS.md`、`README.md`、`docs/{PROJECT-CHARTER,DECISIONS,ROADMAP,STATUS}.md` 同步新增
+  v11.5.1 记录；`references/runtime.md` 示例版本与测试说明同步。C1–C10 与 V113 合同正文、
+  编号、`CONTRACT-SHA256` 未改；未新增 Hook、未恢复 Dot/Bridge/任务治理/自动 REVIEW。
+- **完整对照补正（本轮）**：`AGENTS.md` §2 与 `README.md` 角色表补齐 ChatGPT 的「市场研究、
+  方案与风险判断、传达用户已授予的授权、PRODUCT ACCEPTANCE 七项」与 ZCode 的「唯一工程执行者、
+  自主整体规划、连续执行、修复」；删除 `SKILL.md` §4.2 中与五段 REVIEW_REQUEST 矛盾的旧六行
+  表；`SECURITY.md` 从已退役的治理层、`cognition_call.py`、`.copilot-tasks/`、`install`
+  叙述改为当前 SOL 认知通道、`sol_call.py`、`.copilot-sol/` 与无 Hook 注册的真实状态；
+  `tests/test_contract_preflight.py` 与 `tests/test_collaboration_policy.py` 的过时 V5.0
+  文档串改为 V5.3；`docs/DECISIONS.md` 增加「不再宣称全局 Copilot Hook 已注册」决策。
+
+**验证证据**
+
+- Python 3.12：`python3 -B -m unittest discover -s tests -p 'test_*.py'` → **390 tests，OK**。
+- 编译：`python3 -m compileall -q scripts` → 退出 0。
+- 基线：`--baseline` 重建 13 个 Git 跟踪分发文件；`--verify-baseline` 通过。
+- 运行时同步：本轮 `--apply --allow-dirty` 写入 2 个差异文件（`SKILL.md`、
+  `references/runtime.md`；缺失 0 / 不同 2 → 0），**未使用** `--prune`；同步后 `--check`
+  缺失 0 / 不同 0；13 个受管文件源码与运行时 SHA-256 逐文件相同；运行时
+  `__version__ = "11.5.1"`。
+- 运行时 4 个未受管文件仍保留且未变（`hm.txt`、`docs/CONTEXT-ENGINE.md`、
+  `docs/DECISIONS.md`、`scripts/.copilot-tasks/.dot/session.json`）。
+- Global Hook（只读核实）：`~/.zcode/cli/config.json` 的 `hooks.events` 为空，当前**没有**
+  注册 `Stop` / `SessionStart` / `UserPromptSubmit` 或任何其它 Copilot Hook；本轮未新增 Hook、
+  未修改该配置。`copilot_stop_guard.py` 仅作为旧版配置可能指向的兼容空操作入口保留（读 stdin
+  至 EOF、exit 0、无输出）。
+
+**未验证事项（NOT VERIFIED）**
+
+- 真实 ChatGPT V5.3 闭环往返（TASK → REPORT → PRODUCT ACCEPTANCE 七项）：本轮任务书本身是
+  V5.3 形态输入，但未与 ChatGPT 做一次完整产品验收往返。
+- 真实 SOL CONSULT / FINAL REVIEW 调用：本轮**零 SOL 调用**，接口字段与提示词只经单元测试与
+  本地桩验证；`SOL_IDENTITY` 的真实上游回显未在本候选上重新核对（机制未改，历史证据仍适用）。
+- 3.10 环境全量测试：本轮只在 3.12 执行；3.10 兼容性依赖既有 CI 矩阵与未改动的标准库代码。
+- 用户最终业务接受不在本机可验证范围。
+
 ## v11.5.0 现场（2026-12-11，三方协作接口 V5.0 适配）
 
 按 ChatGPT 自定义指令 V5.0 / ZCode 全局规范 V10.4.0 做**接口适配**：CONSULT 与 FINAL REVIEW

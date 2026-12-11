@@ -77,7 +77,7 @@ V5_MINIMAL = {
 
 
 def consult_v5_data(**overrides) -> dict:
-    """V5.0 CONSULT_RESPONSE 九项（copilot-sol-consult/v2）。"""
+    """V5.3 CONSULT_RESPONSE 九项（copilot-sol-consult/v2）。"""
     data = copy.deepcopy(V5_MINIMAL)
     data["schema"] = SC.CONSULT_SCHEMA
     data.update(overrides)
@@ -86,12 +86,38 @@ def consult_v5_data(**overrides) -> dict:
 
 class VersionTests(unittest.TestCase):
     def test_source_and_skill_versions_match(self):
-        self.assertEqual(CS.__version__, "11.5.0")
-        self.assertIn("Copilot v11.5.0", read("SKILL.md"))
+        self.assertEqual(CS.__version__, "11.5.1")
+        self.assertIn("Copilot v11.5.1", read("SKILL.md"))
 
     def test_project_rules_version_is_current(self):
-        self.assertIn("v11.5.0", read("AGENTS.md"))
+        self.assertIn("v11.5.1", read("AGENTS.md"))
         self.assertNotIn("v11.2.0", read("AGENTS.md"))
+
+    def test_interface_baseline_is_v53_and_v105(self):
+        """三方接口基线是 ChatGPT V5.3 / ZCode V10.5.0，不再停留在 V5.0/V10.4.0。"""
+        for rel in ("SKILL.md", "AGENTS.md", "docs/PROJECT-CHARTER.md",
+                    "references/consult.md", "references/final-review.md"):
+            text = read(rel)
+            self.assertIn("V5.3", text, f"{rel} 未同步 ChatGPT V5.3")
+            self.assertNotIn("V10.4.0", text, f"{rel} 仍引用 ZCode V10.4.0")
+        self.assertIn("V10.5.0", read("SKILL.md"))
+
+    def test_product_acceptance_seven_items_documented(self):
+        """PRODUCT ACCEPTANCE 七项由 ChatGPT 负责，Copilot 不实现验收。"""
+        for rel in ("SKILL.md", "AGENTS.md", "docs/PROJECT-CHARTER.md"):
+            text = read(rel)
+            for field in ("STATUS", "TASK", "CANDIDATE", "ACCEPTANCE_RESULTS",
+                          "EVIDENCE_ASSESSMENT", "REMAINING", "DECISION"):
+                self.assertIn(field, text, f"{rel} 缺少产品验收字段 {field}")
+
+    def test_next_actions_matches_chatgpt_next_actions(self):
+        for rel in ("SKILL.md", "references/consult.md"):
+            self.assertIn("NEXT_ACTIONS", read(rel), rel)
+
+    def test_roles_use_zcode_as_sole_executor(self):
+        for rel in ("SKILL.md", "docs/PROJECT-CHARTER.md", "README.md"):
+            text = read(rel)
+            self.assertIn("唯一工程执行", text, f"{rel} 未声明 ZCode 为唯一工程执行者")
 
 
 class OptionalReviewDocTests(unittest.TestCase):
