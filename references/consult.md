@@ -31,39 +31,50 @@ CONSULT 是 Copilot 在任意工程阶段提供的一次认知咨询。它解决
 
 不值得发起：普通机械改动、低风险文案、常规小修、纯事实查询（直接用工具查）。
 
-## 3. 材料模板
+## 3. 材料模板（CONSULT_REQUEST 六段）
 
-一次合格的 CONSULT 材料至少包含六段。缺项会让 SOL 的结论失去依据，也会在复核时被判
-「材料不足」。
+一次合格的 CONSULT 材料至少包含六段（V5.0 的 CONSULT_REQUEST）。ZCode 的 REPORT 九项已经
+覆盖大部分内容，整段复用即可，不另做大型材料包。
+
+| 段 | 内容 | 可复用的 REPORT |
+|---|---|---|
+| TASK | 任务与当前迭代：目标、完成条件编号 | TASK / RESULT |
+| QUESTION | 需要 SOL 判断的具体问题 | 必填（`--question` 或材料小节） |
+| CONTEXT | 现场状态、候选身份、已尝试方案及结果、关键代码/日志/测试证据 | CANDIDATE / CHANGES / VERIFICATION |
+| CURRENT_HYPOTHESIS | ZCode 当前根因判断或方案倾向及依据 | RESULT / REMAINING |
+| CONSTRAINTS | 授权、范围、接口、时间与不可违反的边界 | SCOPE 与「不授权」部分 |
+| EXPECTED_OUTPUT | 希望得到的判断、方案比较或下一步 | NEXT_STEP |
 
 ```markdown
-## 原始目标与完成条件
+## 原始目标与完成条件（TASK）
 - 目标：<用户原话>
 - C1 <条件>：当前状态 met / not_met / unverified
-- C2 ...
 - 授权范围：允许 / 禁止的动作
 
-## 当前状态与候选身份
+## 当前状态与候选身份（CONTEXT）
 - 分支 / HEAD / 工作区是否脏
 - candidate_sha256：<evidence 命令输出>
 - 本轮改动：<文件 → 做了什么>
 
-## 已尝试与结果
+## 已尝试与结果（CONTEXT）
 1. `<命令>` → <输出摘要/报错原文>（失败）
 2. `<命令>` → <结果>（部分成功）
 
-## 证据
+## 证据（CONTEXT）
 - 代码片段（含路径与行号）
 - 日志片段（含时间戳）
 - 测试：`<命令>`，结果 N passed / M failed
 - 构建/运行/真机：产物、SHA-256、设备型号
 
-## 问题、约束与风险
+## 当前假设（CURRENT_HYPOTHESIS）
+- 我认为根因是 …，依据是 …；尚不确定的是 …
+
+## 问题、约束与风险（CONSTRAINTS）
 - 卡点：<一句话>
 - 约束：<不能改的东西、时间/环境限制>
 - 已知风险：<>
 
-## 需要 SOL 判断的事项
+## 需要 SOL 判断的事项（QUESTION / EXPECTED_OUTPUT）
 1. <具体问题一>
 2. <具体问题二>
 ```
@@ -83,8 +94,9 @@ python3 scripts/copilot_sol.py consult \
 不会用模板拼出来的提示词冒充「有材料」。
 
 **判断事项必填**：`--question` 与材料小节二选一。材料里的小节名认「本次问题 / 需要判断的事项 /
-需要 SOL 判断的事项 / 判断事项 / 待判断问题」，编号、空格与「SOL」字样不影响识别。两者都没有时
-命令以 `cognition_question_missing`（退出码 2）拒绝发送——没有明确题目的咨询，结论无从核对。
+需要 SOL 判断的事项 / 需要解决的具体问题 / 判断事项 / 待判断问题 / QUESTION」，编号、空格与
+「SOL」字样不影响识别。两者都没有时命令以 `cognition_question_missing`（退出码 2）拒绝发送
+——没有明确题目的咨询，结论无从核对。
 
 ### 视觉问题必须有真实像素
 
@@ -109,37 +121,45 @@ python3 scripts/copilot_sol.py consult --materials m.md \
 没有图片、又没有显式降级时，命令以 `cognition_visual_images_required`（退出码 2）拒绝调用，
 不产生任何记录。`--reason` 单独出现不生效，必须与 `--allow-text-visual` 同时给。
 
-## 4. 合格答复的判据（通用模式 + 按需类型）
+## 4. 合格答复的判据（CONSULT_RESPONSE 九项 + 按需类型）
 
-默认是**通用咨询**（`problem_type=general`）：工具不按关键词给问题分类，也不由关键词推导
-「要不要比较」。模型按问题的实际情况组织回答——简单问题直接给结论与 `next_steps`，复杂
-问题按需补充根因、依据、风险与方案。工具只强制 `judgment`（结论）与 `next_steps`（下一步）
-两项；缺少即拒绝消费（`cognition_consult_incomplete`），原文仍进失败记录。
+11.5.0 起，新调用按 V5.0 的 CONSULT_RESPONSE 九项校验（`copilot-sol-consult/v2`）：
+`assessment` / `root_cause` / `challenges` / `options` / `recommendation` / `risks` /
+`evidence_gaps` / `next_actions` / `user_decision`。默认是**通用咨询**
+（`problem_type=general`）：工具不按关键词给问题分类，也不由关键词推导「要不要比较」；
+模型按实际问题组织回答，工具只强制本类型必要字段。
 
-只有调用方**显式指定类型**时才进入固定字段集（下表是与代码 `CONSULT_TYPE_FIELDS` 同源的
-权威定义；`SKILL.md` §3.3 只作摘要）：
+`assessment`（独立判断）与 `next_actions`（下一步）是所有类型的必填项；缺少即拒绝消费
+（`cognition_consult_incomplete`），原文仍进失败记录。只有调用方**显式指定类型**时才追加
+该类型的必要字段（下表是与代码 `CONSULT_V5_REQUIRED` 同源的权威定义；`SKILL.md` §3.3 只作
+摘要）：
 
 | 类型 | 必填字段 | 说明 |
 |---|---|---|
-| `general`（默认） | `judgment`、`next_steps` | 通用咨询；其余字段按需 |
-| `root_cause` 根因分析 | `judgment`、`essence`、`root_cause`、`root_cause_evidence`、`next_steps` | 根因无法判断时写「材料不足以判断根因」，且 `unverified` 必须说明缺什么证据 |
-| `option_choice` 方案选择 | `judgment`、`essence`、`alternatives`（≥2）、`tradeoffs`、`next_steps`，`strategy`/`priority` 至少一项 | 唯一以比较为前提的类型 |
-| `architecture` 架构问题 | `judgment`、`essence`、`approach_problems`、`risks`、`next_steps`，`strategy`/`priority` 至少一项 | 不强制备选：单一路线就是合格答复 |
-| `security` 安全问题 | `judgment`、`essence`、`risks`、`next_steps` | 风险、影响范围与缓解措施 |
-| `simple` 简单问题 | `judgment`、`next_steps` | 直接结论与明确下一步，不要求备选 |
+| `general`（默认） | `assessment`、`next_actions` | 通用咨询；其余字段按需 |
+| `root_cause` 根因分析 | `assessment`、`root_cause`、`next_actions` | 根因无法判断时写「材料不足以判断根因」，且 `evidence_gaps` 必须说明缺什么证据 |
+| `option_choice` 方案选择 | `assessment`、`options`（≥2）、`recommendation`、`next_actions` | 唯一以比较为前提的类型 |
+| `architecture` 架构问题 | `assessment`、`recommendation`、`risks`、`next_actions` | 不强制备选：单一路线就是合格答复 |
+| `security` 安全问题 | `assessment`、`risks`、`next_actions` | 风险、影响范围与缓解措施 |
+| `simple` 简单问题 | `assessment`、`next_actions` | 直接结论与明确下一步，不要求备选 |
 
 通用要求（所有类型）：
 
-- 结论区分事实（材料中已采集/已核对）、推断与未知；无法确认的写进 `unverified`。
+- 结论区分事实（EXECUTED / 材料中已核对）、执行报告（REPORTED）、推断（INFERENCE）、假设
+  （ASSUMPTION）与未知（NOT_VERIFIED）；无法确认的写进 `evidence_gaps`。
 - **不强制备选**：只在确实需要比较方案时才给多条路线；单一路线可行时直接给推荐结论。
-  一旦给出 `alternatives` 就至少两项——单项「备选」既不是比较，也无法核对取舍。
+  一旦给出 `options` 就至少两项——单项「备选」既不是比较，也无法核对取舍。
   **不得为满足格式编造方案、根因、风险或依据**。
-- `next_steps` 必须可执行、可验证；技术取舍由 ZCode 决定，需用户授权的事项单列。
+- `next_actions` 必须可执行、可验证；技术取舍由 ZCode 决定，需用户授权的事项写进
+  `user_decision`。建议不得改变产品目标、业务规则、完成条件或授权范围。
+- **采纳留痕**：ZCode 核实后对每条重要建议记录 `ADOPTED` / `MODIFIED` / `REJECTED` 及理由
+  与验证结果；CONSULT 是建议不是审批，也不自动触发 FINAL REVIEW。
 - 视觉问题仍必须有真实像素（§3「视觉问题必须有真实像素」），文字材料不得冒充「已看画面」。
-- 历史重放只用于复验，不影响新调用：v11.2.1 记录按严格九项契约；v11.3.0 记录按当时的
-  类型化契约（含关键词比较判定）；11.3.1 起的记录按上面的通用契约。记录里的
-  `problem_type` / `needs_comparison` 与原文摘要绑定，`verify` 会从原请求重算；实现细节见
-  `references/runtime.md`。
+- 历史重放只用于复验，不影响新调用：v11.2.1 记录按严格九项契约；v11.3.0 记录按当时的类型化
+  契约（含关键词比较判定）；11.3.1 起的记录按通用契约；11.5.0 起按 V5.0 九项契约。
+  `copilot-sol-consult/v1` 回复仍按原规则解析，v1 字段名（`judgment` / `next_steps` /
+  `unverified` 等）只在重放旧记录时出现。记录里的 `problem_type` / `needs_comparison` 与
+  原文摘要绑定，`verify` 会从原请求重算；实现细节见 `references/runtime.md`。
 
 ## 5. 退化情形
 

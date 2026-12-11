@@ -56,7 +56,29 @@ def read(rel: str) -> str:
 
 
 def consult_data(**overrides) -> dict:
+    """11.5.0 之前的 CONSULT 回复（v1）：只用于历史记录重放测试。"""
     data = copy.deepcopy(MINIMAL)
+    data["schema"] = SC.CONSULT_SCHEMA_V1
+    data.update(overrides)
+    return data
+
+
+V5_MINIMAL = {
+    "assessment": "先修缓存键",
+    "root_cause": "复用键只含材料摘要，未含候选与条件",
+    "challenges": [],
+    "options": [],
+    "recommendation": "把候选摘要纳入复用键",
+    "risks": [],
+    "evidence_gaps": [],
+    "next_actions": ["改 request_key 并补测试"],
+    "user_decision": [],
+}
+
+
+def consult_v5_data(**overrides) -> dict:
+    """V5.0 CONSULT_RESPONSE 九项（copilot-sol-consult/v2）。"""
+    data = copy.deepcopy(V5_MINIMAL)
     data["schema"] = SC.CONSULT_SCHEMA
     data.update(overrides)
     return data
@@ -64,11 +86,11 @@ def consult_data(**overrides) -> dict:
 
 class VersionTests(unittest.TestCase):
     def test_source_and_skill_versions_match(self):
-        self.assertEqual(CS.__version__, "11.4.2")
-        self.assertIn("Copilot v11.4.2", read("SKILL.md"))
+        self.assertEqual(CS.__version__, "11.5.0")
+        self.assertIn("Copilot v11.5.0", read("SKILL.md"))
 
     def test_project_rules_version_is_current(self):
-        self.assertIn("v11.4.2", read("AGENTS.md"))
+        self.assertIn("v11.5.0", read("AGENTS.md"))
         self.assertNotIn("v11.2.0", read("AGENTS.md"))
 
 
@@ -188,12 +210,12 @@ class OptionalReviewDocTests(unittest.TestCase):
         self.assertIn("不受影响的其他授权内工作", skill)
 
     def test_status_vocabulary_is_unified_three_state(self):
-        """三态是唯一结果状态词；新提示词只要求 partial / pass / blocked。"""
+        """三态是唯一结果状态词；新提示词只要求 pass / partial / blocked。"""
         self.assertEqual(SC.VERDICTS, ("partial", "pass", "blocked"))
-        self.assertIn('"verdict": "partial" | "pass" | "blocked"',
+        self.assertIn('"status": "pass" | "partial" | "blocked"',
                       SC.REVIEW_INSTRUCTIONS)
         self.assertNotIn('"verdict": "continue"', SC.REVIEW_INSTRUCTIONS)
-        self.assertIn("`partial` / `pass` / `blocked`",
+        self.assertIn("`pass` / `partial` / `blocked`",
                       SC.REVIEW_OUTPUT_CONTRACT)
         self.assertIn("PASS / PARTIAL / BLOCKED", SC.REVIEW_OUTPUT_CONTRACT)
         # 范围隔离：SOL 三态不等于 ZCode 工程状态或产品验收状态。
@@ -336,14 +358,14 @@ class ConsultProblemTypeTests(unittest.TestCase):
                          "option_choice")
 
     def test_general_mode_accepts_short_answer(self):
-        """通用模式只要求结论与下一步：简单问题不必为格式补全字段。"""
-        data = {"schema": SC.CONSULT_SCHEMA, "judgment": "先修 A",
-                "next_steps": ["修 A"]}
+        """通用模式只要求独立判断与下一步：简单问题不必为格式补全字段。"""
+        data = {"schema": SC.CONSULT_SCHEMA, "assessment": "先修 A",
+                "next_actions": ["修 A"]}
         parsed = SC.normalize_consult(data, problem_type="general")
-        self.assertEqual(parsed["judgment"], "先修 A")
-        self.assertEqual(parsed["essence"], "")
-        self.assertEqual(parsed["alternatives"], [])
-        data["next_steps"] = []
+        self.assertEqual(parsed["assessment"], "先修 A")
+        self.assertEqual(parsed["evidence_gaps"], [])
+        self.assertEqual(parsed["options"], [])
+        data["next_actions"] = []
         with self.assertRaises(SC.CognitionResponseError) as ctx:
             SC.normalize_consult(data, problem_type="general")
         self.assertEqual(ctx.exception.code, "cognition_consult_incomplete")
@@ -356,65 +378,79 @@ class ConsultProblemTypeTests(unittest.TestCase):
                            api_key="test", transport=transport)
         self.assertEqual(ctx.exception.code, "cognition_problem_type_invalid")
 
-    def test_simple_type_needs_only_judgment_and_next_steps(self):
-        data = consult_data()
-        for key in ("essence", "root_cause", "root_cause_evidence",
-                    "approach_problems"):
+    def test_simple_type_needs_only_assessment_and_next_actions(self):
+        data = consult_v5_data()
+        for key in ("root_cause", "recommendation"):
             data[key] = ""
-        data["alternatives"] = []
-        data["tradeoffs"] = []
+        data["challenges"] = []
+        data["options"] = []
         data["risks"] = []
-        data["strategy"] = ""
-        data["priority"] = []
+        data["evidence_gaps"] = []
+        data["user_decision"] = []
         parsed = SC.normalize_consult(data, problem_type="simple")
-        self.assertEqual(parsed["judgment"], "先修缓存键")
-        data["next_steps"] = []
+        self.assertEqual(parsed["assessment"], "先修缓存键")
+        data["next_actions"] = []
         with self.assertRaises(SC.CognitionResponseError) as ctx:
             SC.normalize_consult(data, problem_type="simple")
         self.assertEqual(ctx.exception.code, "cognition_consult_incomplete")
 
-    def test_root_cause_type_requires_evidence_and_unknown_disclosure(self):
-        data = consult_data()
-        data["root_cause_evidence"] = ""
+    def test_root_cause_type_requires_evidence_gap_disclosure(self):
+        data = consult_v5_data(root_cause="")
         with self.assertRaises(SC.CognitionResponseError):
             SC.normalize_consult(data, problem_type="root_cause")
-        data = consult_data(root_cause="材料不足以判断根因", unverified=[])
+        data = consult_v5_data(root_cause="材料不足以判断根因", evidence_gaps=[])
         with self.assertRaises(SC.CognitionResponseError) as ctx:
             SC.normalize_consult(data, problem_type="root_cause")
         self.assertEqual(ctx.exception.code, "cognition_consult_incomplete")
-        data["unverified"] = ["缺少 12:00 之后的日志"]
+        data["evidence_gaps"] = ["缺少 12:00 之后的日志"]
         parsed = SC.normalize_consult(data, problem_type="root_cause")
-        self.assertEqual(parsed["unverified"], ["缺少 12:00 之后的日志"])
+        self.assertEqual(parsed["evidence_gaps"], ["缺少 12:00 之后的日志"])
 
-    def test_option_choice_requires_two_alternatives(self):
-        data = consult_data(alternatives=["只做这一条"])
+    def test_option_choice_requires_two_options(self):
+        data = consult_v5_data(options=["只做这一条"])
         with self.assertRaises(SC.CognitionResponseError) as ctx:
             SC.normalize_consult(data, problem_type="option_choice")
         self.assertEqual(ctx.exception.code, "cognition_consult_incomplete")
-        data["alternatives"] = ["甲", "乙"]
+        data["options"] = ["甲", "乙"]
         self.assertIsNotNone(
             SC.normalize_consult(data, problem_type="option_choice"))
 
-    def test_option_choice_requires_priority(self):
-        data = consult_data(strategy="", priority=[])
+    def test_option_choice_requires_recommendation(self):
+        data = consult_v5_data(recommendation="")
         with self.assertRaises(SC.CognitionResponseError):
             SC.normalize_consult(data, problem_type="option_choice")
 
-    def test_architecture_requires_risks(self):
-        data = consult_data(risks=[])
+    def test_architecture_requires_risks_and_recommendation(self):
+        data = consult_v5_data(risks=[])
+        with self.assertRaises(SC.CognitionResponseError):
+            SC.normalize_consult(data, problem_type="architecture")
+        data = consult_v5_data(recommendation="")
         with self.assertRaises(SC.CognitionResponseError):
             SC.normalize_consult(data, problem_type="architecture")
 
-    def test_security_requires_risks_and_steps(self):
-        data = consult_data(risks=[], next_steps=[])
+    def test_security_requires_risks_and_actions(self):
+        data = consult_v5_data(risks=[], next_actions=[])
         with self.assertRaises(SC.CognitionResponseError):
             SC.normalize_consult(data, problem_type="security")
+
+    def test_legacy_v1_reply_still_parses_for_replay(self):
+        """11.5.0 之前的 v1 回复仍按当时契约解析，只用于历史重放。"""
+        parsed = SC.normalize_consult(consult_data(), problem_type="general")
+        self.assertEqual(parsed["judgment"], "先修缓存键")
+        data = consult_data(alternatives=["只有一条"])
+        with self.assertRaises(SC.CognitionResponseError) as ctx:
+            SC.normalize_consult(data)
+        self.assertEqual(ctx.exception.code, "cognition_consult_incomplete")
+        # 缺少 schema 的回复不再被猜成任意版本：失败关闭。
+        with self.assertRaises(SC.CognitionResponseError) as ctx:
+            SC.normalize_consult({"judgment": "x", "next_steps": ["y"]})
+        self.assertEqual(ctx.exception.code, "cognition_schema_mismatch")
 
     def test_prompt_declares_type_and_spares_format_tax(self):
         prompt = SC.build_prompt("材料", question="下一步先做什么？",
                                  problem_type="simple")
         self.assertIn("简单问题", prompt)
-        self.assertIn("不要为了格式编造备选方案", prompt)
+        self.assertIn("不要为满足格式虚构备选", prompt)
         self.assertIn("本类型必填字段", prompt)
 
     def test_prompt_declares_required_fields_for_each_type(self):
@@ -423,27 +459,25 @@ class ConsultProblemTypeTests(unittest.TestCase):
             prompt = SC.build_prompt("材料", question="两个方案比较一下选哪个？",
                                      problem_type=ptype)
             contract = SC.consult_output_contract(ptype, needs_comparison=True)
-            for field in SC.CONSULT_TYPE_FIELDS[ptype]:
+            for field in SC.CONSULT_V5_REQUIRED[ptype]:
                 self.assertIn(f"`{field}`", prompt, f"{ptype} 缺少 {field}")
                 self.assertIn(f"`{field}`", contract, f"{ptype} 契约缺少 {field}")
             required = prompt.split("**本类型必填字段**", 1)[1]
             required = required.split("**可选字段", 1)[0]
-            for field in SC.CONSULT_TYPE_FIELDS[ptype]:
+            for field in SC.CONSULT_V5_REQUIRED[ptype]:
                 self.assertIn(f"`{field}`", required)
 
     def test_architecture_no_longer_forces_alternatives(self):
         """架构问题不再强制备选/取舍；只有真的给出备选时才要求至少两项。"""
-        single = consult_data(alternatives=[], tradeoffs=[])
-        for needs in (False, True):
-            parsed = SC.normalize_consult(single, problem_type="architecture",
-                                          needs_comparison=needs)
-            self.assertEqual(parsed["judgment"], "先修缓存键")
-        one = consult_data(alternatives=["只此一条"], tradeoffs=["取舍"])
+        single = consult_v5_data(risks=["迁移窗口"])
+        parsed = SC.normalize_consult(single, problem_type="architecture")
+        self.assertEqual(parsed["assessment"], "先修缓存键")
+        one = consult_v5_data(options=["只此一条"], risks=["迁移窗口"])
         # 单项“备选”不是比较：既然给了备选，就必须至少两项。
         with self.assertRaises(SC.CognitionResponseError) as ctx:
             SC.normalize_consult(one, problem_type="architecture")
-        self.assertIn("alternatives", str(ctx.exception))
-        two = consult_data(alternatives=["甲", "乙"], tradeoffs=["甲快乙稳"])
+        self.assertIn("options", str(ctx.exception))
+        two = consult_v5_data(options=["甲", "乙"], risks=["迁移窗口"])
         self.assertIsNotNone(
             SC.normalize_consult(two, problem_type="architecture"))
         prompt = SC.build_prompt("材料", question="核心状态机要怎么改？",
@@ -457,8 +491,8 @@ class ConsultProblemTypeTests(unittest.TestCase):
         self.assertIn("只有确实需要比较时才给多条路线", prompt)
         self.assertNotIn("本问题要求比较路线", prompt)
         contract = SC.consult_output_contract("general")
-        self.assertIn("`judgment`", contract)
-        self.assertIn("`next_steps`", contract)
+        self.assertIn("`assessment`", contract)
+        self.assertIn("`next_actions`", contract)
         self.assertNotIn("本类型以比较为前提", contract)
 
     def test_comparison_intent_is_kept_for_legacy_replay_only(self):
@@ -530,7 +564,7 @@ class ConsultProblemTypeTests(unittest.TestCase):
         """新记录丢了 problem_type 也必须识别为截断；真正的旧记录不受影响。"""
         def transport(url, key, body, timeout):
             text = json.dumps({
-                "schema": SC.CONSULT_SCHEMA,
+                "schema": SC.CONSULT_SCHEMA_V1,
                 "judgment": "先修缓存键",
                 "essence": "缓存未失效",
                 "root_cause": "缓存未失效",
@@ -571,7 +605,7 @@ class ConsultProblemTypeTests(unittest.TestCase):
         """重放按记录版本取契约：v11.3.0 仍要求比较，11.3.1 不再强制。"""
         def transport(url, key, body, timeout):
             text = json.dumps({
-                "schema": SC.CONSULT_SCHEMA,
+                "schema": SC.CONSULT_SCHEMA_V1,
                 "judgment": "直接改状态机",
                 "essence": "状态分散",
                 "approach_problems": "分支散落",
@@ -619,7 +653,7 @@ class ConsultProblemTypeTests(unittest.TestCase):
         """原文摘要与请求指纹绑定；比较意图只由类型决定，不再由关键词决定。"""
         def transport(url, key, body, timeout):
             text = json.dumps({
-                "schema": SC.CONSULT_SCHEMA,
+                "schema": SC.CONSULT_SCHEMA_V1,
                 "judgment": "直接改状态机",
                 "essence": "状态分散",
                 "approach_problems": "分支散落",
@@ -664,7 +698,7 @@ class ConsultProblemTypeTests(unittest.TestCase):
     def test_typed_consult_record_verify_uses_its_own_type(self):
         """verify 重放按记录里的 problem_type 校验，不能一律套用严格六项。"""
         def transport(url, key, body, timeout):
-            text = json.dumps({"schema": SC.CONSULT_SCHEMA, "judgment": "直接改",
+            text = json.dumps({"schema": SC.CONSULT_SCHEMA_V1, "judgment": "直接改",
                                "next_steps": ["改 A"]}, ensure_ascii=False)
             return {
                 "id": "resp_test", "model": "gpt-6.2-sol",

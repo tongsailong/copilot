@@ -19,6 +19,9 @@
   `python3 scripts/copilot_sol.py criteria --json` 复算并核对。
 - 编号 `C1`–`C10` 为**保留编号**：顺序、标题、正文都不得改写、缩写、重排，也不得用历史事件
   替代其中任何一条。
+- **保留编号只在显式选择历史合同时生效**：`--criteria original` / `--criteria v113` 才逐字
+  校验合同正文；任务自定义条件文件按任务书解析，V5.0 的 `C1..Cn`（ACCEPTANCE 自身编号）
+  不套用本文件正文，也不触发 `criteria_contract_mismatch`（v11.5.0 起）。
 
 ## 1. 条件正文（逐字，不可改写）
 

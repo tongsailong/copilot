@@ -14,10 +14,20 @@ Copilot 是运行于 ZCode 内的**独立认知通道**，只提供两条能力�
 它不登记任务、不维护状态机、不做计划与进度管理、不执行工程、不做技术决策、不替代用户授权、
 不发外部消息、不启动浏览器、不保存聊天记录。Copilot 不拥有第二套治理系统。
 
-当前基线 **v11.4.2**（按需独立评审 + 统一三态 + 通用咨询默认 + 调用日志 + 候选身份加固）。
-CONSULT 默认走通用咨询（不按关键词分类、不强制备选与比较），调用可靠性由
-`.copilot-sol/journal/` 的发送前登记与原文优先落盘保证；细节分别见 `SKILL.md` §3/§8 与
-`references/{consult,runtime}.md`。v11.4.2 在 v11.4.1 的暂存区 gate 上补齐未被摘要覆盖的边界：`core.fileMode=false`
+当前基线 **v11.5.0**（三方协作接口 V5.0 + 按需独立评审 + 统一三态 + 通用咨询默认 + 调用日志 +
+候选身份加固）。v11.5.0 按 ChatGPT 自定义指令 V5.0 / ZCode 全局规范 V10.4.0 只做接口适配：
+CONSULT 回复走 `copilot-sol-consult/v2` 九项（`assessment` / `root_cause` / `challenges` /
+`options` / `recommendation` / `risks` / `evidence_gaps` / `next_actions` / `user_decision`），
+REVIEW 回复走 `copilot-sol-final-review/v2` 九项（`status` / `review_scope` / `candidate` /
+`findings` / `must_fix` / `recommendations` / `not_verified` / `residual_risks` / `SOL_IDENTITY`），
+材料直接复用 ZCode 九项 REPORT 与 CONSULT_REQUEST 六段 / REVIEW_REQUEST 五段；`SOL_IDENTITY`
+由工具侧记录（`requested_model` / `actual_model` / `fallback_used` / `reply_sha256`），模型自述
+不是身份证据；任务书条件（V5.0 ACCEPTANCE 的 `C1..Cn`）按任务书解析，只有显式
+`--criteria original|v113` 才逐字校验历史合同正文。`copilot-sol-consult/v1` 与
+`copilot-sol-final-review/v1` 回复及历史记录逐字保留，`verify` 按回复实际 schema 重放。
+CONSULT 仍默认通用咨询（不按关键词分类、不强制备选与比较），调用可靠性由
+`.copilot-sol/journal/` 的发送前登记与原文优先落盘保证；细节分别见 `SKILL.md` §1.1/§3/§4/§8 与
+`references/{consult,final-review,runtime}.md`。此前 v11.4.2 在 v11.4.1 的暂存区 gate 上补齐未被摘要覆盖的边界：`core.fileMode=false`
 下无法由物理执行位证明的暂存模式变化（已有路径以 HEAD 同路径模式为基准、新增文件以
 `100644` 为基准，其他暂存模式失败关闭）；子模块指针与内容一致性（父 HEAD gitlink / index
 gitlink / 子模块 HEAD 三路，以及子模块内部 `git status --ignore-submodules=none` 的暂存/
@@ -137,8 +147,9 @@ v10.3.0 及更早的 Dot 协作/治理层已整体退役：
 - **发起 REVIEW 前必须有最终工程验证**：测试/构建/运行证据先完成，再发起裁定；REVIEW 不能替代验证。
 - **候选绑定**：REVIEW 缺 `candidate_sha256` 或条件清单直接拒绝发送；回复必须逐字回显候选摘要。
 - **裁定硬化**：`pass` 在条件为空、条件漏项/重复/清单外/无依据、任一条件非 `met`、或存在
-  `blocking`/`major` 发现时单向降级为 `partial`；`minor`/`info` 不阻止 PASS。PARTIAL 必须
-  给 `next_actions`，BLOCKED 必须有带说明的 `blocking` 发现。不得绕过或放宽该逻辑。
+  `blocking`/`major` 发现时单向降级为 `partial`；`minor`/`info`/`recommendations` 不阻止 PASS。
+  PARTIAL 必须给可执行 `must_fix`（记录同时保留旧键 `next_actions`），BLOCKED 必须有带说明的
+  `blocking` 发现。不得绕过或放宽该逻辑。
 - **失败不等于结论**：失败落 `ok=false` 记录且无 `verdict`；已收到的原文与 `reply_sha256` 一并
   保留。不得据此声称任何裁定。
 - **旧结论不沿用**：候选或材料变化后，`verify` 按记录里的候选重采集（含 APK/显式文件）并报

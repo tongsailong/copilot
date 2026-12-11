@@ -781,11 +781,11 @@ class PromptContractTests(unittest.TestCase):
         prompt = SC.build_prompt("材料", mode="REVIEW",
                                  candidate={"candidate_sha256": "deadbeef"},
                                  criteria=[{"id": "C1", "text": "条件一"}])
-        self.assertIn("copilot-sol-final-review/v1", prompt)
+        self.assertIn("copilot-sol-final-review/v2", prompt)
         self.assertIn("candidate_sha256", prompt)
         self.assertIn("逐字", prompt)
-        self.assertIn("`partial` / `pass` / `blocked`", prompt)
-        self.assertIn("PARTIAL 时**必须**给出可执行修复方向", prompt)
+        self.assertIn("`pass` / `partial` / `blocked`", prompt)
+        self.assertIn("`partial` 时**必须**给出可执行修复方向", prompt)
         self.assertNotIn("`verdict`（必填）：`continue`", prompt)
         self.assertIn("blocked", prompt)
         self.assertIn("C1", prompt)
@@ -793,17 +793,17 @@ class PromptContractTests(unittest.TestCase):
 
     def test_consult_prompt_states_schema_and_next_steps(self):
         prompt = SC.build_prompt("材料", mode="CONSULT", question="根因为何？")
-        self.assertIn("copilot-sol-consult/v1", prompt)
-        self.assertIn("next_steps", prompt)
-        self.assertIn("judgment", prompt)
+        self.assertIn("copilot-sol-consult/v2", prompt)
+        self.assertIn("next_actions", prompt)
+        self.assertIn("assessment", prompt)
         self.assertIn("根因为何？", prompt)
 
     def test_legacy_modes_do_not_leak_into_prompt(self):
         self.assertEqual(SC.normalize_mode("PLAN"), "CONSULT")
         self.assertEqual(SC.normalize_mode("think"), "CONSULT")
         prompt = SC.build_prompt("材料", mode="THINK")
-        self.assertIn("copilot-sol-consult/v1", prompt)
-        self.assertNotIn("copilot-sol-final-review/v1", prompt)
+        self.assertIn("copilot-sol-consult/v2", prompt)
+        self.assertNotIn("copilot-sol-final-review/v2", prompt)
 
 
 class ReviewBindingTests(unittest.TestCase):

@@ -19,6 +19,24 @@ Stop Hook、自动提醒或其他隐式机制重建门禁。是否需要强制�
 一旦发起，它审查的是**一个确定候选**与**一组确定条件**是否匹配；裁定只对本次审查的候选、
 范围与条件有效。
 
+请求与回复按 ChatGPT V5.0 的结构组织（11.5.0 起，`copilot-sol-final-review/v2`）：
+
+| REVIEW_REQUEST | 绑定方式 | REVIEW_RESPONSE | 约束 |
+|---|---|---|---|
+| CANDIDATE | `--candidate` / `--file` / `--apk` | `CANDIDATE` | 逐字回显 `candidate_sha256`，不一致即无效 |
+| REVIEW_SCOPE | 材料「评审范围 / REVIEW_SCOPE」小节 | `REVIEW_SCOPE` | 非空，实际审查范围 |
+| ACCEPTANCE | `--criteria`（C1..Cn 或 `original`/`v113`） | `criteria` 逐项 | 1:1 对应，每项有依据 |
+| EVIDENCE | 材料「关键证据 / EVIDENCE」小节 | `FINDINGS`（severity/依据/影响/解除条件） | 不得宣称材料外的独立验证 |
+| FOCUS | 材料正文与 `NOT_VERIFIED` / 剩余风险 | `NOT_VERIFIED` / `RESIDUAL_RISKS` | 未验证≠通过 |
+
+回复还必须给出 `STATUS`（`pass` / `partial` / `blocked`）、`MUST_FIX`（必须修复项）、
+`RECOMMENDATIONS`（不阻塞建议）与 `SOL_IDENTITY`。后两项有明确边界：`MUST_FIX` 必须可执行，
+`partial`（含由 pass 降级）时不得为空；`RECOMMENDATIONS` 与 `minor`/`info` 建议**不得单独阻止
+PASS**，评审范围外的建议也不得升级为强制条件；`NOT_VERIFIED` 项不得写成已通过。
+`SOL_IDENTITY` 由调用工具按上游回显记录（`requested_model` / `actual_model` /
+`fallback_used` / `reply_sha256`），模型自述不构成身份证据。旧记录里的
+`verdict` / `scope` / `next_actions` / `unverified` 逐字保留，只在重放 11.5.0 之前的记录时使用。
+
 ## 1. 前置条件（发起时缺一不可）
 
 | 项 | 硬要求 | 违反后果 |
@@ -26,7 +44,7 @@ Stop Hook、自动提醒或其他隐式机制重建门禁。是否需要强制�
 | 模式 | `review` | — |
 | 候选身份 | `candidate.candidate_sha256` 非空 | 拒绝发送（`cognition_candidate_missing`） |
 | 完成条件 | 至少一条，逐条编号，不重复 | 拒绝发送（`cognition_criteria_missing` / `_invalid` / `_duplicate`） |
-| 条件契约 | `--criteria v113`（本版本）、`--criteria original`（历史合同，仅历史复验），或任务自定义条件文件；使用 `C1`–`C10` / `V113-xx` 保留编号时正文与对应合同逐字一致且不得混用 | 退出码 2（`criteria_contract_mismatch`） |
+| 条件契约 | `--criteria v113`（本版本）、`--criteria original`（历史合同，仅历史复验），或任务自定义条件文件（V5.0 ACCEPTANCE，C1..Cn）；只有显式选择 `original`/`v113` 时正文才与对应合同逐字一致且不得混用 | 显式合同漂移退出码 2（`criteria_contract_mismatch`）；自定义文件按任务书解析 |
 | 模型 | **指定主模型**（`gpt-6.2-sol`） | 发送前拒绝（`cognition_model_not_primary`；CONSULT 同样适用） |
 | 候选现场 | 传入的候选 JSON 必须与 `workspace` 现场重采集一致 | 拒绝发送（`candidate-changed`，退出码 9） |
 | 材料小节 | 必须含「评审范围 / 关键证据 / 未验证事项 / 剩余风险」四个标题且有实质内容 | 拒绝发送（`cognition_materials_incomplete`，退出码 2） |
@@ -81,11 +99,11 @@ FINAL REVIEW 不要求另做大型材料包。ZCode 的正常工程回报已经�
 - 四个必需小节缺失或空着 → `cognition_materials_incomplete`（退出码 2），与材料长短无关。
   围栏代码块里的同名标题不算小节；更深一层的子标题属于上一级小节正文。
 
-条件来源按任务选择：新任务用其自身任务书定义的完成条件（自定义文件），或本版本的版本化
-合同 `--criteria v113`（V113-01–V113-06，机器来源为 `V113_CONDITIONS`，`criteria --contract
-v113 --json` 可复算）；`--criteria original` 保留历史兼容语义，直接用
-`references/conditions.md` 的 C1–C10（机器唯一来源为 `ORIGINAL_CONDITIONS`，`criteria --json`
-可复算 `CONTRACT-SHA256`），仅供历史任务复验，**不作为未来任务默认条件**。
+条件来源按任务选择：新任务用其自身任务书定义的完成条件（自定义文件，V5.0 ACCEPTANCE 的
+`C1..Cn` 直接可用），或本版本的版本化合同 `--criteria v113`（V113-01–V113-06，机器来源为
+`V113_CONDITIONS`，`criteria --contract v113 --json` 可复算）；`--criteria original` 保留历史
+兼容语义，直接用 `references/conditions.md` 的 C1–C10（机器唯一来源为 `ORIGINAL_CONDITIONS`，
+`criteria --json` 可复算 `CONTRACT-SHA256`），仅供历史任务复验，**不作为未来任务默认条件**。
 自定义文件格式（三选一）：
 
 ```json
@@ -98,10 +116,10 @@ v113 --json` 可复算）；`--criteria original` 保留历史兼容语义，直
 C1: ...
 C2: ...
 ```
-逐行格式默认状态为 `unverified`——未声明即未验证，工具不做有利推定。逐行里使用 `C1`–`C10`
-或 `V113-xx` 保留编号时正文必须与对应合同逐字一致（空白折叠后比较），且两份合同不得混用，
-否则发送前退出 2；自有编号请用 `A1`…。
-`critical` 严重级别按 `blocking` 处理。
+逐行格式默认状态为 `unverified`——未声明即未验证，工具不做有利推定。
+**编号规则**：自定义文件的编号由任务书定义（V5.0 的 C1、C2…均可），文本不套用历史合同；
+只有显式 `--criteria original` / `--criteria v113` 才逐字校验 C1–C10 / V113-xx 正文，并禁止
+两份合同混用（发送前退出 2）。`critical` 严重级别按 `blocking` 处理。
 
 ### 2.1 一次性评审：preflight 自检 + 一次给全 + 能力边界
 
@@ -145,9 +163,10 @@ python3 scripts/copilot_sol.py preflight --materials review.md \
 - 关键证据缺失、不可追溯，或不适用于该候选。
 - 存在实质缺陷，或未解决的重大风险。
 
-必须写明：缺口逐条、原因、**可执行的修复方向**（`next_actions` 为空会被拒绝消费，
-`cognition_review_incomplete`）。PARTIAL 不是终态：ZCode **集中修复**所有可解决缺口后重新
-提交一次候选，不逐条重跑完整 REVIEW；只对修复后仍然成立的开放项重新征集判断。
+必须写明：缺口逐条、原因、**可执行的修复方向**（`must_fix` 为空会被拒绝消费，
+`cognition_review_incomplete`；记录同时保留旧键 `next_actions`）。PARTIAL 不是终态：ZCode
+**集中修复**所有可解决缺口后重新提交一次候选，不逐条重跑完整 REVIEW；只对修复后仍然成立的
+开放项重新征集判断。
 
 ### PASS
 
@@ -159,7 +178,8 @@ python3 scripts/copilot_sol.py preflight --materials review.md \
 4. 不存在实质未解决缺陷。
 5. 模型身份、fallback 状态与原始结果有效。
 
-不构成阻塞的建议（`minor` / `info`）不得单独阻止 PASS；记录为建议即可。
+不构成阻塞的建议（`minor` / `info` / `RECOMMENDATIONS`）不得单独阻止 PASS；记录为建议即可。
+`NOT_VERIFIED` 不等于通过：强制条件里的 `unverified` 会把 `pass` 降级为 `partial`。
 
 ### BLOCKED
 
@@ -171,12 +191,12 @@ python3 scripts/copilot_sol.py preflight --materials review.md \
 - 没有安全、可行的替代路径。
 
 必须写明：阻塞原因、影响与已尝试方案，并给出一条 `blocking` finding，同时带 `summary`、
-`evidence`、`impact`（影响）与 `release_conditions`（解除条件），并用 `next_actions` 列出需要
-用户决定或提供的事项；缺任一项即拒绝消费（`cognition_review_incomplete`）。技术困难、测试失败、
-方案不成熟**不构成** BLOCKED——那是 PARTIAL。
+`evidence`、`impact`（影响）与 `release_conditions`（解除条件），并用 `must_fix` 列出需要
+用户决定或提供的事项；缺任一项即拒绝消费（`cognition_review_incomplete`）。技术困难、测试
+失败、方案不成熟**不构成** BLOCKED——那是 PARTIAL。
 
-任何裁定（不只是 BLOCKED）都必须给出非空 `summary`（一句话结论）与非空 `scope`（实际审查的
-文件/路径），否则拒绝消费——没有范围声明的「通过」无法核对审的是哪一部分。
+任何裁定（不只是 BLOCKED）都必须给出非空 `summary`（一句话结论）与非空 `review_scope`
+（实际审查的文件/路径），否则拒绝消费——没有范围声明的「通过」无法核对审的是哪一部分。
 
 ## 5. 确定性硬化与有效性
 
@@ -202,6 +222,11 @@ verdict == pass 且 有 blocking/major 发现     → partial（pass_with_blocki
 | `verdict_adjusted` | 被工具降级的项（空表示未降级） |
 | `verdict_original` | 模型原始回复的裁词（降级后仍保留，供人读报告如实标注） |
 | `request_key` | 复用指纹：模式 + 材料 + 候选 + 模型 + 图片 + 现场/问题 + 条件 |
+
+11.5.0 起的新记录另存 V5.0 字段别名：`must_fix`（= `next_actions`）、
+`not_verified`（= `unverified`）、`recommendations`、`review_scope`（= `scope`）；
+`SOL_IDENTITY` 由 `requested_model` / `actual_model` / `fallback_used` / `reply_sha256`
+四项组成，任何一项缺失或矛盾都不是有效主模型裁定。
 
 **展示以有效性为先**：Markdown 报告与 CLI 主结论先看 `ruling_valid`。无效时标题为
 `# SOL FINAL REVIEW — 无有效裁定（原因）`，正文把 `verdict` 标成「原始回复裁词：X（无效，
