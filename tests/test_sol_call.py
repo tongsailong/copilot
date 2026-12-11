@@ -349,6 +349,18 @@ class ReviewNormalizationTests(unittest.TestCase):
         with self.assertRaises(SC.CognitionResponseError):
             SC.normalize_review(data)
 
+    def test_product_acceptance_verdict_is_not_a_sol_verdict(self):
+        """`ACCEPT` 只属于历史 ChatGPT 产品验收记录，不得被当作 SOL 裁定消费。"""
+        self.assertEqual(SC.normalize_verdict("accept"), "")
+        self.assertEqual(SC.normalize_verdict("ACCEPT"), "")
+        self.assertNotIn("accept", SC.LEGACY_VERDICT_ALIASES)
+        for word in ("accept", "ACCEPT"):
+            data = json.loads(json.dumps(REVIEW_OK))
+            data["verdict"] = word
+            with self.assertRaises(SC.CognitionResponseError) as ctx:
+                SC.normalize_review(data)
+            self.assertEqual(ctx.exception.code, "cognition_verdict_invalid")
+
     def test_partial_is_never_upgraded(self):
         data = json.loads(json.dumps(REVIEW_OK))
         data["verdict"] = "partial"

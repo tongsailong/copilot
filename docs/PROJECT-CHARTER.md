@@ -1,10 +1,10 @@
-# 项目章程：Copilot × ZCode × SOL 协作系统（v11.4）
+# 项目章程：Copilot × ZCode × SOL 协作系统（v11.4.2）
 
 本文件固定协作职责，不随阶段推进变化；能力与进度见 `ROADMAP.md`、`STATUS.md`。
 现行协作基线是用户要求、ChatGPT 自定义指令与用户级 `AGENTS.md`；本仓库不保存其副本、
 不维护版本映射。
 
-## 角色分工（v11.4.0）
+## 角色分工（v11.4.2）
 
 | 角色 | 负责 | 边界 |
 |---|---|---|
@@ -50,5 +50,7 @@
 | **SOL 独立评审** | `PASS` / `PARTIAL` / `BLOCKED` | 仅真实发起 FINAL REVIEW 时产生；未调用不得虚构；SOL PASS 不等于工程 PASS |
 | **ChatGPT 产品验收** | `PASS` / `PARTIAL` / `BLOCKED` | 普通任务无需先取得 SOL PASS；验收 PASS 不等于交付授权 |
 
-历史记录里的 `CONTINUE` 读作 `PARTIAL`、`ACCEPT` 读作 `PASS`；原始记录不改写。`CLOSED` 只作为
+历史记录里的 `CONTINUE` 读作 `PARTIAL`、`ACCEPT` 读作 `PASS`；原始记录不改写。`ACCEPT` 只出现
+在已退役的 ChatGPT 产品验收记录里，是历史产品验收词，不是 SOL 裁定词：SOL 解析器只接受三态
+与 `continue` → `partial` 别名，`accept` 会被拒绝消费。`CLOSED` 只作为
 任务记录关闭/归档字段，不是结果状态；`POST_PASS_REVIEW` 是复盘动作，不是状态。

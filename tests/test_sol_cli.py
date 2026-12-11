@@ -59,8 +59,10 @@ REVIEW_PASS_MIN = {
 }
 
 # 只读 git 子命令白名单：分发脚本不得具备任何交付/改写仓库的能力。
+# `hash-object` 不带 `-w` 时只计算 oid，用于核对暂存内容与工作区是否一致。
 READ_ONLY_GIT_VERBS = {"rev-parse", "ls-tree", "ls-files", "status", "log",
-                       "diff", "show", "cat-file", "describe"}
+                       "diff", "show", "cat-file", "describe",
+                       "hash-object"}
 
 
 def _stub_transport(text: str, model: str = "gpt-6.2-sol"):
@@ -422,6 +424,280 @@ class ReviewDriftTests(unittest.TestCase):
             self.assertIn("candidate-drift-during-call",
                           written["binding_problems"])
             self.assertEqual(written["candidate_drift"]["recorded"], sha)
+
+
+def _review_record(candidate_sha: str, criteria_ids: list[str]) -> dict:
+    """一份最小的有效 REVIEW 记录（只给假 transport 用，不联网）。"""
+    return {
+        "mode": "REVIEW", "verdict": "pass", "summary": "全部满足",
+        "scope": ["workspace"],
+        "criteria": [{"id": cid, "status": "met", "evidence": "测试通过"}
+                     for cid in criteria_ids],
+        "findings": [], "next_actions": [],
+        "candidate_sha256": candidate_sha, "candidate_sha256_echo": candidate_sha,
+        "requested_model": "gpt-6.2-sol", "actual_model": "gpt-6.2-sol",
+        "fallback_used": False, "identity_valid": True, "ruling_valid": True,
+        "binding_problems": [], "criteria_problems": [],
+        "attempts": [], "attempts_count": 1, "latency_ms": 1,
+        "reply_text": json.dumps({"candidate_sha256": candidate_sha}),
+        "materials_sha256": "m" * 64,
+    }
+
+
+class PostCallGateTests(unittest.TestCase):
+    """M2：SOL 返回后必须重跑完整门禁，不能只看父仓库摘要。
+
+    子模块在调用窗口内变脏、移指针或不可读，而 `submodule.<name>.ignore=all`
+    让父 porcelain 与候选摘要都不变；只比摘要的旧实现会把它当成有效裁定。
+    """
+
+    def _git(self, root: str, *args: str) -> str:
+        proc = subprocess.run(["git", "-C", root] + list(args),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              check=True)
+        return proc.stdout.decode().strip()
+
+    def _parent_with_submodule(self, tmp: str) -> tuple[str, str]:
+        root = os.path.join(tmp, "repo")
+        os.makedirs(root)
+        for args in (["init", "-q"],
+                     ["config", "user.email", "t@example.com"],
+                     ["config", "user.name", "tester"]):
+            self._git(root, *args)
+        with open(os.path.join(root, "a.txt"), "w", encoding="utf-8") as fh:
+            fh.write("v1\n")
+        self._git(root, "add", "a.txt")
+        self._git(root, "commit", "-q", "-m", "init")
+        inner = os.path.join(tmp, "inner")
+        os.makedirs(inner)
+        for args in (["init", "-q"],
+                     ["config", "user.email", "t@example.com"],
+                     ["config", "user.name", "tester"]):
+            self._git(inner, *args)
+        with open(os.path.join(inner, "i.txt"), "w", encoding="utf-8") as fh:
+            fh.write("inner\n")
+        self._git(inner, "add", "i.txt")
+        self._git(inner, "commit", "-q", "-m", "inner")
+        self._git(root, "-c", "protocol.file.allow=always", "submodule",
+                  "add", "-q", inner, "sub")
+        self._git(root, "commit", "-q", "-m", "sub")
+        # 父仓库配置忽略子模块改动：porcelain 为空，摘要不变。
+        self._git(root, "config", "submodule.sub.ignore", "all")
+        sub = os.path.join(root, "sub")
+        self._git(sub, "config", "user.email", "t@example.com")
+        self._git(sub, "config", "user.name", "tester")
+        return root, sub
+
+    def _run(self, tmp: str, mutate, restore=None) -> tuple[int, dict]:
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import candidate_identity as CI
+            import copilot_sol as CLImod
+            import sol_call as SC
+        finally:
+            sys.path.pop(0)
+        root, _sub = self._parent_with_submodule(tmp)
+        candidate = CI.capture(root)
+        cand_path = os.path.join(tmp, "c.json")
+        with open(cand_path, "w", encoding="utf-8") as fh:
+            json.dump(candidate, fh)
+        materials = os.path.join(tmp, "m.md")
+        with open(materials, "w", encoding="utf-8") as fh:
+            fh.write("材料")
+        criteria = os.path.join(tmp, "cr.md")
+        with open(criteria, "w", encoding="utf-8") as fh:
+            fh.write("A1: 条件一\n")
+        out = os.path.join(tmp, "out")
+        record = _review_record(candidate["candidate_sha256"], ["A1"])
+        original = SC.run_review
+
+        def fake(*args, **kwargs):
+            mutate(_sub)
+            return dict(record)
+
+        SC.run_review = fake
+        try:
+            code = CLImod.main(["review", "--materials", materials,
+                                "--candidate", cand_path,
+                                "--criteria", criteria, "--out", out])
+        finally:
+            SC.run_review = original
+            if restore is not None:
+                restore(_sub)
+        files = [name for name in os.listdir(out) if name.endswith(".json")]
+        with open(os.path.join(out, files[0]), encoding="utf-8") as fh:
+            written = json.load(fh)
+        return code, written
+
+    def test_dirty_submodule_during_call_invalidates_ruling(self):
+        def mutate(sub: str) -> None:
+            with open(os.path.join(sub, "i.txt"), "w",
+                      encoding="utf-8") as fh:
+                fh.write("edited\n")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            code, written = self._run(tmp, mutate)
+        self.assertEqual(code, 9)
+        self.assertFalse(written["ruling_valid"])
+        self.assertIn("candidate-index-mixed-during-call",
+                      written["binding_problems"])
+        self.assertEqual(written["candidate_drift"]["reason"],
+                         "index-worktree-mixed")
+        self.assertEqual(written["candidate_drift"]["mixed"], ["sub"])
+
+    def test_moved_submodule_pointer_during_call_invalidates_ruling(self):
+        def mutate(sub: str) -> None:
+            with open(os.path.join(sub, "j.txt"), "w",
+                      encoding="utf-8") as fh:
+                fh.write("moved\n")
+            self._git(sub, "add", "j.txt")
+            self._git(sub, "commit", "-q", "-m", "moved")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            code, written = self._run(tmp, mutate)
+        self.assertEqual(code, 9)
+        self.assertFalse(written["ruling_valid"])
+        self.assertEqual(written["candidate_drift"]["mixed"], ["sub"])
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0,
+                     "root 不受目录权限限制，无法真实制造 EACCES")
+    def test_unreadable_submodule_during_call_invalidates_ruling(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, written = self._run(
+                tmp, lambda sub: os.chmod(sub, 0o000),
+                restore=lambda sub: os.chmod(sub, 0o755))
+        self.assertEqual(code, 9)
+        self.assertFalse(written["ruling_valid"])
+        self.assertEqual(written["candidate_drift"]["mixed"], ["sub"])
+
+    def test_unchanged_scene_keeps_ruling_valid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, written = self._run(tmp, lambda sub: None)
+        self.assertEqual(code, 0)
+        self.assertTrue(written["ruling_valid"])
+        self.assertNotIn("candidate_drift", written)
+
+
+class RequestKeyParityTests(unittest.TestCase):
+    """C6：preflight 显示的 request_key 必须与 review 实际记录身份一致。"""
+
+    def _setup(self, tmp: str, criteria: bool = False
+               ) -> tuple[str, str, str, str]:
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import candidate_identity as CI
+        finally:
+            sys.path.pop(0)
+        root = os.path.join(tmp, "repo")
+        os.makedirs(root)
+        for args in (["init", "-q"],
+                     ["config", "user.email", "t@example.com"],
+                     ["config", "user.name", "tester"]):
+            subprocess.run(["git", "-C", root] + args, check=True,
+                           stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+        with open(os.path.join(root, "a.txt"), "w", encoding="utf-8") as fh:
+            fh.write("v1\n")
+        subprocess.run(["git", "-C", root, "add", "a.txt"], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["git", "-C", root, "commit", "-q", "-m", "init"],
+                       check=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+        candidate = CI.capture(root)
+        cand_path = os.path.join(tmp, "c.json")
+        with open(cand_path, "w", encoding="utf-8") as fh:
+            json.dump(candidate, fh)
+        materials = os.path.join(tmp, "m.md")
+        with open(materials, "w", encoding="utf-8") as fh:
+            fh.write(REVIEW_MATERIALS)
+        criteria_path = ""
+        if criteria:
+            criteria_path = os.path.join(tmp, "cr.md")
+            with open(criteria_path, "w", encoding="utf-8") as fh:
+                fh.write("A1: 条件一\n")
+        return root, cand_path, materials, criteria_path
+
+    def _journal_keys(self, tmp: str, cand_path: str, materials: str,
+                      criteria_path: str) -> set[str]:
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import copilot_sol as CLImod
+            import sol_call as SC
+        finally:
+            sys.path.pop(0)
+        with open(cand_path, encoding="utf-8") as fh:
+            sha = json.load(fh)["candidate_sha256"]
+        record = _review_record(sha, ["A1"] if criteria_path else [])
+        out = os.path.join(tmp, "out")
+        argv = ["review", "--materials", materials,
+                "--candidate", cand_path, "--out", out]
+        if criteria_path:
+            argv += ["--criteria", criteria_path]
+        original = SC.run_review
+        SC.run_review = lambda *args, **kwargs: dict(record)
+        try:
+            code = CLImod.main(argv)
+        finally:
+            SC.run_review = original
+        self.assertEqual(code, 0)
+        keys: set[str] = set()
+        journal_dir = os.path.join(out, "journal")
+        for name in os.listdir(journal_dir):
+            if not name.endswith(".json"):
+                continue
+            with open(os.path.join(journal_dir, name),
+                      encoding="utf-8") as fh:
+                keys.add(json.load(fh)["request_key"])
+        return keys
+
+    def test_preflight_matches_review_without_criteria(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _root, cand, materials, _cr = self._setup(tmp)
+            proc = run_cli(["preflight", "--materials", materials,
+                            "--candidate", cand, "--json"])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            facts = json.loads(proc.stdout.decode("utf-8"))
+            self.assertEqual(facts["criteria"]["count"], 0)
+            self.assertEqual(facts["criteria"]["mode"], "none")
+            keys = self._journal_keys(tmp, cand, materials, "")
+        self.assertEqual(keys, {facts["request_key"]})
+
+    def test_preflight_matches_review_with_criteria(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _root, cand, materials, criteria = self._setup(tmp, criteria=True)
+            proc = run_cli(["preflight", "--materials", materials,
+                            "--candidate", cand, "--criteria", criteria,
+                            "--json"])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            facts = json.loads(proc.stdout.decode("utf-8"))
+            self.assertEqual(facts["criteria"]["count"], 1)
+            self.assertEqual(facts["criteria"]["mode"], "custom")
+            keys = self._journal_keys(tmp, cand, materials, criteria)
+        self.assertEqual(keys, {facts["request_key"]})
+
+    def test_images_enter_preflight_request_key(self):
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import sol_call as SC
+        finally:
+            sys.path.pop(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            _root, cand, materials, _cr = self._setup(tmp)
+            image = os.path.join(tmp, "shot.png")
+            with open(image, "wb") as fh:
+                fh.write(PNG_1X1)
+            plain = run_cli(["preflight", "--materials", materials,
+                             "--candidate", cand, "--json"])
+            with_image = run_cli(["preflight", "--materials", materials,
+                                  "--candidate", cand,
+                                  "--image", image, "--json"])
+            self.assertEqual(plain.returncode, 0, plain.stderr)
+            self.assertEqual(with_image.returncode, 0, with_image.stderr)
+            base = json.loads(plain.stdout.decode("utf-8"))
+            loaded = json.loads(with_image.stdout.decode("utf-8"))
+            expected_images_sha = SC.images_digest(SC.load_images([image]))
+        self.assertNotEqual(base["request_key"], loaded["request_key"])
+        self.assertEqual(loaded["images_sha256"], expected_images_sha)
 
 
 class VerifyTests(unittest.TestCase):
@@ -1125,6 +1401,14 @@ class AuthorizationIsolationTests(unittest.TestCase):
         self.assertTrue(calls, "未找到 _run_git 调用，测试需同步更新")
         for call in calls:
             for verb in re.findall(r'\[\s*"([^"]+)"', call):
+                if verb == "config":
+                    # 只允许读取 core.fileMode / core.symlinks（判断可执行位与
+                    # 符号链接占位检出是否参与暂存），不允许任何写配置的形态。
+                    self.assertRegex(
+                        call,
+                        r'\["config",\s*"--bool",\s*"core\.(fileMode|symlinks)"\]',
+                        "分发脚本只允许读取 core.fileMode / core.symlinks")
+                    continue
                 self.assertIn(verb, READ_ONLY_GIT_VERBS,
                               f"出现非只读 git 子命令：{verb}")
 
@@ -1216,6 +1500,179 @@ class StaleCandidateGuardTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 9)
             self.assertIn(b"candidate-changed", proc.stderr)
             self.assertFalse(os.path.isdir(out) and os.listdir(out))
+
+
+class MixedIndexGuardTests(unittest.TestCase):
+    """暂存内容未被候选摘要覆盖时，review 与 preflight 都必须在付费前拒绝。
+
+    状态全部由真实 Git 操作产生：两侧都变的普通混合态（`MM`/`AM`/`RM`），以及
+    `assume-unchanged` 把 index 分歧压成单侧 `M ` 的隐藏态；`filemode-alias` 与
+    `submodule-moved`/`submodule-dirty` 覆盖本轮新增的暂存模式与子模块内部状态边界。
+    """
+
+    STATES = {
+        "MM": "a.txt",
+        "AM": "n.txt",
+        "RM": "b.txt",
+        "hidden-M ": "a.txt",
+        "hidden-mode": "a.txt",
+        "filemode-alias": "a.txt",
+        "submodule-moved": "sub",
+        "submodule-dirty": "sub",
+    }
+
+    @staticmethod
+    def _git(root: str, *args: str, data: bytes | None = None) -> bytes:
+        proc = subprocess.run(["git", "-C", root] + list(args), input=data,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              check=True)
+        return proc.stdout
+
+    def _repo_with_state(self, root: str, state: str) -> str:
+        for args in (["init", "-q"],
+                     ["config", "user.email", "t@example.com"],
+                     ["config", "user.name", "tester"]):
+            self._git(root, *args)
+        if state == "filemode-alias":
+            # core.fileMode=false 时 Git 忽略物理可执行位：暂存模式只能靠
+            # HEAD 基准证明，物理证据不足以证明 755 是用户本意。
+            self._git(root, "config", "core.fileMode", "false")
+        a_path = os.path.join(root, "a.txt")
+        with open(a_path, "w", encoding="utf-8") as fh:
+            fh.write("v1\n")
+        self._git(root, "add", "a.txt")
+        self._git(root, "commit", "-q", "-m", "init")
+        path = "a.txt"
+        if state == "MM":
+            with open(a_path, "w", encoding="utf-8") as fh:
+                fh.write("v2\n")
+            self._git(root, "add", "a.txt")
+            with open(a_path, "w", encoding="utf-8") as fh:
+                fh.write("v1\n")
+        elif state == "AM":
+            path = "n.txt"
+            with open(os.path.join(root, path), "w", encoding="utf-8") as fh:
+                fh.write("staged\n")
+            self._git(root, "add", path)
+            with open(os.path.join(root, path), "w", encoding="utf-8") as fh:
+                fh.write("worktree\n")
+        elif state == "RM":
+            self._git(root, "mv", "a.txt", "b.txt")
+            path = "b.txt"
+            with open(os.path.join(root, path), "w", encoding="utf-8") as fh:
+                fh.write("worktree\n")
+        elif state == "hidden-M ":
+            oid = self._git(root, "hash-object", "-w", "--stdin",
+                            data=b"staged-only\n").decode().strip()
+            self._git(root, "update-index", "--cacheinfo",
+                      f"100644,{oid},a.txt")
+            self._git(root, "update-index", "--assume-unchanged", "a.txt")
+        elif state == "hidden-mode":
+            os.chmod(a_path, 0o755)
+            self._git(root, "add", "a.txt")
+            os.chmod(a_path, 0o644)
+            self._git(root, "update-index", "--assume-unchanged", "a.txt")
+        elif state == "filemode-alias":
+            # 暂存 +x 但物理文件仍是 0644：porcelain 只报 `M `，摘要不变。
+            self._git(root, "update-index", "--chmod=+x", "a.txt")
+        elif state in ("submodule-moved", "submodule-dirty"):
+            path = "sub"
+            sub = self._add_submodule(root)
+            if state == "submodule-moved":
+                with open(os.path.join(sub, "j.txt"), "w",
+                          encoding="utf-8") as fh:
+                    fh.write("moved\n")
+                self._git(sub, "add", "j.txt")
+                self._git(sub, "commit", "-q", "-m", "moved")
+            else:
+                # 脏工作区被 `submodule.<name>.ignore=all` 从父 porcelain 隐藏：
+                # 旧判据放行，新判据必须在付费前拒绝。
+                self._git(root, "config", "submodule.sub.ignore", "all")
+                with open(os.path.join(sub, "i.txt"), "w",
+                          encoding="utf-8") as fh:
+                    fh.write("edited\n")
+        else:
+            raise AssertionError(state)
+        return path
+
+    def _add_submodule(self, root: str) -> str:
+        inner = os.path.join(os.path.dirname(root), "inner-repo")
+        os.makedirs(inner)
+        for args in (["init", "-q"],
+                     ["config", "user.email", "t@example.com"],
+                     ["config", "user.name", "tester"]):
+            self._git(inner, *args)
+        with open(os.path.join(inner, "i.txt"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("inner\n")
+        self._git(inner, "add", "i.txt")
+        self._git(inner, "commit", "-q", "-m", "inner")
+        self._git(root, "-c", "protocol.file.allow=always",
+                  "submodule", "add", "-q", inner, "sub")
+        self._git(root, "commit", "-q", "-m", "add sub")
+        sub = os.path.join(root, "sub")
+        for args in (["config", "user.email", "t@example.com"],
+                     ["config", "user.name", "tester"]):
+            self._git(sub, *args)
+        return sub
+
+    def _candidate_file(self, root: str, tmp: str) -> str:
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import candidate_identity as CI
+        finally:
+            sys.path.pop(0)
+        candidate = CI.capture(root)
+        path = os.path.join(tmp, "candidate.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(candidate, fh)
+        return path
+
+    def test_review_refuses_mixed_index_before_send(self):
+        for state, expected in self.STATES.items():
+            with self.subTest(state=state):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = os.path.join(tmp, "repo")
+                    os.makedirs(root)
+                    self.assertEqual(
+                        self._repo_with_state(root, state), expected)
+                    path = self._candidate_file(root, tmp)
+                    materials = os.path.join(tmp, "m.md")
+                    with open(materials, "w", encoding="utf-8") as fh:
+                        fh.write("材料")
+                    out = os.path.join(tmp, "out")
+                    proc = run_cli(["review", "--materials", materials,
+                                    "--candidate", path, "--out", out])
+                    self.assertEqual(proc.returncode, 9)
+                    self.assertIn("暂存区内容未被候选摘要覆盖",
+                                  proc.stderr.decode("utf-8"))
+                    self.assertIn(expected, proc.stderr.decode("utf-8"))
+                    self.assertFalse(os.path.isdir(out) and os.listdir(out))
+
+    def test_preflight_reports_mixed_index(self):
+        for state, expected in self.STATES.items():
+            with self.subTest(state=state):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = os.path.join(tmp, "repo")
+                    os.makedirs(root)
+                    self.assertEqual(
+                        self._repo_with_state(root, state), expected)
+                    path = self._candidate_file(root, tmp)
+                    materials = os.path.join(tmp, "m.md")
+                    with open(materials, "w", encoding="utf-8") as fh:
+                        fh.write(REVIEW_MATERIALS)
+                    criteria = os.path.join(tmp, "c.txt")
+                    with open(criteria, "w", encoding="utf-8") as fh:
+                        fh.write("A1: 条件一\n")
+                    proc = run_cli(["preflight", "--materials", materials,
+                                    "--candidate", path,
+                                    "--criteria", criteria, "--json"])
+                    self.assertEqual(proc.returncode, 2)
+                    facts = json.loads(proc.stdout.decode("utf-8"))
+                    self.assertEqual(
+                        facts["candidate"]["index_worktree_mixed"], [expected])
+                    self.assertTrue(any("暂存区内容未被候选摘要覆盖" in item
+                                        for item in facts["problems"]))
 
 
 class FailureRecordTests(unittest.TestCase):

@@ -213,7 +213,8 @@
 
 5. **REVIEW 必须绑定候选、条件逐项对账、逐字回显。** 缺 `candidate_sha256` 或条件清单直接
    拒绝发送；发送前在候选的 `workspace` 上重采集一次，传入候选与现场不一致即拒绝（退出码 9），
-   旧候选无法复用；**裁定返回后再次重采集，调用期间现场变化即 `candidate-drift`，记录保留但
+   旧候选无法复用；**裁定返回后再次重采集并重跑完整 `index_worktree_mixed`，调用期间现场变化
+   或出现摘要未覆盖的混合态即 `candidate-drift` / `candidate-index-mixed`，记录保留但
    `ruling_valid=false`、退出码 9**；回复必须与请求条件 1:1（漏项/重复/清单外/无依据都让
    `pass` 降级为 `continue`），并保存 `criteria_requested` 供事后重放；回显不一致即作废；
    `pass` 在条件为空/任一非 `met`/存在 `blocking`/`major` 时单向降级；`minor`/`info` 不阻止

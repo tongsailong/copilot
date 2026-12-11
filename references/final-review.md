@@ -30,7 +30,7 @@ Stop Hook、自动提醒或其他隐式机制重建门禁。是否需要强制�
 | 模型 | **指定主模型**（`gpt-6.2-sol`） | 发送前拒绝（`cognition_model_not_primary`；CONSULT 同样适用） |
 | 候选现场 | 传入的候选 JSON 必须与 `workspace` 现场重采集一致 | 拒绝发送（`candidate-changed`，退出码 9） |
 | 材料小节 | 必须含「评审范围 / 关键证据 / 未验证事项 / 剩余风险」四个标题且有实质内容 | 拒绝发送（`cognition_materials_incomplete`，退出码 2） |
-| 调用期间现场 | 裁定返回后再次重采集；发生变化即该裁定对当前候选无效 | 记录保留、`ruling_valid=false`、退出码 9（`candidate-drift-during-call`） |
+| 调用期间现场 | 返回后再次重采集，并重跑完整 `index_worktree_mixed`（子模块递归与隐藏标志）；摘要漂移或门禁非空即该裁定对当前候选无效 | 记录保留、`ruling_valid=false`、退出码 9（`candidate-drift-during-call` / `candidate-index-mixed-during-call`） |
 | 工具 | 零工具、单轮、`effort=high`、`mode=standard` | 回显缺失或不符即拒绝消费 |
 
 显式请求 `gpt-6.2-astra` 做正式调用（CONSULT 或 REVIEW）不会发出请求：备用模型的结果永远不是
@@ -215,7 +215,8 @@ CLI 次级输出同样受限：`summary` 改标为 `original_summary（无效，
 是否真的出现在原文里、存储的条件行是否覆盖原请求清单，并按与 `review` 相同的规则重算
 `identity_valid` / `ruling_valid` 与 `binding_problems`（记录里自说「有效」不作数）。REVIEW 记录
 里没有候选时报 `record:no-candidate`，不会静默跳过现场核验（CONSULT 的候选是可选的，缺失属
-正常形态）；记录带 `candidate_drift` 时报 `candidate-drift-during-call`。
+正常形态）；记录带 `candidate_drift` 时报 `candidate-drift-during-call`，
+`candidate_drift.reason == "index-worktree-mixed"` 时报 `candidate-index-mixed-during-call`。
 
 降级发生在硬化阶段，因此 **PARTIAL 的 `next_actions` 要求对降级结果同样生效**：一个因条件或
 finding 被降级的 `pass` 如果没有 `next_actions`，整条回复被拒绝消费，而不是变成「无下一步的
@@ -239,8 +240,17 @@ partial」。
 「与上次相同」。`verify --record <记录> --workspace .` 会重新采集（Git 工作区、APK 与显式证据
 文件全部重算）并给出 `candidate-changed`，此时不得声称已有 PASS。
 
-非 Git 候选必须用 `--file` 显式绑定证据文件；Git 仓库采集失败（HEAD 未出生、仓库损坏）直接
-报错，**不会**降级成另一种候选形态——静默降级会让「审的是哪个候选」失真。
+非 Git 候选必须用 `--file` 或 `--apk` 显式绑定证据文件（只给 APK 也是有效绑定）；Git 仓库
+采集失败（HEAD 未出生、仓库损坏）直接报错，**不会**降级成另一种候选形态——静默降级会让
+「审的是哪个候选」失真。暂存内容未被候选摘要覆盖时，`review` 在发送前直接拒绝（退出码 9），
+先统一暂存区再重新采集：两侧都变的 `MM` / `AM` / `AD` / `MD` / `RM` / `TM` 与冲突
+`UU` / `DU`；单侧暂存（`M ` / `A ` / `R ` / `T `）但工作区内容或模式与 index 不一致
+（通常由 `assume-unchanged` / `skip-worktree` 隐藏）；`core.fileMode=false` 下无法由
+物理执行位证明的暂存模式变化（已有路径以 HEAD 模式为基准、新增文件以 `100644` 为基准）；
+隐藏标志下与 index 不一致的跟踪文件；子模块指针或内部状态不一致（未暂存指针移动、
+`submodule.<name>.ignore=all`/`dirty`/`untracked` 隐藏的脏工作区、暂存/未暂存修改、
+未跟踪非忽略文件、未初始化/缺失、不可证明的嵌套 gitlink）。干净的稀疏检出与纯删除、
+忽略文件不影响裁定准入。
 
 ## 7. 常见反例
 

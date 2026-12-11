@@ -51,8 +51,11 @@ CONSULT 回复按 `problem_type` 取最小必填字段集：默认 `general` 只
 「材料不足以判断根因」但缺 `unverified` 说明同样被拒；`legacy` 只用于按 v11.2.1 严格九项
 重放历史记录。原文仍进失败记录。
 
-REVIEW 返回后还会再采一次现场：候选在调用期间变化时报 `candidate-drift`，记录保留但
-`ruling_valid=false`、退出码 9（`candidate-drift-during-call`）。
+REVIEW 返回后还会再采一次现场，并重跑完整 `index_worktree_mixed`（含子模块三路与内部
+状态、隐藏标志、`fileMode`/`symlinks` 别名与不可读路径）：摘要漂移报 `candidate-drift`，
+摘要不变但门禁非空报 `candidate-index-mixed`（典型是 `submodule.<name>.ignore=all` 让父
+porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退出码 9
+（`candidate-drift-during-call` / `candidate-index-mixed-during-call`）。
 
 ## 3. 上游回显核验
 
@@ -148,7 +151,7 @@ REVIEW 返回后还会再采一次现场：候选在调用期间变化时报 `ca
                      "question_sha256": "<sha256>", "criteria_sha256": "<sha256>"},
   "request_key": "<完整请求指纹>",
   "reply_source": "upstream_text",
-  "copilot_version": "11.4.0",
+  "copilot_version": "11.4.2",
   "attempts": [{"model": "gpt-6.2-sol", "ok": true, "latency_ms": 12345,
                 "request_attempted": true, "send_observed": "response_received",
                 "model_resolved": "gpt-6.2-sol", "reply_sha256": "<sha256>",
@@ -212,7 +215,8 @@ REVIEW 返回后还会再采一次现场：候选在调用期间变化时报 `ca
 要求回显出现在原文里（`candidate-echo-not-from-reply`）、条件行覆盖原请求
 （`criteria-not-matching-request`），并按与 `review` 相同的规则重算 `identity_valid` 与
 `ruling_valid`（`*-not-recomputed`）；记录带 `candidate_drift` 时报
-`candidate-drift-during-call`。给出候选或材料参数时还会重新采集候选（含 APK/显式文件）并比对。`copilot_sol.py
+`candidate-drift-during-call`，`candidate_drift.reason == "index-worktree-mixed"` 时报
+`candidate-index-mixed-during-call`。给出候选或材料参数时还会重新采集候选（含 APK/显式文件）并比对。`copilot_sol.py
 verify` 在此之上强制现场重采集：REVIEW 记录里没有 `candidate` 时报 `record:no-candidate`，
 有候选但没有 `workspace` 时报 `live:workspace-missing`，不静默跳过（CONSULT 的候选可选，
 缺失属正常形态）。它**不**重新判断工程质量，也不把记录升级为通过。
@@ -226,7 +230,8 @@ REVIEW 记录还要过请求指纹关：缺 `request_inputs` 报 `request-finger
 
 裁定词读取时归一为三态：记录或原文里的 `continue` 按 `partial` 处理（`verdict` 字段的旧值
 同理），`verdict_original` 仍保留原文裁词；归一不回写记录、不改写 `reply_text`，因此 11.4.0
-之前的记录仍可原样 `verify`。
+之前的记录仍可原样 `verify`。`accept` 不参与归一并被拒绝（`cognition_verdict_invalid`）：
+它只属于已退役的 ChatGPT 产品验收记录，不是 SOL 裁定词。
 
 ## 9. 配置自检
 
@@ -284,8 +289,10 @@ python3 scripts-sync/sync_runtime.py --check
   路线优先级、effort 固定、模型注册表、本机路由、裁定解析与硬化、CONSULT 解析（按类型必填
   字段、默认通用模式、legacy 严格九项契约）、显式类型与未知类型拒绝、兜底判定、
   传输契约（身份/超时/无第三次尝试）、传输失败原文保全（截断与不可解析信封）、
-  候选绑定、记录核验与请求指纹重算。
-- `test_collaboration_policy.py`：版本 11.4.0、V113 合同编号/摘要/漂移与 C1–C10 逐字对照、
+  候选绑定、记录核验与请求指纹重算、`core.fileMode=false` 模式别名与子模块
+  一致性（未暂存指针移动、`ignore=all` 隐藏的指针/脏工作区、目录缺失、未初始化、
+  子模块内部暂存/未暂存/未跟踪/隐藏改动与嵌套 gitlink）。
+- `test_collaboration_policy.py`：版本 11.4.2、V113 合同编号/摘要/漂移与 C1–C10 逐字对照、
   两份合同不得混用、`--criteria v113` 与 `criteria --contract v113`、默认通用模式不做关键词
   分类、显式类型仍生效、各类型正向/负向校验、架构不强制备选、比较判定只用于历史重放、
   显式类型进入指纹而默认通用不改变旧八项指纹、普通任务不自动触发 REVIEW、BLOCKED 不冻结
@@ -294,7 +301,14 @@ python3 scripts-sync/sync_runtime.py --check
   journal 阻止自动重发（退出码 9）且不覆盖已有原文、`completed` 但记录缺失同样阻止、
   `--force --reason` 重试时旧日志留档、解析失败标 `invalid` 且保留原文、`not_sent` 不阻塞。
 - `test_candidate_identity.py`：Git 候选稳定性、工作区/未跟踪改动、文件模式进入摘要、
-  子目录采集与仓库根一致、APK、缺失文件、非 Git 目录、比对、CLI 落盘。
+  子目录采集与仓库根一致、APK、缺失文件、非 Git 目录、比对、CLI 落盘；相对路径以候选基准
+  目录解析（CWD 同名文件不绑错、子目录仍按仓库根）、非 Git 仅 `--apk` 绑定与内容敏感、
+  忽略产物默认不可见而显式绑定可见、暂存 blob 边界、真实 Git XY 状态矩阵
+  （`MM`/`AM`/`AD`/`MD`/`RM`/`TM`/`UU`/`DU` 拒绝，单侧与未跟踪放行）、
+  `assume-unchanged`/`skip-worktree` 隐藏差异的归属（内容、可执行位、gitlink）、
+  子模块内部状态（脏工作区、暂存删除、未跟踪/忽略产物、隐藏标志、稀疏检出、
+  嵌套 gitlink 与深度上限）、符号链接目标串绑定、CRLF 过滤器与 `core.fileMode=false`
+  不误判。
 - `test_sol_cli.py`：失败不产生裁定、失败记录保留兜底与原文、缺候选被拒、未知模型被拒、
   CONSULT 身份无效退出 9、CONSULT 优先级渲染、verify 三态（含 `record:no-candidate`）、
   旧候选发送前被拒、视觉问题无图拒绝与文字降级留证、兜底 CONSULT 以 9 退出、调用期间候选漂移

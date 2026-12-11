@@ -1,4 +1,4 @@
-"""协作策略 v11.4.0：FINAL REVIEW 可选化、CONSULT 通用契约与版本化验收合同。"""
+"""协作策略 v11.4.1：FINAL REVIEW 可选化、CONSULT 通用契约与版本化验收合同。"""
 from __future__ import annotations
 
 import copy
@@ -64,11 +64,11 @@ def consult_data(**overrides) -> dict:
 
 class VersionTests(unittest.TestCase):
     def test_source_and_skill_versions_match(self):
-        self.assertEqual(CS.__version__, "11.4.0")
-        self.assertIn("Copilot v11.4.0", read("SKILL.md"))
+        self.assertEqual(CS.__version__, "11.4.2")
+        self.assertIn("Copilot v11.4.2", read("SKILL.md"))
 
     def test_project_rules_version_is_current(self):
-        self.assertIn("v11.4.0", read("AGENTS.md"))
+        self.assertIn("v11.4.2", read("AGENTS.md"))
         self.assertNotIn("v11.2.0", read("AGENTS.md"))
 
 
@@ -216,6 +216,14 @@ class OptionalReviewDocTests(unittest.TestCase):
         parsed = SC.normalize_review(data)
         self.assertEqual(parsed["verdict"], "partial")
         self.assertEqual(parsed["verdict_original"], "continue")
+
+    def test_accept_belongs_to_historical_product_acceptance_only(self):
+        """`ACCEPT` 只属已退役的产品验收记录，不是 SOL 裁定词。"""
+        self.assertNotIn("accept", SC.LEGACY_VERDICT_ALIASES)
+        self.assertEqual(SC.normalize_verdict("ACCEPT"), "")
+        self.assertIn("ACCEPT` 不是 SOL 裁定词", read("references/evidence.md"))
+        self.assertIn("已退役的 ChatGPT 产品验收记录里",
+                      read("docs/PROJECT-CHARTER.md"))
 
 
 class HistoricalContractTests(unittest.TestCase):
