@@ -10,6 +10,86 @@
 已确认 = 当前执行依据；建议 = 尚未采纳，需要用户授权；待决 = 需要业务或授权决定。
 本文件不把建议或规划写成既成事实。
 
+## v11.3.1 新增决策（2026-12-11）
+
+1. **CONSULT 默认回到通用咨询。** 默认 `problem_type=general`，工具不再按关键词给问题
+   分类，也不再由关键词推导「要不要比较」；只强制 `judgment`（结论）与 `next_steps`
+   （下一步），复杂问题由模型按需补充根因、依据、风险与方案。显式 `--problem-type`
+   （`root_cause` / `option_choice` / `architecture` / `security` / `simple`）仍按各自最小
+   字段集校验；`option_choice` 是唯一以比较为前提的类型，其余类型不强制备选。依据：用户
+   2026-12-11 任务书 P0——机械关键词分类与格式税会诱导编造内容，且与「简单问题直接给结论」
+   冲突。v11.3.0 的机械分类实现退役，其记录按 `copilot_version` 重放。
+
+2. **历史 CONSULT 记录按版本重放，不迁移、不改写。** v11.2.1 记录仍按严格九项契约；
+   v11.3.0 记录按当时的类型化契约（含关键词比较判定）；11.3.1 起按通用契约。比较意图只在
+   历史重放中保留，不再影响新调用；`problem_type` 只在显式非 `general` 时进入
+   `request_inputs`，旧八项指纹逐字节可复算。依据：任务书「历史 CONSULT 记录保持兼容」。
+
+3. **调用日志（journal）作为调用可靠性的事实源。** 每次 `consult` / `review` 在
+   `<out>/journal/` 写一份日志：发送前登记请求指纹、`request_inputs`、材料/候选摘要与模型；
+   发送时转 `in_flight`；**原文先落盘再解析**；记录写盘后才转 `completed`。解析失败转
+   `invalid` 但保留原文；发出后无原文转 `response_lost`；无法判定转 `indeterminate`。
+   同一 `request_key` 上次未收敛（或 `completed` 但记录文件缺失）时拒绝自动重发（退出码 9），
+   `--force --reason` 才重试并把旧日志按时间戳留档。日志原子写入，不含 API Key / Authorization
+   等凭据。依据：任务书 P1 的真实事故——上游 HTTP 200 且产生用量后客户端未落原文又重发同一
+   请求；「HTTP 200 / 有 usage / 已发送」都不等于有效结论。
+
+4. **FINAL REVIEW 直接使用正常工作回报。** 不要求另做大型材料包、不为评审重跑已完成的测试
+   或重新采集已有证据；材料只需「评审范围 / 关键证据 / 未验证事项 / 剩余风险」四节有实质
+   内容，候选身份由 `--candidate` 机器绑定。CONTINUE 后集中修复、重新提交一次候选，不逐条
+   重跑完整 REVIEW。证据分层与候选绑定不因此放宽。依据：任务书 P2。
+
+5. **版本 11.3.1。** 本次修正 v11.3.0 引入的机械分类与格式税，并补调用可靠性；不改变
+   C1–C10、V113 合同正文，不改变 Provider、模型路由、兜底策略与分发范围（仍 13 个文件），
+   不做 V11.4.0 大版本升级。依据：任务书版本口径「代码行为变化才做最小必要调整」。
+
+## v11.3.0 新增决策（2026-12-11）
+
+1. **FINAL REVIEW 不再是普通任务的强制完成条件。** 改为按需发起的可选独立审查：用户或
+   ChatGPT 明确要求，或核心架构重构、安全/隐私/权限重大变化、重要数据迁移/删除、
+   支付/广告链路重大变更、重大稳定性兼容性风险、ZCode 与 ChatGPT 关键技术分歧、独立审查
+   能显著降低重大决策风险时可以考虑。即使高风险任务也不自动产生审批门禁；需要强制独立
+   审查时由用户或 ChatGPT 在任务中明确要求。依据：用户 2026-12-11 任务书
+   「取消强制 FINAL REVIEW」与「普通任务默认不调用」两节。
+
+2. **CONSULT 与 FINAL REVIEW 解耦。** 任务过程中发起过 CONSULT 不意味着最终必须 REVIEW；
+   不要求为证明咨询有效而重复评审。ZCode 自行核实建议并验证实施结果，只有出现新的重大
+   风险或明确独立审查需求时才考虑 REVIEW。依据：任务书第三节第 3 条。
+
+3. **三种完成状态分层。** ZCode 工程完成（`IMPLEMENTATION COMPLETE` / `TEST PASS` /
+   `PARTIAL` / `BLOCKED`）、SOL 独立评审（仅真实 REVIEW 时 `PASS` / `CONTINUE` / `BLOCKED`）、
+   ChatGPT 产品验收（`ACCEPT` / `CONTINUE` / `BLOCKED`）互不冒充。普通任务不要求先取得
+   SOL PASS；产品验收通过也不代表 RELEASE/PUSH/MERGE/DEPLOY 授权。依据：任务书第六节。
+
+4. **C1–C10 保留为历史验收合同，不充当当前调用策略。** `references/conditions.md` 的合同
+   正文、编号、顺序与 `CONTRACT-SHA256` 逐字不变（历史评审记录依赖它们），只在文件顶部
+   明确「宣告 PASS/BLOCKED 前必须 FINAL REVIEW」属于 v11 任务当时的验收要求，自 v11.3.0 起当前策略以
+   `SKILL.md` §4 与 `references/final-review.md` 为准。依据：项目规则「C1–C10 编号/顺序/
+   正文不可改写」与任务书「保持 v11.2.1 历史版本和原有 Commit 不变、不覆盖历史评审记录」。
+
+5. **能力不因取消门禁而削弱。** 真实 CONSULT、真实 FINAL REVIEW、主模型身份核验、
+   fallback 检测、原始回复保全、候选身份绑定、证据真实性校验、PASS/CONTINUE/BLOCKED
+   裁定硬化、请求复用与重复调用保护全部保留；只改变调用策略。依据：任务书第七节 C。
+
+6. **CONSULT 输出契约按问题类型动态化。** 固定六项 + ≥2 备选改为按问题类型取最小必要集合
+   （`root_cause` / `option_choice` / `architecture` / `security` / `simple`），类型由
+   `--question` / `--context` 的确定性关键词自动分类（`--problem-type` 可显式指定），
+   `normalize_consult` 机械校验本类型必填字段，缺少即 `cognition_consult_incomplete`；
+   只有 `option_choice` / `architecture` 才要求多个备选与推荐顺序，且明确禁止为满足格式
+   编造方案、根因、风险或依据。历史记录（无 `problem_type`）按 `legacy` 严格六项契约重放，
+   指纹字段 `problem_type` 只在显式指定时进入 `request_inputs`，保证旧记录仍能复算
+   `request_key`。依据：任务书 §2.3 与 V113-03。（**已被 v11.3.1 取代**：默认通用模式，
+   关键词分类退役，见上节第 1–2 条；本节保留为当时决策记录。）
+
+7. **V11.3.0 使用独立编号的版本化验收合同。** 新增 `V113-01`–`V113-06`（机器来源
+   `V113_CONDITIONS`，`V113-CONTRACT-SHA256` 独立），与 C1–C10 分别管理：`--criteria original`
+   保留历史兼容语义，`--criteria v113` 用于本版本任务；两份合同不得混用（`contract-mixed-contracts`），
+   任一保留编号都要求整套按原顺序逐字使用。依据：任务书 §2.4 与 V113-04。
+
+8. **版本 11.3.0。** 本次是协作架构对齐与能力细化（按需 REVIEW、CONSULT 契约动态化、
+   版本化合同），不构成 Copilot 主能力模型重构，按次版本递增；未改 Provider、模型路由、
+   兜底策略、原始合同正文或分发范围（仍 13 个文件），未修改用户级全局 `AGENTS.md`。
+
 ## v11.2.0 新增决策（2026-12-11）
 
 1. **同步入口不保留任何写清单外文件的能力。** `sync_runtime.py` 的字节码预编译已整体移除：

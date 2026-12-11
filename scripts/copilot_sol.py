@@ -24,7 +24,7 @@ import sys
 import candidate_identity as CI
 import sol_call as SC
 
-__version__ = "11.2.1"
+__version__ = "11.3.1"
 
 DEFAULT_OUT = ".copilot-sol"
 TIMEOUT_DEFAULT = SC.DEFAULT_TIMEOUT
@@ -94,12 +94,16 @@ def read_json(path: str, label: str) -> dict:
 def load_criteria(path: str) -> list[dict]:
     """完成条件文件：JSON 数组 / `{"criteria": [...]}` / 逐行 `C1: 文本`。
 
-    特殊值 `original` 表示使用原始合同 C1–C10（唯一合法来源在 `sol_call.py`）。
-    文件里若出现 C1–C10 的保留编号，文本必须与原始合同逐字一致：这是防止把某个
-    条件改写成历史事件、缩写或重新排序的硬门。
+    特殊值 `original` 表示原始合同 C1–C10，`v113` 表示 V11.3.0 版本化合同
+    （两者唯一合法来源都在 `sol_call.py`，分别管理）。文件里若出现任一保留编号，
+    文本必须与对应合同逐字一致：这是防止把某个条件改写成历史事件、缩写或重新
+    排序的硬门。
     """
-    if str(path or "").strip().lower() == SC.CONTRACT_MODE:
+    mode = str(path or "").strip().lower()
+    if mode == SC.CONTRACT_MODE:
         return SC.original_criteria()
+    if mode == SC.RELEASE_CONTRACT_ID:
+        return SC.release_criteria()
     text = read_text(path, "--criteria")
     stripped = text.lstrip()
     if stripped.startswith(("{", "[")):
@@ -143,10 +147,11 @@ def _check_criteria_contract(rows: list[dict], path: str) -> list[dict]:
     if problems:
         label = os.path.basename(path) or path
         print(
-            f"sol-error: criteria_contract_mismatch: --criteria（{label}）与原始合同"
-            f"不一致（{'、'.join(problems)}）：C1–C10 是保留编号，只能整体按原顺序"
-            "使用原始文本；请改用 `--criteria original`，或为自定义条件使用其它编号"
-            "（如 A1、A2）。未发送请求。", file=sys.stderr)
+            f"sol-error: criteria_contract_mismatch: --criteria（{label}）与保留合同"
+            f"不一致（{'、'.join(problems)}）：C1–C10 与 V113-xx 是保留编号，只能"
+            "整体按原顺序使用对应合同正文；请改用 `--criteria original` / "
+            "`--criteria v113`，或为自定义条件使用其它编号（如 A1、A2）。"
+            "未发送请求。", file=sys.stderr)
         raise SystemExit(2)
     return rows
 
@@ -171,6 +176,241 @@ def _out_dir(path: str) -> str:
     target = os.path.abspath(os.path.expanduser(path or DEFAULT_OUT))
     os.makedirs(target, exist_ok=True)
     return target
+
+
+# ── 调用日志（journal）：发送前登记、原文优先落盘、中断不盲重发 ──────────────
+# 只回答三个事实：请求是否真的发出、是否收到可核对原文、是否已经产出有效记录。
+# HTTP 200 或上游已经产生 usage 都不等于存在有效裁定——status 只有在解析成功并写下
+# 记录之后才是 completed。journal 写到 out_dir 下（默认 .copilot-sol，已 Git 忽略），
+# 复用现有记录输出位置，不新建数据库、后台服务或第二套状态机。
+CALL_JOURNAL_SCHEMA = "copilot-sol-call-journal/v1"
+JOURNAL_DIRNAME = "journal"
+JOURNAL_PREPARED = "prepared"
+JOURNAL_IN_FLIGHT = "in_flight"
+JOURNAL_COMPLETED = "completed"
+JOURNAL_INVALID = "invalid"
+JOURNAL_RESPONSE_LOST = "response_lost"
+JOURNAL_NOT_SENT = "not_sent"
+JOURNAL_INDETERMINATE = "indeterminate"
+JOURNAL_STATUS_LABELS = {
+    JOURNAL_PREPARED: "已登记、尚未确认发出",
+    JOURNAL_IN_FLIGHT: "已发出、尚未拿到可核对原文",
+    JOURNAL_COMPLETED: "已解析并写入记录",
+    JOURNAL_INVALID: "收到原文但被拒绝或不可解析（原文已保全）",
+    JOURNAL_RESPONSE_LOST: "确认发出但没有拿到可核对原文",
+    JOURNAL_NOT_SENT: "发送前失败，请求未发出",
+    JOURNAL_INDETERMINATE: "中断且无法判定是否产生有效结果",
+}
+# 未收敛状态：不能自动重发同一请求，除非显式 --force --reason。
+JOURNAL_UNRESOLVED = (JOURNAL_PREPARED, JOURNAL_IN_FLIGHT,
+                      JOURNAL_RESPONSE_LOST, JOURNAL_INDETERMINATE)
+
+
+def journal_path(out_dir: str, request_key: str) -> str:
+    return os.path.join(out_dir, JOURNAL_DIRNAME,
+                        f"{str(request_key or '')[:32] or 'unknown'}.json")
+
+
+def read_journal(out_dir: str, request_key: str) -> dict | None:
+    """读取同一请求的既有 journal；不存在或损坏时返回 None（不猜测状态）。"""
+    path = journal_path(out_dir, request_key)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def archive_journal(path: str) -> str:
+    """覆盖前把旧 journal 移走：中断证据不因重试被销毁。"""
+    if not os.path.exists(path):
+        return ""
+    stem, ext = os.path.splitext(path)
+    target = f"{stem}.{_stamp()}{ext}"
+    try:
+        os.replace(path, target)
+    except OSError:
+        return ""
+    return target
+
+
+def unresolved_call(out_dir: str, request_key: str) -> dict | None:
+    """返回会阻止自动重发的既有调用；completed 但记录文件丢失同样算无法确认。"""
+    prior = read_journal(out_dir, request_key)
+    if not prior:
+        return None
+    status = str(prior.get("status") or "")
+    if status in JOURNAL_UNRESOLVED:
+        return prior
+    if status == JOURNAL_COMPLETED:
+        record_path = str(prior.get("record_path") or "")
+        if record_path and not os.path.exists(record_path):
+            return prior
+    return None
+
+
+def render_unresolved_call(prior: dict, path: str) -> str:
+    """未收敛调用的说明：先核实本地证据，再决定是否显式重试。"""
+    status = str(prior.get("status") or "")
+    label = JOURNAL_STATUS_LABELS.get(status, status or "(missing)")
+    raw = prior.get("raw") if isinstance(prior.get("raw"), dict) else {}
+    raw_sha = str(raw.get("reply_sha256") or "")
+    lines = [
+        "call-indeterminate: 相同请求已有未收敛的调用记录，未自动重发。",
+        f"  journal: {path}",
+        f"  status: {status}（{label}）",
+        f"  requested_model: {prior.get('requested_model') or ''}",
+        f"  request_sha256: {prior.get('request_sha256') or ''}",
+        f"  raw_saved: {'yes reply_sha256=' + raw_sha if raw_sha else 'no'}",
+        f"  record_path: {prior.get('record_path') or '(none)'}",
+        "  先核对已有记录与 journal：status=completed 且记录通过核验时直接复用；"
+        "原文已保全但没有有效记录时，不要盲目重发。确认没有有效结果且确有必要"
+        "重试时，用 --force --reason \"...\" 说明变化点或重试理由。",
+    ]
+    return "\n".join(lines)
+
+
+class CallJournal:
+    """一次真实调用的本地日志：发送前登记，收到原文立刻落盘（解析之前）。"""
+
+    def __init__(self, out_dir: str, *, request_key: str, mode: str,
+                 materials_sha256: str, candidate_sha256: str,
+                 requested_model: str, request_inputs: dict,
+                 problem_type: str = ""):
+        self.path = journal_path(out_dir, request_key)
+        self._saved = False
+        now = _stamp()
+        self.state = {
+            "schema": CALL_JOURNAL_SCHEMA,
+            "request_key": request_key,
+            "request_inputs": dict(request_inputs or {}),
+            "mode": mode,
+            "problem_type": problem_type,
+            "materials_sha256": materials_sha256,
+            "candidate_sha256": candidate_sha256,
+            "requested_model": requested_model,
+            "status": JOURNAL_PREPARED,
+            "attempts": 0,
+            "request_sha256": "",
+            "raw": None,
+            "raw_responses": [],
+            "events": [],
+            "copilot_version": __version__,
+            "created_at": now,
+            "updated_at": now,
+        }
+
+    def save(self) -> None:
+        """原子写入：中断时宁可保留上一版完整 journal，也不留下半截 JSON。
+
+        首次写入前把同键旧日志移走留档：`invalid` / `not_sent` 等状态允许重试，但
+        旧日志里已收到的原文不能因为新一轮调用被覆盖。未收敛分支上层已显式归档，
+        这里对已移走的路径是空操作。
+        """
+        if not self._saved:
+            archive_journal(self.path)
+            self._saved = True
+        directory = os.path.dirname(self.path)
+        os.makedirs(directory, exist_ok=True)
+        temporary = self.path + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(self.state, handle, ensure_ascii=False, indent=1,
+                      sort_keys=True)
+            handle.write("\n")
+        os.replace(temporary, self.path)
+
+    def _raw_entry(self, event: dict, at: str) -> dict:
+        text = str(event.get("reply_text") or "")
+        return {
+            "reply_text": text,
+            "reply_sha256": str(event.get("reply_sha256") or ""),
+            "reply_chars": len(text),
+            "response_id": str(event.get("response_id") or ""),
+            "model_resolved": str(event.get("model_resolved") or ""),
+            "http_status": int(event.get("http_status") or 0),
+            "reply_source": str(event.get("reply_source") or ""),
+            "reasoning": (event.get("reasoning")
+                          if isinstance(event.get("reasoning"), dict) else {}),
+            "usage": (event.get("usage")
+                      if isinstance(event.get("usage"), dict) else {}),
+            "request_id": str(event.get("request_id") or ""),
+            "trace_id": str(event.get("trace_id") or ""),
+            "latency_ms": event.get("latency_ms"),
+            "saved_at": at,
+        }
+
+    def hook(self, event: dict) -> None:
+        if not isinstance(event, dict):
+            return
+        phase = str(event.get("phase") or "")
+        at = _stamp()
+        entry = {"at": at, "phase": phase}
+        for key in ("model", "mode", "request_sha256", "reply_sha256",
+                    "response_id", "model_resolved", "http_status",
+                    "reply_source", "request_attempted", "send_observed",
+                    "response_received", "error", "latency_ms"):
+            if key in event:
+                entry[key] = event[key]
+        self.state["events"].append(entry)
+        if phase == "send":
+            self.state["status"] = JOURNAL_IN_FLIGHT
+            self.state["attempts"] = int(self.state.get("attempts") or 0) + 1
+            self.state["request_sha256"] = str(event.get("request_sha256") or "")
+            self.state["sent_at"] = at
+        elif phase == "raw":
+            raw = self._raw_entry(event, at)
+            self.state["raw"] = raw
+            self.state["raw_responses"].append(raw)
+            # 原文已保全，但还没解析/裁定校验：不是 completed。
+            self.state["status"] = JOURNAL_IN_FLIGHT
+        elif phase == "attempt_failed":
+            if str(event.get("reply_text") or ""):
+                raw = self._raw_entry(event, at)
+                self.state["raw"] = raw
+                self.state["raw_responses"].append(raw)
+                self.state["status"] = JOURNAL_INVALID
+            elif event.get("request_attempted"):
+                self.state["status"] = JOURNAL_RESPONSE_LOST
+            else:
+                self.state["status"] = JOURNAL_NOT_SENT
+            self.state["last_error"] = str(event.get("error") or "")
+        self.save()
+
+    def finish(self, status: str, *, record_path: str = "", error: str = "",
+               extra: dict | None = None) -> None:
+        self.state["status"] = status
+        if record_path:
+            self.state["record_path"] = record_path
+        if error:
+            self.state["last_error"] = str(error)
+        if extra:
+            self.state.update(extra)
+        self.state["updated_at"] = _stamp()
+        self.save()
+
+
+def journal_failure_status(journal: CallJournal, exc: Exception) -> str:
+    """失败落 journal：原文已在 → invalid；确认发出无原文 → response_lost。"""
+    raw = journal.state.get("raw")
+    if isinstance(raw, dict) and str(raw.get("reply_text") or ""):
+        return JOURNAL_INVALID
+    if bool(getattr(exc, "request_attempted", False)):
+        return JOURNAL_RESPONSE_LOST
+    return JOURNAL_NOT_SENT
+
+
+def mark_interrupted(journal: CallJournal) -> None:
+    """进程被中断（Ctrl-C、宿主退出等）：无法判定上游是否已产生结果。
+
+    此时既不能声称调用失败（请求可能已被处理），也不能声称有结论；标
+    `indeterminate` 让同键请求停下，等核实已有原文/上游状态后再决定是否重试。
+    写日志失败不掩盖原始异常。
+    """
+    try:
+        journal.finish(JOURNAL_INDETERMINATE, error="interrupted")
+    except Exception:
+        pass
 
 
 def write_failure(out_dir: str, *, mode: str, exc: Exception,
@@ -302,6 +542,8 @@ def render_markdown(record: dict) -> str:
              f"- 材料摘要：{record.get('materials_sha256') or ''}"]
     if record.get("candidate_sha256"):
         lines.append(f"- 候选摘要：{record.get('candidate_sha256')}")
+    if mode == "CONSULT" and record.get("problem_type"):
+        lines.append(f"- 问题类型：{record.get('problem_type')}")
     if mode == "REVIEW":
         lines.append(f"- 裁定有效：{record.get('ruling_valid')}")
         if record.get("ruling_valid"):
@@ -515,6 +757,8 @@ def print_summary(record: dict, paths: tuple[str, str]) -> None:
             print("无有效裁定：原始回复与摘要不作为结论，SOL PASS 提示不适用，"
                   "且不产生任何操作授权；任何操作仍须由用户单独授权。")
     else:
+        if record.get("problem_type"):
+            print(f"problem_type={record.get('problem_type')}")
         print(f"judgment: {record.get('judgment') or ''}")
         if record.get("essence"):
             print(f"essence: {record['essence']}")
@@ -618,11 +862,20 @@ def cmd_consult(args: argparse.Namespace) -> int:
     images_sha = SC.images_digest(images)
     materials_sha = hashlib.sha256(materials.encode("utf-8")).hexdigest()
     candidate_sha = str((candidate or {}).get("candidate_sha256") or "")
+    problem_type = str(getattr(args, "problem_type", "") or "")
     request_key = SC.request_identity(
         mode="CONSULT", materials_sha256=materials_sha,
         candidate_sha256=candidate_sha, model=model, images_sha256=images_sha,
-        context=context, question=args.question, criteria=None)
+        context=context, question=args.question, criteria=None,
+        problem_type=problem_type)
     out_dir = _out_dir(args.out)
+    prior_call = unresolved_call(out_dir, request_key)
+    if prior_call is not None and not args.force:
+        print(render_unresolved_call(
+            prior_call, journal_path(out_dir, request_key)), file=sys.stderr)
+        return 9
+    if prior_call is not None:
+        archive_journal(journal_path(out_dir, request_key))
     if not args.force:
         hit = find_reusable(out_dir, mode="CONSULT", materials_sha=materials_sha,
                             candidate_sha=candidate_sha, model=model,
@@ -632,20 +885,52 @@ def cmd_consult(args: argparse.Namespace) -> int:
             if args.json:
                 print(json.dumps(hit["record"], ensure_ascii=False, indent=1))
             return 0
+    journal = CallJournal(
+        out_dir, request_key=request_key, mode="CONSULT",
+        materials_sha256=materials_sha, candidate_sha256=candidate_sha,
+        requested_model=model,
+        request_inputs=SC.request_input_facts(
+            mode="CONSULT", materials_sha256=materials_sha,
+            candidate_sha256=candidate_sha, model=model,
+            images_sha256=images_sha, context=context,
+            question=args.question, criteria=None,
+            problem_type=problem_type),
+        problem_type=problem_type)
+    journal.save()
     try:
         record = SC.run_consult(
             materials, question=args.question, candidate=candidate,
             context=context, model=model,
-            timeout=args.timeout, images=images)
+            timeout=args.timeout, images=images, problem_type=problem_type,
+            journal_hook=journal.hook)
     except SC.CognitionError as exc:
         path = write_failure(out_dir, mode="CONSULT", exc=exc,
                              materials=materials, candidate=candidate,
                              model=model, request_key=request_key,
                              extra={"visual_review": visual})
+        journal.finish(journal_failure_status(journal, exc),
+                       record_path=path,
+                       error=str(getattr(exc, "code", "") or ""))
         print(f"failure-record: {path}", file=sys.stderr)
         raise
+    except BaseException:
+        mark_interrupted(journal)
+        raise
     record["visual_review"] = visual
+    record["call_journal"] = {
+        "schema": CALL_JOURNAL_SCHEMA,
+        "path": journal.path,
+        "status": JOURNAL_COMPLETED,
+        "request_sha256": journal.state.get("request_sha256", ""),
+        "attempts": journal.state.get("attempts", 0),
+        "raw_saved": bool(journal.state.get("raw")),
+    }
     paths = write_record(out_dir, record, name=args.name)
+    journal.finish(
+        JOURNAL_COMPLETED, record_path=paths[0],
+        extra={"request_sha256": journal.state.get("request_sha256", ""),
+               "actual_model": record.get("actual_model"),
+               "fallback_used": record.get("fallback_used")})
     if args.json:
         print(json.dumps(record, ensure_ascii=False, indent=1))
     else:
@@ -690,7 +975,8 @@ def cmd_review(args: argparse.Namespace) -> int:
         return 9
     candidate = current
     criteria = load_criteria(args.criteria) if args.criteria else []
-    contract_mode = str(args.criteria or "").strip().lower() == SC.CONTRACT_MODE
+    criteria_mode = str(args.criteria or "").strip().lower()
+    contract_mode = criteria_mode in SC.CONTRACT_MODES
     if contract_mode:
         SC.validate_contract_criteria(criteria)
     model = SC.resolve_model(args.model)
@@ -704,6 +990,13 @@ def cmd_review(args: argparse.Namespace) -> int:
         candidate_sha256=candidate_sha, model=model, images_sha256=images_sha,
         context=context, question="", criteria=criteria)
     out_dir = _out_dir(args.out)
+    prior_call = unresolved_call(out_dir, request_key)
+    if prior_call is not None and not args.force:
+        print(render_unresolved_call(
+            prior_call, journal_path(out_dir, request_key)), file=sys.stderr)
+        return 9
+    if prior_call is not None:
+        archive_journal(journal_path(out_dir, request_key))
     if not args.force:
         prior = find_prior_review(out_dir, candidate_sha=candidate_sha,
                                   criteria_sha=SC.criteria_identity(criteria))
@@ -730,16 +1023,33 @@ def cmd_review(args: argparse.Namespace) -> int:
                 print(f"verdict={record.get('verdict')} "
                       f"valid={record.get('ruling_valid')}")
             return 0 if record.get("ruling_valid") else 9
+    journal = CallJournal(
+        out_dir, request_key=request_key, mode="REVIEW",
+        materials_sha256=materials_sha, candidate_sha256=candidate_sha,
+        requested_model=model,
+        request_inputs=SC.request_input_facts(
+            mode="REVIEW", materials_sha256=materials_sha,
+            candidate_sha256=candidate_sha, model=model,
+            images_sha256=images_sha, context=context, question="",
+            criteria=criteria))
+    journal.save()
     try:
         record = SC.run_review(
             materials, candidate=candidate, criteria=criteria,
             context=context, model=model,
-            timeout=args.timeout, images=images)
+            timeout=args.timeout, images=images,
+            journal_hook=journal.hook)
     except SC.CognitionError as exc:
         path = write_failure(out_dir, mode="REVIEW", exc=exc,
                              materials=materials, candidate=candidate,
                              model=model, request_key=request_key)
+        journal.finish(journal_failure_status(journal, exc),
+                       record_path=path,
+                       error=str(getattr(exc, "code", "") or ""))
         print(f"failure-record: {path}", file=sys.stderr)
+        raise
+    except BaseException:
+        mark_interrupted(journal)
         raise
     # 远程裁定可能耗时一分多钟：返回后必须再采一次现场。期间候选变了，这份裁定
     # 审的就是过去的现场，只能作为无效证据保留，不能作为当前候选的终态。
@@ -761,16 +1071,31 @@ def cmd_review(args: argparse.Namespace) -> int:
             "candidate-drift-during-call")
         record["ruling_valid"] = False
     if contract_mode:
+        contract = SC.contract_by_name(criteria_mode)
         record["criteria_contract"] = {
-            "mode": SC.CONTRACT_MODE,
+            "mode": contract["name"],
             "count": len(criteria),
             "ids": [item.get("id") for item in criteria],
             "criteria_sha256": SC.criteria_identity(criteria),
-            "contract_sha256": SC.ORIGINAL_CONDITIONS_SHA256,
+            "contract_sha256": contract["sha256"],
         }
     if args.force:
         record["force_reason"] = str(args.reason).strip()
+    record["call_journal"] = {
+        "schema": CALL_JOURNAL_SCHEMA,
+        "path": journal.path,
+        "status": JOURNAL_COMPLETED,
+        "request_sha256": journal.state.get("request_sha256", ""),
+        "attempts": journal.state.get("attempts", 0),
+        "raw_saved": bool(journal.state.get("raw")),
+    }
     paths = write_record(out_dir, record, name=args.name)
+    journal.finish(
+        JOURNAL_COMPLETED, record_path=paths[0],
+        extra={"request_sha256": journal.state.get("request_sha256", ""),
+               "actual_model": record.get("actual_model"),
+               "fallback_used": record.get("fallback_used"),
+               "ruling_valid": record.get("ruling_valid")})
     if args.json:
         print(json.dumps(record, ensure_ascii=False, indent=1))
     else:
@@ -800,16 +1125,22 @@ def cmd_criteria(args: argparse.Namespace) -> int:
                      "problems": [str(exc)]}
             print(json.dumps(facts, ensure_ascii=False, indent=1))
             return 2
+        contract = {"name": "custom", "titles": {},
+                    "sha256": SC.ORIGINAL_CONDITIONS_SHA256}
     else:
-        rows = SC.original_criteria()
+        contract = SC.contract_by_name(getattr(args, "contract", "") or
+                                       SC.CONTRACT_MODE)
+        rows = (SC.release_criteria() if contract["name"] == SC.RELEASE_CONTRACT_ID
+                else SC.original_criteria())
     problems = SC.criteria_contract_problems(rows)
     facts = {
         "schema": "copilot-sol-criteria/v1",
         "contract_mode": not args.file,
+        "contract": contract["name"],
         "count": len(rows),
         "ids": [str(item.get("id") or "") for item in rows],
         "criteria_sha256": SC.criteria_identity(rows),
-        "contract_sha256": SC.ORIGINAL_CONDITIONS_SHA256,
+        "contract_sha256": contract["sha256"],
         "contract_ok": not problems,
         "problems": problems,
     }
@@ -818,7 +1149,7 @@ def cmd_criteria(args: argparse.Namespace) -> int:
     else:
         for item in rows:
             cid = str(item.get("id") or "")
-            title = SC.ORIGINAL_CONDITION_TITLES.get(cid.upper(), "")
+            title = contract["titles"].get(cid.upper(), "")
             label = f"{cid} {title}：" if title else f"{cid}："
             print(f"{label}{item.get('text') or ''}")
         print("")
@@ -896,13 +1227,16 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         if rows:
             problems += [f"criteria: {item}"
                          for item in SC.criteria_contract_problems(rows)]
+        requested_mode = str(args.criteria or SC.CONTRACT_MODE).strip().lower()
+        contract_name = requested_mode if requested_mode in SC.CONTRACT_MODES \
+            else "custom"
         facts["criteria"] = {
-            "mode": ("original" if not args.criteria
-                     or str(args.criteria).strip().lower() == SC.CONTRACT_MODE
-                     else "custom"),
+            "mode": contract_name,
             "count": len(rows),
             "criteria_sha256": SC.criteria_identity(rows) if rows else "",
-            "contract_sha256": SC.ORIGINAL_CONDITIONS_SHA256,
+            "contract_sha256": (SC.contract_by_name(contract_name)["sha256"]
+                                if contract_name in SC.CONTRACT_MODES
+                                else SC.ORIGINAL_CONDITIONS_SHA256),
         }
     try:
         model = SC.resolve_model(args.model)
@@ -1048,19 +1382,28 @@ def build_parser() -> argparse.ArgumentParser:
     consult = sub.add_parser("consult", help="向 SOL 发起一次现场认知咨询")
     _common_call_args(consult)
     consult.add_argument("--question", default="", help="本次需要判断的事项")
+    consult.add_argument(
+        "--problem-type", default="auto",
+        choices=["auto"] + list(SC.CONSULT_PROBLEM_TYPES),
+        help="问题类型（默认 auto 按问题文本分类）：决定必填输出字段")
     consult.set_defaults(func=cmd_consult)
 
     review = sub.add_parser("review", help="对最终候选发起一次 FINAL REVIEW")
     _common_call_args(review)
     review.add_argument("--criteria", default="",
-                        help="强制完成条件：`original`（原始合同 C1–C10）或条件文件"
-                             "（JSON 或逐行 `A1: 文本`；C1–C10 为保留编号）")
+                        help="强制完成条件：`original`（历史合同 C1–C10）、"
+                             "`v113`（V11.3.0 版本化合同）或条件文件"
+                             "（JSON 或逐行 `A1: 文本`；保留编号须逐字一致）")
     review.set_defaults(func=cmd_review)
 
     criteria_cmd = sub.add_parser(
-        "criteria", help="打印原始合同 C1–C10，或校验一个条件文件（不联网）")
+        "criteria", help="打印保留合同（C1–C10 / V113-xx），或校验条件文件（不联网）")
     criteria_cmd.add_argument("--file", default="",
-                              help="要校验的条件文件（省略则打印原始合同）")
+                              help="要校验的条件文件（省略则打印保留合同）")
+    criteria_cmd.add_argument("--contract", default=SC.CONTRACT_MODE,
+                              choices=list(SC.CONTRACT_MODES),
+                              help="要打印的保留合同：original（C1–C10，默认）"
+                                   "或 v113（V11.3.0 版本化合同）")
     criteria_cmd.add_argument("--json", action="store_true")
     criteria_cmd.set_defaults(func=cmd_criteria)
 

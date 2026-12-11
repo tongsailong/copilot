@@ -1737,11 +1737,87 @@ ORIGINAL_CONDITIONS_SHA256 = hashlib.sha256(
     _canonical_text([[cid, text] for cid, _t, text in ORIGINAL_CONDITIONS]
                     ).encode("utf-8")).hexdigest()
 CONTRACT_MODE = "original"
+RELEASE_CONTRACT_ID = "v113"
+# V11.3.0 的版本化验收合同：与 C1–C10 分别管理，编号不冲突，正文独立可复算。
+# 它只描述本版本任务的验收要求，不自动成为未来任务的评审条件。
+V113_CONDITIONS = (
+    ("V113-01", "架构与职责对齐",
+     "Copilot 与 ZCode 协作职责对齐：用户负责产品方向、重大决策、操作授权与最终接受；"
+     "ChatGPT 负责产品研究、目标定义、完成条件与产品验收；ZCode 是唯一工程执行与技术"
+     "决策主体；Copilot 只提供 CONSULT 认知与按需 FINAL REVIEW 审查；SOL 不具有工程"
+     "审批权、操作授权权或任务治理权，其 PASS/CONTINUE/BLOCKED 只针对具体候选与范围"),
+    ("V113-02", "FINAL REVIEW 按需触发",
+     "FINAL REVIEW 改为按需触发：用户/ChatGPT 明确要求、核心架构重大变化、安全/隐私/"
+     "权限/数据完整性重大风险、关键业务链路重大技术风险、或实质技术分歧且独立评审能"
+     "显著降低风险时发起；普通开发、常规缺陷修复、普通 UI 修改、常规重构与性能优化、"
+     "普通测试失败修复、以及仅因任务准备结束/PARTIAL/规模较大都不触发；不存在每任务"
+     "必须 SOL PASS 的强制门禁，也不通过 Stop Hook、自动提醒或其他隐式机制重建门禁；"
+     "SOL CONTINUE 不是工程停止命令，BLOCKED 只作用于实际受影响事项并由 ZCode 核实，"
+     "未受影响且已授权的工作继续推进"),
+    ("V113-03", "CONSULT 输出契约按类型动态化",
+     "CONSULT 输出要求按问题类型动态化（根因分析/方案选择/架构问题/安全问题/简单问题），"
+     "只在确实需要比较方案时才要求多个备选；提示词与实际输出校验逻辑同步修改并有正负"
+     "测试；保留明确问题必填、事实/推断/未知区分、根因不确定时说明缺失证据、可执行"
+     "下一步、视觉问题真实像素、请求指纹与重复调用去重、不制作大型材料包、调用失败"
+     "不停止其他授权工作"),
+    ("V113-04", "历史合同与版本兼容",
+     "原始 C1–C10 合同、编号、顺序、正文与 CONTRACT-SHA256 逐字保留；历史 SOL 调用"
+     "记录、原始回复与裁定不被修改且仍可通过 verify 复算；C1–C10 不再作为未来任务的"
+     "默认评审条件；V11.3.0 使用独立编号 V113-01–V113-06 的版本化验收合同，新旧合同"
+     "分别管理与校验；保留 `--criteria original` 的历史兼容语义，新任务使用当前任务"
+     "实际定义的完成条件"),
+    ("V113-05", "核心证据安全能力",
+     "保留候选 SHA-256 绑定、评审前后重采集、候选漂移使裁定失效、强制条件逐项核验、"
+     "原始 SOL 回复与 SHA-256 留存、requested_model/actual_model/fallback 核验、"
+     "指定主模型身份验证、兜底结果不得冒充真实 PASS、无效 PASS 单向降级、verify "
+     "重新核对原始记录、请求指纹去重、用户操作授权与 SOL 审查结论分离；FINAL REVIEW "
+     "仍严格绑定具体候选、范围、条件与证据"),
+    ("V113-06", "版本、测试与文档统一",
+     "所有当前版本信息统一到 11.3.0（SKILL/AGENTS/脚本/参考协议/分发清单/测试元数据），"
+     "修复 AGENTS.md 旧版本漂移；更新文档地图与变更记录，历史文档只读保留；全量测试"
+     "通过并覆盖 Python 3.10 与 3.12、compileall、新增行为的正向与负向测试、旧合同"
+     "历史兼容、普通任务不自动触发 REVIEW、明确要求与高风险场景正确触发、CONSULT "
+     "不构成执行门禁、BLOCKED 不冻结无关工作、候选绑定与防伪机制不退化；运行时经"
+     "官方同步机制下发并逐文件 SHA-256 核验"),
+)
+V113_CONDITION_IDS = tuple(item[0] for item in V113_CONDITIONS)
+V113_CONDITION_TITLES = {cid: title for cid, title, _t in V113_CONDITIONS}
+V113_CONDITION_TEXTS = {cid: text for cid, _t, text in V113_CONDITIONS}
+V113_CONDITIONS_SHA256 = hashlib.sha256(
+    _canonical_text([[cid, text] for cid, _t, text in V113_CONDITIONS]
+                    ).encode("utf-8")).hexdigest()
+# 保留合同清单：编号一旦出现，就必须整体、按原顺序、逐字使用该合同正文。
+CONTRACTS = {
+    CONTRACT_MODE: {"ids": ORIGINAL_CONDITION_IDS,
+                    "titles": ORIGINAL_CONDITION_TITLES,
+                    "texts": ORIGINAL_CONDITION_TEXTS,
+                    "sha256": ORIGINAL_CONDITIONS_SHA256},
+    RELEASE_CONTRACT_ID: {"ids": V113_CONDITION_IDS,
+                          "titles": V113_CONDITION_TITLES,
+                          "texts": V113_CONDITION_TEXTS,
+                          "sha256": V113_CONDITIONS_SHA256},
+}
+CONTRACT_MODES = tuple(CONTRACTS)
+
+
+def contract_by_name(name: str) -> dict:
+    """按名字取保留合同；未知名字失败关闭。"""
+    key = str(name or "").strip().lower()
+    if key not in CONTRACTS:
+        raise CognitionUsageError(
+            "criteria_contract_unknown",
+            f"未知保留合同 {name!r}；只接受 " + " / ".join(CONTRACT_MODES) + "。")
+    return {"name": key, **CONTRACTS[key]}
 
 
 def original_criteria() -> list[dict]:
     """原始合同的调用清单；status 由调用方按现场事实另行填写，不在合同里预填。"""
     return [{"id": cid, "text": text} for cid, _t, text in ORIGINAL_CONDITIONS]
+
+
+def release_criteria() -> list[dict]:
+    """V11.3.0 版本化合同的调用清单（与 C1–C10 分离，不替代历史合同）。"""
+    return [{"id": cid, "text": text} for cid, _t, text in V113_CONDITIONS]
 
 
 def _contract_text(value: object) -> str:
@@ -1750,23 +1826,28 @@ def _contract_text(value: object) -> str:
 
 
 def criteria_contract_problems(criteria: list[dict] | None) -> list[str]:
-    """条件清单与原始合同的差异：空列表表示一致（或完全不含 C1–C10）。
+    """条件清单与保留合同（C1–C10 / V113-xx）的差异；空列表表示一致或未用保留编号。
 
-    C1–C10 是保留编号：任何传入清单只要使用其中任一编号，就必须整体、按原顺序、
-    逐字使用原始文本。这样历史上把 C9 改写成事故叙述、或把 C10 提前标成完成，
-    都会在发送前被拒绝，而不是靠事后人工比对。
+    保留编号：任何传入清单只要使用某个合同中的任一编号，就必须整体、按原顺序、
+    逐字使用该合同文本。不同合同的编号不得混用。这样历史上把 C9 改写成事故叙述、
+    把 C10 提前标成完成，或把 V113 条件改写成摘要，都会在发送前被拒绝。
     """
     rows = [item for item in criteria or [] if isinstance(item, dict)]
     ids = [str(item.get("id") or "").strip().upper() for item in rows]
-    if not any(cid in ORIGINAL_CONDITION_TEXTS for cid in ids):
+    matched = [name for name, contract in CONTRACTS.items()
+               if any(cid in contract["texts"] for cid in ids)]
+    if not matched:
         return []
+    if len(matched) > 1:
+        return ["contract-mixed-contracts"]
+    contract = CONTRACTS[matched[0]]
     problems: list[str] = []
-    if not all(cid in ORIGINAL_CONDITION_TEXTS for cid in ids):
+    if not all(cid in contract["texts"] for cid in ids):
         problems.append("contract-mixed-ids")
-    if ids != list(ORIGINAL_CONDITION_IDS):
+    if ids != list(contract["ids"]):
         problems.append("contract-id-set-mismatch")
     for row, cid in zip(rows, ids):
-        want = ORIGINAL_CONDITION_TEXTS.get(cid)
+        want = contract["texts"].get(cid)
         if want is None:
             continue
         got = _contract_text(row.get("text") or row.get("description"))
@@ -1781,9 +1862,10 @@ def validate_contract_criteria(criteria: list[dict] | None) -> list[dict]:
     if problems:
         raise CognitionUsageError(
             "criteria_contract_mismatch",
-            "条件清单与原始合同不一致（" + ", ".join(problems) + "）：C1–C10 是保留"
-            "编号，只能整体按原顺序使用原始文本（`--criteria original`）；不得改写、"
-            "缩写、重排，也不得用历史事件替换某个条件。未发送请求。")
+            "条件清单与保留合同不一致（" + ", ".join(problems) + "）：C1–C10 与 "
+            "V113-xx 是保留编号，只能整体按原顺序使用对应合同正文（`--criteria "
+            "original` / `--criteria v113`），不得混用；不得改写、缩写、重排，也不得"
+            "用历史事件替换某个条件。未发送请求。")
     return list(criteria or [])
 
 
@@ -1791,18 +1873,23 @@ def validate_contract_criteria(criteria: list[dict] | None) -> list[dict]:
 REQUEST_INPUT_FIELDS = ("mode", "materials_sha256", "candidate_sha256", "model",
                         "images_sha256", "context_sha256", "question_sha256",
                         "criteria_sha256")
+# 可选指纹字段：存在才参与重算（历史记录没有它们，必须仍能算出原 request_key）。
+OPTIONAL_INPUT_FIELDS = ("problem_type",)
 
 
 def request_input_facts(*, mode: str, materials_sha256: str,
                         candidate_sha256: str, model: str,
                         images_sha256: str = "", context: str = "",
-                        question: str = "", criteria: list[dict] | None = None
-                        ) -> dict:
+                        question: str = "", criteria: list[dict] | None = None,
+                        problem_type: str = "") -> dict:
     """把一次请求的全部输入折成可持久化的字段（不含原文，只留摘要）。
 
     背景与问题是材料之外的判断条件：同一份材料换了问题就是另一个请求。
+    显式问题类型同样改变输出要求与校验口径，因此进入指纹；默认 `general` 与
+    `auto`/空值由问题文本决定，已隐含在 `question_sha256` 中，不额外加字段——这样
+    v11.2.1 历史记录仍是八项指纹，可原地重算。
     """
-    return {
+    facts = {
         "mode": normalize_mode(mode),
         "materials_sha256": str(materials_sha256 or ""),
         "candidate_sha256": str(candidate_sha256 or ""),
@@ -1814,13 +1901,25 @@ def request_input_facts(*, mode: str, materials_sha256: str,
             str(question or "").strip().encode("utf-8")).hexdigest(),
         "criteria_sha256": criteria_identity(criteria),
     }
+    explicit_type = str(problem_type or "").strip().lower()
+    if explicit_type and explicit_type not in ("auto", GENERAL_CONSULT_TYPE):
+        facts["problem_type"] = explicit_type
+    return facts
 
 
 def request_key_from_inputs(inputs: dict) -> str:
-    """从持久化的输入字段重算请求指纹（记录复核与首次调用同一算法）。"""
+    """从持久化的输入字段重算请求指纹（记录复核与首次调用同一算法）。
+
+    可选字段按“记录里是否存在”决定是否参与：旧记录没有 `problem_type`，重算结果
+    与它保存的 `request_key` 仍一致。
+    """
     payload = {key: str((inputs or {}).get(key) or "")
                for key in REQUEST_INPUT_FIELDS}
     payload["mode"] = normalize_mode(payload["mode"])
+    for key in OPTIONAL_INPUT_FIELDS:
+        value = str((inputs or {}).get(key) or "").strip().lower()
+        if value:
+            payload[key] = value
     return hashlib.sha256(
         _canonical_text(payload).encode("utf-8")).hexdigest()
 
@@ -1833,7 +1932,8 @@ def request_identity(**kwargs) -> str:
 def build_prompt(materials: str, *, mode: str = "CONSULT",
                  question: str = "", candidate: dict | None = None,
                  criteria: list[dict] | None = None,
-                 context: str = "") -> str:
+                 context: str = "", problem_type: str = "",
+                 needs_comparison: bool | None = None) -> str:
     """拼装一次完整上下文：可选背景 + 候选身份 + 完成条件 + 材料 + 本次问题。"""
     resolved = normalize_mode(mode)
     lines = [f"# Copilot SOL {resolved} 材料", ""]
@@ -1864,11 +1964,22 @@ def build_prompt(materials: str, *, mode: str = "CONSULT",
             "",
         ]
         return "\n".join(lines)
+    resolved_type = resolve_consult_problem_type(problem_type, question, context)
+    compare = (_current_needs_comparison(resolved_type)
+               if needs_comparison is None else bool(needs_comparison))
+    if resolved_type == GENERAL_CONSULT_TYPE:
+        type_note = ("通用咨询：按问题的实际情况组织回答——简单问题直接给结论与"
+                     "下一步，复杂问题按需补充根因、证据与风险。")
+    else:
+        type_note = f"按「{CONSULT_PROBLEM_LABELS[resolved_type]}」的必要字段作答。"
     lines += [
         "## 本次需要判断的事项",
         "",
         str(question or "").strip()
         or "(未指定：请围绕材料给出本次最需要判断的事项)",
+        "",
+        f"问题类型：{CONSULT_PROBLEM_LABELS[resolved_type]}（{resolved_type}）。"
+        + type_note + "只有确实需要比较时才给多条路线，不要为了格式编造备选方案。",
         "",
         "## 主代理整理的现场材料",
         "",
@@ -1882,48 +1993,331 @@ def build_prompt(materials: str, *, mode: str = "CONSULT",
         "",
         "## 输出要求",
         "",
-        "给出问题本质、根因判断、方案比较、风险与明确的下一步执行指令。"
-        "未知项写入 unverified。你的输出是认知输入，由 ZCode 主 agent 决定是否采纳"
-        "以及如何实现。",
+        "给出针对本次问题的判断、依据与明确的下一步执行指令；未知项写入 unverified。"
+        "你的输出是认知输入，由 ZCode 主 agent 决定是否采纳以及如何实现。",
         "",
-        CONSULT_OUTPUT_CONTRACT,
+        consult_output_contract(resolved_type, needs_comparison=compare),
         "",
     ]
     return "\n".join(lines)
 
 
-CONSULT_OUTPUT_CONTRACT = """## 输出契约（CONSULT）
+# ── CONSULT 输出契约：通用模式 + 按需显式类型 ───────────────────────────────
+# 默认是 `general`：不按关键词猜测问题分类，也不由关键词推导“要不要比较”。模型
+# 按实际问题组织回答，简单问题直接给结论与下一步，复杂问题按需补充根因/证据/风险；
+# 只有确实需要比较时才要求多条路线。固定字段集只用于调用方显式指定的类型，以及
+# v11.3.0 及更早记录的历史重放（strict/typed 口径逐字不变）。
+GENERAL_CONSULT_TYPE = "general"
+LEGACY_CONSULT_TYPE = "legacy"
+CONSULT_PROBLEM_TYPES = (GENERAL_CONSULT_TYPE, "root_cause", "option_choice",
+                         "architecture", "security", "simple")
+# 记录版本达到该值后按“灵活契约”生成与校验；更早的记录按 v11.3.0 口径重放。
+CONSULT_FLEXIBLE_SINCE = (11, 3, 1)
+CONSULT_PROBLEM_LABELS = {
+    GENERAL_CONSULT_TYPE: "通用咨询",
+    "root_cause": "根因分析",
+    "option_choice": "方案选择",
+    "architecture": "架构问题",
+    "security": "安全问题",
+    "simple": "简单问题",
+    LEGACY_CONSULT_TYPE: "通用（历史契约）",
+}
+# 当前契约：general 只要结论与下一步；架构不再强制备选/取舍（需要时才给多条路线）。
+CONSULT_TYPE_FIELDS = {
+    GENERAL_CONSULT_TYPE: ("judgment", "next_steps"),
+    "root_cause": ("judgment", "essence", "root_cause", "root_cause_evidence",
+                   "next_steps"),
+    "option_choice": ("judgment", "essence", "alternatives", "tradeoffs",
+                      "next_steps"),
+    "architecture": ("judgment", "essence", "approach_problems", "risks",
+                     "next_steps"),
+    "security": ("judgment", "essence", "risks", "next_steps"),
+    "simple": ("judgment", "next_steps"),
+    LEGACY_CONSULT_TYPE: ("judgment", "essence", "root_cause",
+                          "root_cause_evidence", "approach_problems",
+                          "alternatives", "tradeoffs", "risks", "next_steps"),
+}
+# v11.3.0 类型化架构契约（历史重放）：要求比较路线时额外要求备选与取舍。
+CONSULT_V113_ARCH_FIELDS = ("judgment", "essence", "approach_problems",
+                            "alternatives", "tradeoffs", "risks", "next_steps")
+CONSULT_LIST_MINIMUM = {"alternatives": 2, "tradeoffs": 1, "risks": 1,
+                        "next_steps": 1}
+# 以下比较意图判定只用于 **v11.3.0 历史记录重放**：当时的类型化契约会用关键词
+# 决定架构问题是否强制备选。当前调用不再使用它（见 `_current_needs_comparison`），
+# 新记录也不依赖它；保留是为了让旧记录按当时的规则逐字复验。
+CONSULT_COMPARISON_FIELDS = ("alternatives", "tradeoffs")
+CONSULT_COMPARISON_MARKERS = ("选哪个", "选哪一个", "挑哪个", "哪条", "哪个方案",
+                              "哪个更好", "哪种更好", "优劣", "利弊",
+                              "二选一", "择一", "备选", "候选方案",
+                              "方案对比", "优先级排序", "各有什么",
+                              "有何不同", "有何区别", "有什么不同",
+                              "有什么区别")
+CONSULT_COMPARISON_PATTERNS = (
+    # 单个方案标签只是“提到了某个方案”，不构成比较请求；要有两个标签且被比较
+    # 结构连起来才算（“方案甲与方案乙”“方案 A/B”），避免“既定的方案 A 能否上线”
+    # 被误判成要求比较。
+    re.compile(r"方案\s*[aab甲乙丙丁12一二三四][^，。；！？,.;!?]{0,16}?"
+               r"(?:与|和|跟|、|vs\.?|对比|比较|还是|/)\s*方案?\s*"
+               r"[aab甲乙丙丁12一二三四]"),
+    re.compile(r"(?:与|和|跟)\s*[^，。；！？,.;!?]{1,24}?"
+               r"(?:的)?\s*(?:差异|区别|不同|优劣|利弊)"),
+    re.compile(
+        r"(?:比较|对比|权衡|取舍)(?:一下|下|两|这|那|几|多|二者|两者|"
+        r"方案|路线|实现|设计|做法|选项|选择)"),
+    re.compile(r"(?:如何|怎么|怎样)(?:选择|选|取舍)"),
+    re.compile(r"(?:哪个|哪种|哪条|哪套)(?:更|最|好|稳|优|合适|值得|可行)"),
+    re.compile(r"(?:二者|两者)(?:比较|对比|优劣|利弊|取舍|差异)"),
+)
+CONSULT_COMPARISON_REQUESTS = ("请比较", "请对比", "帮我比较", "帮我对比",
+                               "需要比较", "需要对比", "要求比较", "要求对比",
+                               "需比较", "需对比", "要比较", "要对比",
+                               "比较一下", "对比一下")
+CONSULT_COMPARISON_NEGATIONS = ("不需要比较", "无需比较", "无须比较", "不用比较",
+                                "不必比较", "不做比较", "不作比较", "不搞比较",
+                                "不要比较", "不要对比", "别比较", "别对比",
+                                "无需对比", "无须对比", "不做对比", "不作对比",
+                                "不要求比较", "不涉及比较", "不涉及方案比较",
+                                "不涉及比较方案", "不做方案比较", "不作方案比较",
+                                "单一路线", "只给一条", "只用一条", "不用选",
+                                "不需要选", "无需选择", "不必选择", "不比较",
+                                "不对比")
+CONSULT_COMPARISON_REQUEST_NEGATIONS = ("不", "没", "别", "勿", "禁止", "无需",
+                                        "无须", "不需要", "不用", "不必", "不要",
+                                        "不再", "别再")
+CONSULT_COMPARISON_VERBS = ("比较", "对比", "权衡", "取舍")
+# 需要“推荐路线或优先级”的类型：方案选择与架构取舍必须给出推荐顺序；
+# legacy 保留 v11.2.1 的原有要求，历史记录重放口径不变。
+CONSULT_NEEDS_PRIORITY = ("option_choice", "architecture", LEGACY_CONSULT_TYPE)
+CONSULT_INSUFFICIENT_MARKERS = ("材料不足", "不足以判断", "无法判断", "不能判断",
+                                "无法确定", "不能确定", "证据不足")
+CONSULT_FIELD_DOCS = {
+    "judgment": "本次核心判断（一句话结论）",
+    "essence": "问题本质、现状与关键矛盾",
+    "root_cause": "根因判断（依据不足时写“材料不足以判断根因”）",
+    "root_cause_evidence": "支持根因判断的具体事实/证据",
+    "approach_problems": "当前做法/方案的具体问题（为什么不够）",
+    "goal_understanding": "对目标与完成条件的理解",
+    "strategy": "推荐方向与适用条件",
+    "alternatives": "可选路线及其与推荐方案的差别（比较方案时才需要两项以上）",
+    "tradeoffs": "关键取舍：选择什么、放弃什么、代价是什么",
+    "risks": "主要风险、隐含依赖与可能遗漏",
+    "priority": "优先级与下一步重点",
+    "next_steps": "明确的下一步执行指令（可执行、可验证）",
+    "investigation": "建议优先核实的调查方向",
+    "assumptions": "结论依赖但尚未证实的假设",
+    "challenges": "对当前方案/隐含前提的挑战",
+    "decisions": "需要 ZCode 或用户决定的事项",
+    "verify": "如何验证本轮结论",
+    "reconsult": "出现哪些新事实时应重新咨询",
+    "unverified": "无法从材料确认的项（含根因依据不足时缺什么）",
+}
 
-只输出**单个 JSON 对象**（可放在一个 ```json 围栏内），不要附加任何叙述。字段：
 
-- `schema`: 固定为 `copilot-sol-consult/v1`
-- `judgment`（字符串，必填）：本次核心判断
-- `essence`（字符串，必填）：问题本质
-- `root_cause`（字符串，必填）：根因判断
-- `root_cause_evidence`（字符串，必填）：根因依据（哪条已核实事实支持它）
-- `approach_problems`（字符串，必填）：当前做法/方案的具体问题
-- `goal_understanding`：对目标与完成条件的理解
-- `strategy`：推荐路线（`priority` 为空时必填）
-- `alternatives`（字符串数组，必填）：至少两个可选路线及差别
-- `tradeoffs`（字符串数组，必填）：代价与权衡（非空）
-- `risks`（字符串数组，必填）：风险与失败模式
-- `priority`：优先级排序（`strategy` 为空时必填）
-- `next_steps`（字符串数组，必填）：**可执行的下一步**（做什么、怎么验证）
-- `investigation`：还需要什么证据/调查
-- `assumptions`：你依据的假设
-- `challenges`：值得挑战的前提
-- `decisions`：需要 ZCode 决定的事项
-- `verify`：如何验证本轮结论
-- `reconsult`：什么情况下应再次咨询
-- `unverified`：无法从材料确认的项
+def resolve_consult_problem_type(problem_type: str = "", question: str = "",
+                                 context: str = "") -> str:
+    """解析问题类型：显式值优先，未指定或 `auto` 时用通用模式，未知值发送前拒绝。
 
-硬性要求：`judgment`、`essence`、`root_cause`、`root_cause_evidence`、`approach_problems`
-必须非空；`alternatives` **至少两项**、`tradeoffs` 非空、`risks`、`next_steps` 各至少一项；
-`strategy` 与 `priority` 至少有一项非空（推荐路线或排序依据）。
-缺少任一项的回复会被
-拒绝消费（原文仍会进失败记录）。证据不足时把结论写进 `unverified` 并说明需要什么
-证据；`root_cause` 若确实无法判断，写"材料不足以判断根因"并在 `unverified` 说明
-缺什么——不要编造根因，也不要留空。"""
+    不再按关键词猜测类型：默认 `general` 让模型按实际问题组织回答；只有调用方
+    显式指定时才进入对应类型的固定字段契约。未使用的 `question`/`context` 参数
+    保留以兼容既有调用点。
+    """
+    del question, context  # 通用模式不依据问题文本做机械分类
+    value = str(problem_type or "").strip().lower()
+    if not value or value == "auto":
+        return GENERAL_CONSULT_TYPE
+    if value not in CONSULT_PROBLEM_TYPES:
+        raise CognitionUsageError(
+            "cognition_problem_type_invalid",
+            f"未知 CONSULT 问题类型 {problem_type!r}；只接受 auto / general 或 "
+            + " / ".join(t for t in CONSULT_PROBLEM_TYPES
+                         if t != GENERAL_CONSULT_TYPE) + "。未发送请求。")
+    return value
+
+
+def _current_needs_comparison(problem_type: str) -> bool:
+    """当前契约下是否需要比较：只有显式 `option_choice` 以比较为前提。
+
+    其余类型（含默认 general 与显式 architecture）不再由关键词推导比较意图；
+    模型业务上确需比较时可以自行给出多条路线，但工具不强制、也不因“没比较”拒绝。
+    """
+    return problem_type == "option_choice"
+
+
+def _comparison_requested_after_negation(text: str) -> bool:
+    """否定片段之外是否仍留有比较动词（连续否定不叠加成请求）。
+
+    先把每个否定片段（否定词到本句结束）抹掉，再看剩余文本里是否还有比较动词：
+    “不需要比较代价，但需比较稳定性” → True；“不要比较代价，也不要比较稳定性” → False。
+    """
+    masked = _strip_negated_clauses(text)
+    return any(verb in masked for verb in CONSULT_COMPARISON_VERBS)
+
+
+def _has_unnegated_request(text: str) -> bool:
+    """明确请求是否未被否定吞掉（“不要比较/不需要比较”里的“要比较”不算请求）。"""
+    negated = []
+    for neg in CONSULT_COMPARISON_NEGATIONS:
+        start = 0
+        while True:
+            index = text.find(neg, start)
+            if index < 0:
+                break
+            negated.append((index, index + len(neg)))
+            start = index + 1
+
+    def swallowed(position: int) -> bool:
+        if any(start <= position < end for start, end in negated):
+            return True
+        prefix = text[max(0, position - 4):position]
+        return any(prefix.endswith(neg)
+                   for neg in CONSULT_COMPARISON_REQUEST_NEGATIONS)
+
+    for term in CONSULT_COMPARISON_REQUESTS:
+        start = 0
+        while True:
+            index = text.find(term, start)
+            if index < 0:
+                break
+            if not swallowed(index):
+                return True
+            start = index + 1
+    return False
+
+
+def _strip_negated_clauses(text: str) -> str:
+    """抹掉否定片段（否定词到本句结束），避免其中的裸词再触发判定。"""
+    cleaned = text
+    for term in CONSULT_COMPARISON_NEGATIONS:
+        start = 0
+        while True:
+            index = cleaned.find(term, start)
+            if index < 0:
+                break
+            stop = index + len(term)
+            limit = min(len(cleaned), stop + 8)
+            while stop < limit and cleaned[stop] not in "，。；！？,.;!?":
+                stop += 1
+            cleaned = cleaned[:index] + "\u3000" + cleaned[stop:]
+            start = index + 1
+    return cleaned
+
+
+def consult_needs_comparison(question: str, context: str = "") -> bool:
+    """问题是否要求比较多个路线（提示词与校验共用同一判定）。
+
+    只有问题确实要求比较时才强制两个以上备选；否则架构类问题可以给出单一路线
+    与理由。判定按作用域解析，避免三类误判：
+
+    1. 当前问题里的明确请求优先（“请比较 A 和 B”），背景中的历史否定不压过它；
+    2. 否定只在其所在文本内生效；若否定之后又出现比较动词（只排除一个比较维度），
+       仍视为要求比较；被否定词紧邻吞掉的“要比较/需比较”不算请求（“不要比较”）；
+    3. 裸词（“分别”“二者”）不单独构成要求；背景里的普通提及（“上轮比较过”）
+       只有出现“请比较/需要对比”这类明确请求时才算。
+
+    该判定只依赖问题与背景，二者都已进入请求指纹；新记录的原文摘要另行保存，
+    `record_problem` 据此重算，避免只采信记录里的派生字段。
+    """
+    asked = re.sub(r"\s+", "", str(question or "")).casefold()
+    background = re.sub(r"\s+", "", str(context or "")).casefold()
+    if _has_unnegated_request(asked):
+        return True
+    # 否定片段内的裸词（“不要选哪个”）不构成请求；但否定之后又要求比较某个
+    # 维度时仍然算（由下面的“否定后动词”判定接管）。
+    masked_asked = _strip_negated_clauses(asked)
+    if any(marker in masked_asked for marker in CONSULT_COMPARISON_MARKERS):
+        return True
+    if any(pattern.search(masked_asked) for pattern in CONSULT_COMPARISON_PATTERNS):
+        return True
+    if any(term in asked for term in CONSULT_COMPARISON_NEGATIONS):
+        return _comparison_requested_after_negation(asked)
+    # 背景只在出现明确请求时才算数；历史否定会压掉背景自己的提及，但不影响
+    # 上面已经判定为“问题要求比较”的情况。
+    if _has_unnegated_request(_strip_negated_clauses(background)):
+        return True
+    if any(term in background for term in CONSULT_COMPARISON_NEGATIONS):
+        return False
+    return False
+
+
+def consult_required_fields(problem_type: str,
+                            needs_comparison: bool = True, *,
+                            legacy_style: bool = False) -> tuple[str, ...]:
+    """按类型取必填字段；`legacy_style` 仅用于 v11.3.0 记录重放。
+
+    当前契约里架构问题不再强制备选/取舍——需要比较时模型可自行给多条路线，工具
+    只在给了备选时要求至少两项。历史重放按 v11.3.0 的架构字段表（要求比较时含
+    备选与取舍）逐字还原。
+    """
+    resolved = (problem_type if problem_type in CONSULT_TYPE_FIELDS
+                else LEGACY_CONSULT_TYPE)
+    if legacy_style and resolved == "architecture":
+        fields = CONSULT_V113_ARCH_FIELDS
+        if not needs_comparison:
+            return tuple(key for key in fields
+                         if key not in CONSULT_COMPARISON_FIELDS)
+        return fields
+    return CONSULT_TYPE_FIELDS[resolved]
+
+
+def _needs_comparison_for(problem_type: str, question: str = "",
+                          context: str = "", needs_comparison=None) -> bool:
+    """**仅用于 v11.3.0 历史重放**：显式值优先；未指定时按问题文本判定。
+
+    当前契约改用 `_current_needs_comparison`，不要再把它用于新调用。
+    """
+    if needs_comparison is not None:
+        return bool(needs_comparison)
+    if problem_type in ("option_choice", LEGACY_CONSULT_TYPE):
+        # 方案选择与历史契约本身就以比较为前提，不能靠问题措辞放宽。
+        return True
+    return consult_needs_comparison(question, context)
+
+
+def consult_output_contract(problem_type: str = "", needs_comparison=None,
+                            question: str = "", context: str = "") -> str:
+    """按问题类型生成输出契约：只列该类型的必填项，其余字段可留空。"""
+    resolved = (problem_type if problem_type in CONSULT_TYPE_FIELDS
+                else LEGACY_CONSULT_TYPE)
+    if needs_comparison is None:
+        compare = resolved in ("option_choice", LEGACY_CONSULT_TYPE)
+    else:
+        compare = bool(needs_comparison)
+    required = consult_required_fields(resolved, compare)
+    optional = [key for key in CONSULT_FIELD_DOCS if key not in required]
+    label = CONSULT_PROBLEM_LABELS[resolved]
+    lines = [
+        f"## 输出契约（CONSULT / {label}）",
+        "",
+        "只输出**单个 JSON 对象**（可放在一个 ```json 围栏内），不要附加任何叙述。",
+        "",
+        "- `schema`: 固定为 `copilot-sol-consult/v1`",
+        "",
+        "**本类型必填字段**：",
+        "",
+    ]
+    lines += [f"- `{key}`：{CONSULT_FIELD_DOCS[key]}" for key in required]
+    lines += ["", "**可选字段（可省略或给空数组；不要为凑格式编造内容）**：", ""]
+    lines += [f"- `{key}`：{CONSULT_FIELD_DOCS[key]}" for key in optional]
+    if resolved in ("option_choice", LEGACY_CONSULT_TYPE):
+        lines += ["", "**本类型以比较为前提**：`alternatives` 至少两项，"
+                      "`tradeoffs` 至少一项。"]
+    else:
+        lines += ["", "**只有确实需要比较时才给多条路线**：单一路线可行时直接给"
+                      "推荐结论，`alternatives` 可省略；若给出备选，必须至少两项，"
+                      "不要为满足格式虚构备选。"]
+    lines += [
+        "",
+        "硬性要求：",
+        "- 结论要区分事实（材料中已采集/已核对）、推断与未知；未知项写进 `unverified`。",
+        "- 简单问题直接给结论与下一步即可；复杂问题按需补充根因、证据、风险与方案，"
+        "不为满足格式编造方案、根因、风险或依据。",
+        "- 根因无法判断时写“材料不足以判断根因”，并在 `unverified` 说明缺什么证据；"
+        "不要编造根因，也不要留空。",
+        "- `next_steps` 必须可执行、可验证。",
+        "",
+        "缺少本类型必填字段的回复会被拒绝消费（原文仍会进失败记录）。",
+    ]
+    return "\n".join(lines)
 
 REVIEW_OUTPUT_CONTRACT = """## 输出契约（FINAL REVIEW）
 
@@ -1978,15 +2372,28 @@ CONSULT_LIST_FIELDS = ("alternatives", "tradeoffs", "risks", "priority",
                        "unverified")
 
 
-def normalize_consult(data: dict) -> dict:
+def normalize_consult(data: dict, problem_type: str = LEGACY_CONSULT_TYPE,
+                      needs_comparison: bool = True, *,
+                      legacy_style: bool = False) -> dict:
     """校验并归一化 CONSULT 输出。
 
-    有效咨询必须同时给出核心判断与**可执行下一步**；只有空泛结论、没有根因/本质/
-    路线依据的回复不构成有效输入，直接拒绝消费（原文仍会进失败记录）。
+    必填项按问题类型取最小必要集合（`CONSULT_TYPE_FIELDS`）：通用咨询只要结论与
+    下一步，根因分析要根因与依据，方案选择才要求多个备选与取舍。当前契约里架构
+    问题不再强制备选/取舍——需要比较时模型可自行给多条路线，工具只在给了备选时
+    要求至少两项；`legacy_style=True` 用于 v11.3.0 记录重放，按当时的字段表逐字还原。
+
+    `legacy` 保留 v11.2.1 的严格九项契约，专用于重放历史记录；新调用不用它。
     """
     if data.get("schema") != CONSULT_SCHEMA:
         raise CognitionResponseError("cognition_schema_mismatch",
                                      f"schema={data.get('schema')!r}")
+    resolved = str(problem_type or LEGACY_CONSULT_TYPE).strip().lower()
+    if resolved not in CONSULT_TYPE_FIELDS:
+        raise CognitionUsageError(
+            "cognition_problem_type_invalid",
+            f"未知 CONSULT 问题类型 {problem_type!r}；只接受 "
+            + " / ".join(CONSULT_PROBLEM_TYPES) + f"（或 {LEGACY_CONSULT_TYPE} 重放"
+            "历史记录）。")
     result: dict = {}
     for key in CONSULT_TEXT_FIELDS:
         value = data.get(key)
@@ -1999,50 +2406,58 @@ def normalize_consult(data: dict) -> dict:
                 "cognition_consult_field_invalid", f"{key} 必须是字符串")
     for key in CONSULT_LIST_FIELDS:
         result[key] = _string_list(data.get(key), key)
-    if not result["judgment"]:
-        raise CognitionResponseError(
-            "cognition_consult_incomplete", "judgment 为空：回复没有核心判断。")
-    if not result["essence"]:
-        raise CognitionResponseError(
-            "cognition_consult_incomplete",
-            "essence 为空：CONSULT 必须说明问题的本质，不能只给做法。")
-    if not result["next_steps"]:
-        raise CognitionResponseError(
-            "cognition_consult_incomplete",
-            "next_steps 为空：CONSULT 必须给出可执行的下一步。")
-    missing = [key for key in ("root_cause", "root_cause_evidence",
-                               "approach_problems") if not result[key]]
+    required = consult_required_fields(resolved, needs_comparison,
+                                       legacy_style=legacy_style)
+    missing: list[str] = []
+    for key in required:
+        minimum = CONSULT_LIST_MINIMUM.get(key, 1)
+        if key in CONSULT_LIST_FIELDS:
+            if len(result[key]) < minimum:
+                suffix = f"（至少 {minimum} 项）" if minimum > 1 else ""
+                missing.append(f"{key}{suffix}")
+        elif not result[key]:
+            missing.append(key)
     if missing:
         raise CognitionResponseError(
             "cognition_consult_incomplete",
-            f"{'/'.join(missing)} 为空：CONSULT 必须给出根因、根因依据与当前做法的"
-            "问题；依据不足时写明未知，但不能留空。")
-    if len(result["alternatives"]) < 2:
+            f"CONSULT（{CONSULT_PROBLEM_LABELS[resolved]}）缺少必填项："
+            + "、".join(missing)
+            + "。只要求本类型必要字段；其余字段可留空，但不得为凑格式编造内容。")
+    # 一旦给出备选就必须是真正的比较：单项备选既不是比较，也无法核对取舍。
+    # 历史重放保持当时口径：仅有要求比较的架构分支才强制两项。
+    enforce_two = not (legacy_style and not needs_comparison)
+    if result["alternatives"] and len(result["alternatives"]) < 2 and enforce_two:
         raise CognitionResponseError(
             "cognition_consult_incomplete",
-            "alternatives 少于两项：CONSULT 必须给出至少两个可选路线及取舍，"
-            "只给单一路线不构成方案比较。")
-    if not result["tradeoffs"]:
+            "alternatives 只有一项：要么给出至少两项可比较的路线，要么省略备选"
+            "直接给单项推荐。")
+    if resolved in CONSULT_NEEDS_PRIORITY and not (result["strategy"]
+                                                   or result["priority"]):
         raise CognitionResponseError(
             "cognition_consult_incomplete",
-            "tradeoffs 为空：CONSULT 必须写明各路线的关键取舍（代价/收益/失败模式）。")
-    if not result["risks"]:
+            "strategy 与 priority 都为空：方案选择/架构问题必须指出推荐路线，"
+            "或给出可选路线的优先级排序依据。")
+    if resolved == "root_cause" and any(
+            marker in result["root_cause"]
+            for marker in CONSULT_INSUFFICIENT_MARKERS) and not result["unverified"]:
         raise CognitionResponseError(
             "cognition_consult_incomplete",
-            "risks 为空：CONSULT 必须给出风险与失败模式。")
-    if not result["strategy"] and not result["priority"]:
-        raise CognitionResponseError(
-            "cognition_consult_incomplete",
-            "strategy 与 priority 都为空：CONSULT 必须指出推荐路线，或给出可选"
-            "路线的优先级排序依据。")
+            "root_cause 声明无法判断，但 unverified 为空：必须写明缺什么证据或"
+            "材料，否则无法判断本身没有依据。")
     return result
 
 
-def parse_consult_output(text: str) -> dict:
+
+def parse_consult_output(text: str, problem_type: str = LEGACY_CONSULT_TYPE,
+                         needs_comparison: bool = True, *,
+                         legacy_style: bool = False) -> dict:
     cleaned = str(text or "").lstrip("\ufeff").strip()
     if not cleaned:
         raise CognitionResponseError("cognition_output_empty", "输出为空")
-    return normalize_consult(_parse_json_text(cleaned, CONSULT_SCHEMA))
+    return normalize_consult(_parse_json_text(cleaned, CONSULT_SCHEMA),
+                             problem_type=problem_type,
+                             needs_comparison=needs_comparison,
+                             legacy_style=legacy_style)
 
 
 def _criteria_normalize(value: object) -> list[dict]:
@@ -2592,8 +3007,22 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
              timeout: float, transport, api_key: str | None,
              base_url: str | None, instructions: str,
              max_output_tokens: int | None, effort: str,
-             expected_criteria: list[str] | None = None) -> dict:
-    """发送一次请求并校验回复；任何异常都显式抛出，不静默降级。"""
+             expected_criteria: list[str] | None = None,
+             problem_type: str = "",
+             needs_comparison: bool | None = None,
+             journal_hook=None) -> dict:
+    """发送一次请求并校验回复；任何异常都显式抛出，不静默降级。
+
+    `journal_hook` 在发送前与收到原始回复后（解析/校验之前）各被调用一次。回调失败
+    不会打断调用——但至少在发送前，调用方已把请求状态落盘，中断后不会盲重发。
+    """
+    def _emit(**event) -> None:
+        if journal_hook is None:
+            return
+        try:
+            journal_hook(event)
+        except Exception:  # noqa: BLE001 - 记录失败不掩盖已发生的远程结果
+            pass
     resolved_mode = normalize_mode(mode)
     payload = build_payload(
         prompt, mode=resolved_mode, model=model, effort=effort,
@@ -2623,6 +3052,10 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
     public_images = image_public_metadata(images)
     transport_entered = False
     try:
+        # 发送前把“即将发出”的事实交出去：调用方据此把请求指纹与状态落盘，
+        # 客户端中断后能区分“未发送”与“已发出但结果未知”。
+        _emit(phase="send", model=model, request_sha256=body_sha,
+              mode=resolved_mode)
         transport_entered = True
         response = (transport or _post_once)(url, key, payload, timeout)
         if isinstance(response, dict):
@@ -2636,6 +3069,14 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
                              if getattr(exc, "response_received", False)
                              else ("unknown" if transport_entered
                                    else "not_attempted"))
+        _emit(phase="attempt_failed", model=model,
+              request_attempted=transport_entered,
+              send_observed=exc.send_observed,
+              response_received=bool(getattr(exc, "response_received", False)),
+              error=str(getattr(exc, "code", "") or ""),
+              reply_text=str(getattr(exc, "reply_text", "") or ""),
+              reply_sha256=str(getattr(exc, "reply_sha256", "") or ""),
+              response_id=str(getattr(exc, "response_id", "") or ""))
         raise
     elapsed_ms = int((time.monotonic() - started) * 1000)
     status = response.pop("_http_status", 0)
@@ -2675,6 +3116,11 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
         failure.reply_source = "response_envelope"
         failure.request_attempted = transport_entered
         failure.send_observed = "response_received"
+        _emit(phase="raw", model=model, reply_text=failure.reply_text,
+              reply_sha256=failure.reply_sha256,
+              response_id=str(getattr(failure, "response_id", "") or ""),
+              model_resolved=str(getattr(failure, "model_resolved", "") or ""),
+              http_status=int(status or 0), reply_source="response_envelope")
         raise failure from None
     # 原文摘要按**收到的字节**计算，不先裁剪：strip 后再哈希会让“原文完整性”
     # 变成“裁剪后文本的完整性”，无法与上游答复对账。
@@ -2693,6 +3139,16 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
     reasoning_verified = bool(echoed_effort and echoed_mode)
     unexpected.extend(find_tool_activity(response))
     result_id = str(response.get("id") or "")
+    # 原始回复先在解析/裁定校验之前落盘：即使随后身份或结构校验失败、或调用方
+    # 进程中断，已经收到的原文也不会丢。
+    _emit(phase="raw", model=model, reply_text=raw_text,
+          reply_sha256=raw_sha,
+          response_id=result_id,
+          model_resolved=(model_resolved
+                          if isinstance(model_resolved, str) else ""),
+          http_status=int(status or 0), reply_source="upstream_text",
+          reasoning=reasoning_resolved, usage=(usage_raw or {}),
+          request_id=request_id, trace_id=trace_id, latency_ms=elapsed_ms)
 
     def _reject(exc: CognitionError) -> None:
         """失败也要把已收到的原文、身份与发送事实带上，供失败记录保全。
@@ -2749,7 +3205,12 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
         if resolved_mode == "REVIEW":
             parsed = parse_review_output(text, expected_ids=expected_criteria)
         else:
-            parsed = parse_consult_output(text)
+            resolved_type = problem_type or GENERAL_CONSULT_TYPE
+            parsed = parse_consult_output(
+                text, problem_type=resolved_type,
+                needs_comparison=(_current_needs_comparison(resolved_type)
+                                  if needs_comparison is None
+                                  else needs_comparison))
     except CognitionError as exc:
         _reject(exc)
         raise  # pragma: no cover - _reject 必定抛出
@@ -2810,13 +3271,17 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
             max_output_tokens: int | None = DEFAULT_MAX_OUTPUT_TOKENS,
             timeout: float = DEFAULT_TIMEOUT, transport=None,
             api_key: str | None = None, base_url: str | None = None,
-            instructions: str = "", images: list[dict] | None = None) -> dict:
+            instructions: str = "", images: list[dict] | None = None,
+            problem_type: str = "", journal_hook=None) -> dict:
     """发起一次 SOL 调用（CONSULT 或 REVIEW）；任何异常都显式失败。
 
     REVIEW 额外要求候选身份、逐项对账的条件清单与**指定主模型**：没有
     `candidate.candidate_sha256` 的最终裁定没有对象；条件清单不合法直接拒绝发送；
     显式选择备用模型（`gpt-6.2-astra`）不能产生有效裁定；模型回复必须逐字回显候选
     摘要，否则视为审查了别的候选。
+
+    `journal_hook` 是可选回调：在真正发送前与收到原始回复后（解析/校验之前）各被
+    调用一次，供调用方先把请求状态与原始响应落盘，避免客户端中断后盲重发。
     """
     resolved_mode = normalize_mode(mode)
     # 材料本身先校验：空材料/超限在发送前就拒绝，不能靠拼装后的提示词长度兜底。
@@ -2829,6 +3294,8 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
             "cognition_model_not_primary",
             f"正式 SOL 调用必须使用指定主模型 {DEFAULT_MODEL}；本次请求是 "
             f"{requested!r}，未发送。")
+    resolved_problem_type = ""
+    needs_comparison: bool | None = None
     if resolved_mode == "CONSULT":
         # 判断事项要说清楚：没有明确问题就给出“建议”，等于让模型自己挑题目，
         # 结论无从核对。问题可以来自 --question，也可以是材料里的显式小节。
@@ -2839,6 +3306,10 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
                 "cognition_question_missing",
                 "CONSULT 缺判断事项：用 --question 写明本次要判断什么，或在材料里"
                 "加一个「## 本次问题」小节。未发送请求。")
+        # 问题类型决定提示词与校验口径：未指定时用通用模式（不按关键词分类）。
+        resolved_problem_type = resolve_consult_problem_type(
+            problem_type, question, context)
+        needs_comparison = _current_needs_comparison(resolved_problem_type)
     expected_criteria: list[str] = []
     if resolved_mode == "REVIEW":
         expected = str((candidate or {}).get("candidate_sha256") or "").strip()
@@ -2850,7 +3321,8 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
         expected_criteria = [item["id"] for item in criteria]
     prompt = build_prompt(materials, mode=resolved_mode, question=question,
                           candidate=candidate, criteria=criteria,
-                          context=context)
+                          context=context,
+                          needs_comparison=needs_comparison)
     attempts: list[dict] = []
     fallback = fallback_model(requested)
     try:
@@ -2859,7 +3331,10 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
                           api_key=api_key, base_url=base_url,
                           instructions=instructions,
                           max_output_tokens=max_output_tokens, effort=effort,
-                          expected_criteria=expected_criteria)
+                          expected_criteria=expected_criteria,
+                          problem_type=resolved_problem_type,
+                          needs_comparison=needs_comparison,
+                          journal_hook=journal_hook)
     except CognitionError as first:
         attempts.append(_attempt_facts(first, requested))
         decision = fallback_decision(first)
@@ -2875,7 +3350,10 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
                               transport=transport, api_key=api_key,
                               base_url=base_url, instructions=instructions,
                               max_output_tokens=max_output_tokens, effort=effort,
-                              expected_criteria=expected_criteria)
+                              expected_criteria=expected_criteria,
+                              problem_type=resolved_problem_type,
+                              needs_comparison=needs_comparison,
+                              journal_hook=journal_hook)
         except CognitionError as second:
             attempts.append(_attempt_facts(second, fallback))
             second.attempts = attempts
@@ -2908,6 +3386,16 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
     result["attempts_count"] = len(attempts)
     result["schema_version"] = SCHEMA_VERSION
     result["prompt_sha256"] = prompt_digest(prompt)
+    if resolved_mode == "CONSULT":
+        # 本次按哪个问题类型校验/提示词，写进记录：verify 重放原文时用同一类型。
+        # `needs_comparison` 同理——它决定架构类是否要求备选；旧记录没有该字段，
+        # 重放时按 True（严格）处理，历史口径不变。
+        result["problem_type"] = resolved_problem_type
+        result["needs_comparison"] = bool(needs_comparison)
+        # 保存判定依据原文（不在指纹输入内，指纹仍按原字段重算）：verify 用它与
+        # question/context 摘要交叉核对后重算比较意图，而不是只采信派生布尔值。
+        result["question_text"] = question
+        result["context_text"] = str(context or "")
     if resolved_mode == "REVIEW":
         expected = str((candidate or {}).get("candidate_sha256") or "").strip()
         echo = str(result.get("candidate_sha256_echo") or "").strip()
@@ -2960,7 +3448,10 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
         candidate_sha256=str(result.get("candidate_sha256") or ""),
         model=requested,
         images_sha256=str(result.get("images_sha256") or ""),
-        context=context, question=question, criteria=criteria)
+        context=context, question=question, criteria=criteria,
+        # 只有显式指定类型才进入指纹：auto 由问题文本确定，已隐含在问题摘要里；
+        # 历史记录没有该字段，指纹仍需按原八项重算。
+        problem_type=problem_type)
     result["request_key"] = request_key_from_inputs(result["request_inputs"])
     return result
 
@@ -2978,6 +3469,27 @@ def run_review(materials: str, **kwargs) -> dict:
 # ── 记录核验（不发送请求；只读判定） ───────────────────────────────────────
 RECORD_FIELDS = ("schema_version", "mode", "requested_model", "actual_model",
                  "fallback_used", "reply_sha256", "reply_text")
+
+
+def _version_tuple(value: str) -> tuple[int, ...]:
+    """把 "11.3.0" 解析成 (11, 3, 0)；无法解析时返回空元组。"""
+    parts = re.findall(r"\d+", str(value or ""))
+    return tuple(int(part) for part in parts[:3])
+
+
+def _record_is_typed(record: dict) -> bool:
+    """记录是否属于类型化契约（v11.3.0 起）。
+
+    不能只看 ``problem_type``：新记录被截断时该字段也会丢。版本 ≥ 11.3.0 或请求
+    指纹里带类型，都说明它本应带可核对原文；真正的历史记录（11.2.x）没有这些
+    字段，仍按存储值重放。
+    """
+    if _version_tuple(record.get("copilot_version"))[:2] >= (11, 3):
+        return True
+    if record.get("problem_type"):
+        return True
+    inputs = record.get("request_inputs")
+    return isinstance(inputs, dict) and bool(inputs.get("problem_type"))
 
 
 def record_problem(record: dict, *, candidate: dict | None = None,
@@ -3138,8 +3650,63 @@ def record_problem(record: dict, *, candidate: dict | None = None,
     elif raw_digest:
         # CONSULT 是建议，没有 ruling；但记录里展示的结论必须能从原文重放出来，
         # 否则“记录说推荐了 X”无法证明是 SOL 说的。
+        # 重放必须用记录里声明的问题类型：v11.2.1 记录没有该字段，按 legacy
+        # 严格九项重放；v11.3.0 类型化记录按当时的比较意图重放；11.3.1 起的记录
+        # 按灵活契约重放（不再用关键词推导比较）。声明了类型但指纹里也有类型时
+        # 两者必须一致，否则记录被改过。
+        record_type = str(record.get("problem_type") or "").strip().lower()
+        if record_type and record_type not in CONSULT_PROBLEM_TYPES:
+            problems.append(f"problem-type-invalid:{record_type}")
+            record_type = LEGACY_CONSULT_TYPE
+        current_contract = (_version_tuple(record.get("copilot_version"))
+                            >= CONSULT_FLEXIBLE_SINCE)
+        legacy_style = not current_contract
+        stored_inputs = record.get("request_inputs")
+        stored_type = ""
+        if isinstance(stored_inputs, dict):
+            stored_type = str(stored_inputs.get("problem_type") or "").strip().lower()
+        if stored_type and stored_type != record_type:
+            problems.append("problem-type-mismatch")
+        # 比较意图必须能从记录保存的原请求重算，而不是只采信 needs_comparison。
+        # 当前契约按类型确定性重算（只有 option_choice 以比较为前提）；v11.3.0 及
+        # 更早记录仍用当时的文本判定重放，原文先与请求指纹摘要核对；旧记录没有
+        # 原文时退回存储值（缺字段按严格口径），保持历史兼容。
+        stored_needs = bool(record.get("needs_comparison", True))
+        needs_comparison = stored_needs
+        question_text = record.get("question_text")
+        context_text = record.get("context_text")
+        if isinstance(question_text, str) and isinstance(context_text, str):
+            stored_inputs = (stored_inputs
+                             if isinstance(stored_inputs, dict) else {})
+            question_ok = hashlib.sha256(
+                question_text.encode("utf-8")).hexdigest() == str(
+                    stored_inputs.get("question_sha256") or "")
+            context_ok = hashlib.sha256(
+                context_text.encode("utf-8")).hexdigest() == str(
+                    stored_inputs.get("context_sha256") or "")
+            if not (question_ok and context_ok):
+                problems.append("request-text-mismatch")
+            else:
+                if current_contract:
+                    recomputed_needs = _current_needs_comparison(
+                        record_type or GENERAL_CONSULT_TYPE)
+                else:
+                    recomputed_needs = _needs_comparison_for(
+                        record_type or LEGACY_CONSULT_TYPE,
+                        question_text, context_text, None)
+                if recomputed_needs != stored_needs:
+                    problems.append("comparison-intent-mismatch")
+                needs_comparison = recomputed_needs
+        elif _record_is_typed(record):
+            # 新记录必须带可核对原文；声明了类型（或版本已进入类型化契约）却没有
+            # 原文是记录被截断/篡改，不再静默退回存储值；只有真正的旧记录才走兼容分支。
+            problems.append("request-text-missing")
         try:
-            reparsed_consult = parse_consult_output(reply_text)
+            reparsed_consult = parse_consult_output(
+                reply_text,
+                problem_type=record_type or LEGACY_CONSULT_TYPE,
+                needs_comparison=needs_comparison,
+                legacy_style=legacy_style)
         except CognitionError as exc:
             problems.append(
                 f"reply-not-parseable:{str(getattr(exc, 'code', '') or exc)}")

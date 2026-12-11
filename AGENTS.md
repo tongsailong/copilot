@@ -8,39 +8,48 @@
 Copilot 是运行于 ZCode 内的**独立认知通道**，只提供两条能力：
 
 1. **CONSULT**：任意工程阶段的一次现场咨询（问题本质、根因、方案取舍、下一步）。
-2. **FINAL REVIEW**：宣告工程 PASS/BLOCKED 前的独立裁定，只有
-   `CONTINUE` / `PASS` / `BLOCKED` 三态，绑定最终候选身份与强制完成条件。
+2. **FINAL REVIEW**：按需独立裁定（可选，不是普通任务默认门禁），只有
+   `CONTINUE` / `PASS` / `BLOCKED` 三态，发起时绑定最终候选身份与完成条件。
 
 它不登记任务、不维护状态机、不做计划与进度管理、不执行工程、不做技术决策、不替代用户授权、
 不发外部消息、不启动浏览器、不保存聊天记录。Copilot 不拥有第二套治理系统。
 
-当前基线 **v11.2.0**（SOL 直接协作）。v10.3.0 及更早的 Dot 协作/治理层已整体退役：
+当前基线 **v11.3.1**（按需独立评审 + 通用咨询默认 + 调用日志）。CONSULT 默认走通用咨询
+（不按关键词分类、不强制备选与比较），调用可靠性由 `.copilot-sol/journal/` 的发送前登记与
+原文优先落盘保证；细节分别见 `SKILL.md` §3/§8 与 `references/{consult,runtime}.md`。
+v10.3.0 及更早的 Dot 协作/治理层已整体退役：
 `dot_*`、`bridge_*`、`governance`、`cognition_*`、`review_policy`、`task_index`、
 `context_engine`、`prompt_recall`、`native_*`、`agent_policy`、`host_records` 等模块与其测试
 已删除；历史记录、`docs/` 与 `references/history.md` 只读保留，不改写、不迁移。
 
 分发文件只有：`SKILL.md`、`scripts/{sol_call,copilot_sol,candidate_identity,lib_common,copilot_stop_guard}.py`、
 `references/{consult,final-review,evidence,runtime,design-review,history,conditions}.md`（共 13 个）。
-原始验收合同 C1–C10 与 H1 事件登记见 `references/conditions.md`；C1–C10 编号/顺序/正文不可改写，
-由 `scripts/sol_call.py` 的 `ORIGINAL_CONDITIONS` 与漂移测试保证。
+原始验收合同 C1–C10、V11.3.0 版本化合同 V113-01–V113-06 与 H1 事件登记见
+`references/conditions.md`。C1–C10 是 **v11 任务的历史验收合同**，编号/顺序/正文不可改写，
+由 `scripts/sol_call.py` 的 `ORIGINAL_CONDITIONS` 与漂移测试保证；其中「宣告 PASS/BLOCKED 前
+必须 FINAL REVIEW」只描述当时任务的验收要求，不再是当前默认调用策略（当前策略见
+`SKILL.md`）。V113 合同由 `V113_CONDITIONS` 单独管理、编号不冲突，只约束 v11.3.0 任务，不自动
+成为未来任务的评审条件；`--criteria original` / `--criteria v113` 分别调用两份合同。
 
 三条不可放宽的事实：
 
 - **Copilot 没有工具**：它对工程现场的全部认知来自调用方整理的材料。
 - **CONSULT 是建议**：ZCode 可在工程中主动发起（不需要用户批准），核实后自行决定采纳与否；
-  重大不采纳需说明理由。
-- **PASS 只是工程质量判断**：不产生 COMMIT / PUSH / PR / MERGE / RELEASE / DEPLOY 授权。
+  重大不采纳需说明理由。CONSULT 不自动触发 FINAL REVIEW。
+- **没有调用就没有 SOL 裁定**：FINAL REVIEW 是可选能力，普通任务由 ZCode 自主验证并由
+  ChatGPT 产品验收即可完成；实际发起裁定时的 PASS 只是工程质量判断，不产生
+  COMMIT / PUSH / PR / MERGE / RELEASE / DEPLOY 授权。
 
 ## 2. 角色职责
 
 | 角色 | 职责 | 关键限制 |
 |---|---|---|
-| 用户 | 目标、优先级、重大取舍、**全部操作授权** | 授权只来自用户；PASS 不带来新授权 |
-| ChatGPT（用户侧） | 产品方向、业务规则、完成条件、产品验收 | Copilot 不重新定义目标、不改写条件 |
+| 用户 | **产品方向**、目标、优先级、重大取舍、**全部操作授权**、最终业务接受 | 授权只来自用户；PASS 不带来新授权 |
+| ChatGPT（用户侧） | 在用户确定的产品方向内，负责产品研究与目标/业务规则/完成条件定义、产品验收 | Copilot 不重新定义目标、不改写条件；不自行改变产品方向 |
 | ZCode 主代理 | 唯一工程执行与技术决策主体：调查、方案、实现、构建、测试、验证、交付 | 不擅自改变产品目标、业务规则或授权范围 |
 | 内置 `Explore` | 独立只读调查 | 含 `Bash`，不是只读沙箱；不注入 AGENTS.md，必须给范围与背景 |
 | 内置 `general-purpose` | 边界清晰的独立交付物 | `tools=["*"]` 并继承 MCP；不能当只读复核者 |
-| Copilot SOL | CONSULT 与 FINAL REVIEW 的认知顾问/裁定者 | 零工具、单轮；不执行工程、不做技术决策、不产生授权 |
+| Copilot SOL | 按需 CONSULT 与可选 FINAL REVIEW 的认知顾问/裁定者 | 零工具、单轮；不执行工程、不做技术决策、不产生授权 |
 
 **模型独立 ≠ Agent 独立。** 独立性由独立上下文与独立取证保证，不由模型名或 Profile 名保证。
 
@@ -102,10 +111,13 @@ Copilot 是运行于 ZCode 内的**独立认知通道**，只提供两条能力�
 ## 5. SOL 使用纪律
 
 - **CONSULT 不是审批**：发起后继续干活，不等待、不阻塞、不因等待模型停工。
+- **FINAL REVIEW 不是默认门禁**：普通任务不强制发起，CONSULT 也不自动触发；仅用户或 ChatGPT
+  明确要求独立审查，或存在架构、安全/权限/隐私、数据迁移、支付/广告链路、重大稳定性兼容性
+  等实质风险时按需发起。是否强制由任务明确要求，不自行设立审批门禁。
 - **不重复付费**：记录键 = 模式 + `materials_sha256` + `candidate_sha256` + 模型 + 图片集 +
   `--context` + `--question` + 条件清单指纹（`request_key`）；命中即复用。任一项实质变化才重问；
   `--force` 需说明变化点。
-- **REVIEW 前必须有最终工程验证**：测试/构建/运行证据先完成，再发起裁定；REVIEW 不能替代验证。
+- **发起 REVIEW 前必须有最终工程验证**：测试/构建/运行证据先完成，再发起裁定；REVIEW 不能替代验证。
 - **候选绑定**：REVIEW 缺 `candidate_sha256` 或条件清单直接拒绝发送；回复必须逐字回显候选摘要。
 - **裁定硬化**：`pass` 在条件为空、条件漏项/重复/清单外/无依据、任一条件非 `met`、或存在
   `blocking`/`major` 发现时单向降级为 `continue`；`minor`/`info` 不阻止 PASS。CONTINUE 必须
@@ -139,8 +151,8 @@ Copilot 是运行于 ZCode 内的**独立认知通道**，只提供两条能力�
 - 当前证据与未验证项：`docs/STATUS.md`
 - Skill 入口与规则：`SKILL.md`
 - CONSULT 协议：`references/consult.md`
-- FINAL REVIEW 契约：`references/final-review.md`
-- 原始验收合同与 H1：`references/conditions.md`
+- FINAL REVIEW 可选契约：`references/final-review.md`
+- 原始验收合同（历史）与 H1：`references/conditions.md`
 - 候选与证据：`references/evidence.md`
 - 运行时实现：`references/runtime.md`
 - 设计咨询：`references/design-review.md`

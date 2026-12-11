@@ -9,6 +9,141 @@
 > 仍没有 `--model` 开关。历史段落里的旧名只作事实与审计记录，不代表当前角色、模型、命令或
 > 默认配置。
 
+## v11.3.1 现场（2026-12-11，轻量化与调用可靠性）
+
+本轮按用户任务书做四项轻量化：CONSULT 默认回到通用咨询（取消关键词分类、取消由关键词推导
+比较意图、不强制备选）、SOL 调用加调用日志（发送前登记、原文优先落盘、中断不盲重发）、
+FINAL REVIEW 直接使用正常工作回报、重复规则去重。仓库仍为 `main`、HEAD `5c20e25f`（v11.2.1）
++ **未提交**的 11.3.0→11.3.1 改动；**未 COMMIT / PUSH / PR / MERGE / RELEASE / DEPLOY / Tag**。
+用户级全局 `AGENTS.md`、其它 Skill、Provider、模型路由与凭据均未修改。
+
+**本轮改动**
+
+- **CONSULT 通用模式（P0）**：`scripts/sol_call.py` 新增 `GENERAL_CONSULT_TYPE` /
+  `CONSULT_FLEXIBLE_SINCE=(11,3,1)`；`resolve_consult_problem_type` 对空/`auto` 返回
+  `general`，未知显式类型发送前拒绝；`_current_needs_comparison` 只在 `option_choice` 为真；
+  `consult_required_fields` 的通用分支只要 `judgment` + `next_steps`；`normalize_consult`
+  （重写为纯 ASCII 分隔符实现）按类型取最小字段集，架构类不再强制 `alternatives`/`tradeoffs`，
+  但一旦给出备选仍要求 ≥2 项；`build_prompt` 默认走通用契约。关键词分类器
+  `classify_consult_problem` 删除。
+- **历史重放（P0）**：`record_problem` 按记录 `copilot_version` 选择契约——v11.2.1 及更早用
+  `legacy` 严格九项、v11.3.0 用类型化 + 关键词比较判定、11.3.1 起用通用契约；旧记录仍可
+  `verify`。`request_inputs` 只在显式非 `general` 类型时增加 `problem_type`，旧八项指纹不变。
+- **调用日志（P1）**：`scripts/copilot_sol.py` 新增 `CallJournal`
+  （`copilot-sol-call-journal/v1`）与 `journal_path` / `read_journal` / `archive_journal` /
+  `unresolved_call` / `render_unresolved_call`。`consult` / `review` 发送前写 `prepared`
+  （请求指纹、`request_inputs`、材料/候选摘要、模型），发送时转 `in_flight`，**原文先落盘**
+  再解析，记录写盘后才 `completed`；失败按 `invalid` / `response_lost` / `not_sent` 归类；
+  进程被中断（Ctrl-C、宿主退出）由 `mark_interrupted` 标 `indeterminate`，已收到的原文保留。
+  同键未收敛或 `completed` 但记录缺失时拒绝自动重发（退出码 9）；
+  `--force --reason` 重试前把旧日志 `os.replace` 成时间戳文件留档。日志原子写入，不含
+  API Key / Authorization。
+- **FINAL REVIEW 成本（P2）**：`references/final-review.md` §2 改为「直接用手上的工作回报」，
+  明确不重跑已跑测试、不重新采集已有证据、不做大型材料包；四个必需小节保留为结构要求；
+  CONTINUE 后集中修复再提交一次候选。`SKILL.md` §4.2 同步口径。
+- **去重（P3）**：类型字段表以 `references/consult.md` §4 为权威（`SKILL.md` §3.3 只留摘要与
+  指针）；journal 状态机以 `references/runtime.md` §7.1 为权威（SKILL / consult / final-review
+  只留操作口径与指针）；`docs/DECISIONS.md` 为 v11.3.0 关键词语义加「已被 v11.3.1 取代」标注。
+- **版本**：`scripts/copilot_sol.py` `__version__ = "11.3.1"`；`SKILL.md` 标题与 description、
+  项目 `AGENTS.md`、`README.md`、`docs/PROJECT-CHARTER.md`、`docs/DECISIONS.md`、
+  `docs/ROADMAP.md`（新增 Phase 21，Phase 20 保留为历史）、`references/runtime.md` 同步。
+  C1–C10 与 V113 合同正文、编号、摘要未改。
+
+**验证证据**
+
+- Python 3.12：`python3 -B -m unittest discover -s tests -p 'test_*.py'` → **289 tests，OK**。
+- Python 3.10：同命令（`/var/tmp/copilot-py310`，Pillow 12.3.0）→ **289 tests，OK**。
+- 编译：3.12 与 3.10 `python3 -m compileall -q scripts` 均退出 0；`__pycache__` 已清理。
+- 新增测试：`tests/test_call_journal.py`（9 项）覆盖状态机、原文保全、未收敛阻断、`--force`
+  留档、凭据不落盘；`tests/test_collaboration_policy.py` 更新版本/通用模式/显式类型/
+  历史重放/指纹兼容断言。
+- 基线：`--baseline` 记录 13 个 Git 跟踪分发文件，`--verify-baseline` 通过。
+- 运行时同步：`--apply --allow-dirty` 写入 7 个差异文件（缺失 0 / 不同 7 → 0），**未使用**
+  `--prune`；同步后 `--check` 缺失 0 / 不同 0；13 个受管文件源码与运行时 SHA-256 逐文件相同
+  （`SKILL.md 34ba136a…`、`scripts/sol_call.py 81e06ceb…`、`scripts/copilot_sol.py 05e80580…`
+  等）；运行时 `__version__ = "11.3.1"`。
+- 运行时 4 个未受管文件仍保留且未变（`hm.txt`、`docs/CONTEXT-ENGINE.md`、
+  `docs/DECISIONS.md`、`scripts/.copilot-tasks/.dot/session.json`）；同步工具写前后快照未触发中止。
+
+**未验证事项（NOT VERIFIED）**
+
+- 本轮**零 SOL 调用**：没有真实 CONSULT / FINAL REVIEW，因此没有新的模型身份或裁定证据；
+  上游中断/响应丢失路径只有本地单测，未做真实断连注入。
+- 3.10 验证使用隔离 venv；宿主系统 3.10 仍无 Pillow。
+- ChatGPT 产品验收与用户最终接受不在本机可验证范围。
+
+## v11.3.0 现场（2026-12-11，协作架构对齐与按需独立评审）— 历史，已被 v11.3.1 取代
+
+本轮按用户任务书对齐协作职责，并把 FINAL REVIEW 从「任务强制门禁」改为按需可选能力：
+普通任务由 ZCode 自主实施、测试和验证，向 ChatGPT 提交工作回报并由其产品验收；CONSULT 与
+FINAL REVIEW 解耦。CONSULT 输出契约同时按问题类型动态化，C1–C10 历史合同逐字保留，新增独立
+编号的 V113-01–V113-06 版本化合同，全部当前版本统一到 11.3.0。仓库为 `main`、HEAD
+`5c20e25f`（v11.2.1）+ 未提交 11.3.0 改动；**未 COMMIT / PUSH / PR / MERGE / RELEASE / DEPLOY /
+Tag**。用户级全局 `AGENTS.md`、其它 Skill、Provider、模型路由与凭据均未修改。
+
+**本轮改动**
+
+- **按需 REVIEW（V113-02）**：`SKILL.md` §4.1（何时发起）与 §4.8（不发起时的完成口径）、
+  `references/final-review.md` 标题与 §1/§9、`references/conditions.md` 顶部策略声明、项目
+  `AGENTS.md`、`docs/PROJECT-CHARTER.md`、`docs/DECISIONS.md`、`README.md` 统一为可选口径；
+  §4.1 进一步把「A. 用户或 ChatGPT 明确要求」与「B. ZCode 按风险自行判断」拆开并声明二者不等同，
+  任务收尾/PARTIAL/规模较大本身不触发；实质分歧只有在“审查能显著降险”同时成立时才作为发起理由；§4.3 明确 CONTINUE 不是工程停止命令，§3.4 明确
+  CONSULT 调用失败也不构成执行门禁；`copilot_stop_guard.py` 保持惰性（读 stdin 至 EOF、exit 0），
+  无 Hook/提醒式隐式门禁（测试覆盖）。
+- **CONSULT 类型化（V113-03）**：`scripts/sol_call.py` 新增 `CONSULT_PROBLEM_TYPES`
+  （`root_cause` / `option_choice` / `architecture` / `security` / `simple`）与 `legacy` 重放类型、
+  `CONSULT_TYPE_FIELDS`、`classify_consult_problem`、`resolve_consult_problem_type`、
+  `consult_output_contract`，`normalize_consult` / `parse_consult_output` 按类型取最小必填字段；
+  `scripts/copilot_sol.py` 新增 `--problem-type`（`auto` + 5 类型），提示词声明类型与契约；
+  **架构类“是否比较路线”按问题文本判定（`consult_needs_comparison`），提示词与校验共用**：
+  要求比较时才强制 `alternatives`≥2 与 `tradeoffs`，不比较时单一路线合格；回复若给备选必须
+  ≥2 项。该布尔值写入记录 `needs_comparison`，`verify` 按记录重放（旧记录缺省按严格）；
+  `problem_type` 仅在显式指定（非 `auto`）时进入 `request_inputs`，历史八项指纹仍可复算；
+  `references/consult.md` §4 改为按类型表，`SKILL.md` §3.3 同步。根因不确定但未写 `unverified`
+  说明时拒绝消费（`cognition_consult_incomplete`）。
+- **版本化合同（V113-04）**：`V113_CONDITIONS`、`V113-CONTRACT-SHA256`
+  （`1429dfd3…e83d9b`）、`--criteria v113`、`criteria --contract v113`；C1–C10 正文、编号、顺序与
+  `CONTRACT-SHA256`（`1c64ffac…ef9edf7`）逐字不变；两份合同混用被拒
+  （`contract-mixed-contracts`），任一保留编号要求整套按原顺序逐字使用。
+- **证据安全能力（V113-05）** 全部保留，未降级：候选 SHA-256 绑定、评审前后重采集、候选漂移使
+  裁定失效、条件逐项核验、原始回复与 SHA-256 留存、`requested_model`/`actual_model`/`fallback`
+  核验、主模型专用、兜底不算 PASS、无效 PASS 单向降级、`verify` 重放原文、请求指纹去重、
+  用户授权与 SOL 结论分离。
+- **版本统一（V113-06）**：`scripts/copilot_sol.py` `__version__ = "11.3.0"`；`SKILL.md` 标题与
+  description 11.3.0；项目 `AGENTS.md` 基线 v11.3.0（修复旧版本漂移）；`README.md`、
+  `docs/PROJECT-CHARTER.md`、`docs/DECISIONS.md`、`docs/ROADMAP.md`、`references/runtime.md` 同步；
+  `manifests/source-baseline.sha256` 重建为 13 个 Git 跟踪分发文件；新增
+  `tests/test_collaboration_policy.py`（版本、可选 REVIEW、历史合同、V113、类型契约、指纹兼容、
+  无隐式裁定）。
+
+**验证证据**
+
+- Python 3.12：`python3 -B -m unittest discover -s tests -p 'test_*.py'` → **269 tests，OK**。
+- Python 3.10：同等命令（`python3.10` + 隔离 venv 内的 Pillow 12.3.0）→ **269 tests，OK**。
+- 编译：`python3 -m compileall -q scripts` 与 3.10 compileall 均退出 0；生成的 `scripts/__pycache__`
+  已清理，不入候选。
+- 合同：`criteria --contract original --json` 复算 `1c64ffac…`（10 条）；
+  `criteria --contract v113 --json` 复算 `1429dfd3…`（6 条），`contract_ok=true`。
+- 跨版本与复用边界（本地取证，非真实模型调用）：v11.2.1（HEAD）代码生成的 REVIEW 记录（stub
+  transport，明确标注非真实调用）被当前 `verify` 读取后 `valid=true`；绑定旧候选的真实第三轮
+  记录在当前现场 `verify` 得到 `live:candidate-changed`；auto 与 legacy 请求指纹同键、显式
+  `problem_type` 另键，记录级 `find_reusable` 命中随之区分。
+- 运行时同步：`--apply --allow-dirty --allow-downgrade`（运行时为上一轮误标的 12.0.0，本次以源
+  11.3.0 为准显式纠正版本），写入 7 个差异文件、**未使用** `--prune`；同步后 `--check` 缺失 0 /
+  不同 0；`--baseline` 记录 13 个 Git 跟踪分发文件，`--verify-baseline` 通过；13 个受管文件源码与
+  运行时 SHA-256 **逐文件相同**；运行时 `__version__ = "11.3.0"`。
+- 4 个未受管文件同步前后未变（同步工具对其写前后快照，任何变化即中止）：
+  `hm.txt adf447cb…`、`docs/CONTEXT-ENGINE.md 382a4774…`、`docs/DECISIONS.md b04a3a32…`、
+  `scripts/.copilot-tasks/.dot/session.json d0efee97…`；mtime 均早于本次同步。
+
+**未验证事项（NOT VERIFIED）**
+
+- 本任务要求的一次真实 SOL FINAL REVIEW 在候选冻结后单独发起；调用记录、`requested_model` /
+  `actual_model` / `fallback` 与原始回复 SHA-256 见交付回报，本文件不预写裁定。
+- 主模型可用性与上游行为依赖本机 CPA；本轮只按实际调用如实记录，不把配置名当作身份证据。
+- 宿主系统 Python 3.10 未安装 Pillow；3.10 验证使用隔离 venv，未做系统级安装。
+- ChatGPT 产品验收与用户最终接受不在本机可验证范围。
+
 ## v11.2.0 现场（2026-12-11，自主推进与同步边界）
 
 本轮目标是让 Copilot 成为 ZCode 的自主工程推进顾问：CONSULT 可主动发起、正常工作回报
