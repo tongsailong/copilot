@@ -20,7 +20,14 @@ import candidate_identity as CI  # noqa: E402
 def git(root: str, *args: str) -> str:
     proc = subprocess.run(["git", "-C", root] + list(args),
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          check=True)
+                          check=False)
+    if proc.returncode != 0:
+        # 带上 stderr：只报退出码时，CI 与本地环境差异（例如 clone 出的子模块
+        # 没有配置身份）无法定位。
+        raise RuntimeError(
+            "git %s 失败（%d）：%s" % (
+                " ".join(args), proc.returncode,
+                proc.stderr.decode("utf-8", errors="replace").strip()))
     return proc.stdout.decode("utf-8", errors="replace").strip()
 
 
@@ -884,9 +891,20 @@ class SymlinkIndexModeTests(_StateRepoCase):
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         return clone
 
-    def _new_path_repo(self, mode: str, name: str) -> str:
-        """新增路径：物理文件是普通文件，内容等于链接目标串。"""
-        root = self._repo()
+    def _new_path_repo(self, mode: str, name: str, base: str = "") -> str:
+        """新增路径：物理文件是普通文件，内容等于链接目标串。
+
+        `base` 给定时从该仓库 `clone`（clone 保留同一 HEAD），用于构造只在
+        index 模式上不同的两个候选；否则新建一个独立仓库。两个独立仓库的
+        `init` 提交会因时间戳不同而有不同 HEAD，摘要必然不同。
+        """
+        if base:
+            root = os.path.join(self.base, name)
+            git(self.base, "clone", "-q", "--no-hardlinks", base, root)
+            git(root, "config", "user.email", "t@example.com")
+            git(root, "config", "user.name", "tester")
+        else:
+            root = self._repo()
         git(root, "config", "core.symlinks", "false")
         self._write(root, "new.txt", "target\n")
         oid = subprocess.run(
@@ -944,9 +962,16 @@ class SymlinkIndexModeTests(_StateRepoCase):
         self.assertEqual(CI.index_worktree_mixed(root), ["new.txt"])
 
     def test_new_path_alias_shares_digest_but_gate_rejects_symlink(self):
-        """F1 回归：同一内容可暂存成 100644/120000，摘要相同、提交对象不同。"""
-        regular = self._new_path_repo("100644", "regular-alias")
-        symlink = self._new_path_repo("120000", "symlink-alias")
+        """F1 回归：同一内容可暂存成 100644/120000，摘要相同、提交对象不同。
+
+        两个候选必须共享同一 HEAD（一个仓库 clone 出两份），否则 `init` 提交
+        的时间戳差异会让摘要必然不同，这个断言就变成碰运气的同秒竞态。
+        """
+        base = self._repo()
+        regular = self._new_path_repo("100644", "regular-alias", base=base)
+        symlink = self._new_path_repo("120000", "symlink-alias", base=base)
+        self.assertEqual(git(regular, "rev-parse", "HEAD"),
+                         git(symlink, "rev-parse", "HEAD"))
         self.assertEqual(CI.capture(regular)["candidate_sha256"],
                          CI.capture(symlink)["candidate_sha256"])
         self.assertEqual(CI.index_worktree_mixed(regular), [])
@@ -1300,6 +1325,13 @@ class NestedSubmoduleTests(_StateRepoCase):
         if init:
             git(root, "-c", "protocol.file.allow=always", "submodule",
                 "update", "--init", "--recursive")
+            # `submodule update` 是 clone：不继承源仓库的本地身份；宿主没有
+            # 可用身份时（例如空 GECOS 的账号）git 会以退出码 128 拒绝提交。
+            # 显式配置，避免测试依赖运行环境。
+            for name in ("sub", os.path.join("sub", "nested")):
+                checkout = os.path.join(root, name)
+                git(checkout, "config", "user.email", "t@example.com")
+                git(checkout, "config", "user.name", "tester")
         return root
 
     def test_nested_clean_is_safe(self):
