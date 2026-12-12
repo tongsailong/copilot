@@ -1,6 +1,7 @@
 """C11/C12/C13 契约：原始条件单一来源、发送前自检、强制重跑理由与请求复用。"""
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -462,6 +463,29 @@ class ReuseTests(unittest.TestCase):
                 candidate_sha=candidate["candidate_sha256"],
                 model="gpt-6.2-sol", request_key=fallback["request_key"],
                 images_sha=str(fallback.get("images_sha256") or "")))
+
+    def test_reasoning_config_cannot_be_reused_when_downgraded(self):
+        # effort 不进指纹，命中前必须仍通过当前记录校验：异常档位 / 自报独立验证都不复用。
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = make_repo(tmp)
+            record = self._record(candidate, REVIEW_MATERIALS)
+            for name, mutate in (
+                ("effort", lambda rec: rec.update(reasoning_effort="medium")),
+                ("independent", lambda rec: rec["reasoning_evidence"].update(
+                    actual_effort_independently_verified=True)),
+            ):
+                broken = copy.deepcopy(record)
+                mutate(broken)
+                out = os.path.join(tmp, f"out-{name}")
+                os.makedirs(out)
+                CS.write_record(out, broken)
+                self.assertIsNone(CS.find_reusable(
+                    out, mode="REVIEW",
+                    materials_sha=broken["materials_sha256"],
+                    candidate_sha=candidate["candidate_sha256"],
+                    model="gpt-6.2-sol", request_key=broken["request_key"],
+                    images_sha=str(broken.get("images_sha256") or "")),
+                    f"{name}: 异常推理记录不得复用")
 
 
 if __name__ == "__main__":

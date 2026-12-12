@@ -3,6 +3,10 @@
 CONSULT 是 Copilot 在任意工程阶段提供的一次认知咨询。它解决**问题**，不是审批节点，
 不改变执行主体，不产生授权。
 
+接口基线：ChatGPT 自定义指令 V5.4 / ZCode 全局规范 V10.8.0。V10.8.0 起「首次进入 PARTIAL
+必须发起 CONSULT」由 ZCode 负责检测与触发；Copilot 不为有效请求另设风险门槛或人工审批，
+也不监控 ZCode、不注册 Hook、不做后台巡检。
+
 ## 1. 定位
 
 - **不是门禁**：不存在「先 CONSULT 才能继续」的规则；发起与不发起都不影响工程推进。
@@ -33,7 +37,7 @@ CONSULT 是 Copilot 在任意工程阶段提供的一次认知咨询。它解决
 
 ## 3. 材料模板（CONSULT_REQUEST 六段）
 
-一次合格的 CONSULT 材料至少包含六段（V5.3 的 CONSULT_REQUEST）。ZCode 的 REPORT 九项已经
+一次合格的 CONSULT 材料至少包含六段（V5.4 的 CONSULT_REQUEST）。ZCode 的 REPORT 九项已经
 覆盖大部分内容，整段复用即可，不另做大型材料包。
 
 | 段 | 内容 | 可复用的 REPORT |
@@ -123,7 +127,7 @@ python3 scripts/copilot_sol.py consult --materials m.md \
 
 ## 4. 合格答复的判据（CONSULT_RESPONSE 九项 + 按需类型）
 
-11.5.0 起，新调用按 V5.3 的 CONSULT_RESPONSE 九项校验（`copilot-sol-consult/v2`）：
+11.5.0 起，新调用按 V5.4 的 CONSULT_RESPONSE 九项校验（`copilot-sol-consult/v2`）：
 `assessment` / `root_cause` / `challenges` / `options` / `recommendation` / `risks` /
 `evidence_gaps` / `next_actions` / `user_decision`。默认是**通用咨询**
 （`problem_type=general`）：工具不按关键词给问题分类，也不由关键词推导「要不要比较」；
@@ -147,6 +151,12 @@ python3 scripts/copilot_sol.py consult --materials m.md \
 
 - 结论区分事实（EXECUTED / 材料中已核对）、执行报告（REPORTED）、推断（INFERENCE）、假设
   （ASSUMPTION）与未知（NOT_VERIFIED）；无法确认的写进 `evidence_gaps`。
+- **证据不足应写 `evidence_gaps`**：`assessment` 或 `root_cause` 真的声明「材料不足 / 无法判断 /
+  证据不足」却把 `evidence_gaps` 留空时，记录 `quality_hints=["evidence-gaps-absent"]` 作为
+  **诊断提示**，不拒收——说「判断不了」而不说缺什么，缺口由 ZCode 在消费时核对补问。不硬拒的
+  原因：自由文本关键词无法可靠区分否定用法、带结论的局部保留与真正的未回答，硬拒会误杀。
+- **篇幅与问题规模匹配**（V10.8.0）：不为填满九项扩写，也不复述材料原文；结论先行，依据只写
+  支撑判断所必需的部分。简单问题的合格答复可以很短。
 - **不强制备选**：只在确实需要比较方案时才给多条路线；单一路线可行时直接给推荐结论。
   一旦给出 `options` 就至少两项——单项「备选」既不是比较，也无法核对取舍。
   **不得为满足格式编造方案、根因、风险或依据**。
@@ -157,7 +167,7 @@ python3 scripts/copilot_sol.py consult --materials m.md \
   与验证结果；CONSULT 是建议不是审批，也不自动触发 FINAL REVIEW。
 - 视觉问题仍必须有真实像素（§3「视觉问题必须有真实像素」），文字材料不得冒充「已看画面」。
 - 历史重放只用于复验，不影响新调用：v11.2.1 记录按严格九项契约；v11.3.0 记录按当时的类型化
-  契约（含关键词比较判定）；11.3.1 起的记录按通用契约；11.5.0 起按九项契约（V5.3 字段一致）。
+  契约（含关键词比较判定）；11.3.1 起的记录按通用契约；11.5.0 起按九项契约（V5.4 字段一致）。
   `copilot-sol-consult/v1` 回复仍按原规则解析，v1 字段名（`judgment` / `next_steps` /
   `unverified` 等）只在重放旧记录时出现。记录里的 `problem_type` / `needs_comparison` 与
   原文摘要绑定，`verify` 会从原请求重算；实现细节见 `references/runtime.md`。

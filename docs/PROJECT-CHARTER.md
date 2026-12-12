@@ -1,23 +1,27 @@
-# 项目章程：Copilot × ZCode × SOL 协作系统（v11.5.1）
+# 项目章程：Copilot × ZCode × SOL 协作系统（v11.6.0）
 
 本文件固定协作职责，不随阶段推进变化；能力与进度见 `ROADMAP.md`、`STATUS.md`。
-现行协作基线是用户要求、ChatGPT 自定义指令 V5.3 与用户级 `AGENTS.md` V10.5.0；本仓库不保存其
+现行协作基线是用户要求、ChatGPT 自定义指令 V5.4 与用户级 `AGENTS.md` V10.8.0；本仓库不保存其
 副本、不维护版本映射，只按其中的接口字段适配（见 `SKILL.md` §1.1）。
 
-## 角色分工（v11.5.1）
+## 角色分工（v11.6.0）
 
 | 角色 | 负责 | 边界 |
 |---|---|---|
 | **用户** | **产品方向**、业务目标、优先级、重大取舍与**全部操作授权** | 最终业务接受权；授权只来自用户 |
 | **ChatGPT（用户侧）** | 在用户确定的产品方向内，负责需求与市场研究、产品与业务判断、目标与完成条件定义、方案与风险判断、传达用户已授予的授权，并按 PRODUCT ACCEPTANCE 七项（STATUS / TASK / CANDIDATE / ACCEPTANCE_RESULTS / EVIDENCE_ASSESSMENT / REMAINING / DECISION）做产品验收；判断是否需要额外独立技术审查 | 不自行改变产品方向；不假装拥有本地执行能力；不包办工程技术步骤；产品验收不冒充测试或独立审查；以六段 TASK 下达任务、按九项 REPORT 收集证据并按 PRODUCT ACCEPTANCE 七项验收 |
-| **ZCode 原生 Agent** | **唯一工程执行者与技术决策主体**：自主整体规划、连续执行、现场调查、方案选择、实施、调试、测试、修复、验证、交付；对技术路线与结果负责 | 不改变业务目标与规则；不扩大授权；高风险动作须授权；普通任务自主验证并按九项 REPORT 向 ChatGPT 回报 |
-| **Copilot CONSULT** | 任意阶段的一次现场认知咨询：材料直接复用 ZCode REPORT 的六段 CONSULT_REQUEST，输出九项 CONSULT_RESPONSE（`assessment` / `root_cause` / `challenges` / `options` / `recommendation` / `risks` / `evidence_gaps` / `next_actions` / `user_decision`）；默认通用模式不按关键词分类、不强制备选；`next_actions` 与 ChatGPT `NEXT_ACTIONS` 同义 | 零工具、单轮、advisory；不执行工程、不做技术决策、不写状态、不产生授权；不为满足格式编造备选、根因或没有实际价值的挑战与风险；不自动触发 REVIEW |
+| **ZCode 原生 Agent** | **唯一工程执行者与技术决策主体**：自主整体规划、连续执行、现场调查、方案选择、实施、调试、测试、修复、验证、交付；对技术路线与结果负责；首次进入 PARTIAL 时按 V10.8.0 强制发起 SOL CONSULT 并核验调用身份 | 不改变业务目标与规则；不扩大授权；高风险动作须授权；普通任务自主验证并按九项 REPORT 向 ChatGPT 回报 |
+| **Copilot（调度与取证）** | CONSULT / FINAL REVIEW 的调度、材料组织、候选与请求绑定、模型身份 / fallback / 推理强度核验、原始结果与 SHA-256 留存、重复调用去重、运行时同步 | 零工具、单轮；不执行工程、不做技术决策、不写任务状态、不产生授权；对 ZCode 发起的有效 CONSULT 请求不增加风险门槛或人工审批；不承担任务治理 |
+| **SOL（`gpt-6.2-sol`）** | 独立认知顾问与工程审查者：CONSULT 九项建议、FINAL REVIEW 三态裁定 | 只来自本机 CPA；正式路径显式 `reasoning.effort=high`；建议与裁定都不构成审批或操作授权 |
+| **Dot（本仓库外）** | 任务治理、跟踪、PARTIAL 续跑与收口 | 不在本仓库实现；Copilot 不重新承担其任务治理职责，也不新增任务状态机 |
+| **Copilot CONSULT** | 任意阶段的一次现场认知咨询：材料直接复用 ZCode REPORT 的六段 CONSULT_REQUEST，输出九项 CONSULT_RESPONSE（`assessment` / `root_cause` / `challenges` / `options` / `recommendation` / `risks` / `evidence_gaps` / `next_actions` / `user_decision`）；默认通用模式不按关键词分类、不强制备选；证据不足应写 `evidence_gaps`（缺失只记 `quality_hints` 诊断提示，不拒收）；篇幅与问题规模匹配；`next_actions` 与 ChatGPT `NEXT_ACTIONS` 同义 | 零工具、单轮、advisory；不执行工程、不做技术决策、不写状态、不产生授权；不为满足格式编造备选、根因或没有实际价值的挑战与风险；不自动触发 REVIEW |
 | **Copilot FINAL REVIEW（可选）** | 按需发起的独立审查：用户/ChatGPT 明确要求，或核心架构、安全/隐私/权限、数据迁移、支付/广告链路、重大稳定性兼容性等实质风险时，以五段 REVIEW_REQUEST 绑定最终候选身份与完成条件，输出九项 REVIEW_RESPONSE（`status` / `review_scope` / `candidate` / `findings` / `must_fix` / `recommendations` / `not_verified` / `residual_risks` / `SOL_IDENTITY`），只出 `PASS`/`PARTIAL`/`BLOCKED`；评审范围按风险选择，不扩大范围、不重跑仍有效的测试 | 不是普通任务默认门禁；未发起即无 SOL 裁定；不替代测试/构建/真机证据；`PASS` 不产生 COMMIT/PUSH/PR/MERGE/RELEASE/DEPLOY 授权；`SOL_IDENTITY` 由工具记录，模型自述不作身份证据 |
 | **DesignWise** | 设计方法与设计质量规范 Skill | 不替用户或 ChatGPT 作业务取舍；Copilot 不重复建设其工作流 |
 
-**没有第三方治理角色。** Dot 协作与任务治理、G4 只读复核、原生多轮 Reviewer、Reviewer 固定
-角色、任务状态机、发送许可/租约、浏览器桥、跨会话交接均已退役；历史记录只读保留，不得把历史
-状态改写成当前事实，也不得据历史记录推断当前授权。
+**没有第二套治理系统。** Dot 协作与任务治理、G4 只读复核、原生多轮 Reviewer、Reviewer 固定
+角色、任务状态机、发送许可/租约、浏览器桥、跨会话交接均不在本仓库实现；任务治理归 Dot，
+Copilot 只做独立认知与工程审查。历史记录只读保留，不得把历史状态改写成当前事实，也不得据
+历史记录推断当前授权。
 
 **边界原则**：Copilot 不做任务管理。任务由 ZCode 自主推进，目标与完成条件由用户与 ChatGPT
 定义；Copilot 只在需要认知时被调用；FINAL REVIEW 只在用户/ChatGPT 明确要求或存在重大风险
@@ -35,12 +39,16 @@
    有效，候选实质变化后旧 PASS 不沿用；没有发起就没有 SOL 裁定。
 4. 模型身份以运行期回显为准（`requested_model == actual_model` 且 `fallback=false`）；
    兜底结果不算有效裁定；不得用模型自述、配置名或旧记录冒充主模型调用。
-5. 证据分层独立：代码事实、构建产物、自动化测试、真实运行、独立判断、执行报告互不替代；
+5. 推理强度固定为 `reasoning.effort=high`（`mode=standard`），CONSULT 与 FINAL REVIEW 一致：
+   出站请求显式携带并在构造层、传输前各校验一次；证据分层记录为 `request`（请求参数已验证）
+   或 `request+echo`（上游回显一致），回显与 reasoning tokens 都不构成对上游实际算力的独立
+   验证，`actual_effort_independently_verified` 恒为 False。
+6. 证据分层独立：代码事实、构建产物、自动化测试、真实运行、独立判断、执行报告互不替代；
    执行报告不得被描述成独立验证。
-6. 源码仓库是唯一真源；运行时目录只由 `scripts-sync/sync_runtime.py` 单向下发。
-7. 真实外部调用、提交、推送、发布、部署均需明确授权；不设人为轮次 / Token / 费用阈值作为
+7. 源码仓库是唯一真源；运行时目录只由 `scripts-sync/sync_runtime.py` 单向下发。
+8. 真实外部调用、提交、推送、发布、部署均需明确授权；不设人为轮次 / Token / 费用阈值作为
    停止条件，但 SOL 调用属任务运行成本，需遵守服务商门禁。
-8. 历史审计、裁决、证据与 SHA-256 只增不改；退役材料明确标注为历史，不因清理名称而删除。
+9. 历史审计、裁决、证据与 SHA-256 只增不改；退役材料明确标注为历史，不因清理名称而删除。
 
 ## 统一三态
 

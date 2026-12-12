@@ -24,7 +24,7 @@ import sys
 import candidate_identity as CI
 import sol_call as SC
 
-__version__ = "11.5.1"
+__version__ = "11.6.0"
 
 DEFAULT_OUT = ".copilot-sol"
 TIMEOUT_DEFAULT = SC.DEFAULT_TIMEOUT
@@ -96,7 +96,7 @@ def load_criteria(path: str) -> list[dict]:
 
     特殊值 `original` 表示原始合同 C1–C10，`v113` 表示 V11.3.0 版本化合同
     （两者唯一合法来源都在 `sol_call.py`，分别管理）。自定义文件的编号由任务
-    自行定义：V5.3 的 ACCEPTANCE 就按 C1、C2、C3 编号，因此文件里的 C1..Cn 不再
+    自行定义：V5.4 的 ACCEPTANCE 就按 C1、C2、C3 编号，因此文件里的 C1..Cn 不再
     被当作保留编号比对；只有显式 `--criteria original` / `--criteria v113` 才绑定
     历史合同正文，并由 `validate_contract_criteria` 逐字校验。
     """
@@ -500,6 +500,23 @@ def _invalid_reasons(record: dict) -> list[str]:
     return reasons or ["未通过有效性校验"]
 
 
+def _reasoning_lines(record: dict) -> list[str]:
+    """推理强度证据分层：请求参数已验证 ≠ 上游实际算力已独立验证。"""
+    effort = record.get("reasoning_effort")
+    evidence = record.get("reasoning_evidence")
+    if isinstance(evidence, dict):
+        level = str(evidence.get("level") or "")
+        echo = evidence.get("upstream_echo") or {}
+        if level == "request+echo":
+            return [f"- 推理强度：{effort}（请求参数已验证；上游回显 "
+                    f"effort={echo.get('effort')}/mode={echo.get('mode')} 一致——"
+                    "回显只证明服务端接受了该参数，不等于对上游实际算力的独立验证）"]
+        return [f"- 推理强度：{effort}（仅请求参数已验证：出站请求显式携带 high 并绑定"
+                " request_sha256；上游未回显 effort/mode，未做上游验证）"]
+    # 历史记录（11.6.0 之前）没有证据分层字段：照原样展示回显，不追加新主张。
+    return [f"- 推理强度：{effort}（回显 {record.get('reasoning_resolved')}）"]
+
+
 def render_markdown(record: dict) -> str:
     mode = str(record.get("mode") or "CONSULT")
     verdict = str(record.get("verdict") or "").upper()
@@ -521,11 +538,12 @@ def render_markdown(record: dict) -> str:
              f"- 请求模型：{record.get('requested_model') or ''}",
              f"- 实际模型：{record.get('actual_model') or ''}",
              f"- fallback：{record.get('fallback_used')}",
-             f"- 推理强度：{record.get('reasoning_effort')} "
-             f"（回显 {record.get('reasoning_resolved')}）",
+             *_reasoning_lines(record),
              f"- 零工具：{record.get('zero_tool')}",
              f"- 尝试次数：{record.get('attempts_count')}",
              f"- 响应 ID：{record.get('response_id') or ''}",
+             f"- 请求摘要：{record.get('request_sha256') or ''}",
+             f"- 回复摘要：{record.get('reply_sha256') or ''}",
              f"- 材料摘要：{record.get('materials_sha256') or ''}"]
     if record.get("candidate_sha256"):
         lines.append(f"- 候选摘要：{record.get('candidate_sha256')}")
@@ -591,10 +609,14 @@ def render_markdown(record: dict) -> str:
                           "用户单独授权。", ""]
     else:
         if "assessment" in record:
-            # V5.3 CONSULT_RESPONSE 形态（11.5.0 起）。
+            # V5.4 CONSULT_RESPONSE 形态（11.5.0 起）。
             lines += ["", f"**独立判断**：{record.get('assessment') or ''}", "",
                       f"**根因**：{record.get('root_cause') or ''}", "",
                       f"**推荐方案**：{record.get('recommendation') or ''}", ""]
+            if record.get("quality_hints"):
+                lines.append(
+                    f"- 质量提示：{'、'.join(record['quality_hints'])}（诊断提示，"
+                    "不阻塞消费；消费方须核对 `evidence_gaps` 是否列全缺失证据）")
             lines += ["## 建议的下一步（next_actions）", ""]
             lines += _bullets(record.get("next_actions") or [])
             for key, label in (("challenges", "对现有假设与方案的挑战"),
@@ -755,6 +777,12 @@ def print_summary(record: dict, paths: tuple[str, str]) -> None:
           f"fallback={record.get('fallback_used')} "
           f"attempts={record.get('attempts_count')} "
           f"latency={record.get('latency_ms')}ms")
+    evidence = record.get("reasoning_evidence")
+    if isinstance(evidence, dict):
+        print(f"reasoning_effort={record.get('reasoning_effort')} "
+              f"evidence={evidence.get('level')} "
+              f"upstream_echo_matched={evidence.get('upstream_echo_matched')} "
+              "(请求参数已验证；不构成上游实际算力的独立验证)")
     if mode == "REVIEW":
         if record.get("ruling_valid"):
             print(f"verdict={record.get('verdict')} valid=True")
@@ -791,6 +819,9 @@ def print_summary(record: dict, paths: tuple[str, str]) -> None:
                 print(f"root_cause: {record['root_cause']}")
             if record.get("recommendation"):
                 print(f"recommendation: {record['recommendation']}")
+            if record.get("quality_hints"):
+                print("quality_hints: " + ", ".join(record["quality_hints"])
+                      + "（诊断提示，不阻塞消费；由 ZCode 核对缺口是否列全）")
         else:
             print(f"judgment: {record.get('judgment') or ''}")
             if record.get("essence"):
@@ -1315,7 +1346,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
             problems.append(f"{exc.code}: {exc.detail}")
             rows = []
         # 只有显式选择历史合同（original / v113）才逐字校验正文；任务自定义条件
-        # 文件（如 V5.3 ACCEPTANCE 的 C1..Cn）由任务书定义，不套用历史合同文本。
+        # 文件（如 V5.4 ACCEPTANCE 的 C1..Cn）由任务书定义，不套用历史合同文本。
         if rows and criteria_arg.lower() in SC.CONTRACT_MODES:
             problems += [f"criteria: {item}"
                          for item in SC.criteria_contract_problems(rows)]
@@ -1326,7 +1357,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         "mode": contract_name,
         "count": len(rows),
         "criteria_sha256": SC.criteria_identity(rows) if rows else "",
-        # 只有显式选择保留合同才有合同摘要；自定义条件（V5.3 ACCEPTANCE 的
+        # 只有显式选择保留合同才有合同摘要；自定义条件（V5.4 ACCEPTANCE 的
         # C1..Cn）由任务书定义，不能显示成 C1–C10 的摘要。
         "contract_sha256": (SC.contract_by_name(contract_name)["sha256"]
                             if contract_name in SC.CONTRACT_MODES else ""),
