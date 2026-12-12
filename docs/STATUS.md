@@ -9,6 +9,75 @@
 > 仍没有 `--model` 开关。历史段落里的旧名只作事实与审计记录，不代表当前角色、模型、命令或
 > 默认配置。
 
+## v11.7.0 现场（2026-12-12，按需触发机制优化）
+
+把 SOL 触发从「工程任务驱动」收敛为「实质性认知价值驱动」。仓库 `main`，HEAD `f8e871a`
+（v11.6.0，与 `origin/main` 一致）+ **未提交**的 v11.7.0 改动；**未 COMMIT / PUSH / PR /
+MERGE / RELEASE / DEPLOY / Tag**；未改用户级全局 `AGENTS.md`（V10.8.0）、ChatGPT 自定义指令、
+其它 Skill、Provider、模型路由与凭据，也未改 `~/.zcode/cli/config.json`。
+
+**触发链路真实结论（C1）**
+
+- 仓库内**不存在代码层自动触发**：`~/.zcode/cli/config.json` 的 `hooks.events` 为空；
+  `scripts/copilot_stop_guard.py` 是恒 `return 0` 的空操作；`scripts/copilot_sol.py` 只有在显式
+  `consult` / `review` 子命令下才调用模型。没有路由表、评分器、关键词匹配或条件触发器可「收敛」。
+- 实际触发链 = **Skill 元数据（`description` + `when_to_use`）+ 全局/项目 `AGENTS.md` 规则 +
+  ZCode 自身判断**。ZCode 技能清单只展示 `- name: description - when_to_use (file: path)`，
+  合并后**截断到 250 字符**（`slice(0,249)+"..."`）；清单无关键词匹配，加载与否由模型自读元数据
+  判断。
+- **误触发根因**：v11.6.0 的 `description` 长 555 字符，前 250 字符只写了能力概述（「在任意工程
+  阶段发起 SOL 现场 CONSULT / 按需 REVIEW」），全部反向排除落在可见窗口之外。模型只能看到
+  「任意阶段可发起」，于是把规模大、含工程关键词、进入某阶段的任务也当作可咨询对象。
+- 修正方式是最小化的：把正负触发规则前置进前 250 字符，并同步正文与 `references/`；**未新增
+  Hook、路由、评分系统或治理角色**（C7）。
+
+**本轮改动**
+
+- `SKILL.md`：`description` 由 555 字符压到 344 字符，前 250 字符同时含「明确要求 / 实质性 /
+  重大方案分歧 / 首次进入 PARTIAL」与「普通开发 / Bug 修复 / UI / 常规重构 / 性能优化 /
+  测试失败修复 / 任务规模 / 复杂度 / 关键词」两侧；`when_to_use` 改为 ①–⑤ 正负清单；标题改
+  `copilot：SOL 按需协作（v11.7.0）`；§2 收敛为三类正向条件 + 单一判断标准「是否存在实质性认知
+  缺口，以及独立咨询是否可能改变当前决策或行动」；§3.1 列 5 条按需条件与 9 条显式禁止自动触发
+  的表述；§3.4 补「首次 PARTIAL 的强制 CONSULT 不受普通去重拦截」；§4.1 补禁止的 REVIEW 触发。
+- `references/consult.md` §2 由信号表改为「何时发起（按需）」：判断标准、正向条件表、同一组
+  反向排除、重复咨询规则与失败如实记录。
+- `references/final-review.md`：引言显式禁止「任务完成后 / CONSULT 完成后 / 为取得 SOL PASS /
+  为补全治理流程」自动 REVIEW，并声明 `CONSULT` 与 `FINAL REVIEW` 独立判断、不自动升级。
+- 版本与记录：`scripts/copilot_sol.py` `__version__ = "11.7.0"`；`AGENTS.md` 基线段与 v11.7.0
+  变更段；`README.md` 版本演进行；`docs/PROJECT-CHARTER.md` 标题与触发原则；
+  `docs/ROADMAP.md` Phase 28；`docs/DECISIONS.md` 五条新决策；`SECURITY.md`、`references/runtime.md`。
+- 测试：`tests/test_collaboration_policy.py` 版本断言升至 11.7.0，新增 `TriggerPolicyTests`
+  8 项（250 字符窗口双向覆盖、认知缺口判断、9 条反向排除、首次 PARTIAL 例外、重复咨询需新证据、
+  REVIEW 无自动触发、REVIEW 与 CONSULT 独立、Hook 入口无代码层自动触发）。
+
+**验证（实际执行）**
+
+- `python3 -B -m unittest tests.test_collaboration_policy`：67 项 OK。
+- `python3 -m compileall -q scripts`：通过。
+- `python3 -B -m unittest discover -s tests -p 'test_*.py'`：**411 项 OK**（基线重建后）。
+- 运行时同步：`--apply --allow-dirty` 写入 5 个文件（源工作区脏，按工具既有 `--allow-dirty`
+  显式授权口径，不新增机制）→ `--check` 缺失 0 / 不同 0，运行时版本 11.7.0 → `--baseline`
+  重建 13 个 Git 跟踪文件 → `--verify-baseline` 通过；4 个未受管文件保留未清理，未 `--prune`。
+- 真实新会话路由抽查（8 个，全部读运行时 `/home/ctyun/.zcode/skills/copilot`，同步后进行）：
+  根因明确的登录 NPE 修复 → `ROUTING: none`（并引用「根因已确认的 Bug 属常规缺陷修复」）；
+  40 模块大型机械重构 → 仅 `knowledge-manager`，显式记「当前未加载 copilot，不预支」；
+  A/B 事件溯源 vs CRUD+outbox 实质分歧 → `copilot`，走 `option_choice`；
+  首次进入 PARTIAL → `copilot`，结论为「立即一次 CONSULT，不发 REVIEW，不被去重拦截」；
+  第二次 PARTIAL 且问题/材料/阻塞完全相同 → `copilot`，结论为「不再发起」，并引去重与
+  「强制只有首次」；新证据推翻原根因 → `copilot`，结论为「应当带新证据重问」；
+  CONSULT 已返回并采纳 → `copilot`，结论为「不发起 FINAL REVIEW」，并指出候选未冻结；
+  版本读回 → `copilot`，报告 **v11.7.0** 并复述新的正负触发清单。
+  本会话技能清单也已刷新为 v11.7.0，截断点落在前 250 字符边界，印证窗口行为。
+
+**NOT VERIFIED / 限制**
+
+- 上述抽查证明的是「模型读新元数据后按新口径判断」，**不是**对模型长期行为的统计保证；仍存在
+  模型自行判断偏差的可能（这是当前架构的既有边界，非本轮回归）。
+- 未对 `gpt-6.2-sol` 发起真实 CONSULT 或 FINAL REVIEW：本任务是文档与元数据收敛，无需要 SOL
+  判断的实质分歧，也未进入 PARTIAL，按新口径不触发；因此本轮**没有** `requested_model` /
+  `actual_model` / `fallback` 证据可报。
+- 未验证 ZCode 客户端 GUI 中技能清单的渲染差异（仅在 headless 新会话观测）。
+
 ## v11.6.0 现场（2026-12-12，三方协作接口 V5.4 / ZCode V10.8.0 同步）
 
 按 ChatGPT 自定义指令 V5.4 与 ZCode 全局规范 V10.8.0 做最小对齐：保留既有 SOL 调用链路、模型路由、
