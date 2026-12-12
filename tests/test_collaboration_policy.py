@@ -86,21 +86,22 @@ def consult_v5_data(**overrides) -> dict:
 
 class VersionTests(unittest.TestCase):
     def test_source_and_skill_versions_match(self):
-        self.assertEqual(CS.__version__, "11.5.1")
-        self.assertIn("Copilot v11.5.1", read("SKILL.md"))
+        self.assertEqual(CS.__version__, "11.6.0")
+        self.assertIn("Copilot v11.6.0", read("SKILL.md"))
 
     def test_project_rules_version_is_current(self):
-        self.assertIn("v11.5.1", read("AGENTS.md"))
+        self.assertIn("v11.6.0", read("AGENTS.md"))
         self.assertNotIn("v11.2.0", read("AGENTS.md"))
 
-    def test_interface_baseline_is_v53_and_v105(self):
-        """三方接口基线是 ChatGPT V5.3 / ZCode V10.5.0，不再停留在 V5.0/V10.4.0。"""
+    def test_interface_baseline_is_v54_and_v108(self):
+        """三方接口基线是 ChatGPT V5.4 / ZCode V10.8.0，不再停留在 V5.3/V10.5.0。"""
         for rel in ("SKILL.md", "AGENTS.md", "docs/PROJECT-CHARTER.md",
-                    "references/consult.md", "references/final-review.md"):
+                    "references/consult.md", "references/final-review.md",
+                    "references/runtime.md"):
             text = read(rel)
-            self.assertIn("V5.3", text, f"{rel} 未同步 ChatGPT V5.3")
-            self.assertNotIn("V10.4.0", text, f"{rel} 仍引用 ZCode V10.4.0")
-        self.assertIn("V10.5.0", read("SKILL.md"))
+            self.assertIn("V5.4", text, f"{rel} 未同步 ChatGPT V5.4")
+            self.assertNotIn("V10.5.0", text, f"{rel} 仍引用 ZCode V10.5.0")
+            self.assertIn("V10.8.0", text, f"{rel} 未同步 ZCode V10.8.0")
 
     def test_product_acceptance_seven_items_documented(self):
         """PRODUCT ACCEPTANCE 七项由 ChatGPT 负责，Copilot 不实现验收。"""
@@ -424,13 +425,14 @@ class ConsultProblemTypeTests(unittest.TestCase):
         data = consult_v5_data(root_cause="")
         with self.assertRaises(SC.CognitionResponseError):
             SC.normalize_consult(data, problem_type="root_cause")
+        # 声明判断不了而缺口为空：记诊断提示，不拒收（关键词硬拒会误杀）。
         data = consult_v5_data(root_cause="材料不足以判断根因", evidence_gaps=[])
-        with self.assertRaises(SC.CognitionResponseError) as ctx:
-            SC.normalize_consult(data, problem_type="root_cause")
-        self.assertEqual(ctx.exception.code, "cognition_consult_incomplete")
+        parsed = SC.normalize_consult(data, problem_type="root_cause")
+        self.assertEqual(parsed["quality_hints"], ["evidence-gaps-absent"])
         data["evidence_gaps"] = ["缺少 12:00 之后的日志"]
         parsed = SC.normalize_consult(data, problem_type="root_cause")
         self.assertEqual(parsed["evidence_gaps"], ["缺少 12:00 之后的日志"])
+        self.assertEqual(parsed["quality_hints"], [])
 
     def test_option_choice_requires_two_options(self):
         data = consult_v5_data(options=["只做这一条"])

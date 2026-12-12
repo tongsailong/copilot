@@ -3,6 +3,9 @@
 本文件描述 `scripts/` 的实际行为：传输契约、身份核验、兜底判定、退出码、记录结构。
 它是实现说明，不是新的规则来源；规则见 `SKILL.md`。
 
+接口基线：ChatGPT 自定义指令 V5.4 / ZCode 全局规范 V10.8.0。本仓库只按其接口字段适配，
+不保存其副本，也不据其推断授权。
+
 ## 1. 文件与职责
 
 | 文件 | 职责 | 依赖 |
@@ -28,7 +31,8 @@ Base URL  : http://127.0.0.1:8317/v1（本机 CPA；非该地址直接拒绝）
 Endpoint  : POST /responses（OpenAI Responses API）
 模型      : gpt-6.2-sol（默认，也是 CONSULT / REVIEW 唯一可用的正式模型）
              gpt-6.2-astra（仅作为可归因故障时的单次兜底目标；显式请求正式调用会被拒绝）
-推理      : reasoning.effort = "high"，reasoning.mode = "standard"（不可降级）
+推理      : reasoning.effort = "high"（出站请求显式携带，构造层与传输前各校验一次）
+            reasoning.mode = "standard"（固定期望值，不可降级）
 工具      : 不发送 tools/functions；tool_choice = "none"
 采样参数  : 禁止 temperature / top_p / logprobs / 惩罚项等
 请求数    : 1 次（+ 至多 1 次可归因故障的兜底接管）
@@ -46,10 +50,12 @@ REVIEW 缺候选或条件不合法、REVIEW 材料缺必需小节或小节无实
 材料为空或超限（`cognition_materials_empty` / `_too_large`）、视觉问题无图且未显式降级
 （`cognition_visual_images_required`）、图片超限/格式不符/完整性校验失败。
 
-CONSULT 回复按 `problem_type` 取最小必填字段集：默认 `general` 只要求 `judgment` 与
-`next_steps`，显式类型在发送前校验；缺字段被拒（`cognition_consult_incomplete`），根因类写
-「材料不足以判断根因」但缺 `unverified` 说明同样被拒；`legacy` 只用于按 v11.2.1 严格九项
-重放历史记录。原文仍进失败记录。
+CONSULT 回复按 `problem_type` 取最小必填字段集：默认 `general` 只要求 `assessment` 与
+`next_actions`（v2 九项契约），显式类型在发送前校验；缺字段被拒
+（`cognition_consult_incomplete`）。`assessment` / `root_cause` 声明「材料不足 / 无法判断 /
+证据不足」而 `evidence_gaps` 为空时**只记诊断提示** `quality_hints=["evidence-gaps-absent"]`，
+不拒收——关键词无法可靠区分否定、带结论的局部保留与真正的未回答，硬拒会误杀（真实 CONSULT 已
+复现）。`legacy` 只用于按 v11.2.1 严格九项重放历史记录。原文仍进失败记录。
 
 REVIEW 返回后还会再采一次现场，并重跑完整 `index_worktree_mixed`（含子模块三路与内部
 状态、隐藏标志、`fileMode`/`symlinks` 别名与不可读路径）：摘要漂移报 `candidate-drift`，
@@ -64,11 +70,18 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
 | 检查 | 不符时 |
 |---|---|
 | `model` 等于请求模型 | 身份不符 → 可兜底一次；兜底仍不符则失败 |
-| `reasoning.effort` / `reasoning.mode` 均存在 | 拒绝（`cognition_reasoning_echo_missing`，无法确认推理强度） |
-| `reasoning.effort` = `high` | 拒绝（不允许静默降级） |
-| `reasoning.mode` = `standard` | 拒绝 |
+| `reasoning.effort` / `reasoning.mode` 存在时 | 必须分别等于 `high` / `standard`，否则拒绝（`cognition_reasoning_effort_mismatch` / `_mode_mismatch`） |
+| 两字段缺失（上游不回显） | 不拒绝消费，但记录为 `reasoning_evidence.level="request"`：只证明请求携带 high |
 | 存在工具调用 / 非预期输出项 | 拒绝（零工具契约） |
 | 文本非空且可解析 | 解析失败不编造裁定 |
+
+**推理强度证据分层**（`reasoning_evidence`）：`level="request"` 表示
+出站 body 显式携带 `effort=high` 并由 `request_sha256` 绑定；`level="request+echo"`
+表示上游还回显了 effort/mode 且一致。回显只证明服务端接受并记录了该参数，**不是对实际
+推理算力的独立验证**；reasoning tokens 也不单独证明档位。因此
+`actual_effort_independently_verified` 恒为 `False`，记录自报 `True` 时
+`record_problem` 判 `reasoning-independent-claim-invalid`。旧记录没有
+`reasoning_evidence` 且无回显时仍按 `reasoning-echo-missing` 失败关闭。
 
 `actual_model` 取上游回显的模型名，`requested_model` 取本次请求的模型名。二者相等且
 `fallback_used=false` 才构成有效主模型调用。
@@ -156,7 +169,7 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
                      "question_sha256": "<sha256>", "criteria_sha256": "<sha256>"},
   "request_key": "<完整请求指纹>",
   "reply_source": "upstream_text",
-  "copilot_version": "11.5.1",
+  "copilot_version": "11.6.0",
   "attempts": [{"model": "gpt-6.2-sol", "ok": true, "latency_ms": 12345,
                 "request_attempted": true, "send_observed": "response_received",
                 "model_resolved": "gpt-6.2-sol", "reply_sha256": "<sha256>",
@@ -311,7 +324,7 @@ python3 scripts-sync/sync_runtime.py --check
   候选绑定、记录核验与请求指纹重算、`core.fileMode=false` 模式别名与子模块
   一致性（未暂存指针移动、`ignore=all` 隐藏的指针/脏工作区、目录缺失、未初始化、
   子模块内部暂存/未暂存/未跟踪/隐藏改动与嵌套 gitlink）。
-- `test_collaboration_policy.py`：版本 11.5.1、V113 合同编号/摘要/漂移与 C1–C10 逐字对照、
+- `test_collaboration_policy.py`：版本 11.6.0、V113 合同编号/摘要/漂移与 C1–C10 逐字对照、
   两份合同不得混用、自定义 `C1..Cn` 条件文件不被当历史合同校验、显式 `--criteria original`
   仍逐字校验、`--criteria v113` 与 `criteria --contract v113`、默认通用模式不做关键词
   分类、显式类型仍生效、各类型正向/负向校验、架构不强制备选、比较判定只用于历史重放、

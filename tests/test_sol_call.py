@@ -882,14 +882,15 @@ class ReviewBindingTests(unittest.TestCase):
         self.assertEqual(ctx.exception.reply_sha256,
                          SC.hashlib.sha256(text.encode("utf-8")).hexdigest())
 
-    def test_reasoning_echo_missing_rejected(self):
+    def test_reasoning_echo_missing_recorded_as_request_only(self):
+        """回显缺失不再拒绝消费，但只能记 request 层（详见 ReasoningPinningTests）。"""
         text = json.dumps(REVIEW_OK, ensure_ascii=False)
-        with self.assertRaises(SC.CognitionReasoningError) as ctx:
-            SC.run_review(REVIEW_MATERIALS, candidate={"candidate_sha256": "abc123"},
-                          criteria=[{"id": "C1", "text": "x"}],
-                          api_key="test",
-                          transport=transport_for(text, effort="", mode=""))
-        self.assertEqual(ctx.exception.code, "cognition_reasoning_echo_missing")
+        result = SC.run_review(REVIEW_MATERIALS, candidate={"candidate_sha256": "abc123"},
+                               criteria=[{"id": "C1", "text": "x"}],
+                               api_key="test",
+                               transport=transport_for(text, effort="", mode=""))
+        self.assertEqual(result["reasoning_evidence"]["level"], "request")
+        self.assertFalse(result["reasoning_verified"])
 
     def test_raw_reply_hash_does_not_strip_whitespace(self):
         padded = "\n\n  " + json.dumps(REVIEW_OK, ensure_ascii=False) + "  \n"
@@ -1170,6 +1171,177 @@ class RecordProblemTests(unittest.TestCase):
         self.assertNotEqual(key, SC.request_identity(
             **{**base, "criteria": [{"id": "C1", "text": "x"}]}))
         self.assertEqual(key, SC.request_identity(**base))
+
+
+V5_CONSULT_OK = {
+    "schema": "copilot-sol-consult/v2",
+    "assessment": "先修根因",
+    "root_cause": "复用键未含候选身份",
+    "recommendation": "把候选摘要纳入复用键",
+    "next_actions": ["改 request_key 并补测试"],
+}
+
+
+class ReasoningPinningTests(unittest.TestCase):
+    """C3/C4：出站请求显式 high，证据分层不冒充上游独立验证。"""
+
+    def test_both_modes_send_explicit_high_and_bind_request(self):
+        seen: list[dict] = []
+
+        def capture(reply: str):
+            def _transport(url, key, body, timeout):
+                seen.append(json.loads(json.dumps(body)))
+                return response(reply)
+            return _transport
+
+        consult = SC.run_consult(
+            "材料", question="如何修？", api_key="test",
+            transport=capture(json.dumps(V5_CONSULT_OK, ensure_ascii=False)))
+        review = SC.run_review(
+            REVIEW_MATERIALS, candidate={"candidate_sha256": "abc123"},
+            criteria=[{"id": "C1", "text": "x"}], api_key="test",
+            transport=capture(json.dumps(REVIEW_OK, ensure_ascii=False)))
+        for body in seen:
+            self.assertEqual(body["reasoning"], {"effort": "high"})
+            self.assertEqual(body["model"], "gpt-6.2-sol")
+            self.assertEqual(body["tool_choice"], "none")
+            self.assertNotIn("tools", body)
+        for index, result in enumerate((consult, review)):
+            evidence = result["reasoning_evidence"]
+            expected = hashlib.sha256(
+                json.dumps(seen[index], ensure_ascii=False, sort_keys=True)
+                .encode("utf-8")).hexdigest()
+            self.assertEqual(evidence["level"], "request+echo")
+            self.assertEqual(evidence["requested_effort"], "high")
+            self.assertEqual(evidence["requested_mode"], "standard")
+            self.assertEqual(evidence["request_sha256"], expected)
+            self.assertEqual(result["request_sha256"], expected)
+            self.assertIs(evidence["actual_effort_independently_verified"], False)
+            self.assertTrue(evidence["upstream_echo_matched"])
+            self.assertIsNotNone(evidence["upstream_echo"])
+
+    def test_payload_guard_rejects_lost_or_downgraded_effort(self):
+        payload = SC.build_payload("材料", mode="CONSULT")
+        SC.assert_reasoning_pinned(payload)
+        lost = dict(payload)
+        lost.pop("reasoning")
+        with self.assertRaises(SC.CognitionUsageError) as ctx:
+            SC.assert_reasoning_pinned(lost)
+        self.assertEqual(ctx.exception.code, "cognition_reasoning_missing")
+        downgraded = dict(payload, reasoning={"effort": "medium"})
+        with self.assertRaises(SC.CognitionUsageError) as ctx:
+            SC.assert_reasoning_pinned(downgraded)
+        self.assertEqual(ctx.exception.code, "cognition_reasoning_effort_lost")
+        wrong_mode = dict(payload, reasoning={"effort": "high", "mode": "deep"})
+        with self.assertRaises(SC.CognitionUsageError) as ctx:
+            SC.assert_reasoning_pinned(wrong_mode)
+        self.assertEqual(ctx.exception.code, "cognition_reasoning_mode_invalid")
+
+    def test_echo_missing_is_consumed_as_request_only(self):
+        """上游不回显时如实记 request 层，不拒绝消费，也不冒充上游已验证。"""
+        text = json.dumps(REVIEW_OK, ensure_ascii=False)
+        result = SC.run_review(
+            REVIEW_MATERIALS, candidate={"candidate_sha256": "abc123"},
+            criteria=[{"id": "C1", "text": "x"}], api_key="test",
+            transport=transport_for(text, effort="", mode=""))
+        self.assertEqual(result["reasoning_evidence"]["level"], "request")
+        self.assertIsNone(result["reasoning_evidence"]["upstream_echo"])
+        self.assertFalse(result["reasoning_evidence"]["upstream_echo_matched"])
+        self.assertFalse(result["reasoning_verified"])
+        self.assertTrue(result["identity_valid"])
+        self.assertTrue(result["ruling_valid"])
+        self.assertEqual(SC.record_problem(result), [])
+
+    def test_echo_effort_or_mode_mismatch_still_rejected(self):
+        text = json.dumps(REVIEW_OK, ensure_ascii=False)
+        with self.assertRaises(SC.CognitionReasoningError) as ctx:
+            SC.run_review(REVIEW_MATERIALS,
+                          candidate={"candidate_sha256": "abc123"},
+                          criteria=[{"id": "C1", "text": "x"}], api_key="test",
+                          transport=transport_for(text, effort="medium"))
+        self.assertEqual(ctx.exception.code, "cognition_reasoning_effort_mismatch")
+        with self.assertRaises(SC.CognitionReasoningError) as ctx:
+            SC.run_review(REVIEW_MATERIALS,
+                          candidate={"candidate_sha256": "abc123"},
+                          criteria=[{"id": "C1", "text": "x"}], api_key="test",
+                          transport=transport_for(text, mode="deep"))
+        self.assertEqual(ctx.exception.code, "cognition_reasoning_mode_mismatch")
+
+    def test_record_cannot_claim_independent_upstream_verification(self):
+        text = json.dumps(REVIEW_OK, ensure_ascii=False)
+        result = SC.run_review(
+            REVIEW_MATERIALS, candidate={"candidate_sha256": "abc123"},
+            criteria=[{"id": "C1", "text": "x"}], api_key="test",
+            transport=transport_for(text))
+        self.assertEqual(SC.record_problem(result), [])
+        result["reasoning_evidence"]["actual_effort_independently_verified"] = True
+        self.assertIn("reasoning-independent-claim-invalid",
+                      SC.record_problem(result))
+
+    def test_echo_less_record_without_evidence_stays_invalid(self):
+        text = json.dumps(REVIEW_OK, ensure_ascii=False)
+        result = SC.run_review(
+            REVIEW_MATERIALS, candidate={"candidate_sha256": "abc123"},
+            criteria=[{"id": "C1", "text": "x"}], api_key="test",
+            transport=transport_for(text, effort="", mode=""))
+        del result["reasoning_evidence"]
+        self.assertIn("reasoning-echo-missing", SC.record_problem(result))
+
+    def test_evidence_must_be_bound_to_actual_request(self):
+        text = json.dumps(REVIEW_OK, ensure_ascii=False)
+        result = SC.run_review(
+            REVIEW_MATERIALS, candidate={"candidate_sha256": "abc123"},
+            criteria=[{"id": "C1", "text": "x"}], api_key="test",
+            transport=transport_for(text))
+        result["reasoning_evidence"]["request_sha256"] = "0" * 64
+        problems = SC.record_problem(result)
+        self.assertIn("reasoning-evidence-not-bound-to-request", problems)
+
+
+class ConsultQualityTests(unittest.TestCase):
+    """C5：证据不足应写缺口（诊断提示，不硬拒）；输出契约要求篇幅与问题规模匹配。"""
+
+    def test_general_consult_insufficient_claim_is_flagged_not_rejected(self):
+        data = dict(V5_CONSULT_OK,
+                    assessment="材料不足以判断根因", root_cause="",
+                    evidence_gaps=[])
+        parsed = SC.parse_consult_output(json.dumps(data, ensure_ascii=False),
+                                         problem_type="general")
+        self.assertEqual(parsed["quality_hints"], ["evidence-gaps-absent"])
+        data["evidence_gaps"] = ["缺少崩溃时的完整日志"]
+        parsed = SC.parse_consult_output(
+            json.dumps(data, ensure_ascii=False), problem_type="general")
+        self.assertEqual(parsed["evidence_gaps"], ["缺少崩溃时的完整日志"])
+        self.assertEqual(parsed["quality_hints"], [])
+
+    def test_consult_contract_asks_for_proportionate_answers(self):
+        prompt = SC.build_prompt("材料", mode="CONSULT", question="如何修？")
+        self.assertIn("回答篇幅与问题规模匹配", prompt)
+        self.assertIn("结论先行", prompt)
+
+    def test_local_evidence_gap_inside_a_conclusion_is_not_flagged(self):
+        # 「A 证据不足，所以选 B」是局部保留，不是“我判断不了”，不应命中提示。
+        data = dict(V5_CONSULT_OK,
+                    assessment="现有数据证据不足，所以建议先补日志再判断",
+                    evidence_gaps=[])
+        parsed = SC.parse_consult_output(
+            json.dumps(data, ensure_ascii=False), problem_type="general")
+        self.assertEqual(parsed["quality_hints"], [])
+
+    def test_negated_insufficiency_is_not_flagged(self):
+        data = dict(V5_CONSULT_OK, assessment="并非无法判断：现有材料支持方案 A 可行",
+                    evidence_gaps=[])
+        parsed = SC.parse_consult_output(
+            json.dumps(data, ensure_ascii=False), problem_type="general")
+        self.assertEqual(parsed["quality_hints"], [])
+
+    def test_hard_insufficiency_claim_without_gaps_is_flagged(self):
+        # 明确说“判断不了”仍消费，但留下诊断提示供消费方核对。
+        data = dict(V5_CONSULT_OK, assessment="无法判断根因，因此需要先补充日志",
+                    evidence_gaps=[])
+        parsed = SC.parse_consult_output(
+            json.dumps(data, ensure_ascii=False), problem_type="general")
+        self.assertEqual(parsed["quality_hints"], ["evidence-gaps-absent"])
 
 
 if __name__ == "__main__":

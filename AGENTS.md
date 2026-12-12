@@ -14,9 +14,16 @@ Copilot 是运行于 ZCode 内的**独立认知通道**，只提供两条能力�
 它不登记任务、不维护状态机、不做计划与进度管理、不执行工程、不做技术决策、不替代用户授权、
 不发外部消息、不启动浏览器、不保存聊天记录。Copilot 不拥有第二套治理系统。
 
-当前基线 **v11.5.1**（三方协作接口 V5.3 / ZCode V10.5.0 + 按需独立评审 + 统一三态 + 通用咨询默认
-+ 调用日志 + 候选身份加固）。v11.5.1 按 ChatGPT 自定义指令 V5.3 / ZCode 全局规范 V10.5.0 对齐
-接口与职责：CONSULT 回复走 `copilot-sol-consult/v2` 九项（`assessment` / `root_cause` /
+当前基线 **v11.6.0**（三方协作接口 V5.4 / ZCode V10.8.0 + 按需独立评审 + 统一三态 + 通用咨询默认
++ 调用日志 + 候选身份加固）。v11.6.0 在 v11.5.1 基础上对齐 ChatGPT 自定义指令 V5.4 / ZCode
+全局规范 V10.8.0：PARTIAL 强制 CONSULT 的检测与触发由 ZCode 负责，Copilot 不为有效请求增加
+自己的风险门槛或人工审批；CONSULT 与 FINAL REVIEW 两条正式路径的出站请求都显式携带
+`reasoning.effort=high`（构造层与传输前各校验一次，不允许经适配层丢失或静默降级）；推理强度
+证据分层记录为 `reasoning_evidence`（`request` / `request+echo`），上游回显一致也只证明服务端
+接受该参数，不冒充上游实际推理算力的独立验证，缺失回显时如实记 `request` 层；CONSULT 增加
+「证据不足应写 `evidence_gaps`」（缺失只记 `quality_hints` 诊断提示，不拒收，避免关键词误杀）
+与「篇幅与问题规模匹配」的契约要求。v11.5.1 完成接口字段与
+职责同步：CONSULT 回复走 `copilot-sol-consult/v2` 九项（`assessment` / `root_cause` /
 `challenges` / `options` / `recommendation` / `risks` / `evidence_gaps` / `next_actions` /
 `user_decision`），REVIEW 回复走 `copilot-sol-final-review/v2` 九项（`status` / `review_scope` /
 `candidate` / `findings` / `must_fix` / `recommendations` / `not_verified` / `residual_risks` /
@@ -24,7 +31,7 @@ Copilot 是运行于 ZCode 内的**独立认知通道**，只提供两条能力�
 PRODUCT ACCEPTANCE 七项（`STATUS` / `TASK` / `CANDIDATE` / `ACCEPTANCE_RESULTS` /
 `EVIDENCE_ASSESSMENT` / `REMAINING` / `DECISION`）由 ChatGPT 负责，Copilot 不实现产品验收；
 `SOL_IDENTITY` 由工具侧记录（`requested_model` / `actual_model` / `fallback_used` /
-`reply_sha256`），模型自述不是身份证据；任务书条件（V5.3 ACCEPTANCE 的 `C1..Cn`）按任务书解析，
+`reply_sha256`），模型自述不是身份证据；任务书条件（V5.4 ACCEPTANCE 的 `C1..Cn`）按任务书解析，
 只有显式 `--criteria original|v113` 才逐字校验历史合同正文。`copilot-sol-consult/v1` 与
 `copilot-sol-final-review/v1` 回复及历史记录逐字保留，`verify` 按回复实际 schema 重放。
 最小充分与风险驱动同样约束 Copilot：评审范围按风险、不重跑仍有效测试、不扩大范围，

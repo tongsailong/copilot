@@ -10,6 +10,42 @@
 已确认 = 当前执行依据；建议 = 尚未采纳，需要用户授权；待决 = 需要业务或授权决定。
 本文件不把建议或规划写成既成事实。
 
+## v11.6.0 新增决策（2026-12-12，协作能力与 SOL 高推理配置）
+
+1. **接口基线升级到 ChatGPT V5.4 与 ZCode V10.8.0，字段集与 Schema 不变。** 两个回复 Schema
+   （`copilot-sol-consult/v2` / `copilot-sol-final-review/v2`）保持不动，历史记录逐字保留并按原
+   Schema 重放。依据：V5.4/V10.8.0 的差异在职责边界与推理强度纪律，而不是接口字段。
+
+2. **PARTIAL 强制 CONSULT 的责任归 ZCode。** ZCode 检测「首次进入 PARTIAL」并主动发起 CONSULT；
+   Copilot 对有效请求不增加自己的风险门槛或人工审批，也不监控宿主、不注册 Hook、不在后台巡检。
+   Dot 的任务治理留在仓库外，Copilot 不重新承担、也不新增任务状态机。
+
+3. **`reasoning.effort="high"` 在两条正式路径上显式携带，并双层校验。** CONSULT 与 FINAL REVIEW
+   的构造出的请求体在交给传输层前都必须含显式 `effort=high`；`build_payload` 层与传输前各校验
+   一次（`assert_reasoning_pinned`），适配层不得丢失或静默降级。`mode="standard"` 为固定期望值。
+   不发送未知 `mode` 到上游请求体（避免 400），只在回显侧核对。依据：C3 要求覆盖构造、适配、
+   出站三层，不能只靠文档或模型默认值。
+
+4. **推理强度证据分层：请求参数已验证 ≠ 上游实际算力已独立验证。** 记录新增
+   `reasoning_evidence`：`level="request"` 表示出站 body 显式 high 并由 `request_sha256` 绑定；
+   `level="request+echo"` 表示上游还回显 effort/mode 且一致。回显只证明服务端接受该参数，
+   reasoning tokens 也不单独证明档位，故 `actual_effort_independently_verified` 恒为 `False`；
+   自报 `True` 判 `reasoning-independent-claim-invalid`。依据：C4 要求区分身份/强度核验并如实
+   标注证据上限。
+
+5. **回显缺失不再拒绝消费，改为降层记录。** 旧行为（无回显即 `reasoning-echo-missing` 失败）
+   会使无法回显的合法调用丢失结果；新行为消费结果并记录 `level="request"`，回显存在但不符仍
+   拒绝（`_effort_mismatch` / `_mode_mismatch`）。旧记录仍按原语义重放。依据：C4「请求参数已
+   验证」必须能独立成立。
+
+6. **CONSULT 质量纪律**：`assessment`/`root_cause` 声明「无法判断/证据不足」而 `evidence_gaps`
+   为空时，只记诊断提示 `quality_hints=["evidence-gaps-absent"]`，**不拒收**。两次真实 CONSULT
+   都指出自由文本关键词无法可靠区分否定、带结论的局部保留与真正的未回答，硬拒会误杀；缺口是否
+   列全由 ZCode 消费时核对（建议补表驱动回归覆盖「同一句用于判断根因 / 建议下一步」）。
+   契约文本要求篇幅与问题规模匹配、结论先行、不复述材料。去重键不纳入推理配置——effort 与
+   mode 是硬不变量，改变它们本就应被拒绝发送；命中复用仍须通过 `record_problem`（异常档位/
+   自报独立验证的记录不复用，有回归测试）。依据：C5/C7 与两轮真实 CONSULT 建议。
+
 ## v11.5.1 新增决策（2026-12-11，三方协作接口 V5.3 / ZCode V10.5.0）
 
 1. **接口基线升级到 ChatGPT V5.3 与 ZCode V10.5.0，字段集不变。** TASK 六段、REPORT 九项、

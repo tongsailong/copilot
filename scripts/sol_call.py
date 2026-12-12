@@ -13,9 +13,15 @@
 * **单轮**：一次调用只发一次请求；失败不重试、不换 Provider。唯一例外是一次
   **可明确归因**的模型级/传输级故障（见 `fallback_decision`）由备用模型接管同
   一次调用，且结果如实标记 `fallback_used=true`，不得当作主模型裁定。
-* **模型身份硬门**：默认 `gpt-6.2-sol`，`reasoning.effort="high"`、`mode=standard`。
-  上游回显的 `model` / `reasoning.effort` / `reasoning.mode` 必须与请求一致，否则
-  拒绝消费（退出码 9）。模型自述、配置名称都不算身份证据。
+* **模型身份硬门**：默认 `gpt-6.2-sol`，出站请求显式 `reasoning.effort="high"`
+  （`reasoning.mode="standard"` 为固定期望值）。构造层与传输前各校验一次，任何
+  丢失或降级都在发送前失败关闭（退出码 2）。上游回显的 `model` 必须与请求一致，
+  `reasoning.effort`/`mode` 若回显也必须一致，否则拒绝消费（退出码 9）。
+  模型自述、配置名称都不算身份证据。
+* **推理强度证据分层**：请求携带 high 只能证明「请求参数已验证」；上游回显一致
+  也只能证明服务端接受并记录了该参数，不构成对实际推理算力的独立验证，更不能用
+  reasoning tokens 反推档位。记录以 `reasoning_evidence.level` 如实区分
+  `request` / `request+echo`，`actual_effort_independently_verified` 恒为 False。
 * **原始结果完整保留**：`reply_text` 逐字节来自上游输出；记录同时保存
   `requested_model` / `actual_model` / `fallback_used` / `reply_sha256`。
 
@@ -39,7 +45,7 @@ from lib_common import image_dimensions_bytes as _image_dimensions_bytes
 from lib_common import redact as _redact_text
 
 SCHEMA_VERSION = "copilot-sol/v1"
-# v11.5.0 起输出契约对齐 ChatGPT 自定义指令 V5.3 与 ZCode 全局规范 V10.5.0：
+# v11.5.0 起输出契约对齐 ChatGPT 自定义指令 V5.4 与 ZCode 全局规范 V10.8.0：
 # CONSULT 用 CONSULT_RESPONSE 九项（assessment / root_cause / challenges / options /
 # recommendation / risks / evidence_gaps / next_actions / user_decision），REVIEW 用
 # REVIEW_RESPONSE 九项（status / review_scope / candidate / findings / must_fix /
@@ -51,7 +57,7 @@ CONSULT_SCHEMA = "copilot-sol-consult/v2"
 REVIEW_SCHEMA = "copilot-sol-final-review/v2"
 CONSULT_SCHEMAS = (CONSULT_SCHEMA, CONSULT_SCHEMA_V1)
 REVIEW_SCHEMAS = (REVIEW_SCHEMA, REVIEW_SCHEMA_V1)
-# 记录版本达到该值后按 V5.3 接口契约生成与校验；更早的记录按 v1 契约重放。
+# 记录版本达到该值后按 V5.4 接口契约生成与校验；更早的记录按 v1 契约重放。
 INTERFACE_V5_SINCE = (11, 5, 0)
 # 模型身份只在本模块定义：默认 SOL；Astra 是注册表内的显式可选模型，也是默认
 # 模型发生可归因故障时唯一允许的单次兜底目标。
@@ -510,7 +516,7 @@ def normalize_context_text(text: object) -> str:
 
 
 REVIEW_REQUIRED_SECTIONS = ("评审范围", "关键证据", "未验证事项", "剩余风险")
-# V5.3 的 REVIEW_REQUEST 用 REVIEW_SCOPE / EVIDENCE / NOT_VERIFIED / RESIDUAL_RISKS
+# V5.4 的 REVIEW_REQUEST 用 REVIEW_SCOPE / EVIDENCE / NOT_VERIFIED / RESIDUAL_RISKS
 # 命名；两种写法都接受，映射到同一必需小节（ACCEPTANCE 由 --criteria 机器绑定、
 # CANDIDATE 由 --candidate 绑定，FOCUS 可选，不单独占用必需小节）。
 REVIEW_SECTION_ALIASES = {
@@ -548,7 +554,7 @@ _PAREN_SUFFIX = re.compile(r"[（(][^（()）]*[)）]\s*$")
 def _required_section(label: str) -> str:
     """把「未验证事项（NOT VERIFIED）」「REVIEW_SCOPE」等标题归一为必需小节名。
 
-    文档模板允许在必需标题后加括号说明、也允许 V5.3 的英文小节名；机械识别不能
+    文档模板允许在必需标题后加括号说明、也允许 V5.4 的英文小节名；机械识别不能
     因此把一整份材料判为缺小节。只去掉**尾部**括号组，避免把「评审范围之外」
     误配成「评审范围」。
     """
@@ -605,7 +611,7 @@ def _section_key(label: str) -> str:
     """小节标签的宽松键：忽略大小写、空格与「SOL」字样。
 
     材料模板里写的是「需要 SOL 判断的事项」，而标签清单只写「需要判断的事项」；
-    不让模板和机械识别各说各话。V5.3 的英文小节名（QUESTION 等）同样按大小写
+    不让模板和机械识别各说各话。V5.4 的英文小节名（QUESTION 等）同样按大小写
     无关匹配。
     """
     return re.sub(r"(?i)sol", "", label).replace(" ", "").replace(
@@ -695,7 +701,7 @@ def validate_materials(materials: object, mode: str = "CONSULT") -> str:
                 "cognition_materials_incomplete",
                 "终审材料缺少可核对的必需小节：" + "；".join(problems)
                 + "。请按「## 评审范围 / ## 关键证据 / ## 未验证事项 / ## 剩余风险」"
-                "（或 V5.3 的 REVIEW_SCOPE / EVIDENCE / NOT_VERIFIED / RESIDUAL_RISKS）"
+                "（或 V5.4 的 REVIEW_SCOPE / EVIDENCE / NOT_VERIFIED / RESIDUAL_RISKS）"
                 "组织材料；不适用也要明确写出，不能靠候选摘要和条件清单替代。")
     return materials
 
@@ -713,6 +719,64 @@ def validate_effort(effort: str) -> str:
         "cognition_effort_not_pinned",
         f"推理强度 {effort!r} 被拒绝：统一 high，"
         "不允许降级到 low/medium，也不使用 xhigh/max。")
+
+
+def assert_reasoning_pinned(payload: dict, *, stage: str = "请求体") -> None:
+    """出站请求必须显式携带 `effort=high`：不依赖模型默认值，也不允许中途丢失。
+
+    这是「实际调用构造 → Provider 适配 → 最终出站请求」三层里的硬校验：
+    `build_payload` 在构造后调用一次，`_attempt` 在交给传输层之前再调用一次，
+    任何适配/改写导致 `reasoning` 缺失或被改成 low/medium 都会在此失败关闭。
+    `reasoning.mode` 若出现只能是 standard；本工具不把 effort 与 mode 混为一谈。
+    """
+    reasoning = payload.get("reasoning") if isinstance(payload, dict) else None
+    if not isinstance(reasoning, dict):
+        raise CognitionUsageError(
+            "cognition_reasoning_missing",
+            f"{stage} 缺少 reasoning 对象：正式 SOL 调用必须显式携带 "
+            f"effort={REASONING_EFFORT}，不依赖模型默认值。")
+    effort = str(reasoning.get("effort") or "").strip().lower()
+    if effort != REASONING_EFFORT:
+        raise CognitionUsageError(
+            "cognition_reasoning_effort_lost",
+            f"{stage} 的 reasoning.effort={effort!r}：必须是 "
+            f"{REASONING_EFFORT!r}，不允许依赖默认值、静默降级或经适配层丢失。")
+    if "mode" in reasoning and \
+            str(reasoning.get("mode") or "").strip().lower() != REASONING_MODE:
+        raise CognitionUsageError(
+            "cognition_reasoning_mode_invalid",
+            f"{stage} 的 reasoning.mode={reasoning.get('mode')!r}：只允许 "
+            f"{REASONING_MODE!r}。")
+
+
+def reasoning_evidence(*, request_sha256: str,
+                       requested_effort: str = REASONING_EFFORT,
+                       echo: dict | None = None,
+                       echo_matched: bool = False) -> dict:
+    """推理强度的证据分层：**请求参数已验证 ≠ 上游实际算力已独立验证**。
+
+    - `level="request"`：出站请求显式携带 `effort=high`，并由 `request_sha256`
+      绑定到实际发送的 body。这只能证明「请求指定了 high」。
+    - `level="request+echo"`：上游回复额外回显了 `reasoning.effort/mode` 且与请求
+      一致。回显只证明服务端接受并记录了该参数，仍不构成对实际推理算力的独立验证。
+
+    因此 `actual_effort_independently_verified` 恒为 False；reasoning token 数量
+    也不作为档位证据。上游缺失回显时按 `request` 记录，不得冒充上游已验证。
+    """
+    present = (isinstance(echo, dict)
+               and bool(_text(echo.get("effort")).strip()))
+    return {
+        "level": "request+echo" if (present and echo_matched) else "request",
+        "requested_effort": str(requested_effort or ""),
+        "requested_mode": REASONING_MODE,
+        "request_sha256": str(request_sha256 or ""),
+        "upstream_echo": ({
+            "effort": _text(echo.get("effort")).lower(),
+            "mode": _text(echo.get("mode")).lower(),
+        } if present else None),
+        "upstream_echo_matched": bool(present and echo_matched),
+        "actual_effort_independently_verified": False,
+    }
 
 
 def probe_image_bytes(data: bytes) -> tuple[str, int | None, int | None]:
@@ -1448,7 +1512,7 @@ def _upstream_failure_detail(status: int, upstream_code: str,
 
 
 # ── 请求构建与提示词 ───────────────────────────────────────────────────────
-# 输出契约对齐 ChatGPT 自定义指令 V5.3 与 ZCode 全局规范 V10.5.0：
+# 输出契约对齐 ChatGPT 自定义指令 V5.4 与 ZCode 全局规范 V10.8.0：
 # CONSULT 回答 CONSULT_RESPONSE 九项、REVIEW 回答 REVIEW_RESPONSE 九项，字段语义
 # 与 ZCode 的工作回报（REPORT 九项）一致；ZCode 可直接用 REPORT 作为材料。
 _COMMON_RULES = """- 你没有、也不能使用任何工具；不能读取文件、执行命令、访问网络或修改代码。
@@ -1605,6 +1669,8 @@ def build_payload(materials: str, *, mode: str = "CONSULT",
     text = instructions or MODE_INSTRUCTIONS[resolved_mode]
     if text.strip():
         payload["instructions"] = text
+    # 构造层校验：出站 body 必须显式 high；不留给传输层或上游默认值兜底。
+    assert_reasoning_pinned(payload, stage="构造的请求体")
     assert_zero_tool(payload)
     assert_responses_api_compat(payload)
     return payload
@@ -2134,6 +2200,16 @@ CONSULT_COMPARISON_VERBS = ("比较", "对比", "权衡", "取舍")
 CONSULT_NEEDS_PRIORITY = ("option_choice", "architecture", LEGACY_CONSULT_TYPE)
 CONSULT_INSUFFICIENT_MARKERS = ("材料不足", "不足以判断", "无法判断", "不能判断",
                                 "无法确定", "不能确定", "证据不足")
+# 「无法判断」类是对判断本身的否定，是硬声明；「材料不足 / 证据不足」常被用作局部保留
+# （「A 证据不足，所以选 B」），只在整句没有给出结论时才视为“判断不了”。硬声明优先，
+# 避免把已给出结论的答复误杀——CONSULT 是建议，不是要凑格式。
+CONSULT_INSUFFICIENCY_HARD = ("不足以判断", "无法判断", "不能判断", "无法确定", "不能确定")
+CONSULT_INSUFFICIENCY_SOFT = ("材料不足", "证据不足")
+CONSULT_INSUFFICIENCY_NEGATIONS = ("并非", "不是", "不存在", "不构成", "没有")
+CONSULT_INSUFFICIENCY_CONCLUSION_HINTS = ("因此", "所以", "据此", "结论", "建议",
+                                          "推荐", "可以采用", "可行", "应当", "需要")
+CONSULT_SENTENCE_SPLIT = re.compile(r"[。；;！!？?\n]+")
+CONSULT_CLAUSE_SPLIT = re.compile(r"[。；;，,！!？?\n]+")
 CONSULT_FIELD_DOCS = {
     "judgment": "本次核心判断（一句话结论）",
     "essence": "问题本质、现状与关键矛盾",
@@ -2156,8 +2232,8 @@ CONSULT_FIELD_DOCS = {
     "unverified": "无法从材料确认的项（含根因依据不足时缺什么）",
 }
 
-# ── V5.3 接口契约（v11.5.0 起）：CONSULT_RESPONSE 九项 ──────────────────────
-# 字段名与 ChatGPT 自定义指令 V5.3 的 CONSULT_RESPONSE 一致，语义与 ZCode REPORT
+# ── V5.4 接口契约（v11.5.0 起）：CONSULT_RESPONSE 九项 ──────────────────────
+# 字段名与 ChatGPT 自定义指令 V5.4 的 CONSULT_RESPONSE 一致，语义与 ZCode REPORT
 # 一致。v1 的 judgment/strategy/alternatives/next_steps 等旧字段仍可解析，但只用于
 # 重放 11.5.0 之前的记录。
 CONSULT_V5_FIELDS = ("assessment", "root_cause", "challenges", "options",
@@ -2352,7 +2428,7 @@ def _needs_comparison_for(problem_type: str, question: str = "",
 
 def consult_output_contract(problem_type: str = "", needs_comparison=None,
                             question: str = "", context: str = "") -> str:
-    """按问题类型生成 V5.3 输出契约：列出本类型必填项，其余字段可留空。"""
+    """按问题类型生成 V5.4 输出契约：列出本类型必填项，其余字段可留空。"""
     resolved = (problem_type if problem_type in CONSULT_V5_REQUIRED
                 else GENERAL_CONSULT_TYPE)
     if needs_comparison is None:
@@ -2389,6 +2465,8 @@ def consult_output_contract(problem_type: str = "", needs_comparison=None,
         "与未知（NOT_VERIFIED）；未知项写进 `evidence_gaps`。",
         "- 简单问题直接给 `assessment` 与 `next_actions` 即可；复杂问题按需补充根因、"
         "方案、风险与证据缺口，不为满足格式编造内容。",
+        "- 回答篇幅与问题规模匹配：不要为填满九项扩写，也不要复述材料原文；"
+        "结论先行，依据只写支撑判断所必需的部分。",
         "- 根因无法判断时写“材料不足以判断根因”，并在 `evidence_gaps` 说明缺什么证据；"
         "不要编造根因，也不要留空。",
         "- `next_actions` 必须可执行、可验证；需要用户授权或决策的事项写进 `user_decision`。",
@@ -2460,7 +2538,7 @@ def normalize_consult(data: dict, problem_type: str = LEGACY_CONSULT_TYPE,
                       legacy_style: bool = False) -> dict:
     """校验并归一化 CONSULT 输出（v2 为主，v1 仅用于历史记录重放）。
 
-    新调用（`copilot-sol-consult/v2`）按 V5.3 的 CONSULT_RESPONSE 九项校验：
+    新调用（`copilot-sol-consult/v2`）按 V5.4 的 CONSULT_RESPONSE 九项校验：
     `assessment` 与 `next_actions` 必填，其余按问题类型追加必要字段，不适用的字段
     可以为空，但不得为凑格式编造内容。
 
@@ -2479,7 +2557,7 @@ def normalize_consult(data: dict, problem_type: str = LEGACY_CONSULT_TYPE,
 
 
 def _normalize_consult_v2(data: dict, problem_type: str = "") -> dict:
-    """V5.3 CONSULT_RESPONSE 九项：只强制本类型必要字段，其余可空。"""
+    """V5.4 CONSULT_RESPONSE 九项：只强制本类型必要字段，其余可空。"""
     resolved = (problem_type if problem_type in CONSULT_V5_REQUIRED
                 else GENERAL_CONSULT_TYPE)
     result: dict = {}
@@ -2516,15 +2594,44 @@ def _normalize_consult_v2(data: dict, problem_type: str = "") -> dict:
             "cognition_consult_incomplete",
             "options 只有一项：要么给出至少两项可比较的路线，要么省略备选"
             "直接给单项推荐。")
-    if resolved == "root_cause" and any(
-            marker in result["root_cause"]
-            for marker in CONSULT_INSUFFICIENT_MARKERS) \
-            and not result["evidence_gaps"]:
-        raise CognitionResponseError(
-            "cognition_consult_incomplete",
-            "root_cause 声明无法判断，但 evidence_gaps 为空：必须写明缺什么证据或"
-            "材料，否则无法判断本身没有依据。")
+    # “判断不了”应当说明缺什么，但自由文本关键词不足以可靠判定“是否已经回答主问题”：
+    # 否定、引用与局部保留的作用域都不等于句界（两次真实 CONSULT 都指出硬拒会误杀）。
+    # 因此这里只做**诊断提示**，不拒收；C5 的落实靠契约文本与 ZCode 消费时核对。
+    insufficient = [key for key in ("assessment", "root_cause")
+                    if _claims_insufficiency(result[key])]
+    result["quality_hints"] = (["evidence-gaps-absent"] if insufficient
+                               and not result["evidence_gaps"] else [])
     return result
+
+
+def _claims_insufficiency(text: str) -> bool:
+    """诊断：一段回答是否在说“我判断不了”。
+
+    只用于 `quality_hints`，**不触发拒收**——自由文本关键词无法可靠区分“已回答主问题的
+    局部保留”与“未回答”，硬拒会误杀（真实 CONSULT 已复现）。硬声明（无法判断 / 不能
+    确定…）直接成立，但排除否定用法；软说法（材料不足 / 证据不足）只在所在整句没有任何
+    结论指示时成立。
+    """
+    body = str(text or "")
+    if not body.strip():
+        return False
+    for sentence in CONSULT_SENTENCE_SPLIT.split(body):
+        for marker in CONSULT_INSUFFICIENT_MARKERS:
+            if marker not in sentence:
+                continue
+            for clause in CONSULT_CLAUSE_SPLIT.split(sentence):
+                if marker not in clause:
+                    continue
+                head = clause.split(marker, 1)[0]
+                if any(neg in head for neg in CONSULT_INSUFFICIENCY_NEGATIONS):
+                    continue
+                if marker in CONSULT_INSUFFICIENCY_HARD:
+                    return True
+                if any(hint in sentence
+                       for hint in CONSULT_INSUFFICIENCY_CONCLUSION_HINTS):
+                    continue
+                return True
+    return False
 
 
 def _normalize_consult_v1(data: dict, problem_type: str = LEGACY_CONSULT_TYPE,
@@ -2639,7 +2746,7 @@ def normalize_review(data: dict, *, expected_ids: list[str] | None = None) -> di
     - 不满足时把 pass 降级为 partial（`verdict_adjusted` 留痕），绝不反过来升格；
     - minor/info 建议与 recommendations 不阻止 pass（非阻塞建议不是缺陷）。
 
-    v2（`copilot-sol-final-review/v2`）按 V5.3 的 REVIEW_RESPONSE 九项读取：
+    v2（`copilot-sol-final-review/v2`）按 V5.4 的 REVIEW_RESPONSE 九项读取：
     `status` / `review_scope` / `candidate_sha256` / `findings` / `must_fix` /
     `recommendations` / `not_verified` / `residual_risks`；`sol_identity` 由调用工具
     按上游回显记录，不在模型回复里。v1 字段名（verdict / scope / next_actions /
@@ -2708,7 +2815,7 @@ def normalize_review(data: dict, *, expected_ids: list[str] | None = None) -> di
         })
     findings.sort(key=lambda item: SEVERITIES.index(item["severity"]))
     criteria = _criteria_normalize(data.get("criteria"))
-    # MUST_FIX 与 next_actions 是同一件事：v2 用 V5.3 名字，v1 用旧名字；
+    # MUST_FIX 与 next_actions 是同一件事：v2 用 V5.4 名字，v1 用旧名字；
     # 记录里两个键都保留，报告与下游都读得到。
     if contract == "v2":
         scope = (data.get("review_scope") if data.get("review_scope") is not None
@@ -2809,7 +2916,7 @@ def normalize_review(data: dict, *, expected_ids: list[str] | None = None) -> di
         "verdict_adjusted": adjusted,
     }
     if contract == "v2":
-        # V5.3 字段名同时保留，报告与产品验收可直接读取；语义与旧键相同。
+        # V5.4 字段名同时保留，报告与产品验收可直接读取；语义与旧键相同。
         result["must_fix"] = list(next_actions)
         result["not_verified"] = list(result["unverified"])
         result["recommendations"] = list(recommendations or [])
@@ -3222,6 +3329,8 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
                 "不得以文字请求冒充视觉评审。")
     delivery = image_delivery(images, payload)
     resolved_effort = str(payload["reasoning"]["effort"])
+    # 适配层之后的最后一道校验：交给传输层的 body 必须仍然显式 high。
+    assert_reasoning_pinned(payload, stage="交给传输层的最终请求体")
     base = (base_url or resolve_base_url()).rstrip("/")
     if not _is_local_cpa_url(base):
         raise CognitionUsageError(
@@ -3321,7 +3430,16 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
                           if isinstance(response.get("reasoning"), dict) else {})
     echoed_effort = _text(reasoning_resolved.get("effort")).lower()
     echoed_mode = _text(reasoning_resolved.get("mode")).lower()
-    reasoning_verified = bool(echoed_effort and echoed_mode)
+    echo_present = bool(echoed_effort and echoed_mode)
+    # 回显一致只是“请求参数被服务端接受并记录”，不是对实际算力的独立验证；
+    # 缺失回显时如实记为 request 层，不冒充上游已验证。
+    reasoning_verified = bool(echo_present
+                              and echoed_effort == resolved_effort
+                              and echoed_mode == REASONING_MODE)
+    echo_facts = reasoning_evidence(
+        request_sha256=body_sha, requested_effort=resolved_effort,
+        echo=(reasoning_resolved if echo_present else None),
+        echo_matched=reasoning_verified)
     unexpected.extend(find_tool_activity(response))
     result_id = str(response.get("id") or "")
     # 原始回复先在解析/裁定校验之前落盘：即使随后身份或结构校验失败、或调用方
@@ -3363,17 +3481,14 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
             "cognition_model_identity_mismatch",
             f"请求模型 {model!r}，上游回显 "
             f"{_safe_detail(model_resolved, 200)!r}；该回复不得被消费。"))
-    if not reasoning_verified:
-        _reject(CognitionReasoningError(
-            "cognition_reasoning_echo_missing",
-            f"上游未回显 reasoning.effort/mode（effort={echoed_effort!r}，"
-            f"mode={echoed_mode!r}）：无法确认推理强度与模式，该回复不得被消费。"))
-    if echoed_effort != resolved_effort:
+    # 回显缺失不拒绝消费：如实落 `reasoning_evidence.level="request"`，只证明
+    # “请求携带 high”，从不冒充上游实际算力已验证。回显存在但不一致才拒绝。
+    if echo_present and echoed_effort != resolved_effort:
         _reject(CognitionReasoningError(
             "cognition_reasoning_effort_mismatch",
             f"请求 reasoning.effort={resolved_effort!r}，上游回显 "
             f"{echoed_effort!r}；推理强度被覆盖，该回复不得被消费。"))
-    if echoed_mode != REASONING_MODE:
+    if echo_present and echoed_mode != REASONING_MODE:
         _reject(CognitionReasoningError(
             "cognition_reasoning_mode_mismatch",
             f"请求 reasoning.mode={REASONING_MODE!r}（默认 standard），上游回显 "
@@ -3440,6 +3555,8 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
         "reply_source": "upstream_text",
         "reply_normalized_sha256": text_sha,
         "reply_chars": len(raw_text),
+        # 推理强度证据分层：request（请求参数已验证）/ request+echo（回显一致）。
+        "reasoning_evidence": echo_facts,
         "usage": usage,
         "usage_available": usage_raw is not None,
         "latency_ms": elapsed_ms,
@@ -3704,18 +3821,42 @@ def record_problem(record: dict, *, candidate: dict | None = None,
         problems.append("fallback-used:not-a-primary-model-result")
     if requested and requested != DEFAULT_MODEL:
         problems.append("model-not-primary")
-    # 推理强度/模式也必须能从记录本身复核：回显缺失或与固定参数不符，就不是本工具
-    # 约定的那次调用。
+    # 推理强度/模式也必须能从记录本身复核。两种可接受形态：
+    # ① 新记录带 `reasoning_evidence.level="request"`：出站请求显式 high 且绑定
+    #    request_sha256，上游未回显——只能声称“请求参数已验证”；
+    # ② 有上游回显：effort/mode 必须与固定参数一致。
+    # 旧记录既无 evidence 也无回显时仍按原口径拒绝，历史有效性不变。
     if str(record.get("reasoning_effort") or "") != REASONING_EFFORT:
         problems.append("reasoning-effort-mismatch")
     reason_echo = record.get("reasoning_resolved")
-    if not isinstance(reason_echo, dict):
-        problems.append("reasoning-echo-missing")
-    else:
-        if _text(reason_echo.get("effort")).lower() != REASONING_EFFORT:
+    echo_effort = (_text(reason_echo.get("effort")).lower()
+                   if isinstance(reason_echo, dict) else "")
+    evidence = record.get("reasoning_evidence")
+    evidence_level = (str(evidence.get("level") or "")
+                      if isinstance(evidence, dict) else "")
+    if isinstance(evidence, dict):
+        # 不得把回显（或 reasoning tokens）升级成“上游实际算力已独立验证”。
+        if evidence.get("actual_effort_independently_verified") is not False:
+            problems.append("reasoning-independent-claim-invalid")
+        if str(evidence.get("requested_effort") or "") != REASONING_EFFORT:
+            problems.append("reasoning-evidence-effort-mismatch")
+        request_sha = str(evidence.get("request_sha256") or "")
+        if not request_sha:
+            problems.append("reasoning-evidence-unbound")
+        elif request_sha != str(record.get("request_sha256") or ""):
+            problems.append("reasoning-evidence-not-bound-to-request")
+    if echo_effort:
+        if echo_effort != REASONING_EFFORT:
             problems.append("reasoning-echo-effort-mismatch")
         if _text(reason_echo.get("mode")).lower() != REASONING_MODE:
             problems.append("reasoning-echo-mode-mismatch")
+        if isinstance(evidence, dict) and evidence_level != "request+echo":
+            problems.append("reasoning-evidence-level-mismatch")
+    elif isinstance(evidence, dict) and evidence_level == "request":
+        # 显式声明的“仅请求参数已验证”可以消费；这不是上游验证。
+        pass
+    else:
+        problems.append("reasoning-echo-missing")
     reply_text = record.get("reply_text")
     raw_digest = ""
     if not isinstance(reply_text, str) or not reply_text.strip():

@@ -9,6 +9,83 @@
 > 仍没有 `--model` 开关。历史段落里的旧名只作事实与审计记录，不代表当前角色、模型、命令或
 > 默认配置。
 
+## v11.6.0 现场（2026-12-12，三方协作接口 V5.4 / ZCode V10.8.0 同步）
+
+按 ChatGPT 自定义指令 V5.4 与 ZCode 全局规范 V10.8.0 做最小对齐：保留既有 SOL 调用链路、模型路由、
+Provider、候选绑定、裁定硬化与外部 Schema；本轮调整请求参数校验（HIGH 双层钉死）、推理强度
+证据消费规则与 CONSULT 输出诊断。仓库 `main`，HEAD `067632fb`（v11.5.1，与 `origin/main`
+一致）+ **未提交**的 v11.6.0 改动；**未 COMMIT / PUSH / PR / MERGE / RELEASE / DEPLOY / Tag**；
+未修改用户级全局 `AGENTS.md`（V10.8.0）、ChatGPT 自定义指令、其它 Skill、Provider、模型路由
+与凭据；未修改 `~/.zcode/cli/config.json`。
+
+**本轮改动**
+
+- **接口基线**：`SKILL.md`、项目 `AGENTS.md`、`docs/PROJECT-CHARTER.md`、
+  `references/{consult,final-review,evidence,runtime}.md` 的当前基线由 V5.3 / V10.5.0 改为
+  V5.4 / V10.8.0。`copilot-sol-consult/v2` / `copilot-sol-final-review/v2` Schema 不变，
+  v1/v2 历史记录逐字保留并按原 schema 重放；C1–C10 与 V113 合同正文、编号、
+  `CONTRACT-SHA256` 未改。
+- **PARTIAL 强制 CONSULT 的归属**：V10.8.0 把「PARTIAL 即强制现场 CONSULT」的检测与触发交给
+  ZCode；Copilot 只执行有效请求，不为有效请求增加风险门槛或人工审批，也不新增 Stop Hook、
+  后台监控或任务状态机。`SKILL.md` §1.1/§2 与 `references/consult.md` 同步该表述。
+- **推理强度 HIGH 的双层钉死**：`scripts/sol_call.py` 的 `assert_reasoning_pinned` 在构造层
+  （`build_payload`）与传输前（`_attempt`）各校验一次，effort 丢失/降级抛
+  `cognition_reasoning_effort_lost`，mode 字段存在且非 `standard` 抛
+  `cognition_reasoning_mode_invalid`；请求体固定 `reasoning={"effort": "high"}`，不发送
+  `mode`，`mode=standard` 只作回显侧期望值。
+- **推理强度证据分层**：`reasoning_evidence` 记录 `level`（`request` / `request+echo`）、
+  绑定实际请求体的 `request_sha256`、`upstream_echo` 与 `upstream_echo_matched`，并恒置
+  `actual_effort_independently_verified=False`；`record_problem` 拒绝自报独立验证、非 high
+  的 requested_effort、未绑定请求的证据、回显不一致与 level 不匹配。上游回显缺失时按
+  `level="request"` 消费（不再一律 `reasoning-echo-missing` 失败关闭），回显存在但不一致
+  仍 fail-closed。`references/evidence.md` 增加「推理强度的证据分层」表；
+  `scripts/copilot_sol.py` 的 `_reasoning_lines` / `print_summary` 分层展示并标注
+  「请求参数已验证；不构成上游实际算力的独立验证」。
+- **CONSULT 证据缺口只做诊断**：`consult_output_contract` 要求「证据不足应写
+  `evidence_gaps`」「篇幅与问题规模匹配」；`assessment`/`root_cause` 命中不足声明而 gaps
+  为空时只附加 `quality_hints=["evidence-gaps-absent"]`，**不拒收**（关键词无法可靠区分
+  否定、局部保留与真正未回答；两次真实 CONSULT 都指出硬拒会误杀）。缺口是否列全由 ZCode
+  消费时核对。
+- **版本**：`scripts/copilot_sol.py` `__version__ = "11.6.0"`；`SKILL.md` 标题与 description、
+  `AGENTS.md`、`README.md`、`SECURITY.md`、`docs/{PROJECT-CHARTER,DECISIONS,ROADMAP,STATUS}.md`
+  同步；`references/runtime.md` 的 `copilot_version` 示例与测试说明同步。未新增 Hook、未恢复
+  Dot/Bridge/任务治理/自动 REVIEW。
+
+**验证证据（本文件写入前的候选 `cb65b17b`）**
+
+- Python 3.12：`python3 -B -m unittest discover -s tests -p 'test_*.py' >
+  .copilot-sol/full-test-merged.log 2>&1` → `Ran 403 tests` / `OK`，退出码 0（日志
+  SHA-256 `a3294cf2…`）；测试前后候选均为 `cb65b17b…`。
+- 定向消费边界：`ReasoningPinningTests` + `ConsultQualityTests` + 一个复用用例 →
+  13 tests OK，退出码 0（日志 SHA-256 `b1bba104…`）。
+- 编译：`python3 -m compileall -q scripts` → 退出 0。
+- 基线：13 个 Git 跟踪分发文件；`--verify-baseline` 通过。
+- 运行时同步（`--apply --allow-dirty` 后）：`--check` 缺失 0 / 不同 0；13 个受管文件源码与
+  运行时 SHA-256 逐文件相同；运行时 `__version__ = "11.6.0"`。**未使用** `--prune`。
+- 真实 SOL 调用（全部 `requested=actual=gpt-6.2-sol`、`fallback=False`、`attempts=1`、
+  `http=200`、回显 `effort=high`/`mode=standard`、`evidence=request+echo`）：
+  CONSULT#1 绑定 `9de1c26a`（reply `58d7df09…`）、CONSULT#2 绑定 `5e8fb8a6`
+  （reply `51ce9e0f…`）、CONSULT#3 绑定验证候选 `cb65b17b`（reply `f60182d7…`）、
+  FINAL REVIEW#1/#2 均对验证候选 `cb65b17b` 返回 `partial`（reply `fd807cde…` / `37b3a412…`），
+  **未获得评审通过**。
+  另有一次同候选 REAL 调用因误标 `option_choice` 缺 `options` 被输出契约拒收（记录
+  `ok=false`、`status=invalid`，`reply 9a4b21a0…` 保留但不作裁定）。
+- 运行时 4 个未受管文件仍保留且未变（`hm.txt`、`docs/CONTEXT-ENGINE.md`、
+  `docs/DECISIONS.md`、`scripts/.copilot-tasks/.dot/session.json`）。
+
+**未验证 / 剩余风险**
+
+- 上游实际推理算力未独立验证（设计上限 `request+echo`）；`reasoning_evidence` 的
+  `request_sha256` 是本实现对排序后 payload JSON 的内容摘要，不是 HTTP 字节摘要；
+  上游回显与请求一致只证明服务端接受该参数。
+- FINAL REVIEW 两次均对验证候选 `cb65b17b…` 返回 `partial`：按评审报告，所给材料不足以核验
+  HTTP 字节级出站内容及部分原始证据（零工具评审只能读材料）；A1–A9 的工程侧留存已补，但评审侧
+  仍保留该未验证项。
+- 远端：本轮 `git ls-remote`（2026-12-12）观测 `origin/main` =
+  `067632fb55110e000b2482a2fb7625463c72f7c8`（v11.5.1），未再复核远端实时状态；本轮未授权
+  PUSH，远端未包含本候选，远端同步属另行授权事项。已报告的同步仅覆盖本地受管运行时文件，
+  不是发布或部署。
+
 ## v11.5.1 现场（2026-12-11，三方协作接口 V5.3 / ZCode V10.5.0 同步）
 
 按 ChatGPT 自定义指令 V5.3 与 ZCode 全局规范 V10.5.0 做接口与职责同步：只补齐真实存在的

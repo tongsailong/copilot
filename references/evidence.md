@@ -164,7 +164,7 @@ index 不一致（被隐藏标志掩盖）的状态，`core.fileMode=false` 下�
 
 ## 3. 证据分层（不要互相冒充）
 
-材料与工作回报里用统一证据种类标注（与 ZCode 全局规范、ChatGPT V5.3 一致）：
+材料与工作回报里用统一证据种类标注（与 ZCode 全局规范、ChatGPT V5.4 一致）：
 
 | 种类 | 含义 | 例子 |
 |---|---|---|
@@ -214,6 +214,22 @@ Ran 90 tests in 2.34s — OK
 
 三者需落在同一时间窗、同一会话、同一模型上；任一缺失只说明「未取到该层证据」，不得用其它
 层替代。**Agent 自报模型名、配置文件名、SKILL 元数据都不是运行期证明。**
+
+### 推理强度的证据分层
+
+推理强度（`reasoning.effort`）与模型身份是两件独立的事实，核验强度也不同：
+
+| 事实 | 证据 | 能证明什么 | 不能证明什么 |
+|---|---|---|---|
+| 出站请求固定 `effort=high` | `reasoning_evidence.request_sha256` 绑定的请求体；构造层与传输前各校验一次 | 请求确实显式携带 high，不是靠模型默认值 | 上游真的按 high 计算 |
+| 上游回显 `effort`/`mode` 一致 | `reasoning_evidence.level="request+echo"`、`upstream_echo` | 服务端接受并记录了该参数 | 上游实际推理算力或内部降级 |
+| reasoning tokens 数量 | 响应 usage | 产生了推理内容 | 档位是 high（token 数不等于档位） |
+
+因此 `reasoning_evidence.level="request"` 只能表述为**「请求参数已验证」**；只有
+`request+echo` 才多一条「上游回显一致」，仍不等于对上游实际算力的独立验证。
+`actual_effort_independently_verified` 恒为 `False`，任何记录或报告自报 `True` 都会失效
+（`reasoning-independent-claim-invalid`）。不得把配置声明、`build_payload` 代码行或
+reasoning tokens 当成「真实调用已按 high 执行」的证据。
 
 ## 6. 历史越界的证据登记（H1）
 
