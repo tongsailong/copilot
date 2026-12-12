@@ -5,6 +5,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -86,11 +87,11 @@ def consult_v5_data(**overrides) -> dict:
 
 class VersionTests(unittest.TestCase):
     def test_source_and_skill_versions_match(self):
-        self.assertEqual(CS.__version__, "11.6.0")
-        self.assertIn("Copilot v11.6.0", read("SKILL.md"))
+        self.assertEqual(CS.__version__, "11.7.0")
+        self.assertIn("Copilot v11.7.0", read("SKILL.md"))
 
     def test_project_rules_version_is_current(self):
-        self.assertIn("v11.6.0", read("AGENTS.md"))
+        self.assertIn("v11.7.0", read("AGENTS.md"))
         self.assertNotIn("v11.2.0", read("AGENTS.md"))
 
     def test_interface_baseline_is_v54_and_v108(self):
@@ -273,6 +274,79 @@ class OptionalReviewDocTests(unittest.TestCase):
         self.assertIn("ACCEPT` 不是 SOL 裁定词", read("references/evidence.md"))
         self.assertIn("已退役的 ChatGPT 产品验收记录里",
                       read("docs/PROJECT-CHARTER.md"))
+
+
+class TriggerPolicyTests(unittest.TestCase):
+    """v11.7.0：SOL 触发按实质性认知价值判断，清单可见窗口必须含正负规则。"""
+
+    def _frontmatter(self) -> tuple[str, str]:
+        text = read("SKILL.md")
+        description = re.search(r'^description: "(.*)"$', text, re.M)
+        when = re.search(r"^when_to_use: >\n(.*?)^---", text, re.M | re.S)
+        self.assertIsNotNone(description, "SKILL.md 缺少 description")
+        self.assertIsNotNone(when, "SKILL.md 缺少 when_to_use")
+        folded = " ".join(
+            line.strip() for line in when.group(1).splitlines() if line.strip())
+        return description.group(1), folded
+
+    def test_metadata_window_contains_both_trigger_directions(self):
+        """ZCode 清单只显示合并后前 250 字符，正负规则都必须在窗口内。"""
+        description, when = self._frontmatter()
+        self.assertLessEqual(len(description), 1024, "description 超 1024 会被截断")
+        window = f"{description} - {when}"[:250]
+        for token in ("明确要求", "实质性", "重大方案分歧", "PARTIAL",
+                      "普通开发", "Bug 修复", "UI", "常规重构",
+                      "性能优化", "测试失败修复", "任务规模", "复杂度", "关键词"):
+            self.assertIn(token, window, f"触发窗口缺少 {token}")
+
+    def test_consult_requires_substantive_cognitive_gap(self):
+        skill = read("SKILL.md")
+        self.assertIn("是否存在实质性认知缺口", skill)
+        self.assertIn("独立咨询是否可能改变当前决策或行动", skill)
+
+    def test_consult_negative_triggers_are_explicit(self):
+        for rel in ("SKILL.md", "references/consult.md"):
+            # 文档按中文排版折行，判据先去掉所有空白再匹配，避免换行造成假阴性。
+            text = re.sub(r"\s+", "", read(rel))
+            for phrase in ("普通Bug修复", "常规UI、布局和交互调整", "常规重构",
+                           "有明确排查路径的性能优化", "根因已经明确的测试失败",
+                           "仅仅因为任务规模较大", "仅仅因为任务比较复杂",
+                           "仅仅因为命中某个工程关键词", "仅仅因为进入某个任务阶段"):
+                self.assertIn(phrase, text, f"{rel} 缺少反向排除：{phrase}")
+
+    def test_first_partial_forced_consult_is_exception(self):
+        for rel in ("SKILL.md", "references/consult.md"):
+            text = read(rel)
+            self.assertIn("首次进入 PARTIAL", text, rel)
+            self.assertIn("强制", text, rel)
+            self.assertIn("不受普通去重规则拦截", text, rel)
+
+    def test_repeat_consult_needs_new_evidence(self):
+        for rel in ("SKILL.md", "references/consult.md"):
+            text = read(rel)
+            self.assertIn("同一问题、同一证据、同一阻塞状态不重复", text, rel)
+            self.assertIn("新的实质性证据", text, rel)
+
+    def test_review_has_no_automatic_triggers(self):
+        for rel in ("SKILL.md", "references/final-review.md"):
+            text = read(rel)
+            for phrase in ("任务完成后", "CONSULT 完成后", "SOL PASS", "补全治理流程"):
+                self.assertIn(phrase, text, f"{rel} 缺少 REVIEW 禁止项：{phrase}")
+            self.assertIn("CONSULT 不自动", text, rel)
+
+    def test_review_is_independent_from_consult(self):
+        skill = read("SKILL.md")
+        self.assertIn("CONSULT 与 FINAL REVIEW 独立判断", skill)
+        self.assertIn("CONSULT 不自动触发 FINAL REVIEW", skill)
+        self.assertIn("CONSULT 不自动升级 REVIEW", read("references/final-review.md"))
+
+    def test_no_code_level_auto_trigger(self):
+        """仓库没有自动触发器：兼容 Hook 恒 exit 0，且不导入调用模块。"""
+        guard = read("scripts/copilot_stop_guard.py")
+        self.assertIn("return 0", guard)
+        for forbidden in ("import copilot_sol", "import sol_call", "subprocess",
+                          "run_consult", "run_review"):
+            self.assertNotIn(forbidden, guard, f"Hook 入口不应含 {forbidden}")
 
 
 class HistoricalContractTests(unittest.TestCase):

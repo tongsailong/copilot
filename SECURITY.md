@@ -65,7 +65,7 @@ Security → Advisories → Report a vulnerability 入口目前不可用。在�
 
 ## 支持的版本
 
-安全修复只针对最新发布版本。当前：**v11.6.0**（`main`）。
+安全修复只针对最新发布版本。当前：**v11.7.0**（`main`）。
 
 ## 不在范围内
 
