@@ -9,6 +9,68 @@
 > 仍没有 `--model` 开关。历史段落里的旧名只作事实与审计记录，不代表当前角色、模型、命令或
 > 默认配置。
 
+## v11.9.1 现场（2026-12-13，独立评审后的规则纠偏）
+
+对齐 ChatGPT 自定义指令 V6.0 / ZCode 全局规范 V11.1.0，按真实 Astra 独立评审（基线候选
+`b6cb0f61dac353dd834d52e21f085d8a33ae8d48b04442d48926984d09f8bd25`，`verdict=partial`，
+18 条 finding）与首次真实 PARTIAL 强制 CONSULT 的意见做规则纠偏。仓库 `main`（HEAD
+`5a1ed54`）；本轮改动**未 COMMIT / PUSH / PR / MERGE / RELEASE / DEPLOY / Tag**，未改
+Provider、凭据、模型路由、schema、脚本 CLI、用户级全局 `AGENTS.md`、ChatGPT 自定义指令或
+其他 Skill。
+
+**真实调用（本轮，模型身份经上游回显核验）**
+
+- REVIEW：`requested_model=actual_model=gpt-6.3-astra`，`fallback_used=False`，
+  `reply_sha256=90864197d4e98398a0d3227ad3c541c210ba643b362025bd96de4bbbd0fd19ad`，
+  `verdict=partial`；记录 `.copilot-sol/review-v11.9.0/v11.9.0-skill-review.json`。
+- CONSULT（首次确认真实 PARTIAL 后强制一次）：身份同上，
+  `reply_sha256=dec6e1c595956cd6d60008530ee4b9e711882fcd646885ad8014d61372d934be`；
+  记录 `.copilot-sol/review-v11.9.0/v11.9.0-partial-consult.json`。
+- 上述记录在 Git 忽略的本地证据目录，不构成正式知识或交付。
+
+**改动（18 条 finding 逐项裁决后落地）**
+
+- `SKILL.md`：`description` 改为 244 字符并把正向触发、首次真实 PARTIAL 强制 CONSULT
+  （既往结论不能替代）、REVIEW 非门禁、CONSULT 不自动升级 REVIEW、普通开发排除全部放进
+  前 250 字符窗口；§2 item 3 定义「真实工程 PARTIAL」并排除进度汇报、计划内未运行验证、
+  尚未结论、阶段与 REVIEW/产品验收 PARTIAL；§3.1 增加重大安全/隐私/权限/数据完整性风险
+  一条，§3.3 明确语义重复由 ZCode 判断、请求指纹只管请求身份；§3.2 六段改为推荐覆盖而非
+  缺段即失真；§3.4 强制触发只豁免普通去重与缓存，不豁免 journal、身份核验、材料完整性、
+  候选回显与对外传输授权；§4.1 风险线索只作审查价值评估、不自动构成强制；§4.2 失败关闭
+  矩阵压缩并指向 `references/evidence.md`；§4.3/§4.7 候选变化与修复不自动触发再次 REVIEW；
+  §5 新增「调用成本授权 ≠ 对外传输授权」；§8 journal 文件名改为 `request_key` 前 32 位。
+- `references/{consult,final-review,evidence,runtime,conditions,design-review}.md`：基线改
+  V11.1.0；首次 PARTIAL 定义与「既往结论不能替代」、语义去重与指纹分工、评审去门禁、
+  候选变化不自动重审、传输边界、`--criteria` 缺省口径与历史合同定位同步；`runtime.md`
+  记录示例版本改 `11.9.1`。
+- `AGENTS.md` / `README.md` / `docs/PROJECT-CHARTER.md` / `docs/DECISIONS.md`：基线改
+  v11.9.1 / V11.1.0，补 v11.9.1 纠偏决策，历史 v11.9.0 叙述保留为「此前」。
+- `scripts/copilot_sol.py`：`__version__ = "11.9.1"`（未改任何调用、身份、schema、CLI 契约）。
+- `tests/test_collaboration_policy.py`：版本与基线断言更新，风险线索不强制 REVIEW、首次
+  PARTIAL 强制、指纹不等于语义重复、候选变化不强制重审、成本授权不等于外发授权等断言新增；
+  未删除或放宽其他断言。`manifests/source-baseline.sha256` 已重建。
+
+**验证**
+
+- `python3 -m compileall -q scripts`：通过。
+- `python3 -B -m unittest discover -s tests -p 'test_*.py'`：`Ran 417 tests` / `OK`
+  （25.495s）。
+- `python3 -B scripts-sync/sync_runtime.py --apply --allow-dirty`：写入 8 个文件；`--check`：
+  缺失 0、不同 0，运行时版本 11.9.1；`--baseline` 写入 13 个跟踪文件，`--verify-baseline`
+  通过；13 个分发文件逐文件 SHA-256 全部 MATCH；运行时 4 个未受管文件保留未动。
+- 实际加载核验：新会话 `sess_f83904a0-f181-4400-99ee-8da3b1dd097e` 逐字读到
+  `Copilot v11.9.1。…` 的 description，并正确复述首次真实 PARTIAL 强制一次且既往结论不能
+  替代、REVIEW 非默认门禁、CONSULT 不自动升级 REVIEW、普通开发排除项。原文见
+  `.copilot-sol/review-v11.9.0/load-check.md`。
+
+**未验证 / 剩余**
+
+- 上述 REVIEW 结论只覆盖基线候选 `b6cb0f61…`；纠偏后的最终候选未再次送 Astra 评审，
+  不冒充 Astra 对最终候选的 PASS，也不宣称 Astra 已验收本轮修复。
+- 模型身份本次已由真实调用回显核验；`reasoning` 证据仍为 `request` / `request+echo` 层，
+  未独立验证上游实际算力。
+- 仓库改动未提交、未推送；`docs/`、`AGENTS.md`、`README.md`、`tests/`、`manifests/` 不分发。
+
 ## v11.9.0 现场（2026-12-13，Astra 现场高级技术顾问与独立评审能力统一）
 
 对齐 ChatGPT 自定义指令 V6.0 / ZCode 全局规范 V11.0.0：Copilot 收敛为 `gpt-6.3-astra`

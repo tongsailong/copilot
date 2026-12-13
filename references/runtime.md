@@ -3,7 +3,7 @@
 本文件描述 `scripts/` 的实际行为：传输契约、身份核验、兜底判定、退出码、记录结构。
 它是实现说明，不是新的规则来源；规则见 `SKILL.md`。
 
-接口基线：ChatGPT 自定义指令 V6.0 / ZCode 全局规范 V11.0.0。本仓库只按其接口字段适配，
+接口基线：ChatGPT 自定义指令 V6.0 / ZCode 全局规范 V11.1.0。本仓库只按其接口字段适配，
 不保存其副本，也不据其推断授权。
 
 ## 1. 文件与职责
@@ -169,7 +169,7 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
                      "question_sha256": "<sha256>", "criteria_sha256": "<sha256>"},
   "request_key": "<完整请求指纹>",
   "reply_source": "upstream_text",
-  "copilot_version": "11.8.0",
+  "copilot_version": "11.9.1",
   "model_identity": {"requested_model": "gpt-6.3-astra",
                      "actual_model": "gpt-6.3-astra",
                      "fallback_used": false, "identity_valid": true,
@@ -330,7 +330,7 @@ python3 scripts-sync/sync_runtime.py --check
   候选绑定、记录核验与请求指纹重算、`core.fileMode=false` 模式别名与子模块
   一致性（未暂存指针移动、`ignore=all` 隐藏的指针/脏工作区、目录缺失、未初始化、
   子模块内部暂存/未暂存/未跟踪/隐藏改动与嵌套 gitlink）。
-- `test_collaboration_policy.py`：版本 11.8.0、触发矩阵与 250 字符清单窗口、V113 合同编号/摘要/漂移与 C1–C10 逐字对照、
+- `test_collaboration_policy.py`：版本 11.9.1、触发矩阵与 250 字符清单窗口、V113 合同编号/摘要/漂移与 C1–C10 逐字对照、
   两份合同不得混用、自定义 `C1..Cn` 条件文件不被当历史合同校验、显式 `--criteria original`
   仍逐字校验、`--criteria v113` 与 `criteria --contract v113`、默认通用模式不做关键词
   分类、显式类型仍生效、各类型正向/负向校验、架构不强制备选、比较判定只用于历史重放、

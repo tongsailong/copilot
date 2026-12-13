@@ -1,16 +1,16 @@
-# 项目章程：Copilot × ZCode 协作系统（v11.9.0）
+# 项目章程：Copilot × ZCode 协作系统（v11.9.1）
 
 本文件固定协作职责，不随阶段推进变化；能力与进度见 `ROADMAP.md`、`STATUS.md`。
-现行协作基线是用户要求、ChatGPT 自定义指令 V6.0 与用户级 `AGENTS.md` V11.0.0；本仓库不保存其
+现行协作基线是用户要求、ChatGPT 自定义指令 V6.0 与用户级 `AGENTS.md` V11.1.0；本仓库不保存其
 副本、不维护版本映射，只按其中的接口字段适配（见 `SKILL.md` §1.1）。
 
-## 角色分工（v11.9.0）
+## 角色分工（v11.9.1）
 
 | 角色 | 负责 | 边界 |
 |---|---|---|
 | **用户** | **产品方向**、业务目标、优先级、重大取舍与**全部操作授权** | 最终业务接受权；授权只来自用户 |
 | **ChatGPT（用户侧）** | 在用户确定的产品方向内，负责需求与市场研究、产品与业务判断、目标与完成条件定义、方案与风险判断、传达用户已授予的授权，并按 PRODUCT ACCEPTANCE 七项（STATUS / TASK / CANDIDATE / ACCEPTANCE_RESULTS / EVIDENCE_ASSESSMENT / REMAINING / DECISION，参考结构）做产品验收；判断是否需要额外独立技术审查 | 不自行改变产品方向；不假装拥有本地执行能力；不包办工程技术步骤；产品验收不冒充测试或独立审查；GOAL / PRODUCT RULES / BOUNDARIES / ACCEPTANCE 四项按需使用，不强制固定模板 |
-| **ZCode 主代理** | **唯一工程执行者与技术决策主体**：自主整体规划、连续执行、现场调查、方案选择、实施、调试、测试、修复、验证、交付；对技术路线与结果负责；首次进入 PARTIAL 时按 V11.0.0 强制发起 Copilot CONSULT 并核验调用身份 | 不改变业务目标与规则；不扩大授权；高风险动作须授权；普通任务自主验证并整理工作回报 |
+| **ZCode 主代理** | **唯一工程执行者与技术决策主体**：自主整体规划、连续执行、现场调查、方案选择、实施、调试、测试、修复、验证、交付；对技术路线与结果负责；首次确认真实工程 PARTIAL 时按 V11.1.0 强制发起 Copilot CONSULT 并核验调用身份 | 不改变业务目标与规则；不扩大授权；高风险动作须授权；普通任务自主验证并整理工作回报 |
 | **Copilot（`gpt-6.3-astra`）** | 现场高级技术顾问与独立评审者：CONSULT（含 CHALLENGE）与可选 FINAL REVIEW；材料组织、候选与请求绑定、模型身份 / fallback / 推理强度核验、原始结果与 SHA-256 留存、重复调用去重由实现层完成 | 零工具、单轮；不执行工程、不接管技术决策、不写任务状态、不产生授权；不是审批节点；对 ZCode 发起的有效 CONSULT 请求不增加风险门槛或人工审批；不承担任务治理 |
 
 **能力，不是角色**：
@@ -19,7 +19,7 @@
 |---|---|---|
 | **CONSULT** | 任意阶段的一次独立技术咨询：材料复用 ZCode 的工作回报，输出九项 CONSULT_RESPONSE（`assessment` / `root_cause` / `challenges` / `options` / `recommendation` / `risks` / `evidence_gaps` / `next_actions` / `user_decision`）；默认通用模式不按关键词分类、不强制备选；证据不足应写 `evidence_gaps`；篇幅与问题规模匹配 | 零工具、单轮、建议性；不执行工程、不接管技术决策、不写状态、不产生授权；不自动触发 REVIEW |
 | **CHALLENGE** | 技术挑战：挑战隐含假设、指出证据缺口与边界条件、反向论证、比较更简单的替代 | 是 CONSULT 的工作方式，复用同一次调用与 `challenges` 字段；不新增调用类型、审批阶段或门禁 |
-| **FINAL REVIEW（可选）** | 按需独立评审：用户/ChatGPT 明确要求，或核心架构、安全/隐私/权限、数据迁移、支付/广告链路、重大稳定性兼容性等实质风险时，以五段 REVIEW_REQUEST 绑定最终候选身份与完成条件，输出九项 REVIEW_RESPONSE（`status` / `review_scope` / `candidate` / `findings` / `must_fix` / `recommendations` / `not_verified` / `residual_risks` / `MODEL_IDENTITY`；历史键名 `SOL_IDENTITY` 仍可读），只出 `PASS`/`PARTIAL`/`BLOCKED` | 不是普通任务默认门禁；未发起即无 Copilot 裁定；不替代测试/构建/真机证据；`PASS` 不产生 COMMIT/PUSH/PR/MERGE/RELEASE/DEPLOY 授权；`MODEL_IDENTITY` 由工具记录，模型自述不作身份证据 |
+| **FINAL REVIEW（可选）** | 按需独立评审：用户明确要求（含 ChatGPT 转达的用户决定）时执行；其余由 ZCode 按实际风险与审查价值按需发起，风险线索不自动构成强制。以五段 REVIEW_REQUEST 绑定最终候选身份与完成条件，输出九项 REVIEW_RESPONSE（`status` / `review_scope` / `candidate` / `findings` / `must_fix` / `recommendations` / `not_verified` / `residual_risks` / `MODEL_IDENTITY`；历史键名 `SOL_IDENTITY` 仍可读），只出 `PASS`/`PARTIAL`/`BLOCKED` | 不是普通任务默认门禁；未发起即无 Copilot 裁定；不替代测试/构建/真机证据；`PASS` 不产生 COMMIT/PUSH/PR/MERGE/RELEASE/DEPLOY 授权；`MODEL_IDENTITY` 由工具记录，模型自述不作身份证据 |
 
 **模型与角色分离**：Copilot 是协作角色与能力入口；`gpt-6.3-astra` 是当前主认知模型；
 `gpt-6.2-sol` 只在可明确归因的模型级/传输级故障时作为内部单次兜底，不再是独立协作角色。
@@ -42,9 +42,11 @@
 ChatGPT 做产品验收。
 
 **触发原则**：CONSULT 只在存在实质性认知缺口、且独立咨询可能改变当前决策或行动时发起；
-首次进入 PARTIAL 按全局协作规则强制一次。普通开发、根因明确的修复、UI 调整、常规重构、
-有明确路径的性能优化与根因明确的测试修复由 ZCode 自主处理，不因任务规模、复杂度或关键词
-触发。CONSULT 与 FINAL REVIEW 独立判断，不建立自动升级关系；两者都不是工程审批或交付门禁。
+首次确认真实工程 PARTIAL（实际未满足的工程完成条件或实质缺口）按全局协作规则强制一次，
+既往咨询结论不能替代；进度汇报、尚未运行的计划内验证与尚未得出结论不构成该触发。普通开发、
+根因明确的修复、UI 调整、常规重构、有明确路径的性能优化与根因明确的测试修复由 ZCode 自主
+处理，不因任务规模、复杂度或关键词触发。CONSULT 与 FINAL REVIEW 独立判断，不建立自动升级
+关系；两者都不是工程审批或交付门禁。
 
 ## 固定原则
 
@@ -53,7 +55,8 @@ ChatGPT 做产品验收。
 2. CONSULT 是问题解决机制，不是审批：发起后继续推进，不等待、不阻塞，可以反复发起；
    CONSULT 不自动触发 FINAL REVIEW。CHALLENGE 只是 CONSULT 的提问方式。
 3. FINAL REVIEW 是可选能力，不是普通任务默认门禁；发起时只对实际审查的候选、范围与条件
-   有效，候选实质变化后旧 PASS 不沿用；没有发起就没有 Copilot 裁定。
+   有效，候选实质变化后旧 PASS 不沿用；候选变化不自动要求重新评审，是否复审按任务是否仍
+   需要裁定与审查价值判断；没有发起就没有 Copilot 裁定。
 4. 模型身份以运行期回显为准（`requested_model == actual_model` 且 `fallback=false`）；
    兜底结果不算有效裁定；不得用模型自述、配置名或旧记录冒充主模型调用。
 5. 推理强度固定为 `reasoning.effort=high`（`mode=standard`），CONSULT 与 FINAL REVIEW 一致：
@@ -64,7 +67,8 @@ ChatGPT 做产品验收。
    执行报告不得被描述成独立验证。
 7. 源码仓库是唯一真源；运行时目录只由 `scripts-sync/sync_runtime.py` 单向下发。
 8. 真实外部调用、提交、推送、发布、部署均需明确授权；不设人为轮次 / Token / 费用阈值作为
-   停止条件，但 Copilot 调用属任务运行成本，需遵守服务商门禁。
+   停止条件，但 Copilot 调用属任务运行成本，需遵守服务商门禁。**模型调用成本授权不等于对外
+   传输授权**：只提交任务必需、且不超出任务数据边界的材料；超出边界须另行取得用户授权。
 9. 历史审计、裁决、证据与 SHA-256 只增不改；退役材料明确标注为历史，不因清理名称而删除。
 
 ## 统一三态
