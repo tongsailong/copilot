@@ -108,11 +108,11 @@ def consult_v5_data(**overrides) -> dict:
 
 class VersionTests(unittest.TestCase):
     def test_source_and_skill_versions_match(self):
-        self.assertEqual(CS.__version__, "11.10.0")
-        self.assertIn("Copilot v11.10.0", read("SKILL.md"))
+        self.assertEqual(CS.__version__, "11.11.1")
+        self.assertIn("Copilot v11.11.1", read("SKILL.md"))
 
     def test_project_rules_version_is_current(self):
-        self.assertIn("v11.10.0", read("AGENTS.md"))
+        self.assertIn("v11.11.1", read("AGENTS.md"))
         self.assertNotIn("v11.2.0", read("AGENTS.md"))
 
     def test_interface_baseline_is_v60_and_v111(self):

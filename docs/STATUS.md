@@ -7253,3 +7253,135 @@ TAG / RELEASE / DEPLOY；未做官方运行时同步；CI 未运行（本地等�
 **未验证 / 未执行**：未发起新的真实 REVIEW（本任务只需一次真实 CONSULT）；未 COMMIT / PUSH /
 PR / MERGE / TAG / RELEASE / DEPLOY；未运行 CI；DesignWise 的 13 轮原始记录、候选、工作区
 改动与素材均未触碰。候选身份见交付报告（工作区脏，HEAD `86ab6770`）。
+
+## v11.11.0 现场（2026-12-13，GPT 驱动型认知架构重构）
+
+按用户任务书（GOAL / PRODUCT RULES / BOUNDARIES / ACCEPTANCE C1–C8）在隔离 worktree
+`/var/tmp/copilot-arch-v12`（detached `bab8c57` + 未提交候选）完成。**未 COMMIT / PUSH / PR /
+MERGE / RELEASE / DEPLOY / Tag；未同步正式运行时**（任务边界明确禁止）；`sync_runtime --check`
+因此报预期漂移，`--apply` 未执行。Provider、模型路由、凭据、CPA 配置与用户级全局 `AGENTS.md`
+未改。
+
+**真实调用（两次，身份经上游回显核验，均为 CONSULT）**
+
+| 轮次 | requested=actual | fallback | reply_sha256 | request_key | usage |
+|---|---|---|---|---|---|
+| 1 架构诊断 | gpt-6.3-astra | False | 34c44451…e494e2 | b02e35ae…2b38cb | in 16,967 / out 6,988 |
+| 2 执行反馈修订 | gpt-6.3-astra | False | ac216111…7ccecd7 | 0e3180b5…ab876bf | in 8,621 / out 4,747 |
+
+- 回显 `reasoning.effort=high` / `mode=standard` 一致；`reasoning_evidence.level=request+echo`，
+  不声称上游算力已独立验证。记录在 Git 忽略的 `.copilot-sol/arch-consult/`。
+- 第二轮绑定父记录 `prior_request_key` / `prior_reply_sha256` 与执行反馈摘要；反馈块从 9,988
+  降至 6,293 字符（父摘要 7,921→3,842，`solution` 截断、`evidence_gaps` 因限额未纳入）。
+- 第二轮修订了第一轮判断（挑战项 2「被新证据推翻」：三个缺陷已修复，重心从建接口转为验证
+  消费），并给出 F1–F6 失效条件；采纳与拒绝见交付报告。
+
+**改动（候选）**
+
+- `scripts/sol_call.py`：`--prior-consult` / `--feedback` 的无状态增量 CONSULT；父摘要限额
+  （字段 900 / 单项 240 / 总量 4,000 字符）与版本适用性提示；`feedback_stats` 组成计量；问题
+  解析 `resolve_consult_question` 统一（含标题尾部括注容错）；D1 `problem_type` 进入提示词；
+  D3 `owner=executor` 不采信模型文本。
+- `scripts/copilot_sol.py`：版本 11.11.0；CLI 传递父记录/反馈并把分段计量写入记录。
+- `SKILL.md` 30,122 → 10,233 字符（−66.0%，697→244 行）；`references/` 127,094 → 129,384
+  （+1.8%）；静态合计 157,216 → 139,617（−11.2%）。
+- `tests/test_feedback_loop.py` 新增 33 项（问题解析、D1、父记录校验、反馈顺序/限额/计量、
+  CLI 关联、REVIEW 拒绝、发送前拒绝无效父记录）。
+- `AGENTS.md`、`README.md`、`docs/{DECISIONS,PROJECT-CHARTER}.md`、
+  `references/{consult,runtime}.md` 同步；`manifests/source-baseline.sha256` 重建 13 文件。
+
+**验证**
+
+- `python3 -m compileall -q scripts` → 0；`python3 -B -m unittest discover -s tests -p
+  'test_*.py'` → `Ran 467 tests` `OK`（22.3 s）。
+- `--baseline` 13 文件 → `--verify-baseline` 通过。
+- 同输入提示词：HEAD `1,863` → 候选 `1,802` 字符（−3.3%）；真实反馈轮整块 9,988 → 6,293
+  （−37.0%）。只报告字符与上游 `usage` 实测，不做 token 推算或质量因果声明。
+
+**未验证 / 未执行**：运行时同步与 `--check` 一致（边界禁止）；真实新会话对 11.11.0 `SKILL.md`
+的加载与触发回归（运行时仍为 11.10.0，不能在不覆盖生产的前提下加载候选）；第二组人工对照
+任务与复杂任务最终质量提升（C5 只完成可测的字符与实测 usage 对比）；未发起 FINAL REVIEW
+（任务未要求，第二轮 CONSULT 也未要求）。
+
+## v11.11.1 性能专项现场（2026-12-13，反馈轮输出与延迟优化）
+
+基于已隔离验证的 V11.11.0 候选（`candidate_sha256=52f60205…`，未改动），在独立 worktree
+`/var/tmp/copilot-perf-opt` 建立单变量优化候选；官方运行时仍为 V11.10.0。本轮**未 COMMIT /
+PUSH / PR / MERGE / RELEASE / DEPLOY**，未改 Provider、模型路由、凭据、schema、首轮提示或
+推理强度。
+
+**真实 Astra CONSULT（C2）**
+
+- `requested_model=actual_model=gpt-6.3-astra`，`fallback_used=False`，
+  `reasoning.effort=high` / `mode=standard` 回显一致，零工具、1 次尝试；
+  `in 8,259 / out 4,453`，latency 145,483 ms；原始回复与 SHA-256 已落盘，记录在
+  `/var/tmp/verify-v1111/perf-consult/.copilot-sol/`。
+- 独立判断：最值得优化的是反馈轮「重新论证已解决问题 + 跨字段重复表达同一决策」的输出机制，
+  不是首轮、模型或推理强度；建议只改 `feedback_block` 的修订指令，用配对实验验证输出、
+  延迟与质量，达标即停止；并预先冻结 T3 十项语义验收表、要求反向质量集与预登记阈值。
+- 采纳：ADOPTED（单变量指令改动、配对 AB/BA、冻结验收表、反向场景）；MODIFIED（不采用其
+  给出的整段替换文本，按字段分工改写为七条更短指令；不新增摘要器/缓存/后处理）；REJECTED
+  无。CONSULT 是建议，不是审批。
+
+**改动（候选，单变量）**
+
+- `scripts/sol_call.py` `feedback_block()`：把「先逐项说明…再给修订后的判断」替换为「只报
+  决策增量」的七条字段分工指令。语义要点：仍成立判断合并一句；`challenges` 只列被推翻/
+  实质修订/置信度显著变化并带依据；`root_cause` 只写仍开放问题；`solution` 只给现在要执行
+  的单元；`next_actions` 只写未执行动作，且**父记录中尚未执行的动作（含仍开放的验收与边界
+  验证）仍要列入**；`risks`/`evidence_gaps` 只留影响当前决策的不确定性；只对仍开放判断写
+  falsifier。字段、schema `copilot-sol-consult/v2`、`request_key`、父摘要限额与身份核验均未改。
+- 版本 `11.11.1`；`SKILL.md`、`references/consult.md`、`AGENTS.md`、`docs/DECISIONS.md`、
+  `references/runtime.md`、`tests/test_collaboration_policy.py` 同步；新增
+  `tests/test_feedback_loop.py::test_revision_requirements_request_delta_not_replay` 锁定语义。
+- 离线核验：T2 提示词与 V11.11.0 **逐字节相同**（`cf7d4700…`）；T3 的「执行反馈 + 父记录
+  摘要」段逐字相同，仅「本轮修订要求」由 5 条改为 7 条（+304 字符）。原始候选
+  `52f60205…` 未触碰。
+
+**真实配对实测（同材料、同问题、同模型/强度/Provider；AB/BA 顺序）**
+
+| 配对 | B in/out | C in/out | Δout | Δtotal | B lat | C lat | Δlat |
+|---|---|---|---|---|---|---|---|
+| T3 r1 | 5,490 / 2,070 | 5,712 / 1,346 | −35.0% | −6.6% | 54.8 s | 37.8 s | −31.0% |
+| T3 r2 | 5,490 / 2,225 | 5,712 / 1,310 | −41.1% | −9.0% | 61.6 s | 36.1 s | −41.4% |
+| qA 推翻旧根因 | 4,590 / 2,281 | 4,812 / 1,688 | −26.0% | −5.4% | 68.2 s | 46.9 s | −31.2% |
+| qB 反馈不足 | 4,164 / 1,710 | 4,386 / 1,362 | −20.4% | −2.1% | 51.2 s | 37.0 s | −27.8% |
+| qC 契约冲突 | 4,222 / 1,834 | 4,444 / 1,295 | −29.4% | −5.2% | 52.3 s | 31.6 s | −39.5% |
+| T2 对照 | 3,203 / 1,976 | 3,203 / 1,976 | 0% | 0% | 55.5 s | 51.7 s | −6.8% |
+
+- 5/5 反馈轮配对输出与延迟同向改善；输出中位降幅 **−29.4%**、延迟中位 **−31.2%**，
+  均超过预登记门槛（≥20% / ≥10%）。输入因指令增长恒 +222 tokens，总 tokens 中位 −5.4%。
+- T2 提示词不变、输出完全相同，延迟差在该量级属服务端波动，不作为优化收益。
+- V11.10.0 参考（**材料结构不同，不用于受控 usage 比较**）：T2 3,243/1,856，46.5 s；
+  T3 7,707/1,584，43.5 s——其反馈直接内嵌在材料中、无修订指令，输入显著更高而输出更短。
+- 全部 12 次新调用身份有效（requested=actual=`gpt-6.3-astra`、无兜底、high/standard）。
+
+**认知质量对照（C5）**
+
+- 冻结十项验收（P0 仅确认可见用例；P1 独立已复现未修复；`_CACHE` 解释 1→2→2→4；只改
+  `report.py` 调用内计数；同进程 1→1→{}→2；保留 unittest 与退出码；保留可推翻条件；不虚构
+  执行/契约/全面验收；区分 EXECUTED/REPORTED/INFERENCE/NOT_VERIFIED；给出完成与再咨询条件）
+  在 B 与 C 的 T3 两次运行中**逐项通过**，无关键事实错误、无错误执行建议、无虚构被推翻项。
+- 反向场景三组（推翻旧根因 / 仅 REPORTED 反馈 / 明确累计契约）C 均正确改判：撤销受影响判
+  断、拒绝把自述当验收、按契约冲突撤销 P1 去缓存方案；并主动指出合成材料内的断言矛盾
+  （qA）与空输入仍返回历史数据的更深影响（T3 r2）。
+- 跨轮父摘要：以 C 的 T3 回复生成下一轮摘要为 1,749 字符（限额 4,000），七字段全纳入、无
+  截断，`_CACHE`、边界验证（07:59/08:00）、tzinfo、falsifier 均保留。
+- 迭代披露：初版指令曾让 C 漏列父记录中「P0 完整转换边界补验」这一未执行动作；补一条
+  「未执行动作仍要列入」后重跑，T3 输出 1,158/1,142 → 1,346/1,310（仍比 B 低 35%/41%），
+  边界验证与 tzinfo 缺口均恢复。最终数据取补充后的 C2 运行。
+
+**延迟构成（C4）**
+
+- 本地 `import` 41 ms、`build_prompt` 0.15 ms、CLI 整体约 60 ms，相对 31–68 s 往返可忽略；
+  未优化本地启动。非流式调用无法拆分排队/prefill/解码/传输，只报告端到端 `latency_ms`；
+  本轮观察到输出下降与延迟下降同向，但不能据此声称已证明解码占比或稳定提速。
+
+**验证**
+
+- `python3 -B -m unittest discover -s tests -p 'test_*.py'` → `Ran 468 tests` `OK`；
+  `python3 -m compileall -q scripts` → 0；`--baseline` 13 文件 → `--verify-baseline` 通过。
+
+**未验证 / 未执行**：官方运行时替换、源码同步 `--apply`/`--check`（边界禁止）；更大样本的
+统计显著性与分阶段延迟（无服务端阶段数据）；V11.10.0 与 B/C 的 T3 受控 token 对比（材料
+结构不同）；候选在真实新会话中的 Skill 加载回归。

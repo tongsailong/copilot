@@ -169,7 +169,7 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
                      "question_sha256": "<sha256>", "criteria_sha256": "<sha256>"},
   "request_key": "<完整请求指纹>",
   "reply_source": "upstream_text",
-  "copilot_version": "11.10.0",
+  "copilot_version": "11.11.1",
   "model_identity": {"requested_model": "gpt-6.3-astra",
                      "actual_model": "gpt-6.3-astra",
                      "fallback_used": false, "identity_valid": true,
@@ -192,8 +192,20 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
 
 `request_inputs` 只存指纹摘要（不存 `context`/`question` 原文），因此记录里既能重算
 `request_key`，又不把原始材料再抄一遍；CONSULT 记录在**显式指定** `--problem-type`（既非
-`auto` 也非默认 `general`）时额外包含 `problem_type` 一项，默认通用模式与历史记录仍是八项，
-旧记录的 `request_key` 逐字节可复算。
+`auto` 也非默认 `general`）时额外包含 `problem_type` 一项，带执行反馈时另含
+`feedback_sha256`；默认通用模式与历史记录仍是八项，旧记录的 `request_key` 逐字节可复算。
+11.11.0 起 CLI 与传输层共用 `resolve_consult_question`：材料内「本次问题」小节也进入
+`request_key` 与 journal，预登记身份与成功记录因此一致。小节标题尾部括注（如
+「本次问题（补充说明）」）与不含括注的标题等价，只剥标题、不吞正文。
+
+带执行反馈的 CONSULT 记录另存 `feedback` 元数据（`sha256`、父记录 `request_key` /
+`reply_sha256`、反馈文件引用、反馈原文摘要），并给出发送块的组成计量：`chars`（整块）、
+`execution_chars`（ZCode 执行反馈）、`prior_chars`（父摘要）、`instructions_chars`（修订要求）、
+`prior_fields_included` / `prior_fields_skipped` / `prior_fields_truncated`。父摘要按
+`assessment → recommendation → next_actions → root_cause → solution → risks → evidence_gaps`
+优先纳入，单字段 900 字符、单项 240 字符、总量 4,000 字符封顶，截断与跳过都写入上述计量并
+在提示词里显式标注「完整父记录按 request_key 在本地追溯」；父记录版本另以「适用性」行提示
+它可能早于当前候选，不得直接复用结论。记录只留引用与摘要，不复制父记录或反馈原文。
 `copilot_version` 标明产出该记录的制品版本，历史记录与当前制品因此可区分。
 
 11.5.0 起解析按**回复实际 schema** 分派，记录字段随之为对应形态：
@@ -217,7 +229,7 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
 
 - 键 = `request_key` = 模式 + `materials_sha256` + `candidate_sha256` + 模型 + 图片摘要 +
   `--context` + `--question` + 条件清单指纹（含调用方声明的条件状态；同 id 改状态也算另一个
-  请求）。
+  请求）+ `feedback_sha256`（仅 CONSULT 带执行反馈时）。
 - 记录保存 `request_inputs`（指纹摘要；显式 `--problem-type` 时多一项 `problem_type`），
   `request_key` 必须能由它重算出来；复用判定与 `verify`
   走同一条校验路径（`record_problem`），不会出现「复用放行、复核拒绝」两套口径。
@@ -330,7 +342,7 @@ python3 scripts-sync/sync_runtime.py --check
   候选绑定、记录核验与请求指纹重算、`core.fileMode=false` 模式别名与子模块
   一致性（未暂存指针移动、`ignore=all` 隐藏的指针/脏工作区、目录缺失、未初始化、
   子模块内部暂存/未暂存/未跟踪/隐藏改动与嵌套 gitlink）。
-- `test_collaboration_policy.py`：版本 11.10.0、触发矩阵与 250 字符清单窗口、V113 合同编号/摘要/漂移与 C1–C10 逐字对照、
+- `test_collaboration_policy.py`：版本 11.11.1、触发矩阵与 250 字符清单窗口、V113 合同编号/摘要/漂移与 C1–C10 逐字对照、
   两份合同不得混用、自定义 `C1..Cn` 条件文件不被当历史合同校验、显式 `--criteria original`
   仍逐字校验、`--criteria v113` 与 `criteria --contract v113`、默认通用模式不做关键词
   分类、显式类型仍生效、各类型正向/负向校验、架构不强制备选、比较判定只用于历史重放、
@@ -340,6 +352,10 @@ python3 scripts-sync/sync_runtime.py --check
 - `test_call_journal.py`：拿到原文但未写出记录时保持 `in_flight`、日志不存凭据、未收敛
   journal 阻止自动重发（退出码 9）且不覆盖已有原文、`completed` 但记录缺失同样阻止、
   `--force --reason` 重试时旧日志留档、解析失败标 `invalid` 且保留原文、`not_sent` 不阻塞。
+- `test_feedback_loop.py`：问题解析（显式问题/材料小节/空）、CLI 与记录 `request_key` 一致、
+  显式 `problem_type` 真正进入提示词、父记录校验（REVIEW/兜底/身份无效/缺摘要）、反馈块顺序与
+  修订要求、反馈摘要稳定性、`feedback_sha256` 进入指纹与记录、REVIEW 拒绝反馈、执行者条件
+  不采信模型文本、CLI 入口写入反馈关联与发送前拒绝无效父记录。
 - `test_candidate_identity.py`：Git 候选稳定性、工作区/未跟踪改动、文件模式进入摘要、
   子目录采集与仓库根一致、APK、缺失文件、非 Git 目录、比对、CLI 落盘；相对路径以候选基准
   目录解析（CWD 同名文件不绑错、子目录仍按仓库根）、非 Git 仅 `--apk` 绑定与内容敏感、

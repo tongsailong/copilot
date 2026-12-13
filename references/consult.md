@@ -145,6 +145,40 @@ python3 scripts/copilot_sol.py consult --materials m.md \
 没有图片、又没有显式降级时，命令以 `cognition_visual_images_required`（退出码 2）拒绝调用，
 不产生任何记录。`--reason` 单独出现不生效，必须与 `--allow-text-visual` 同时给。
 
+### 执行反馈增量（可选，11.11.0）
+
+判断需要被真实执行结果检验。ZCode 执行后可以用同一条 CONSULT 路径把结果回传，不需要另建
+会话或第二套状态：
+
+```bash
+python3 scripts/copilot_sol.py consult \
+    --materials now.md --question "上一轮判断还成立吗？" \
+    --prior-consult .copilot-sol/consult-*.json \
+    --feedback exec-result.md --out .copilot-sol
+```
+
+- `--prior-consult`：父 CONSULT 记录。只接受 `mode=CONSULT`、身份有效（`requested == actual`
+  且未兜底）且带 `request_key` / `reply_sha256` 的记录；工具压缩为最小摘要（`assessment` /
+  `root_cause` / `recommendation` / `solution` / `next_actions` / `risks` / `evidence_gaps`），
+  不复制原文。REVIEW 记录、兜底记录或身份无效记录在发送前拒绝
+  （`cognition_prior_consult_invalid`）。
+- **父摘要限额**：按 `assessment → recommendation → next_actions → root_cause → solution →
+  risks → evidence_gaps` 优先纳入，单字段 900 字符、单项 240 字符、总量 4,000 字符封顶；
+  截断/跳过字段在记录计量与提示词里显式标注，完整父记录仍按 `request_key` 本地追溯。父记录
+  版本可能早于当前候选，提示词固定提示「只证明当时判断，不证明适用于当前候选」。
+- `--feedback`：ZCode 的真实执行结果、变化点与新证据，按 EXECUTED / REPORTED / INFERENCE /
+  ASSUMPTION / NOT_VERIFIED 标注；上限 60,000 字符，超限拒绝发送。
+- 组成顺序是「执行反馈 → 上一轮判断」，上一轮结论明确标注为「判断，不是新证据」；回复要求
+  内部逐项核对旧判断、对外只报**决策增量**：`challenges` 只列被新证据推翻、实质修订或置信度
+  显著变化的判断（带依据），仍成立的合并成一句；`root_cause` 只写仍开放问题；`solution` 只给
+  现在要执行的单元，`next_actions` 只写尚未执行的动作（父记录中未执行的动作与仍开放的验收、
+  边界验证仍要列入）；只对仍开放的判断写 falsifier；证据不足
+  写 `evidence_gaps`。不把父记录重新展开成全文。
+- 反馈摘要（`feedback.sha256`）进入 `request_key` 与 journal 对账；记录另存 `feedback`
+  元数据（父记录 `request_key`/`reply_sha256`、反馈文件引用、反馈原文 SHA-256），不复制原文。
+- FINAL REVIEW 不接受反馈参数（`cognition_feedback_not_consult`）：评审对象是确定候选与
+  条件，不是可迭代的认知线程。
+
 ## 4. 合格答复的判据（CONSULT_RESPONSE 核心九项 + 方案/发现扩展 + 按需类型）
 
 11.5.0 起，新调用按保留的 CONSULT_RESPONSE 九项校验（`copilot-sol-consult/v2`；历史字段与
