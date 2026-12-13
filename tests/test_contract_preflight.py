@@ -414,7 +414,7 @@ class ReuseTests(unittest.TestCase):
         text = json.dumps(reply, ensure_ascii=False)
 
         def transport(url, key, body, timeout):
-            return {"id": "resp_test", "model": "gpt-6.2-sol",
+            return {"id": "resp_test", "model": body.get("model"),
                     "reasoning": {"effort": "high", "mode": "standard"},
                     "status": "completed",
                     "output": [{"type": "message", "status": "completed",
@@ -438,7 +438,7 @@ class ReuseTests(unittest.TestCase):
                 out, mode="REVIEW",
                 materials_sha=record["materials_sha256"],
                 candidate_sha=candidate["candidate_sha256"],
-                model="gpt-6.2-sol", request_key=record["request_key"],
+                model=record["requested_model"], request_key=record["request_key"],
                 images_sha=str(record.get("images_sha256") or ""))
             self.assertIsNotNone(hit)
             # 同材料换背景：请求指纹不同，不能复用。
@@ -448,7 +448,7 @@ class ReuseTests(unittest.TestCase):
                 out, mode="REVIEW",
                 materials_sha=record["materials_sha256"],
                 candidate_sha=candidate["candidate_sha256"],
-                model="gpt-6.2-sol",
+                model=record["requested_model"],
                 request_key=SC.request_key_from_inputs(changed),
                 images_sha=str(record.get("images_sha256") or "")))
             # 兜底记录不算有效裁定，永不复用。
@@ -461,7 +461,7 @@ class ReuseTests(unittest.TestCase):
                 out2, mode="REVIEW",
                 materials_sha=fallback["materials_sha256"],
                 candidate_sha=candidate["candidate_sha256"],
-                model="gpt-6.2-sol", request_key=fallback["request_key"],
+                model=fallback["requested_model"], request_key=fallback["request_key"],
                 images_sha=str(fallback.get("images_sha256") or "")))
 
     def test_reasoning_config_cannot_be_reused_when_downgraded(self):

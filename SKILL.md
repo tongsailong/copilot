@@ -1,6 +1,6 @@
 ---
 name: copilot
-description: "Copilot v11.7.0（三方协作接口 V5.4）。按需独立技术咨询（CONSULT）与最终评审（FINAL REVIEW）：仅在用户或 ChatGPT 明确要求、存在实质性技术不确定性、重大方案分歧或关键风险时使用；首次进入 PARTIAL 按全局协作规则强制 CONSULT 一次。普通开发、根因明确的 Bug 修复、UI/布局/交互调整、常规重构、有明确路径的性能优化、根因明确的测试失败修复由 ZCode 自主处理，不因任务规模、复杂度或关键词自动触发。CONSULT 与 FINAL REVIEW 独立判断，CONSULT 不自动升级 REVIEW；SOL 只提供独立建议，不承担工程执行、审批、授权或交付门禁。Copilot 不接管任务、不登记 Task、不做工程执行。"
+description: "Copilot v11.8.0（三方协作接口 V5.4）。按需独立技术咨询（CONSULT）与最终评审（FINAL REVIEW）：仅在用户或 ChatGPT 明确要求、存在实质性技术不确定性、重大方案分歧或关键风险时使用；首次进入 PARTIAL 按全局协作规则强制 CONSULT 一次。普通开发、根因明确的 Bug 修复、UI/布局/交互调整、常规重构、有明确路径的性能优化、根因明确的测试失败修复由 ZCode 自主处理，不因任务规模、复杂度或关键词自动触发。CONSULT 与 FINAL REVIEW 独立判断，CONSULT 不自动升级 REVIEW；SOL 只提供独立建议，不承担工程执行、审批、授权或交付门禁。Copilot 不接管任务、不登记 Task、不做工程执行。"
 when_to_use: >
   ①用户或 ChatGPT 明确要求「问 SOL」「找 Copilot 咨询」「让 SOL 终审」→ 加载；
   ②存在实质性技术不确定性，可能改变关键决策、验收或风险判断；多个重大技术方案需要独立
@@ -13,7 +13,7 @@ when_to_use: >
   阶段 → 不加载，由 ZCode 自主处理；只是提及 Copilot/SOL 或复述历史也不加载。
 ---
 
-# copilot：SOL 按需协作（v11.7.0）
+# copilot：SOL 按需协作（v11.8.0）
 
 Copilot 是 ZCode 内的一条**独立认知通道**，只做两件事：
 
@@ -45,7 +45,7 @@ ChatGPT 产品验收 `PASS`；SOL `BLOCKED` 只针对具体候选与事项，ZCo
 | ChatGPT（用户侧） | 在用户确定的产品方向内，负责产品与市场研究、目标/业务规则/完成条件定义、方案与风险判断、传达用户已授予的授权，并按 PRODUCT ACCEPTANCE 七项做产品验收 | Copilot 不重新定义目标，也不能改写完成条件 |
 | ZCode 主代理 | **唯一工程执行者与技术决策主体**：自主整体规划、连续执行、调查、定位根因、方案、实现、构建、测试、修复、验证、交付；首次进入 PARTIAL 时按 V10.8.0 强制发起 SOL CONSULT | Copilot 只提供认知输入；**采纳与否由 ZCode 判断**；普通任务自主验证并按九项 REPORT 向 ChatGPT 回报 |
 | Copilot（调度与取证） | CONSULT / FINAL REVIEW 的调度、材料组织、候选与请求绑定、身份/fallback/推理强度核验、原始结果与 SHA-256 留存、去重 | 对 ZCode 发起的有效 CONSULT 请求不增加风险门槛或人工审批；不承担任务治理 |
-| SOL（`gpt-6.2-sol`） | 独立认知顾问与工程审查者：九项建议、三态裁定 | 单轮零工具；建议与裁定都不构成审批或操作授权 |
+| SOL（`gpt-6.3-astra`） | 独立认知顾问与工程审查者：九项建议、三态裁定 | 单轮零工具；建议与裁定都不构成审批或操作授权 |
 | Dot（本仓库外） | 任务治理、跟踪、PARTIAL 续跑、收口 | Copilot 不重新承担其职责，也不新增任务状态机 |
 
 授权口径：**操作授权只来自用户**，**产品方向也由用户决定**。在用户确定的方向内，ChatGPT 负责
@@ -65,7 +65,7 @@ ChatGPT 产品验收 `PASS`；SOL `BLOCKED` 只针对具体候选与事项，ZCo
 | ZCode ↔ Copilot | CONSULT_REQUEST 六段 / REVIEW_REQUEST 五段（见 §3.2、§4.2） | CONSULT_RESPONSE 九项 / REVIEW_RESPONSE 九项（见 §3.3、§4.3） | Copilot 只给建议或按需裁定，不执行、不审批 |
 
 字段语义固定，不新增通用对象层：CONSULT 的 `next_actions` 与 ChatGPT 的 `NEXT_ACTIONS` 同义
-（可执行、可验证的下一步）；REVIEW 的 `SOL_IDENTITY` 由工具按真实上游回显生成，不使用模型自述。
+（可执行、可验证的下一步）；REVIEW 的 `MODEL_IDENTITY` 由工具按真实上游回显生成，不使用模型自述（历史记录的 `SOL_IDENTITY` 字段仍可读取）。
 `criteria` 的逐项核验保留；报告、咨询与裁定的三态含义一致，但只对各自范围有效。
 
 职责边界（与 ZCode V10.8.0 一致）：
@@ -350,7 +350,7 @@ gitlink / 子模块 HEAD 三路，以及子模块内部暂存/未暂存修改、
 | `RECOMMENDATIONS` | 不阻塞的建议 | 不得单独阻止 `pass`，也不得把范围外建议升级为强制条件 |
 | `NOT_VERIFIED` | 无法验证的事项 | 未验证不等于通过；不得写成已独立验证 |
 | `RESIDUAL_RISKS` | 剩余风险 | 已知限制与未覆盖路径 |
-| `SOL_IDENTITY` | 模型身份与调用参数 | 由调用工具按上游回显记录，模型不得自述 |
+| `MODEL_IDENTITY` | 模型身份与调用参数（历史记录键名 `SOL_IDENTITY` 仍可读） | 由调用工具按上游回显记录，模型不得自述 |
 
 **PARTIAL** — 存在未满足的强制条件、关键证据不足、实质缺陷或未解决的重大风险，且存在可行
 修复路径。必须给出可执行 `MUST_FIX`（记录同时保留旧键 `next_actions`；缺下一步的回复会被拒绝
@@ -382,10 +382,11 @@ gitlink / 子模块 HEAD 三路，以及子模块内部暂存/未暂存修改、
 同时记录 `identity_valid`（`requested_model == actual_model` 且 `fallback_used=false`）与
 `ruling_valid`（仅 REVIEW 且身份有效、裁定合法、无绑定问题）。任一项不满足，该记录**不能**
 被当作有效裁定；`verify` 会按同一规则重算这两个标志与绑定问题，记录里自说「有效」不作数。
-`SOL_IDENTITY` 同样由工具侧记录（`requested_model` / `actual_model` / `fallback_used` /
-`reply_sha256`），不采信模型自述；身份不符或 fallback 时不得宣称有效裁定。
+`MODEL_IDENTITY` 同样由工具侧记录（`requested_model` / `actual_model` / `fallback_used` /
+`reply_sha256`），不采信模型自述；身份不符或 fallback 时不得宣称有效裁定。历史记录的
+`SOL_IDENTITY` 按旧名继续可读、可复验。
 裁定还必须给出非空 `summary` 与 `review_scope`（实际审查范围），缺任一项拒绝消费。
-**正式调用只接受指定主模型**：CONSULT 与 REVIEW 显式请求 `gpt-6.2-astra` 都会在发送前被拒绝；
+**正式调用只接受指定主模型**：CONSULT 与 REVIEW 显式请求兜底模型 `gpt-6.2-sol` 都会在发送前被拒绝；
 备用模型只能由兜底路径接管同一次调用。
 
 ### 4.5 授权边界
@@ -453,13 +454,13 @@ NOT_VERIFIED、剩余风险/RESIDUAL_RISKS）、条件是否合法、请求指�
 
 ## 5. 模型身份与调用纪律
 
-- 使用**当前已配置的指定 SOL 主模型**（默认 `gpt-6.2-sol`）。`--model` 只接受该模型：显式换
-  `gpt-6.2-astra` 的正式调用在发送前拒绝（不是「另一种意见」，而是另一个模型的结果）。
+- 使用**当前已配置的指定 SOL 主模型**（默认 `gpt-6.3-astra`）。`--model` 只接受该模型：显式换
+  `gpt-6.2-sol`（兜底模型）的正式调用在发送前拒绝（不是「另一种意见」，而是另一个模型的结果）。
   不替换模型、不新增 Provider、不改路由与凭据。
 - 每次正式调用都核验四项：`requested_model`、`actual_model`、`fallback`、**原始结果**。
   有效主模型调用要求 `requested == actual` 且 `fallback == false`，依据是上游运行期回显
   （`model` / `reasoning.effort` / `reasoning.mode`），不是配置名、不是模型自述。
-  `SOL_IDENTITY` 因此是**工具侧记录**（含 `reply_sha256`），随记录交给 ZCode 与 ChatGPT；
+  `MODEL_IDENTITY` 因此是**工具侧记录**（含 `reply_sha256`），随记录交给 ZCode 与 ChatGPT；
   模型回复里不写、也无法伪造这一项。身份不符、fallback 或原始结果缺失时，不得宣称有效
   SOL 主模型调用，也不得把结果冒充 SOL 裁定。
 - **推理强度固定 `high`，且证据分层**：CONSULT 与 FINAL REVIEW 的出站请求都显式携带
@@ -470,7 +471,7 @@ NOT_VERIFIED、剩余风险/RESIDUAL_RISKS）、条件是否合法、请求指�
   接受并记录了该参数，不构成对上游实际算力的独立验证**；reasoning tokens 也不能单独证明
   档位，`actual_effort_independently_verified` 恒为 False。回显缺失时按 `request` 如实记录
   （不冒充上游已验证），回显与请求不一致时仍拒绝消费。
-- 发生**可明确归因的模型级/传输级故障**时，允许由 `gpt-6.2-astra` 接管**一次**（同材料、
+- 发生**可明确归因的模型级/传输级故障**时，允许由 `gpt-6.2-sol` 接管**一次**（同材料、
   同问题、同强度、零工具）。兜底结果必须标记 `fallback_used=true`，**不算有效裁定**；
   CONSULT 也一样——CLI 以退出码 9 返回，报告标题标明「兜底结果」。兜底后不换第三个模型、
   不换 Provider。
@@ -560,8 +561,9 @@ python3 scripts/copilot_sol.py doctor
   11.5.0 起的新记录按 `copilot-sol-consult/v2` / `copilot-sol-final-review/v2` 保存 V5.4 字段
   （`assessment` 九项；`status` / `review_scope` / `must_fix` / `recommendations` /
   `not_verified` 等），同时保留旧键别名（`verdict` / `scope` / `next_actions` / `unverified`）
-  供既有报告与下游读取；`SOL_IDENTITY` 由记录里的 `requested_model` / `actual_model` /
-  `fallback_used` / `reply_sha256` 组成，不来自模型回复。旧记录逐字保留，`verify` 按回复
+  供既有报告与下游读取；`MODEL_IDENTITY` 由记录里的 `requested_model` / `actual_model` /
+  `fallback_used` / `reply_sha256` 组成，不来自模型回复。旧记录里的 `SOL_IDENTITY` 按同一
+  语义继续读取。旧记录逐字保留，`verify` 按回复
   实际 schema 重放。
   记录里的 `request_inputs` 存请求摘要（不抄材料正文），显式 `--problem-type` 时另加
   `problem_type`（`auto`/`general` 不加）；`request_key` 必须能由它重算，历史八项记录仍可原地

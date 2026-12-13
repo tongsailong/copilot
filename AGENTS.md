@@ -14,8 +14,12 @@ Copilot 是运行于 ZCode 内的**独立认知通道**，只提供两条能力�
 它不登记任务、不维护状态机、不做计划与进度管理、不执行工程、不做技术决策、不替代用户授权、
 不发外部消息、不启动浏览器、不保存聊天记录。Copilot 不拥有第二套治理系统。
 
-当前基线 **v11.7.0**（三方协作接口 V5.4 / ZCode V10.8.0 + 按需独立评审 + 按需触发 + 统一三态
-+ 通用咨询默认 + 调用日志 + 候选身份加固）。v11.7.0 在 v11.6.0 基础上把 SOL 触发从「工程任务
+当前基线 **v11.8.0**（三方协作接口 V5.4 / ZCode V10.8.0 + 按需独立评审 + 按需触发 + 统一三态
++ 通用咨询默认 + 调用日志 + 候选身份加固）。v11.8.0 把主认知模型从 `gpt-6.2-sol` 切换为
+`gpt-6.3-astra`，`gpt-6.2-sol` 退为唯一单次故障兜底；Provider、Responses API、`reasoning.effort=high`、
+`mode=standard`、零工具单轮和全部按需触发策略保持不变。新记录使用中性 `MODEL_IDENTITY`，
+历史 `SOL_IDENTITY`、历史调用记录与旧 Schema 按原文继续可读、可复验（主模型检查按记录的
+`copilot_version` 选择当时主模型）。v11.7.0 在 v11.6.0 基础上把 SOL 触发从「工程任务
 驱动」收敛为「实质性认知价值驱动」：Skill 元数据的 `description` 前 250 字符（ZCode 技能清单
 实际可见窗口）前置正向触发与反向排除；CONSULT 只在用户/ChatGPT 明确要求、存在实质性技术不
 确定性、多个重大方案需要独立比较、合理排查后仍无法解决或存在重大风险时发起，首次进入
@@ -36,11 +40,11 @@ PARTIAL 按全局规则强制一次且不受普通去重拦截；FINAL REVIEW �
 `challenges` / `options` / `recommendation` / `risks` / `evidence_gaps` / `next_actions` /
 `user_decision`），REVIEW 回复走 `copilot-sol-final-review/v2` 九项（`status` / `review_scope` /
 `candidate` / `findings` / `must_fix` / `recommendations` / `not_verified` / `residual_risks` /
-`SOL_IDENTITY`），材料直接复用 ZCode 九项 REPORT 与 CONSULT_REQUEST 六段 / REVIEW_REQUEST 五段；
+`MODEL_IDENTITY`；历史键名 `SOL_IDENTITY` 仍可读），材料直接复用 ZCode 九项 REPORT 与 CONSULT_REQUEST 六段 / REVIEW_REQUEST 五段；
 PRODUCT ACCEPTANCE 七项（`STATUS` / `TASK` / `CANDIDATE` / `ACCEPTANCE_RESULTS` /
 `EVIDENCE_ASSESSMENT` / `REMAINING` / `DECISION`）由 ChatGPT 负责，Copilot 不实现产品验收；
-`SOL_IDENTITY` 由工具侧记录（`requested_model` / `actual_model` / `fallback_used` /
-`reply_sha256`），模型自述不是身份证据；任务书条件（V5.4 ACCEPTANCE 的 `C1..Cn`）按任务书解析，
+`MODEL_IDENTITY` 由工具侧记录（`requested_model` / `actual_model` / `fallback_used` /
+`reply_sha256`），模型自述不是身份证据；历史记录的 `SOL_IDENTITY` 按旧名继续读取；任务书条件（V5.4 ACCEPTANCE 的 `C1..Cn`）按任务书解析，
 只有显式 `--criteria original|v113` 才逐字校验历史合同正文。`copilot-sol-consult/v1` 与
 `copilot-sol-final-review/v1` 回复及历史记录逐字保留，`verify` 按回复实际 schema 重放。
 最小充分与风险驱动同样约束 Copilot：评审范围按风险、不重跑仍有效测试、不扩大范围，
@@ -104,11 +108,14 @@ v10.3.0 及更早的 Dot 协作/治理层已整体退役：
 
 - **唯一远程调用是 SOL**：只有 `scripts/sol_call.py` 可以导入网络客户端、读取本机 CPA 凭据与
   模型名。其他脚本不得导入网络客户端或读取凭据。
-- **默认模型** `gpt-6.2-sol`；`gpt-6.2-astra` 只是默认模型发生**可明确归因**的模型级/传输级
+- **默认模型** `gpt-6.3-astra`；`gpt-6.2-sol` 只是默认模型发生**可明确归因**的模型级/传输级
   故障时**唯一**的单次兜底目标，不能作为正式调用的显式选择。注册表外模型名一律拒绝发送。
-- **正式调用只接受指定主模型**：CONSULT 与 FINAL REVIEW 显式请求 `gpt-6.2-astra` 都会在
+- **正式调用只接受指定主模型**：CONSULT 与 FINAL REVIEW 显式请求 `gpt-6.2-sol` 都会在
   发送前被拒绝（`cognition_model_not_primary`，同时进入 `binding_problems`）；备用模型只能由
   兜底路径接管同一次调用，其结果永不构成有效裁定。
+- **历史记录按版本判定主模型**：`copilot_version >= 11.8.0` 的记录以 `gpt-6.3-astra` 为主模型，
+  更早记录以 `gpt-6.2-sol` 为主模型；版本缺失时两种已登记主模型都接受。该兼容只影响读取与
+  复验，不放宽身份、兜底或有效裁定检查。
 - **固定参数**：本机 CPA `http://127.0.0.1:8317/v1`、`/responses`、`reasoning.effort="high"`、
   `reasoning.mode="standard"`、零工具（无 `tools`/`functions`，`tool_choice="none"`）、
   单轮、最多两次尝试（默认一次 + 至多一次兜底）。

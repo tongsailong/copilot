@@ -35,11 +35,12 @@ FINAL REVIEW 独立判断，CONSULT 不自动升级 REVIEW。是否需要强制�
 | FOCUS | 材料正文与 `NOT_VERIFIED` / 剩余风险 | `NOT_VERIFIED` / `RESIDUAL_RISKS` | 未验证≠通过 |
 
 回复还必须给出 `STATUS`（`pass` / `partial` / `blocked`）、`MUST_FIX`（必须修复项）、
-`RECOMMENDATIONS`（不阻塞建议）与 `SOL_IDENTITY`。后两项有明确边界：`MUST_FIX` 必须可执行，
+`RECOMMENDATIONS`（不阻塞建议）与 `MODEL_IDENTITY`。后两项有明确边界：`MUST_FIX` 必须可执行，
 `partial`（含由 pass 降级）时不得为空；`RECOMMENDATIONS` 与 `minor`/`info` 建议**不得单独阻止
 PASS**，评审范围外的建议也不得升级为强制条件；`NOT_VERIFIED` 项不得写成已通过。
-`SOL_IDENTITY` 由调用工具按上游回显记录（`requested_model` / `actual_model` /
-`fallback_used` / `reply_sha256`），模型自述不构成身份证据。旧记录里的
+`MODEL_IDENTITY` 由调用工具按上游回显记录（`requested_model` / `actual_model` /
+`fallback_used` / `reply_sha256`），模型自述不构成身份证据；历史记录的 `SOL_IDENTITY`
+按旧名继续读取。旧记录里的
 `verdict` / `scope` / `next_actions` / `unverified` 逐字保留，只在重放 11.5.0 之前的记录时使用。
 
 ## 1. 前置条件（发起时缺一不可）
@@ -50,14 +51,14 @@ PASS**，评审范围外的建议也不得升级为强制条件；`NOT_VERIFIED`
 | 候选身份 | `candidate.candidate_sha256` 非空 | 拒绝发送（`cognition_candidate_missing`） |
 | 完成条件 | 至少一条，逐条编号，不重复 | 拒绝发送（`cognition_criteria_missing` / `_invalid` / `_duplicate`） |
 | 条件契约 | `--criteria v113`（本版本）、`--criteria original`（历史合同，仅历史复验），或任务自定义条件文件（V5.4 ACCEPTANCE，C1..Cn）；只有显式选择 `original`/`v113` 时正文才与对应合同逐字一致且不得混用 | 显式合同漂移退出码 2（`criteria_contract_mismatch`）；自定义文件按任务书解析 |
-| 模型 | **指定主模型**（`gpt-6.2-sol`） | 发送前拒绝（`cognition_model_not_primary`；CONSULT 同样适用） |
+| 模型 | **指定主模型**（`gpt-6.3-astra`） | 发送前拒绝（`cognition_model_not_primary`；CONSULT 同样适用） |
 | 候选现场 | 传入的候选 JSON 必须与 `workspace` 现场重采集一致 | 拒绝发送（`candidate-changed`，退出码 9） |
 | 材料小节 | 必须含「评审范围 / 关键证据 / 未验证事项 / 剩余风险」四个标题且有实质内容 | 拒绝发送（`cognition_materials_incomplete`，退出码 2） |
 | 调用期间现场 | 返回后再次重采集，并重跑完整 `index_worktree_mixed`（子模块递归与隐藏标志）；摘要漂移或门禁非空即该裁定对当前候选无效 | 记录保留、`ruling_valid=false`、退出码 9（`candidate-drift-during-call` / `candidate-index-mixed-during-call`） |
 | 工具 | 零工具、单轮；出站显式 `effort=high`、`mode=standard`（构造层与传输前各校验一次，不依赖默认值、不允许经适配层丢失） | 构造/传输前缺失或降级即拒绝发送（`cognition_reasoning_missing` / `_effort_lost` / `_mode_invalid`）；上游回显存在但不符即拒绝消费（`_effort_mismatch` / `_mode_mismatch`）；无回显不拒绝，记录层降为 `reasoning_evidence.level="request"` |
 
-显式请求 `gpt-6.2-astra` 做正式调用（CONSULT 或 REVIEW）不会发出请求：备用模型的结果永远不是
-有效裁定，也不冒充 SOL 的判断。
+显式请求兜底模型 `gpt-6.2-sol` 做正式调用（CONSULT 或 REVIEW）不会发出请求：备用模型的结果
+永远不是有效裁定，也不冒充 SOL 的判断。
 兜底路径只用于**已发起的主模型调用**发生可归因故障时的单次接续，且结果标 `fallback_used=true`、
 `ruling_valid=false`。
 
@@ -230,11 +231,11 @@ verdict == pass 且 有 blocking/major 发现     → partial（pass_with_blocki
 
 11.5.0 起的新记录另存 V5.4 字段别名：`must_fix`（= `next_actions`）、
 `not_verified`（= `unverified`）、`recommendations`、`review_scope`（= `scope`）；
-`SOL_IDENTITY` 由 `requested_model` / `actual_model` / `fallback_used` / `reply_sha256`
-四项组成，任何一项缺失或矛盾都不是有效主模型裁定。
+`MODEL_IDENTITY` 由 `requested_model` / `actual_model` / `fallback_used` / `reply_sha256`
+四项组成，任何一项缺失或矛盾都不是有效主模型裁定。历史记录的 `SOL_IDENTITY` 按同一语义读取。
 
 **展示以有效性为先**：Markdown 报告与 CLI 主结论先看 `ruling_valid`。无效时标题为
-`# SOL FINAL REVIEW — 无有效裁定（原因）`，正文把 `verdict` 标成「原始回复裁词：X（无效，
+`# FINAL REVIEW — 无有效裁定（原因）`，正文把 `verdict` 标成「原始回复裁词：X（无效，
 不作为裁定）」，并保留原始摘要与 `reply_text`；不会出现无有效限定的 `FINAL REVIEW — PASS`。
 CLI 次级输出同样受限：`summary` 改标为 `original_summary（无效，不作为结论）`，不再打印
 正式的 `SOL PASS 仅为…` 提示，页脚明确「本记录无有效裁定…不产生任何操作授权」。
