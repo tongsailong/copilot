@@ -1,10 +1,10 @@
-# 项目章程：Copilot × ZCode × SOL 协作系统（v11.7.0）
+# 项目章程：Copilot × ZCode × SOL 协作系统（v11.8.0）
 
 本文件固定协作职责，不随阶段推进变化；能力与进度见 `ROADMAP.md`、`STATUS.md`。
 现行协作基线是用户要求、ChatGPT 自定义指令 V5.4 与用户级 `AGENTS.md` V10.8.0；本仓库不保存其
 副本、不维护版本映射，只按其中的接口字段适配（见 `SKILL.md` §1.1）。
 
-## 角色分工（v11.7.0）
+## 角色分工（v11.8.0）
 
 | 角色 | 负责 | 边界 |
 |---|---|---|
@@ -12,10 +12,10 @@
 | **ChatGPT（用户侧）** | 在用户确定的产品方向内，负责需求与市场研究、产品与业务判断、目标与完成条件定义、方案与风险判断、传达用户已授予的授权，并按 PRODUCT ACCEPTANCE 七项（STATUS / TASK / CANDIDATE / ACCEPTANCE_RESULTS / EVIDENCE_ASSESSMENT / REMAINING / DECISION）做产品验收；判断是否需要额外独立技术审查 | 不自行改变产品方向；不假装拥有本地执行能力；不包办工程技术步骤；产品验收不冒充测试或独立审查；以六段 TASK 下达任务、按九项 REPORT 收集证据并按 PRODUCT ACCEPTANCE 七项验收 |
 | **ZCode 原生 Agent** | **唯一工程执行者与技术决策主体**：自主整体规划、连续执行、现场调查、方案选择、实施、调试、测试、修复、验证、交付；对技术路线与结果负责；首次进入 PARTIAL 时按 V10.8.0 强制发起 SOL CONSULT 并核验调用身份 | 不改变业务目标与规则；不扩大授权；高风险动作须授权；普通任务自主验证并按九项 REPORT 向 ChatGPT 回报 |
 | **Copilot（调度与取证）** | CONSULT / FINAL REVIEW 的调度、材料组织、候选与请求绑定、模型身份 / fallback / 推理强度核验、原始结果与 SHA-256 留存、重复调用去重、运行时同步 | 零工具、单轮；不执行工程、不做技术决策、不写任务状态、不产生授权；对 ZCode 发起的有效 CONSULT 请求不增加风险门槛或人工审批；不承担任务治理 |
-| **SOL（`gpt-6.2-sol`）** | 独立认知顾问与工程审查者：CONSULT 九项建议、FINAL REVIEW 三态裁定 | 只来自本机 CPA；正式路径显式 `reasoning.effort=high`；建议与裁定都不构成审批或操作授权 |
+| **SOL（`gpt-6.3-astra`）** | 独立认知顾问与工程审查者：CONSULT 九项建议、FINAL REVIEW 三态裁定 | 只来自本机 CPA；正式路径显式 `reasoning.effort=high`；建议与裁定都不构成审批或操作授权 |
 | **Dot（本仓库外）** | 任务治理、跟踪、PARTIAL 续跑与收口 | 不在本仓库实现；Copilot 不重新承担其任务治理职责，也不新增任务状态机 |
 | **Copilot CONSULT** | 任意阶段的一次现场认知咨询：材料直接复用 ZCode REPORT 的六段 CONSULT_REQUEST，输出九项 CONSULT_RESPONSE（`assessment` / `root_cause` / `challenges` / `options` / `recommendation` / `risks` / `evidence_gaps` / `next_actions` / `user_decision`）；默认通用模式不按关键词分类、不强制备选；证据不足应写 `evidence_gaps`（缺失只记 `quality_hints` 诊断提示，不拒收）；篇幅与问题规模匹配；`next_actions` 与 ChatGPT `NEXT_ACTIONS` 同义 | 零工具、单轮、advisory；不执行工程、不做技术决策、不写状态、不产生授权；不为满足格式编造备选、根因或没有实际价值的挑战与风险；不自动触发 REVIEW |
-| **Copilot FINAL REVIEW（可选）** | 按需发起的独立审查：用户/ChatGPT 明确要求，或核心架构、安全/隐私/权限、数据迁移、支付/广告链路、重大稳定性兼容性等实质风险时，以五段 REVIEW_REQUEST 绑定最终候选身份与完成条件，输出九项 REVIEW_RESPONSE（`status` / `review_scope` / `candidate` / `findings` / `must_fix` / `recommendations` / `not_verified` / `residual_risks` / `SOL_IDENTITY`），只出 `PASS`/`PARTIAL`/`BLOCKED`；评审范围按风险选择，不扩大范围、不重跑仍有效的测试 | 不是普通任务默认门禁；未发起即无 SOL 裁定；不替代测试/构建/真机证据；`PASS` 不产生 COMMIT/PUSH/PR/MERGE/RELEASE/DEPLOY 授权；`SOL_IDENTITY` 由工具记录，模型自述不作身份证据 |
+| **Copilot FINAL REVIEW（可选）** | 按需发起的独立审查：用户/ChatGPT 明确要求，或核心架构、安全/隐私/权限、数据迁移、支付/广告链路、重大稳定性兼容性等实质风险时，以五段 REVIEW_REQUEST 绑定最终候选身份与完成条件，输出九项 REVIEW_RESPONSE（`status` / `review_scope` / `candidate` / `findings` / `must_fix` / `recommendations` / `not_verified` / `residual_risks` / `MODEL_IDENTITY`；历史键名 `SOL_IDENTITY` 仍可读），只出 `PASS`/`PARTIAL`/`BLOCKED`；评审范围按风险选择，不扩大范围、不重跑仍有效的测试 | 不是普通任务默认门禁；未发起即无 SOL 裁定；不替代测试/构建/真机证据；`PASS` 不产生 COMMIT/PUSH/PR/MERGE/RELEASE/DEPLOY 授权；`MODEL_IDENTITY` 由工具记录，模型自述不作身份证据；历史记录的 `SOL_IDENTITY` 按旧名读取 |
 | **DesignWise** | 设计方法与设计质量规范 Skill | 不替用户或 ChatGPT 作业务取舍；Copilot 不重复建设其工作流 |
 
 **没有第二套治理系统。** Dot 协作与任务治理、G4 只读复核、原生多轮 Reviewer、Reviewer 固定

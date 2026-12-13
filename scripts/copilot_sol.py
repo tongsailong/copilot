@@ -24,13 +24,13 @@ import sys
 import candidate_identity as CI
 import sol_call as SC
 
-__version__ = "11.7.0"
+__version__ = "11.8.0"
 
 DEFAULT_OUT = ".copilot-sol"
 TIMEOUT_DEFAULT = SC.DEFAULT_TIMEOUT
 AUTHORIZATION_BOUNDARY = (
-    "SOL PASS 仅为工程质量裁定，不产生 COMMIT / PUSH / PR / MERGE / RELEASE / "
-    "DEPLOY 或任何新的操作授权；这些动作仍须由用户分别授权。")
+    "FINAL REVIEW PASS 仅为工程质量裁定，不产生 COMMIT / PUSH / PR / MERGE / "
+    "RELEASE / DEPLOY 或任何新的操作授权；这些动作仍须由用户分别授权。")
 # 零工具评审者的能力边界：一次性评审前必须先向调用方与评审者说清，避免把“材料
 # 声称”当成“独立复算”，也避免为了同一材料反复付费补证据。
 CAPABILITY_BOUNDARY = (
@@ -445,6 +445,14 @@ def write_failure(out_dir: str, *, mode: str, exc: Exception,
         record["reply_source"] = str(getattr(exc, "reply_source", "") or "")
     if getattr(exc, "response_id", ""):
         record["response_id"] = str(exc.response_id)
+    # 中性身份块与成功记录同形；失败也如实写出打到哪个模型、是否兜底。
+    record["model_identity"] = {
+        "requested_model": model,
+        "actual_model": actual,
+        "fallback_used": fallback_used,
+        "identity_valid": None,
+        "reply_sha256": str(record.get("reply_sha256") or ""),
+    }
     for key, value in (extra or {}).items():
         if value is not None:
             record.setdefault(key, value)
@@ -523,21 +531,26 @@ def render_markdown(record: dict) -> str:
     if mode == "REVIEW":
         # 有效性优先：无效裁定（兜底、条件问题、绑定问题、候选漂移等）不得在标题里
         # 显示为正式 PASS/BLOCKED。原始 verdict 与原文仍完整保留，另行标注。
-        title = f"# SOL FINAL REVIEW — {verdict}"
+        title = f"# FINAL REVIEW — {verdict}"
         if not record.get("ruling_valid"):
-            title = "# SOL FINAL REVIEW — 无有效裁定"
+            title = "# FINAL REVIEW — 无有效裁定"
             reasons = _invalid_reasons(record)
             if reasons:
                 title += "（" + "、".join(reasons) + "）"
     else:
-        title = "# SOL CONSULT（建议，不是审批）"
+        title = "# CONSULT（建议，不是审批）"
         if record.get("fallback_used"):
             title += " — 兜底结果（不是主模型结论）"
-    lines = [title, "",
-             f"- 结束时间：{record.get('completed_at') or ''}",
-             f"- 请求模型：{record.get('requested_model') or ''}",
-             f"- 实际模型：{record.get('actual_model') or ''}",
-             f"- fallback：{record.get('fallback_used')}",
+    identity_lines = [
+        f"- 结束时间：{record.get('completed_at') or ''}",
+        "## MODEL_IDENTITY",
+        f"- 请求模型：{record.get('requested_model') or ''}",
+        f"- 实际模型：{record.get('actual_model') or ''}",
+        f"- fallback：{record.get('fallback_used')}",
+    ]
+    if "identity_valid" in record:
+        identity_lines.append(f"- 身份有效：{record.get('identity_valid')}")
+    lines = [title, "", *identity_lines,
              *_reasoning_lines(record),
              f"- 零工具：{record.get('zero_tool')}",
              f"- 尝试次数：{record.get('attempts_count')}",
@@ -772,7 +785,7 @@ def find_prior_review(out_dir: str, *, candidate_sha: str,
 
 def print_summary(record: dict, paths: tuple[str, str]) -> None:
     mode = str(record.get("mode") or "CONSULT")
-    print(f"mode={mode} model={record.get('requested_model')} "
+    print(f"mode={mode} MODEL_IDENTITY requested={record.get('requested_model')} "
           f"actual={record.get('actual_model')} "
           f"fallback={record.get('fallback_used')} "
           f"attempts={record.get('attempts_count')} "
@@ -1483,6 +1496,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "default_model": SC.resolve_model(""),
         "fallback_model": SC.FALLBACK_MODEL,
         "fallback_enabled": SC.fallback_enabled(),
+        "legacy_primary_model": SC.LEGACY_PRIMARY_MODEL,
+        "primary_model_history": [
+            {"since": "11.8.0", "model": SC.DEFAULT_MODEL}],
         "reasoning": {"effort": SC.REASONING_EFFORT,
                       "mode": SC.REASONING_MODE,
                       "zero_tool": True},

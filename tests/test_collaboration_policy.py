@@ -17,6 +17,27 @@ sys.path.insert(0, SCRIPTS)
 import copilot_sol as CS  # noqa: E402
 import sol_call as SC  # noqa: E402
 
+def as_legacy_primary(record: dict) -> dict:
+    """把现代记录改写成旧版本记录时，主模型与请求指纹一并回到当时的主模型。
+
+    记录版本决定“当时的主模型”，只改 `copilot_version` 而保留新主模型会让重放
+    自相矛盾（model-not-primary），那不是历史兼容测试想验证的契约。
+    """
+    record["requested_model"] = SC.LEGACY_PRIMARY_MODEL
+    record["actual_model"] = SC.LEGACY_PRIMARY_MODEL
+    inputs = dict(record.get("request_inputs") or {})
+    inputs["model"] = SC.LEGACY_PRIMARY_MODEL
+    record["request_inputs"] = inputs
+    record["request_key"] = SC.request_key_from_inputs(inputs)
+    identity = record.get("model_identity")
+    if isinstance(identity, dict):
+        identity = dict(identity)
+        identity["requested_model"] = SC.LEGACY_PRIMARY_MODEL
+        identity["actual_model"] = SC.LEGACY_PRIMARY_MODEL
+        record["model_identity"] = identity
+    return record
+
+
 CURRENT_POLICY_DOCS = (
     "SKILL.md",
     "references/final-review.md",
@@ -87,11 +108,11 @@ def consult_v5_data(**overrides) -> dict:
 
 class VersionTests(unittest.TestCase):
     def test_source_and_skill_versions_match(self):
-        self.assertEqual(CS.__version__, "11.7.0")
-        self.assertIn("Copilot v11.7.0", read("SKILL.md"))
+        self.assertEqual(CS.__version__, "11.8.0")
+        self.assertIn("Copilot v11.8.0", read("SKILL.md"))
 
     def test_project_rules_version_is_current(self):
-        self.assertIn("v11.7.0", read("AGENTS.md"))
+        self.assertIn("v11.8.0", read("AGENTS.md"))
         self.assertNotIn("v11.2.0", read("AGENTS.md"))
 
     def test_interface_baseline_is_v54_and_v108(self):
@@ -679,7 +700,7 @@ class ConsultProblemTypeTests(unittest.TestCase):
                 "next_steps": ["先修缓存键"],
             }, ensure_ascii=False)
             return {
-                "id": "resp_legacy_ok", "model": "gpt-6.2-sol",
+                "id": "resp_legacy_ok", "model": body.get("model"),
                 "reasoning": {"effort": "high", "mode": "standard"},
                 "status": "completed",
                 "output": [{"type": "message", "status": "completed",
@@ -697,6 +718,7 @@ class ConsultProblemTypeTests(unittest.TestCase):
         for key in ("question_text", "context_text", "problem_type"):
             truncated.pop(key)
         truncated["copilot_version"] = "11.3.0"
+        as_legacy_primary(truncated)
         self.assertEqual(SC.record_problem(truncated), ["request-text-missing"])
         # 同一份记录标成真正的历史版本时仍走兼容重放，不得误报截断。
         historical = dict(truncated)
@@ -716,7 +738,7 @@ class ConsultProblemTypeTests(unittest.TestCase):
                 "next_steps": ["先收敛状态"],
             }, ensure_ascii=False)
             return {
-                "id": "resp_arch", "model": "gpt-6.2-sol",
+                "id": "resp_arch", "model": body.get("model"),
                 "reasoning": {"effort": "high", "mode": "standard"},
                 "status": "completed",
                 "output": [{"type": "message", "status": "completed",
@@ -741,7 +763,7 @@ class ConsultProblemTypeTests(unittest.TestCase):
         compare = SC.run_consult("材料", question="两个架构方案比较一下选哪个？",
                                  problem_type="architecture", api_key="test",
                                  transport=transport)
-        old = dict(compare)
+        old = as_legacy_primary(dict(compare))
         old["copilot_version"] = "11.3.0"
         old["needs_comparison"] = True
         self.assertTrue(SC.record_problem(old),
@@ -764,7 +786,7 @@ class ConsultProblemTypeTests(unittest.TestCase):
                 "next_steps": ["先收敛状态"],
             }, ensure_ascii=False)
             return {
-                "id": "resp_arch", "model": "gpt-6.2-sol",
+                "id": "resp_arch", "model": body.get("model"),
                 "reasoning": {"effort": "high", "mode": "standard"},
                 "status": "completed",
                 "output": [{"type": "message", "status": "completed",
@@ -793,7 +815,7 @@ class ConsultProblemTypeTests(unittest.TestCase):
         forged["request_key"] = SC.request_key_from_inputs(inputs)
         self.assertEqual(SC.record_problem(forged), [])
         # v11.3.0 记录仍按当时的文本判定重放，同一份篡改可被识别。
-        forged_old = dict(forged)
+        forged_old = as_legacy_primary(dict(forged))
         forged_old["copilot_version"] = "11.3.0"
         self.assertIn("comparison-intent-mismatch", SC.record_problem(forged_old))
 
@@ -803,7 +825,7 @@ class ConsultProblemTypeTests(unittest.TestCase):
             text = json.dumps({"schema": SC.CONSULT_SCHEMA_V1, "judgment": "直接改",
                                "next_steps": ["改 A"]}, ensure_ascii=False)
             return {
-                "id": "resp_test", "model": "gpt-6.2-sol",
+                "id": "resp_test", "model": body.get("model"),
                 "reasoning": {"effort": "high", "mode": "standard"},
                 "status": "completed",
                 "output": [{"type": "message", "status": "completed",

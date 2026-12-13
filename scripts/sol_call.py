@@ -13,7 +13,7 @@
 * **单轮**：一次调用只发一次请求；失败不重试、不换 Provider。唯一例外是一次
   **可明确归因**的模型级/传输级故障（见 `fallback_decision`）由备用模型接管同
   一次调用，且结果如实标记 `fallback_used=true`，不得当作主模型裁定。
-* **模型身份硬门**：默认 `gpt-6.2-sol`，出站请求显式 `reasoning.effort="high"`
+* **模型身份硬门**：默认 `gpt-6.3-astra`，出站请求显式 `reasoning.effort="high"`
   （`reasoning.mode="standard"` 为固定期望值）。构造层与传输前各校验一次，任何
   丢失或降级都在发送前失败关闭（退出码 2）。上游回显的 `model` 必须与请求一致，
   `reasoning.effort`/`mode` 若回显也必须一致，否则拒绝消费（退出码 9）。
@@ -59,14 +59,15 @@ CONSULT_SCHEMAS = (CONSULT_SCHEMA, CONSULT_SCHEMA_V1)
 REVIEW_SCHEMAS = (REVIEW_SCHEMA, REVIEW_SCHEMA_V1)
 # 记录版本达到该值后按 V5.4 接口契约生成与校验；更早的记录按 v1 契约重放。
 INTERFACE_V5_SINCE = (11, 5, 0)
-# 模型身份只在本模块定义：默认 SOL；Astra 是注册表内的显式可选模型，也是默认
-# 模型发生可归因故障时唯一允许的单次兜底目标。
+# 模型身份只在本模块定义：v11.8.0 起默认主模型是 GPT-6.3 Astra；旧主模型
+# GPT-6.2 Sol 退为唯一单次兜底目标，并保留为历史记录复验时的“当时主模型”。
 PROVIDER = "codex"
-DEFAULT_MODEL = "gpt-6.2-sol"
-EXPLICIT_MODELS = ("gpt-6.2-astra",)
+DEFAULT_MODEL = "gpt-6.3-astra"
+LEGACY_PRIMARY_MODEL = "gpt-6.2-sol"
+EXPLICIT_MODELS = (LEGACY_PRIMARY_MODEL,)
 SUPPORTED_MODELS = (DEFAULT_MODEL,) + EXPLICIT_MODELS
 MODEL = DEFAULT_MODEL
-FALLBACK_MODEL = "gpt-6.2-astra"
+FALLBACK_MODEL = LEGACY_PRIMARY_MODEL
 FALLBACK_ENV = "COPILOT_SOL_FALLBACK"
 MAX_MODEL_ATTEMPTS = 2
 MODEL_ENV = "COPILOT_SOL_MODEL"
@@ -1558,7 +1559,7 @@ REVIEW_INSTRUCTIONS = """你是 Copilot 的最终独立裁定者（FINAL REVIEW�
 - 严格区分 MUST_FIX（必须修复）与 RECOMMENDATIONS（不阻塞的建议）；非阻塞建议不得
   单独阻止 pass，也不得把评审范围外的建议擅自升级为强制完成条件。
 - 必须逐字复制材料“候选身份”中的 candidate_sha256；不一致的审查无效。
-- 不要声称自己的模型身份、调用参数或 fallback 状态：SOL_IDENTITY 由调用工具按上游
+- 不要声称自己的模型身份、调用参数或 fallback 状态：MODEL_IDENTITY 由调用工具按上游
   回显记录，不来自你的自述。
 
 JSON 结构（字段名与 REVIEW_RESPONSE 一致；所有字段都必须出现，不适用的数组用空数组）：
@@ -1616,11 +1617,12 @@ def normalize_mode(mode: str) -> str:
 
 
 def resolve_model(model: str = "") -> str:
-    """模型解析：显式参数 > `COPILOT_SOL_MODEL` > 默认 SOL；拒绝注册表外模型。
+    """模型解析：显式参数 > `COPILOT_SOL_MODEL` > 默认主模型；拒绝注册表外模型。
 
-    显式通道只用于选择已注册模型（`gpt-6.2-astra`）。默认仍是 SOL；SOL 发生可
-    归因故障时由调用层用 `FALLBACK_MODEL` 接管**同一次**调用，不写默认值、不切换
-    Provider；显式选择 Astra 时不存在反向回退。
+    默认主模型是 `gpt-6.3-astra`。显式通道只为兼容旧环境变量/CLI 保留：解析出
+    `gpt-6.2-sol` 后仍会在正式调用入口被拒绝（不是另一种意见）。主模型发生可
+    归因故障时由调用层用 `FALLBACK_MODEL`（`gpt-6.2-sol`）接管**同一次**调用，
+    不写默认值、不切换 Provider；显式选择兜底模型时不存在反向回退。
     """
     value = str(model or "").strip()
     if not value:
@@ -2497,7 +2499,7 @@ REVIEW_RESPONSE 九项一致：
 硬性要求：`criteria` 不得漏项、重复或出现清单外的 id，**每项都要写依据**；
 `summary` 与 `review_scope` 必须非空；`partial` 必须有 `must_fix`（包括由 pass 降级而来的
 partial）；`blocked` 必须有 blocking 发现，且同时写明摘要、材料依据、`impact`（影响）与
-`release_conditions`（缺任一项即拒绝消费）。`SOL_IDENTITY` 由调用工具按上游回显记录
+`release_conditions`（缺任一项即拒绝消费）。`MODEL_IDENTITY` 由调用工具按上游回显记录
 （requested_model / actual_model / fallback / reply_sha256），不要自己声称模型身份。
 不把评审范围外的建议升级为 MUST_FIX；非阻塞建议写进 `recommendations`。
 判定口径：所有强制完成条件 met、证据适用于该候选、无 blocking/major 实质缺陷才可
@@ -3579,7 +3581,7 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
 
     REVIEW 额外要求候选身份、逐项对账的条件清单与**指定主模型**：没有
     `candidate.candidate_sha256` 的最终裁定没有对象；条件清单不合法直接拒绝发送；
-    显式选择备用模型（`gpt-6.2-astra`）不能产生有效裁定；模型回复必须逐字回显候选
+    显式选择兜底模型（`gpt-6.2-sol`）不能产生有效裁定；模型回复必须逐字回显候选
     摘要，否则视为审查了别的候选。
 
     `journal_hook` 是可选回调：在真正发送前与收到原始回复后（解析/校验之前）各被
@@ -3733,6 +3735,15 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
         and _text(result.get("requested_model")) == _text(result.get("actual_model"))
         and not result.get("fallback_used"))
     result["identity_valid"] = identity_valid
+    # 中性身份块：新记录统一写 `model_identity`，不再把任何模型的结果称作 SOL；
+    # 历史记录里的 `SOL_IDENTITY` 概念按旧名继续可读（见 record_problem）。
+    result["model_identity"] = {
+        "requested_model": _text(result.get("requested_model")),
+        "actual_model": _text(result.get("actual_model")),
+        "fallback_used": bool(result.get("fallback_used")),
+        "identity_valid": identity_valid,
+        "reply_sha256": str(result.get("reply_sha256") or ""),
+    }
     binding_problems = list(result.get("criteria_problems") or [])
     if _text(result.get("requested_model")) != DEFAULT_MODEL:
         binding_problems.append("model-not-primary")
@@ -3779,6 +3790,34 @@ def _version_tuple(value: str) -> tuple[int, ...]:
     return tuple(int(part) for part in parts[:3])
 
 
+# 主模型切换点：记录按自身 `copilot_version` 选择“当时的主模型”，历史记录不因
+# 默认模型升级而被判成非主模型；版本缺失时口径未知，两种已登记主模型都接受。
+# 只做读取兼容，不产生新的有效裁定，也不放宽身份/兜底检查。
+PRIMARY_MODEL_HISTORY = (((11, 8, 0), DEFAULT_MODEL),)
+
+
+def primary_model_for_version(value: object) -> str:
+    """记录生成时的主模型；版本缺失或不可解析时返回空串（历史口径未知）。"""
+    parsed = _version_tuple(str(value or ""))
+    if not parsed:
+        return ""
+    for since, model in PRIMARY_MODEL_HISTORY:
+        if parsed >= since:
+            return model
+    return LEGACY_PRIMARY_MODEL
+
+
+def primary_model_problems(record: dict, requested: str) -> list[str]:
+    """主模型检查：按记录版本判定，版本缺失时接受两种已登记主模型。"""
+    if not requested:
+        return []
+    expected = primary_model_for_version(record.get("copilot_version"))
+    known_primary = {DEFAULT_MODEL, LEGACY_PRIMARY_MODEL}
+    if expected:
+        return [] if requested == expected else ["model-not-primary"]
+    return [] if requested in known_primary else ["model-not-primary"]
+
+
 def _record_is_typed(record: dict) -> bool:
     """记录是否属于类型化契约（v11.3.0 起）。
 
@@ -3819,8 +3858,21 @@ def record_problem(record: dict, *, candidate: dict | None = None,
         problems.append("fallback-flag-missing")
     elif record.get("fallback_used") is not False:
         problems.append("fallback-used:not-a-primary-model-result")
-    if requested and requested != DEFAULT_MODEL:
-        problems.append("model-not-primary")
+    problems.extend(primary_model_problems(record, requested))
+    # 新记录带中性 `model_identity`；它可以被核对但不能自说自话。历史记录的
+    # `sol_identity` 只按旧名读取，不因字段名变化被判无效。
+    identity = record.get("model_identity")
+    if identity is not None:
+        if not isinstance(identity, dict):
+            problems.append("model-identity-field-invalid")
+        else:
+            for key in ("requested_model", "actual_model", "fallback_used",
+                        "reply_sha256"):
+                if key in identity and identity[key] != record.get(key):
+                    problems.append(f"model-identity-field-mismatch:{key}")
+    legacy_identity = record.get("sol_identity")
+    if legacy_identity is not None and not isinstance(legacy_identity, dict):
+        problems.append("legacy-sol-identity-invalid")
     # 推理强度/模式也必须能从记录本身复核。两种可接受形态：
     # ① 新记录带 `reasoning_evidence.level="request"`：出站请求显式 high 且绑定
     #    request_sha256，上游未回显——只能声称“请求参数已验证”；
@@ -3962,8 +4014,7 @@ def record_problem(record: dict, *, candidate: dict | None = None,
         recomputed_binding = list(
             replayed_problems if replayed_problems is not None
             else stored_problems)
-        if requested and requested != DEFAULT_MODEL:
-            recomputed_binding.append("model-not-primary")
+        recomputed_binding.extend(primary_model_problems(record, requested))
         recomputed_ruling = bool(
             recomputed_identity
             and verdict in VERDICTS

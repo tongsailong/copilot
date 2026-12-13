@@ -3,7 +3,7 @@
   "request_id": "example-2026-12-02-0001",
   "caller": "app-growth-engine",
   "task_type": "growth_insight",
-  "requested_model": "gpt-6.2-sol",
+  "requested_model": "gpt-6.3-astra",
   "instructions": "只根据 input 中的合成聚合数据解释，不得改写数值；输出中文。",
   "input": {
     "question": "示例：新增用户与 DAU 的周环比波动是否值得继续观察？",

@@ -65,7 +65,7 @@ python3 ~/.zcode/skills/copilot/scripts/copilot_sol.py verify \
 
 - **Python 3.10+**（开发与验证环境 3.12；CI 矩阵 **3.10 / 3.12**）。**仅用标准库**，无第三方依赖。
 - **SOL 通道（可选）**：本机 OpenAI 兼容端点 `http://127.0.0.1:8317/v1`（Responses API），
-  默认模型 `gpt-6.2-sol`，`gpt-6.2-astra` 仅作唯一单次兜底目标（不可显式指定）；
+  默认模型 `gpt-6.3-astra`，`gpt-6.2-sol` 仅作唯一单次兜底目标（不可显式指定）；
   凭据来自 `CUSTOM_127_API_KEY` 或 `~/.zcode/v2/provider_config.json`。非本机地址一律拒绝。
   没有该环境时 `doctor` 会如实报告，`consult` / `review` 明确失败而不会伪造结论。
 
@@ -128,8 +128,8 @@ Action 固定到完整 commit SHA。
 - **只做两件事**：没有任务台账、没有状态机、没有计划器、没有门禁、没有自动提醒、没有浏览器桥。
   需要任务管理时用 ZCode 自身与用户约定，Copilot 不提供。
 - **SOL 零工具**：材料是它认知的上限。材料不完整时结论会失真，需补材料重问。
-- **兜底不算裁定**：可归因的模型级/传输级故障允许 `gpt-6.2-astra` 接管一次，结果标记
-  `fallback_used=true`，不能作为最终裁定；正式调用（CONSULT / REVIEW）显式指定 Astra 会在
+- **兜底不算裁定**：可归因的模型级/传输级故障允许 `gpt-6.2-sol` 接管一次，结果标记
+  `fallback_used=true`，不能作为最终裁定；正式调用（CONSULT / REVIEW）显式指定兜底模型会在
   发送前被拒绝（`cognition_model_not_primary`）。`COPILOT_SOL_FALLBACK=off` 可整体关闭兜底。
 - **平台**：面向 POSIX；Windows 原生环境未验证。
 - **`legacy/`**：v5 历史实现与历史测试，只作追溯，不参与分发与门禁。
@@ -177,6 +177,7 @@ python3 -B scripts-sync/sync_runtime.py --check     # 复查：缺失 0、不同
 
 | 版本 | 要点 |
 |---|---|
+| **v11.8.0** | **主认知模型切换为 GPT-6.3 Astra**：默认模型 `gpt-6.3-astra`，`gpt-6.2-sol` 退为唯一单次故障兜底；Provider 保持 `codex`、Responses API、`reasoning.effort=high`、`mode=standard`、零工具单轮不变。新记录统一写中性 `MODEL_IDENTITY`，不再把 Astra 的结果称为 SOL 结果；历史 `SOL_IDENTITY`、历史调用记录与旧 Schema 按原文可读、可复验，主模型检查按 `copilot_version` 选择当时主模型。CLI 与 `COPILOT_SOL_*` 环境变量保持兼容；按需触发策略、首次 PARTIAL 强制 CONSULT 规则不变 |
 | **v11.7.0** | **按需触发机制优化**：SOL 触发从「工程任务驱动」收敛为「实质性认知价值驱动」。①CONSULT 只在用户/ChatGPT 明确要求、实质性技术不确定性、多个重大方案需要独立比较、合理排查后仍无法解决或重大风险时发起；首次进入 PARTIAL 按全局协作规则强制一次且不受普通去重拦截；普通 Bug 修复、常规 UI/布局/交互、常规重构、有明确路径的性能优化、根因明确的测试修复不得因规模、复杂度或关键词触发。②FINAL REVIEW 独立按需，不因任务完成、规模、PARTIAL、CONSULT 完成、争取 SOL PASS 或补全治理流程而发起，CONSULT 不自动升级 REVIEW。③Skill `description` 前 250 字符（ZCode 技能清单实际可见窗口）前置正负触发规则。未新增 Hook、路由或评分系统；模型路由、候选绑定、裁定硬化、Schema 与历史记录不变 |
 | **v11.6.0** | **协作能力与 SOL 高推理配置**：对齐 ChatGPT 自定义指令 V5.4 / ZCode V10.8.0。①角色分工明确——PARTIAL 强制 CONSULT 由 ZCode 检测与触发，Copilot 对有效请求不另设风险门槛或人工审批、不监控 ZCode、不注册 Hook；Dot 任务治理留在仓库外，Copilot 只做 CONSULT 调度与取证。②CONSULT 与 FINAL REVIEW 两条正式路径出站请求都**显式携带** `reasoning.effort="high"`（构造层与传输前各校验一次，不允许经适配层丢失或静默降级），`mode="standard"` 不变。③推理强度证据分层 `reasoning_evidence`：`request`（请求参数已验证，绑定 `request_sha256`）与 `request+echo`（上游回显一致）；回显与 reasoning tokens 都不构成对上游实际算力的独立验证，`actual_effort_independently_verified` 恒为 `False`，回显缺失不再拒收而如实降层记录。④CONSULT 证据不足应写 `evidence_gaps`（缺失只记诊断提示 `quality_hints`，不拒收），答复篇幅与问题规模匹配。模型路由、候选绑定、裁定硬化、Schema 与历史记录不变 |
 | **v11.5.1** | **三方协作接口 V5.3 / ZCode V10.5.0 同步**：TASK 六段、REPORT 九项、CONSULT_REQUEST 六段 / CONSULT_RESPONSE 九项、REVIEW_REQUEST 五段 / REVIEW_RESPONSE 九项与 V5.3 逐项对齐，Schema 与历史记录不变；明确 PRODUCT ACCEPTANCE 七项（STATUS / TASK / CANDIDATE / ACCEPTANCE_RESULTS / EVIDENCE_ASSESSMENT / REMAINING / DECISION）由 ChatGPT 负责；ZCode 统一为「唯一工程执行者与技术决策主体」并强调自主整体规划、连续执行、修复与一次性交付；最小充分与风险驱动落地（评审范围按风险、不重跑仍有效测试、`MUST_FIX`/`RECOMMENDATIONS` 严格区分、非阻塞建议不阻止 PASS、不制造无实际价值的挑战与风险）；`next_actions` 与 ChatGPT `NEXT_ACTIONS` 语义一致；Global Hook 仅保留兼容空操作入口，不新增 Hook、不恢复自动治理 |

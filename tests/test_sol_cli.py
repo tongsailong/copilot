@@ -65,10 +65,11 @@ READ_ONLY_GIT_VERBS = {"rev-parse", "ls-tree", "ls-files", "status", "log",
                        "hash-object"}
 
 
-def _stub_transport(text: str, model: str = "gpt-6.2-sol"):
+def _stub_transport(text: str, model: str | None = None):
+    """默认回显请求里的模型，让假上游与真实上游行为一致；显式传入可模拟身份不符。"""
     def _transport(url, key, body, timeout):
         return {
-            "id": "resp_test", "model": model,
+            "id": "resp_test", "model": model or body.get("model"),
             "reasoning": {"effort": "high", "mode": "standard"},
             "status": "completed",
             "output": [{"type": "message", "status": "completed",
@@ -252,7 +253,7 @@ class ConsultRenderTests(unittest.TestCase):
                 md = [name for name in os.listdir(out) if name.endswith(".md")][0]
                 with open(os.path.join(out, md), encoding="utf-8") as fh:
                     text = fh.read()
-                self.assertIn("# SOL CONSULT（建议，不是审批）", text)
+                self.assertIn("# CONSULT（建议，不是审批）", text)
                 for label in ("问题本质", "根因依据", "当前做法的问题",
                               "备选方案", "关键取舍", "优先级",
                               "建议的下一步"):
@@ -746,7 +747,7 @@ class VerifyTests(unittest.TestCase):
 
         def transport(url, key, body, timeout):
             return {
-                "id": "resp_test", "model": "gpt-6.2-sol",
+                "id": "resp_test", "model": body.get("model"),
                 "reasoning": {"effort": "high", "mode": "standard"},
                 "status": "completed",
                 "output": [{"type": "message", "status": "completed",
@@ -849,7 +850,7 @@ class VerifyTests(unittest.TestCase):
 
         def transport(url, key, body, timeout):
             return {
-                "id": "resp_consult", "model": "gpt-6.2-sol",
+                "id": "resp_consult", "model": body.get("model"),
                 "reasoning": {"effort": "high", "mode": "standard"},
                 "status": "completed",
                 "output": [{"type": "message", "status": "completed",
@@ -899,7 +900,7 @@ class VerifyTests(unittest.TestCase):
 
         def transport(url, key, body, timeout):
             return {
-                "id": "resp_test", "model": "gpt-6.2-sol",
+                "id": "resp_test", "model": body.get("model"),
                 "reasoning": {"effort": "high", "mode": "standard"},
                 "status": "completed",
                 "output": [{"type": "message", "status": "completed",
@@ -981,7 +982,7 @@ class PairedPassConsumptionTests(unittest.TestCase):
 
         def transport(url, key, body, timeout):
             return {
-                "id": "resp_test", "model": "gpt-6.2-sol",
+                "id": "resp_test", "model": body.get("model"),
                 "reasoning": {"effort": "high", "mode": "standard"},
                 "status": "completed",
                 "output": [{"type": "message", "status": "completed",
@@ -1102,8 +1103,8 @@ class PairedPassConsumptionTests(unittest.TestCase):
         with open(path[:-5] + ".md", encoding="utf-8") as fh:
             report = fh.read()
         first = report.splitlines()[0]
-        self.assertTrue(first.startswith("# SOL FINAL REVIEW — 无有效裁定"), first)
-        self.assertNotIn("# SOL FINAL REVIEW — PASS", report)
+        self.assertTrue(first.startswith("# FINAL REVIEW — 无有效裁定"), first)
+        self.assertNotIn("# FINAL REVIEW — PASS", report)
         self.assertIn("原始回复裁词：PASS（无效，不作为裁定）", report)
         self.assertIn("原始摘要：全部条件满足", report)
         self.assertIn("本记录无有效裁定", report)
@@ -1292,7 +1293,7 @@ class CommandTests(unittest.TestCase):
         self.assertIn(proc.returncode, (0, 2))
         data = json.loads(proc.stdout)
         self.assertEqual(data["schema"], "copilot-sol-doctor/v1")
-        self.assertEqual(data["default_model"], "gpt-6.2-sol")
+        self.assertEqual(data["default_model"], "gpt-6.3-astra")
         self.assertIn("credentials_present", data)
 
     def test_evidence_command(self):

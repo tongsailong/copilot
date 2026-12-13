@@ -352,7 +352,7 @@ PAUSED（责任级；请求可随时暂停）
 ### 8.3 SOL
 
 Dot 建议只作补充输入，`cognition-accept` 之外不进入正式决策链；正式架构/工程/治理评审
-必须由真实 `gpt-6.2-sol` 完成。Dispatcher 在用途为正式评审时直接拒绝 Dot。
+必须由当前指定主模型 `gpt-6.3-astra` 完成（v11.8.0 起；此前记录以当时主模型 `gpt-6.2-sol` 为准）。Dispatcher 在用途为正式评审时直接拒绝 Dot。
 
 ## 9 工程结果 UPDATE
 

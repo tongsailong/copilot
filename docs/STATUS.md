@@ -9,6 +9,57 @@
 > 仍没有 `--model` 开关。历史段落里的旧名只作事实与审计记录，不代表当前角色、模型、命令或
 > 默认配置。
 
+## v11.8.0 现场（2026-12-12，主认知模型切换）
+
+把 Copilot 主认知模型从 `gpt-6.2-sol` 切换为 `gpt-6.3-astra`，`gpt-6.2-sol` 退为唯一单次
+故障兜底。仓库 `main`；本轮改动**未 COMMIT / PUSH / PR / MERGE / RELEASE / DEPLOY / Tag**，
+未改 Provider、凭据、用户级全局 `AGENTS.md`、ChatGPT 自定义指令或其他 Skill。
+
+**改动**
+
+- `scripts/sol_call.py`：`DEFAULT_MODEL = "gpt-6.3-astra"`，`LEGACY_PRIMARY_MODEL = "gpt-6.2-sol"`
+  作为唯一兜底与历史主模型；`PRIMARY_MODEL_HISTORY` + `primary_model_for_version()` /
+  `primary_model_problems()` 按记录 `copilot_version` 复验历史主模型；记录新增中性
+  `model_identity` 块，历史 `sol_identity` 仍按旧名读取；CONSULT / REVIEW 提示词改用
+  `MODEL_IDENTITY`。
+- `scripts/copilot_sol.py`：`__version__ = "11.8.0"`；报告层输出 `MODEL_IDENTITY` 标题与字段；
+  失败记录同样写 `model_identity`；CLI 首行汇总改为 `MODEL_IDENTITY`。
+- 文档：`SKILL.md` / `AGENTS.md` / `README.md` / `references/runtime.md` /
+  `references/final-review.md` / `docs/PROJECT-CHARTER.md` / `SECURITY.md` /
+  `examples/model-inference/request.json` 同步；历史文档（`references/history.md`、`docs/`
+  历史段落、`docs/archive/`）不改写。
+- 测试：模型路由、兜底、身份、历史版本兼容与报告标题断言同步；其余模块的假上游改为回显
+  请求模型，避免把“新默认模型 + 旧回显”误判为身份不符。
+
+**真实上游证据（C1）**
+
+- `GET /v1/models` 列出 `gpt-6.3-astra`（本机 CPA 注册可用）。
+- 真实 `POST /v1/responses`（零工具、`reasoning.effort=high`、`mode=standard`）：
+  `requested_model = actual_model = gpt-6.3-astra`、`fallback_used = false`、
+  `status = completed`、`reasoning` 回显 `effort=high` / `mode=standard`；
+  `response_id = resp_027a9dac45750f42016b1d657951cc87d090014950fbc25b66`；
+  原始响应 SHA-256 `5752bf61f0d346f78e43addb465a46761511cce45c7845dee6496ee3f98cc3d2`；
+  回复 SHA-256 `4d99c976beb8827ecac5f4238a3c31790ec19a3249692f93517085c501d427dc`。
+
+**验证**
+
+- 定向模型路由 / 兜底 / 身份 / 历史兼容测试见 `tests/test_sol_call.py`、
+  `tests/test_sol_cli.py`、`tests/test_collaboration_policy.py`、
+  `tests/test_contract_preflight.py`；新增 v11.7.0 历史记录复验、旧 `sol_identity`
+  字段读取、显式兜底模型发送前拒绝三类用例。
+- 完整测试：`python3 -B -m unittest discover -s tests -p 'test_*.py'` →
+  **414 例通过 / 0 失败**（25.5 s）。
+- 运行时同步：`sync_runtime.py --apply --allow-dirty` 写入 5 个受管文件，`--check`
+  缺失 0 / 不同 0，`--verify-baseline` 通过；13 个受管文件逐文件 SHA-256 源/运行时一致。
+- 运行时真实 CONSULT（`~/.zcode/skills/copilot`）：`requested_model=actual_model=gpt-6.3-astra`、
+  `fallback_used=false`、`identity_valid=true`、`attempts=1`、`reasoning_evidence.level=request+echo`
+  （`effort=high` / `mode=standard`）、零工具；记录含中性 `model_identity`，报告标题为
+  `# CONSULT（建议，不是审批）` 且首段为 `MODEL_IDENTITY`；`response_id=resp_0c91ca7a74434f46016b1d68990c1087d09d15d84c1b639f0f`，
+  回复 SHA-256 `50dc0fbc261ab0050f0f08ab4908d8627f7e88ac55e60455a5ed89d9d47c32b3`。
+- 历史记录：`verify` 重放 `.copilot-sol/v116-review.json`（`copilot_version=11.6.0`、
+  `requested/actual=gpt-6.2-sol`）不再报 `model-not-primary`；仅因当前仓库现场变化报
+  `live:candidate-changed` 等候选漂移问题，历史主模型口径按记录版本正确识别。
+
 ## v11.7.0 现场（2026-12-12，按需触发机制优化）
 
 把 SOL 触发从「工程任务驱动」收敛为「实质性认知价值驱动」。仓库 `main`，HEAD `f8e871a`

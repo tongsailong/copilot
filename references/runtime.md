@@ -29,8 +29,8 @@
 Provider  : codex（固定）
 Base URL  : http://127.0.0.1:8317/v1（本机 CPA；非该地址直接拒绝）
 Endpoint  : POST /responses（OpenAI Responses API）
-模型      : gpt-6.2-sol（默认，也是 CONSULT / REVIEW 唯一可用的正式模型）
-             gpt-6.2-astra（仅作为可归因故障时的单次兜底目标；显式请求正式调用会被拒绝）
+模型      : gpt-6.3-astra（默认，也是 CONSULT / REVIEW 唯一可用的正式模型）
+             gpt-6.2-sol（仅作为可归因故障时的单次兜底目标；显式请求正式调用会被拒绝）
 推理      : reasoning.effort = "high"（出站请求显式携带，构造层与传输前各校验一次）
             reasoning.mode = "standard"（固定期望值，不可降级）
 工具      : 不发送 tools/functions；tool_choice = "none"
@@ -138,8 +138,8 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
   "schema_version": "copilot-sol/v1",
   "mode": "REVIEW",
   "ok": true,
-  "requested_model": "gpt-6.2-sol",
-  "actual_model": "gpt-6.2-sol",
+  "requested_model": "gpt-6.3-astra",
+  "actual_model": "gpt-6.3-astra",
   "fallback_used": false,
   "fallback_reason": "",
   "identity_valid": true,
@@ -164,15 +164,19 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
   "materials_sha256": "<sha256>",
   "prompt_sha256": "<sha256>",
   "request_inputs": {"mode": "REVIEW", "materials_sha256": "<sha256>",
-                     "candidate_sha256": "<sha256>", "model": "gpt-6.2-sol",
+                     "candidate_sha256": "<sha256>", "model": "gpt-6.3-astra",
                      "images_sha256": "<sha256>", "context_sha256": "<sha256>",
                      "question_sha256": "<sha256>", "criteria_sha256": "<sha256>"},
   "request_key": "<完整请求指纹>",
   "reply_source": "upstream_text",
-  "copilot_version": "11.7.0",
-  "attempts": [{"model": "gpt-6.2-sol", "ok": true, "latency_ms": 12345,
+  "copilot_version": "11.8.0",
+  "model_identity": {"requested_model": "gpt-6.3-astra",
+                     "actual_model": "gpt-6.3-astra",
+                     "fallback_used": false, "identity_valid": true,
+                     "reply_sha256": "<sha256>"},
+  "attempts": [{"model": "gpt-6.3-astra", "ok": true, "latency_ms": 12345,
                 "request_attempted": true, "send_observed": "response_received",
-                "model_resolved": "gpt-6.2-sol", "reply_sha256": "<sha256>",
+                "model_resolved": "gpt-6.3-astra", "reply_sha256": "<sha256>",
                 "reply_chars": 1234, "reply_source": "upstream_text"}],
   "attempts_count": 1,
   "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
@@ -201,9 +205,11 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
 | `copilot-sol-consult/v1`、`copilot-sol-final-review/v1` 或无 `schema` | 旧 v1 规则 | 旧字段逐字保留（`judgment` / `next_steps` / `unverified` / `scope` / `next_actions` 等） |
 
 `must_fix` / `not_verified` / `recommendations` / `review_scope` 是 v2 别名：v1 记录只有旧键，
-`verify` 重放时按原文实际 schema 判断字段集，不会把 v1 原文当缺项。`SOL_IDENTITY` 不存在于
-记录里，它是报告层对 `requested_model` / `actual_model` / `fallback_used` / `reply_sha256`
-四字段的组合展示。
+`verify` 重放时按原文实际 schema 判断字段集，不会把 v1 原文当缺项。自 v11.8.0 起记录同时带中性
+`model_identity` 块；报告层的 `MODEL_IDENTITY` 是对 `requested_model` / `actual_model` /
+`fallback_used` / `reply_sha256` 四字段的组合展示。历史记录的 `SOL_IDENTITY` 按旧名继续读取，
+不因字段名变化被判无效；主模型检查按记录的 `copilot_version` 选择当时主模型，版本缺失时
+`gpt-6.3-astra` 与 `gpt-6.2-sol` 都接受。
 
 同名 `.md` 是给人看的摘要：模式、模型与身份、候选、裁定、条件表、发现、原始回复。
 
@@ -324,7 +330,7 @@ python3 scripts-sync/sync_runtime.py --check
   候选绑定、记录核验与请求指纹重算、`core.fileMode=false` 模式别名与子模块
   一致性（未暂存指针移动、`ignore=all` 隐藏的指针/脏工作区、目录缺失、未初始化、
   子模块内部暂存/未暂存/未跟踪/隐藏改动与嵌套 gitlink）。
-- `test_collaboration_policy.py`：版本 11.7.0、触发矩阵与 250 字符清单窗口、V113 合同编号/摘要/漂移与 C1–C10 逐字对照、
+- `test_collaboration_policy.py`：版本 11.8.0、触发矩阵与 250 字符清单窗口、V113 合同编号/摘要/漂移与 C1–C10 逐字对照、
   两份合同不得混用、自定义 `C1..Cn` 条件文件不被当历史合同校验、显式 `--criteria original`
   仍逐字校验、`--criteria v113` 与 `criteria --contract v113`、默认通用模式不做关键词
   分类、显式类型仍生效、各类型正向/负向校验、架构不强制备选、比较判定只用于历史重放、
