@@ -654,7 +654,8 @@ def _find_section(materials: str, labels: tuple[str, ...]) -> str:
                 buffer.append(line)
             continue
         this_level = len(heading.group(1))
-        label = _section_key(_heading_label(heading.group(2)))
+        label = _section_key(_PAREN_SUFFIX.sub(
+            "", _heading_label(heading.group(2))))
         if current is not None and this_level > level:
             buffer.append(line)
             continue
@@ -671,6 +672,17 @@ def _find_section(materials: str, labels: tuple[str, ...]) -> str:
         if body and re.sub(r"[\s*_`>|~-]", "", body):
             return body
     return ""
+
+
+def resolve_consult_question(materials: str, question: str = "") -> str:
+    """一次 CONSULT 的最终判断事项：显式问题优先，否则取材料里的显式小节。
+
+    CLI 与传输层必须用同一个值：CLI 先算请求指纹与 journal，`run_sol` 再发送；
+    两边各自解析（尤其材料内小节）会让预登记身份与成功记录身份不一致，进而
+    破坏缓存命中、journal 对账与幂等恢复。
+    """
+    return str(question or "").strip() or _find_section(
+        materials, CONSULT_QUESTION_SECTIONS)
 
 
 def _check_review_sections(materials: str) -> list[str]:
@@ -2081,14 +2093,15 @@ REQUEST_INPUT_FIELDS = ("mode", "materials_sha256", "candidate_sha256", "model",
                         "images_sha256", "context_sha256", "question_sha256",
                         "criteria_sha256")
 # 可选指纹字段：存在才参与重算（历史记录没有它们，必须仍能算出原 request_key）。
-OPTIONAL_INPUT_FIELDS = ("problem_type",)
+OPTIONAL_INPUT_FIELDS = ("problem_type", "feedback_sha256")
 
 
 def request_input_facts(*, mode: str, materials_sha256: str,
                         candidate_sha256: str, model: str,
                         images_sha256: str = "", context: str = "",
                         question: str = "", criteria: list[dict] | None = None,
-                        problem_type: str = "") -> dict:
+                        problem_type: str = "",
+                        feedback_sha256: str = "") -> dict:
     """把一次请求的全部输入折成可持久化的字段（不含原文，只留摘要）。
 
     背景与问题是材料之外的判断条件：同一份材料换了问题就是另一个请求。
@@ -2111,6 +2124,9 @@ def request_input_facts(*, mode: str, materials_sha256: str,
     explicit_type = str(problem_type or "").strip().lower()
     if explicit_type and explicit_type not in ("auto", GENERAL_CONSULT_TYPE):
         facts["problem_type"] = explicit_type
+    feedback_sha = str(feedback_sha256 or "").strip().lower()
+    if feedback_sha:
+        facts["feedback_sha256"] = feedback_sha
     return facts
 
 
@@ -2136,12 +2152,231 @@ def request_identity(**kwargs) -> str:
     return request_key_from_inputs(request_input_facts(**kwargs))
 
 
+# ── 执行反馈闭环（v11.11.0）：无状态增量 CONSULT ────────────────────────────
+# 每次反馈仍是自包含的单轮请求；本地只关联「父记录引用 + 执行结果 + 变化点」，
+# 不引入会话状态、远端线程或第二套任务状态机。父记录里的判断是**判断**，不是
+# 新证据；新证据只能来自 ZCode 提交的执行反馈。
+PRIOR_CONSULT_FIELDS = ("assessment", "root_cause", "recommendation", "solution",
+                        "next_actions", "risks", "evidence_gaps")
+# 父摘要按「与本轮待决问题相关」优先纳入；字段与总量都有上限，避免反馈轮把
+# 上一轮的完整长篇建议重新灌回上下文，既抵消 SKILL 精简收益又强化锚定。
+PRIOR_FIELD_ORDER = ("assessment", "recommendation", "next_actions", "root_cause",
+                     "solution", "risks", "evidence_gaps")
+PRIOR_EXCERPT_CHAR_LIMIT = 4_000
+PRIOR_FIELD_CHAR_LIMIT = 900
+PRIOR_ITEM_CHAR_LIMIT = 240
+PRIOR_TRUNCATION_MARK = "…（已截断；完整父记录按 request_key 在本地追溯）"
+FEEDBACK_CHAR_LIMIT = 60_000
+
+
+def extract_prior_consult(record: object) -> dict:
+    """把一条父 CONSULT 记录压缩成可关联的最小摘要；无效记录直接拒绝。
+
+    只接受身份有效、未兜底、有原始回复摘要的 CONSULT。父记录损坏或身份无效时，
+    宁可拒绝建立连续性，也不让一个旧结论伪装成本轮认知起点。
+    """
+    if not isinstance(record, dict):
+        raise CognitionUsageError("cognition_prior_consult_invalid",
+                                  "父记录不是 JSON 对象，未发送请求。")
+    try:
+        record_mode = normalize_mode(str(record.get("mode") or ""))
+    except CognitionError:
+        record_mode = ""
+    if record_mode != "CONSULT":
+        raise CognitionUsageError(
+            "cognition_prior_consult_invalid",
+            "父记录不是 CONSULT；执行反馈只关联咨询记录，不冒充 FINAL REVIEW。")
+    requested = _text(record.get("requested_model"))
+    actual = _text(record.get("actual_model"))
+    fallback = bool(record.get("fallback_used"))
+    identity = record.get("identity_valid")
+    if identity is None:
+        identity = bool(requested and requested == actual and not fallback)
+    if not identity or fallback:
+        raise CognitionUsageError(
+            "cognition_prior_consult_invalid",
+            "父记录身份无效或发生了兜底；不能作为本轮认知起点，未发送请求。")
+    request_key = _text(record.get("request_key"))
+    reply_sha = _text(record.get("reply_sha256"))
+    if not request_key or not reply_sha:
+        raise CognitionUsageError(
+            "cognition_prior_consult_invalid",
+            "父记录缺少 request_key 或 reply_sha256，无法建立可追溯关联，"
+            "未发送请求。")
+    prior = {
+        "request_key": request_key,
+        "reply_sha256": reply_sha,
+        "actual_model": actual or requested,
+        "copilot_version": _text(record.get("copilot_version")),
+    }
+    for key in PRIOR_CONSULT_FIELDS:
+        value = record.get(key)
+        if value:
+            prior[key] = value
+    if "assessment" not in prior and record.get("judgment"):
+        # v1 记录：只做可追溯引用，不把旧字段改写成新 schema。
+        prior["assessment"] = record.get("judgment")
+    if "next_actions" not in prior and record.get("next_steps"):
+        prior["next_actions"] = record.get("next_steps")
+    return prior
+
+
+def _feedback_value(value: object) -> str:
+    if isinstance(value, list):
+        return "\n".join(f"- {_text(item)}" for item in value if _text(item))
+    if isinstance(value, dict):
+        return json.dumps(value, ensure_ascii=False, indent=1)
+    return _text(value)
+
+
+def _prior_field_text(value: object) -> str:
+    """父字段的可读文本；列表逐项限长，避免单条长建议占满预算。"""
+    if isinstance(value, list):
+        items: list[str] = []
+        for item in value:
+            text = _text(item)
+            if not text:
+                continue
+            if len(text) > PRIOR_ITEM_CHAR_LIMIT:
+                text = text[:PRIOR_ITEM_CHAR_LIMIT] + PRIOR_TRUNCATION_MARK
+            items.append(f"- {text}")
+        return "\n".join(items)
+    return _feedback_value(value)
+
+
+def prior_excerpt(prior: dict | None) -> tuple[list[str], dict]:
+    """父记录的最小相关摘要与计量：字段优先、逐字段限长、总量封顶。
+
+    返回的统计写入记录，使「旧判断占了多少上下文」可核对，不再只报一个
+    合成后的总字符数。
+    """
+    stats = {
+        "limit": PRIOR_EXCERPT_CHAR_LIMIT,
+        "field_limit": PRIOR_FIELD_CHAR_LIMIT,
+        "item_limit": PRIOR_ITEM_CHAR_LIMIT,
+        "chars": 0,
+        "fields_included": [],
+        "fields_skipped": [],
+        "fields_truncated": [],
+    }
+    if not prior:
+        return [], stats
+    lines: list[str] = []
+    used = 0
+    for key in PRIOR_FIELD_ORDER:
+        if key not in prior:
+            continue
+        text = _prior_field_text(prior[key])
+        if not text:
+            continue
+        if len(text) > PRIOR_FIELD_CHAR_LIMIT:
+            text = text[:PRIOR_FIELD_CHAR_LIMIT] + PRIOR_TRUNCATION_MARK
+            stats["fields_truncated"].append(key)
+        chunk = f"### 上一轮 {key}\n\n{text}\n"
+        if stats["fields_included"] and used + len(chunk) > PRIOR_EXCERPT_CHAR_LIMIT:
+            stats["fields_skipped"].append(key)
+            continue
+        lines += [f"### 上一轮 {key}", "", text, ""]
+        used += len(chunk)
+        stats["fields_included"].append(key)
+    stats["chars"] = used
+    return lines, stats
+
+
+def feedback_stats(prior: dict | None = None, feedback: str = "") -> dict:
+    """反馈块的组成计量：执行反馈 / 父摘要 / 修订要求各占多少字符。"""
+    note = str(feedback or "").strip()
+    _, pstats = prior_excerpt(prior)
+    block = feedback_block(prior, feedback)
+    instructions = 0
+    if block:
+        marker = "## 本轮修订要求"
+        if marker in block:
+            instructions = len(block.split(marker, 1)[1]) + len(marker)
+    return {
+        "chars": len(block),
+        "execution_chars": len(note),
+        "prior_chars": pstats["chars"] if prior else 0,
+        "instructions_chars": instructions,
+        "prior_limit": pstats["limit"],
+        "prior_fields_included": pstats["fields_included"],
+        "prior_fields_skipped": pstats["fields_skipped"],
+        "prior_fields_truncated": pstats["fields_truncated"],
+    }
+
+
+def feedback_block(prior: dict | None = None, feedback: str = "") -> str:
+    """组织执行反馈与父记录摘要；没有反馈也没有父记录时返回空串。
+
+    顺序刻意把**当前执行结果**放在上一轮判断之前：先看新证据，再核对旧判断，
+    避免模型只替上一轮推荐辩护。父记录字段保留原值，不改写、不补全；摘要按
+    `prior_excerpt` 限额，完整原文留在本地按 request_key 追溯。
+    """
+    note = str(feedback or "").strip()
+    if len(note) > FEEDBACK_CHAR_LIMIT:
+        raise CognitionUsageError(
+            "cognition_feedback_too_large",
+            f"执行反馈 {len(note)} 字符超过上限 {FEEDBACK_CHAR_LIMIT}；"
+            "请只保留与本次判断相关的执行结果、变化点与证据。")
+    rows: list[str] = []
+    if note:
+        rows += ["## 执行反馈（ZCode 提供的真实执行结果）", "",
+                 "以下内容是 ZCode 在现场执行后提交的材料；按 EXECUTED / REPORTED /",
+                 "INFERENCE / ASSUMPTION / NOT_VERIFIED 区分证据性质，不要把执行报告",
+                 "当成你的独立验证。", "", note, ""]
+    if prior:
+        excerpt, pstats = prior_excerpt(prior)
+        rows += ["## 上一轮判断（ZCode 关联的父记录；它是判断，不是新证据）", "",
+                 f"- 父记录 request_key: {prior.get('request_key', '')}",
+                 f"- 父记录 reply_sha256: {prior.get('reply_sha256', '')}",
+                 f"- 产出模型: {prior.get('actual_model', '')}",
+                 f"- 制品版本: {prior.get('copilot_version', '')}",
+                 "- 适用性: 父记录版本可能早于当前候选；它只证明当时的判断，"
+                 "不证明适用于当前候选，也不能直接复用其结论。", ""]
+        rows += excerpt
+        if pstats["fields_skipped"] or pstats["fields_truncated"]:
+            rows += [f"- 摘要限额：字段 {pstats['fields_truncated']} 已截断，"
+                     f"{pstats['fields_skipped']} 因总量上限未纳入；完整父记录"
+                     "按 request_key 在本地追溯。", ""]
+    if rows:
+        # v11.11.1 性能优化：反馈轮是「核对并报告决策增量」，不是把父记录重新展开
+        # 一遍。旧指令要求逐项复验后「再给修订后的判断」，模型会在 assessment /
+        # challenges / root_cause / recommendation / solution / next_actions 六处
+        # 重复同一方案（真实 T3 对照：next_actions +362、solution +230、challenges
+        # +166 字符，占全部增量 73.4%）。字段语义与 schema 不变，只约束表达。
+        rows += ["## 本轮修订要求", "",
+                 "- 父记录是待核对的判断，不是待重写的正文：内部逐项核对，对外只报"
+                 "**决策增量**。",
+                 "- `assessment` 写当前结论与状态变化；`challenges` 只列被新证据推翻、"
+                 "实质修订或置信度显著变化的判断（每条带依据），仍成立的旧判断合并成"
+                 "一句，不重复论证。",
+                 "- `root_cause` 只写仍开放问题的机制与决定性证据；已解决且无变化时写"
+                 "一句「沿用父记录」。",
+                 "- `solution` 只给现在需要执行的完整单元，已完成的不重写；"
+                 "`next_actions` 只写尚未执行的动作与必要的反馈触发条件，不重复已完成"
+                 "的验证；父记录中尚未执行的动作（含仍开放的验收与边界验证）仍要列入。",
+                 "- `risks` / `evidence_gaps` 只保留影响当前决策或验收的不确定性；已关闭"
+                 "或与父记录相同的项不再列出；`discoveries` 只写本轮真正新增的发现。",
+                 "- 只对仍开放、影响当前决策的判断写 falsifier；新证据与旧判断冲突时以"
+                 "新证据为准并说明依据。",
+                 "- 反馈不足时写进 `evidence_gaps`，不要补全故事；篇幅与增量规模匹配，"
+                 "不要为「逐项确认」扩写。", ""]
+    return "\n".join(rows)
+
+
+def feedback_digest(prior: dict | None = None, feedback: str = "") -> str:
+    """反馈材料的稳定摘要（请求身份与 journal 对账用同一口径）。"""
+    block = feedback_block(prior, feedback)
+    return hashlib.sha256(block.encode("utf-8")).hexdigest() if block else ""
+
+
 def build_prompt(materials: str, *, mode: str = "CONSULT",
                  question: str = "", candidate: dict | None = None,
                  criteria: list[dict] | None = None,
                  context: str = "", problem_type: str = "",
-                 needs_comparison: bool | None = None) -> str:
-    """拼装一次完整上下文：可选背景 + 候选身份 + 完成条件 + 材料 + 本次问题。"""
+                 needs_comparison: bool | None = None,
+                 feedback: str = "") -> str:
+    """拼装一次完整上下文：背景 + 候选 + 材料 + 执行反馈 + 本次问题。"""
     resolved = normalize_mode(mode)
     lines = [f"# Copilot {resolved} 材料", ""]
     if str(context or "").strip():
@@ -2202,18 +2437,17 @@ def build_prompt(materials: str, *, mode: str = "CONSULT",
         "",
         str(materials).strip(),
         "",
-        "## 输入要求",
-        "",
-        "材料应包含：原始目标与完成条件、当前工程状态与候选身份、已确认事实、"
-        "已尝试方案及结果、必要证据摘要、当前问题与约束。不要附完整仓库、冗长日志、"
-        "重复报告或无关历史；已确认的事实不要重复调查。",
-        "",
+    ]
+    if str(feedback or "").strip():
+        lines += [str(feedback).strip(), ""]
+    lines += [
         "## 输出要求",
         "",
-        "给出针对本次问题的判断、依据与明确的下一步执行指令；有推荐方案时用 `solution`"
-        " 给出可执行单元（优先级/动作/机制/边界/验收信号/失败处理），材料未问但影响"
-        "目标的问题写进 `discoveries`；未知项写入 `evidence_gaps`。"
-        "你的输出是认知输入，由 ZCode 主 agent 决定是否采纳以及如何实现。",
+        "材料未覆盖的关键事实写进 `evidence_gaps`，不要假设。给出针对本次问题的判断、"
+        "依据与明确的下一步；复杂问题额外给出决定性依据、优先验证项，以及什么结果会推翻"
+        "本轮判断（falsifier）。有推荐方案时用 `solution` 给出可执行单元"
+        "（优先级/动作/机制/边界/验收信号/失败处理）；材料未问但影响目标的问题写进"
+        "`discoveries`。你的输出是认知输入，由 ZCode 决定是否采纳以及如何实现。",
         "",
         consult_output_contract(resolved_type, needs_comparison=compare),
         "",
@@ -2957,8 +3191,20 @@ def apply_criteria_ownership(result: dict, requested: list[dict] | None, *,
             new["model_status"] = row.get("status")
             new["status"] = (declared if declared in CRITERION_STATUSES
                              else "unverified")
+            # 调用方事实不能由模型补写：模型行里的 evidence 可能是它编造的依据。
+            # 只有调用方原始依据可以充当 executor 证据；模型依据另存留痕，不参与
+            # 裁定，避免「执行者声明 met + 模型代写依据」造出可追溯性假象。
+            model_evidence = str(row.get("evidence") or "").strip()
+            if model_evidence:
+                new["model_evidence"] = model_evidence
             if source.get("evidence"):
                 new["evidence"] = str(source["evidence"])
+            else:
+                new["evidence"] = ""
+            # 防御性收紧：即使条件清单绕过了发送前校验，调用方声明 met 却没有
+            # 原始依据时也不能算 met（不能拿未证实状态换取 pass）。
+            if new["status"] == "met" and not new["evidence"]:
+                new["status"] = "unverified"
         elif owner == "tool":
             new["model_status"] = row.get("status")
             if check:
@@ -3851,13 +4097,18 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
             timeout: float = DEFAULT_TIMEOUT, transport=None,
             api_key: str | None = None, base_url: str | None = None,
             instructions: str = "", images: list[dict] | None = None,
-            problem_type: str = "", journal_hook=None) -> dict:
+            problem_type: str = "", journal_hook=None,
+            prior_consult: dict | None = None, feedback: str = "") -> dict:
     """发起一次 Copilot 调用（CONSULT 或 REVIEW）；任何异常都显式失败。
 
     REVIEW 额外要求候选身份、逐项对账的条件清单与**指定主模型**：没有
     `candidate.candidate_sha256` 的最终裁定没有对象；条件清单不合法直接拒绝发送；
     显式选择兜底模型（`gpt-6.2-sol`）不能产生有效裁定；模型回复必须逐字回显候选
     摘要，否则视为审查了别的候选。
+
+    `prior_consult` / `feedback` 是 CONSULT 的可选执行反馈：父 CONSULT 摘要与
+    ZCode 的真实执行结果。它们进入请求身份并按无状态增量上下文发送，不建立会话
+    状态；父记录无效时 `extract_prior_consult` 已在调用前拒绝。
 
     `journal_hook` 是可选回调：在真正发送前与收到原始回复后（解析/校验之前）各被
     调用一次，供调用方先把请求状态与原始响应落盘，避免客户端中断后盲重发。
@@ -3875,11 +4126,12 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
             f"{requested!r}，未发送。")
     resolved_problem_type = ""
     needs_comparison: bool | None = None
+    feedback_sha = ""
+    feedback_text = ""
     if resolved_mode == "CONSULT":
         # 判断事项要说清楚：没有明确问题就给出“建议”，等于让模型自己挑题目，
         # 结论无从核对。问题可以来自 --question，也可以是材料里的显式小节。
-        question = (str(question or "").strip()
-                    or _find_section(materials, CONSULT_QUESTION_SECTIONS))
+        question = resolve_consult_question(materials, question)
         if not question:
             raise CognitionUsageError(
                 "cognition_question_missing",
@@ -3889,6 +4141,13 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
         resolved_problem_type = resolve_consult_problem_type(
             problem_type, question, context)
         needs_comparison = _current_needs_comparison(resolved_problem_type)
+        feedback_text = feedback_block(prior_consult, feedback)
+        feedback_sha = feedback_digest(prior_consult, feedback)
+    elif prior_consult or str(feedback or "").strip():
+        raise CognitionUsageError(
+            "cognition_feedback_not_consult",
+            "执行反馈只用于 CONSULT；FINAL REVIEW 不接受 --feedback/--prior-consult，"
+            "未发送请求。")
     expected_criteria: list[str] = []
     if resolved_mode == "REVIEW":
         expected = str((candidate or {}).get("candidate_sha256") or "").strip()
@@ -3900,8 +4159,9 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
         expected_criteria = list(criteria)
     prompt = build_prompt(materials, mode=resolved_mode, question=question,
                           candidate=candidate, criteria=criteria,
-                          context=context,
-                          needs_comparison=needs_comparison)
+                          context=context, problem_type=resolved_problem_type,
+                          needs_comparison=needs_comparison,
+                          feedback=feedback_text)
     attempts: list[dict] = []
     fallback = fallback_model(requested)
     try:
@@ -4038,6 +4298,18 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
         and not binding_problems)
     # 保存输入摘要并据此算请求指纹：事后复核能从记录本身重算，而不是只能采信
     # 记录里写着的 request_key。
+    if resolved_mode == "CONSULT" and (prior_consult or str(feedback or "").strip()):
+        # 反馈关联只留可核对的摘要：父记录身份、反馈摘要与字数。父记录正文与执行
+        # 反馈原文已经进入本次请求，不在这里再复制一份（避免记录膨胀与二次传播）。
+        result["feedback"] = {
+            "sha256": feedback_sha,
+            **feedback_stats(prior_consult, feedback),
+            "prior_request_key": str((prior_consult or {}).get("request_key") or ""),
+            "prior_reply_sha256": str(
+                (prior_consult or {}).get("reply_sha256") or ""),
+            "prior_model": str((prior_consult or {}).get("actual_model") or ""),
+            "has_execution_feedback": bool(str(feedback or "").strip()),
+        }
     result["request_inputs"] = request_input_facts(
         mode=resolved_mode,
         materials_sha256=result["materials_sha256"],
@@ -4046,8 +4318,9 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
         images_sha256=str(result.get("images_sha256") or ""),
         context=context, question=question, criteria=criteria,
         # 只有显式指定类型才进入指纹：auto 由问题文本确定，已隐含在问题摘要里；
-        # 历史记录没有该字段，指纹仍需按原八项重算。
-        problem_type=problem_type)
+        # 历史记录没有该字段，指纹仍需按原八项重算。执行反馈同理：只有提供时才
+        # 进入指纹，历史记录与普通 CONSULT 保持原指纹。
+        problem_type=problem_type, feedback_sha256=feedback_sha)
     result["request_key"] = request_key_from_inputs(result["request_inputs"])
     return result
 

@@ -24,7 +24,7 @@ import sys
 import candidate_identity as CI
 import sol_call as SC
 
-__version__ = "11.10.0"
+__version__ = "11.11.1"
 
 DEFAULT_OUT = ".copilot-sol"
 TIMEOUT_DEFAULT = SC.DEFAULT_TIMEOUT
@@ -926,9 +926,21 @@ def cmd_consult(args: argparse.Namespace) -> int:
     candidate = read_json(args.candidate, "--candidate") if args.candidate else None
     model = SC.resolve_model(args.model)
     context = "\n\n".join(args.context)
+    # 判断事项、问题类型与执行反馈必须先统一解析：CLI 用它们算请求指纹与 journal，
+    # 传输层再按同一份值发送。任何一侧单独重解析（尤其材料内小节）都会让预登记
+    # 身份与成功记录身份不一致，破坏缓存、对账与恢复。
+    question = SC.resolve_consult_question(materials, args.question)
+    prior_consult = None
+    if getattr(args, "prior_consult", ""):
+        prior_consult = SC.extract_prior_consult(
+            read_json(args.prior_consult, "--prior-consult"))
+    feedback_text = ""
+    if getattr(args, "feedback", ""):
+        feedback_text = read_text(args.feedback, "--feedback").strip()
+    feedback_sha = SC.feedback_digest(prior_consult, feedback_text)
     # 视觉准入先于取图：视觉判断没有像素证据时拒绝调用，而不是让纯文字结果
     # 冒充视觉评审。显式降级必须给理由，并记录 satisfied=false。
-    intent = SC.visual_intent(args.question, context)
+    intent = SC.visual_intent(question, context)
     image_paths = list(args.image)
     image_notes = list(args.image_note)
     if not image_paths and (args.image_auto or intent["required"]):
@@ -962,8 +974,8 @@ def cmd_consult(args: argparse.Namespace) -> int:
     request_key = SC.request_identity(
         mode="CONSULT", materials_sha256=materials_sha,
         candidate_sha256=candidate_sha, model=model, images_sha256=images_sha,
-        context=context, question=args.question, criteria=None,
-        problem_type=problem_type)
+        context=context, question=question, criteria=None,
+        problem_type=problem_type, feedback_sha256=feedback_sha)
     out_dir = _out_dir(args.out)
     prior_call = unresolved_call(out_dir, request_key)
     if prior_call is not None and not args.force:
@@ -989,15 +1001,16 @@ def cmd_consult(args: argparse.Namespace) -> int:
             mode="CONSULT", materials_sha256=materials_sha,
             candidate_sha256=candidate_sha, model=model,
             images_sha256=images_sha, context=context,
-            question=args.question, criteria=None,
-            problem_type=problem_type),
+            question=question, criteria=None,
+            problem_type=problem_type, feedback_sha256=feedback_sha),
         problem_type=problem_type)
     journal.save()
     try:
         record = SC.run_consult(
-            materials, question=args.question, candidate=candidate,
+            materials, question=question, candidate=candidate,
             context=context, model=model,
             timeout=args.timeout, images=images, problem_type=problem_type,
+            prior_consult=prior_consult, feedback=feedback_text,
             journal_hook=journal.hook)
     except SC.CognitionError as exc:
         path = write_failure(out_dir, mode="CONSULT", exc=exc,
@@ -1013,6 +1026,15 @@ def cmd_consult(args: argparse.Namespace) -> int:
         mark_interrupted(journal)
         raise
     record["visual_review"] = visual
+    if prior_consult is not None or feedback_text:
+        # 记录只留引用与摘要，不复制父记录或反馈原文；原文已随本次请求发送。
+        record.setdefault("feedback", {}).update({
+            "prior_record": str(getattr(args, "prior_consult", "") or ""),
+            "feedback_file": str(getattr(args, "feedback", "") or ""),
+            "feedback_text_sha256": (
+                hashlib.sha256(feedback_text.encode("utf-8")).hexdigest()
+                if feedback_text else ""),
+        })
     record["call_journal"] = {
         "schema": CALL_JOURNAL_SCHEMA,
         "path": journal.path,
@@ -1564,6 +1586,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--problem-type", default="auto",
         choices=["auto"] + list(SC.CONSULT_PROBLEM_TYPES),
         help="问题类型（默认 auto 按问题文本分类）：决定必填输出字段")
+    consult.add_argument(
+        "--prior-consult", default="",
+        help="父 CONSULT 记录 JSON：把上一轮有效判断关联进本次请求（可选）")
+    consult.add_argument(
+        "--feedback", default="",
+        help="ZCode 执行反馈文件：真实执行结果/变化点/新证据（可选，CONSULT）")
     consult.set_defaults(func=cmd_consult)
 
     review = sub.add_parser("review", help="对最终候选发起一次 FINAL REVIEW")
