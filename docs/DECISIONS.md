@@ -10,6 +10,41 @@
 已确认 = 当前执行依据；建议 = 尚未采纳，需要用户授权；待决 = 需要业务或授权决定。
 本文件不把建议或规划写成既成事实。
 
+## v11.10.0 新增决策（2026-12-13，高级问题解决能力与评审循环治理）
+
+1. **Copilot 的核心职责从「发现问题的评审者」修正为「高级问题解决顾问」。** CONSULT 回复新增
+   向后兼容的可选字段 `solution`（按 P0/P1/P2 排序的可执行方案单元：动作｜机制或目标｜边界与
+   不做什么｜验收信号｜失败时怎么办）与 `discoveries`（材料范围内、未问但影响目标的最多 3 条
+   主动发现）。两者都是可选，缺失不影响解析与历史重放。依据：13 轮原始评审记录显示 Astra 的
+   建议以问题清单为主，`next_actions` 未承载机制与验收信号。
+
+2. **finding 按性质分类，只有工程缺陷与证据缺口能阻止 PASS。** `kind ∈ {defect, evidence_gap,
+   process, improvement, limitation}`；`process` / `improvement` / `limitation` 为
+   blocking/major 时不再降级 PASS，只进 `recommendations`。缺省 `kind` 按 `defect` 处理以保持
+   历史兼容。依据：13 轮中大量阻塞来自评审流程自身（「本轮未核销身份」「材料未附某证明」），
+   不属于被审候选的工程缺陷，却每轮强制 PARTIAL。
+
+3. **条件归属（`owner` / `check`）让工具核销无法由零工具评审判定的条件。** `owner=tool` 用于
+   `review_identity` 与 `candidate_binding`：由工具按身份有效性与候选回显/漂移核销，模型自报
+   存 `model_status` 不参与裁定；`owner=executor` 以调用方状态与依据为准，声明 `met` 必须带
+   依据。缺省 `owner=model` 保持历史行为。依据：终轮「全部条件 met 但被自指 major 发现阻塞」
+   的根因是条件清单包含评审自身身份与本轮材料完整性，模型永远无法在自身调用内证明。
+
+4. **引入问题生命周期 `history`，已解决问题不得无新证据重提。** `resolved` / `open` /
+   `unverifiable` / `reopened`；`reopened` 必须在 `basis` 写本轮新证据，否则整条回复拒绝消费
+   （`cognition_history_invalid`）。CONSULT 与 REVIEW 都不再要求为追求 PASS 重复整轮评审；
+   同一候选同一问题只在材料实质变化时重问。依据：13 轮中已修复项被再次列为 finding 的比例
+   显著，重复项本身延长了循环。
+
+5. **REVIEW 职责收窄，保持可选。** REVIEW 只对候选的工程缺陷与证据缺口负责；`pass` 允许零
+   finding；`partial` 必须有可执行 `must_fix`；`blocked` 必须有 `kind=defect|evidence_gap` 的
+   blocking 发现。评审流程、文档完备性与建议优化不再构成阻塞。依据：V11.1.0 §5 与任务
+   PRODUCT RULES「不做主工作、不做门禁、不为 PASS 循环」。
+
+6. **不改接口与路由。** Provider、`gpt-6.3-astra` 主模型、`gpt-6.2-sol` 单次兜底、Schema 名
+   （`copilot-sol-consult/v2` / `copilot-sol-final-review/v2`）、脚本名、CLI 参数、环境变量与目录
+   名全部不变；新增字段均为可选，旧记录按原规则重放。依据：任务 BOUNDARIES 与既有兼容契约。
+
 ## v11.9.1 新增决策（2026-12-13，触发语义与 REVIEW 去门禁）
 
 1. **首次真实工程 PARTIAL 以「ZCode 首次确认当前任务存在实际未满足的工程完成条件或实质缺口」

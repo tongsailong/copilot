@@ -145,14 +145,26 @@ python3 scripts/copilot_sol.py consult --materials m.md \
 没有图片、又没有显式降级时，命令以 `cognition_visual_images_required`（退出码 2）拒绝调用，
 不产生任何记录。`--reason` 单独出现不生效，必须与 `--allow-text-visual` 同时给。
 
-## 4. 合格答复的判据（CONSULT_RESPONSE 九项 + 按需类型）
+## 4. 合格答复的判据（CONSULT_RESPONSE 核心九项 + 方案/发现扩展 + 按需类型）
 
 11.5.0 起，新调用按保留的 CONSULT_RESPONSE 九项校验（`copilot-sol-consult/v2`；历史字段与
 V5.4 一致）：
 `assessment` / `root_cause` / `challenges` / `options` / `recommendation` / `risks` /
-`evidence_gaps` / `next_actions` / `user_decision`。默认是**通用咨询**
+`evidence_gaps` / `next_actions` / `user_decision`。11.10.0 起增加两个**向后兼容的可选字段**
+（不改变 schema 名与必填规则，旧回复仍可解析、旧记录仍可重放）：
+`solution`（按优先级排序的可执行方案单元）与 `discoveries`（主动发现）。默认是**通用咨询**
 （`problem_type=general`）：工具不按关键词给问题分类，也不由关键词推导「要不要比较」；
 模型按实际问题组织回答，工具只强制本类型必要字段。
+
+**方案单元与主动发现的要求**（这是“顾问”与“问题清单”的分界）：
+
+- `recommendation` 只给推荐方向与理由；`solution` 给可执行内容。每个单元写成
+  `P0/P1/P2｜动作｜机制或目标｜边界与不做什么｜验收信号｜失败时怎么办`。P0 = 不解决不能继续，
+  P1 = 本轮应做，P2 = 可后置。优先最小充分改动，不借机扩大范围。
+- `discoveries` 只写材料范围内能支撑、且材料没有问但会影响目标/验收/风险的问题，最多 3 条，
+  每条带依据与建议动作。不得猜测未提供的代码、运行结果或用户意图，也不得把「材料没写」
+  本身当成问题；没有就省略。
+- 这两项都是可选：没有方案或没有值得主动提出的问题就留空，不为显示主动性编造内容。
 
 `assessment`（独立判断）与 `next_actions`（下一步）是所有类型的必填项；缺少即拒绝消费
 （`cognition_consult_incomplete`），原文仍进失败记录。只有调用方**显式指定类型**时才追加

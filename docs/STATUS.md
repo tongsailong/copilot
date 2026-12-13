@@ -7205,3 +7205,51 @@ DEPLOY，未做官方运行时同步（均未授权）；未发起第二次 SOL 
 **未验证 / 未执行**：未发起第二次 SOL CONSULT / FINAL REVIEW；未 COMMIT / PUSH / PR / MERGE /
 TAG / RELEASE / DEPLOY；未做官方运行时同步；CI 未运行（本地等价测试为证）；上一候选
 `b1f89917…` 的测试、探针与评审证据不得沿用到本轮候选。
+
+## v11.10.0 高级问题解决能力与评审循环治理（2026-12-13）
+
+**触发证据**：DesignWise `.copilot-sol/review-2026-12-13/` 的 13 轮真实 REVIEW 记录
+（`review-capability-1213` + `review-final-1213` + `review-final-2..12-1213`），全部
+`gpt-6.3-astra`、`fallback_used=false`；163 条 findings / 73 条 must_fix；材料
+14,341 B → 423,793 B；终轮 9 条条件 8 met、唯一 major 是 F2「本次评审的运行期身份待上游核销」。
+18 个 finding id 中 15 个跨轮重复（F1–F8 各出现 13 次），记录没有生命周期字段，无法区分
+「一直未修」与「修好又重提」——这是机制缺口本身。
+
+**本版实施**（15 个文件）：
+
+- `scripts/sol_call.py`：`FINDING_KINDS`（`defect`/`evidence_gap`/`process`/`improvement`/
+  `limitation`），仅前两类参与 PASS 降级与 BLOCKED 依据；`CRITERION_OWNERS`
+  （`model`/`tool`/`executor`）与 `CRITERION_CHECKS`（`review_identity`/`candidate_binding`）；
+  `apply_criteria_ownership` 在身份/候选回显/漂移确定后核销工具条件，模型自报存
+  `model_status`；`_history_normalize` 校验 `resolved`/`open`/`unverifiable`/`reopened`，
+  `reopened` 无 `basis` 直接 `cognition_history_invalid`；CONSULT/REVIEW 提示词加入六项能力、
+  `solution`、`discoveries`、历史先核销、允许零发现、自指禁止；`criteria_identity` 只在带
+  归属字段时扩展指纹，旧记录哈希不变。
+- `scripts/copilot_sol.py`：`load_criteria` 保留 `owner`/`check`/`evidence`；`review` 漂移时
+  按归属重算并把 `candidate-index-mixed-during-call` / `candidate-drift-during-call` 并入
+  `binding_problems`、`ruling_valid=false`；报告增加归属、`model_status`、history 与
+  `solution`/`discoveries` 展示；版本 11.10.0。
+- `SKILL.md`、`references/{consult,final-review,evidence,runtime}.md`、`README.md`、
+  `docs/{DECISIONS,PROJECT-CHARTER}.md`、`AGENTS.md`：规则、记录字段、反例与版本基线同步。
+- 测试：`tests/test_sol_call.py` 新增 `ReviewProblemSolvingTests`（13 项）与
+  `PromptCapabilityTests`（3 项），`tests/test_sol_cli.py` 新增归属加载测试，
+  `tests/test_collaboration_policy.py` 版本断言更新。
+
+**验证**：
+
+- `python3 -B -m unittest discover -s tests -p 'test_*.py'` → `Ran 434 tests` `OK`（23.4 s，
+  2026-12-13 16:39 CST）。
+- `python3 -m compileall -q scripts scripts-sync tests` → 退出 0；`git diff --check` 无输出。
+- 历史重放：`.copilot-sol/` 内 5 条 review 记录 `verify` 仅报 `live:candidate-changed`
+  （退出 9），无 `verdict-not-derived` / `criteria-not-derived` / `history-not-derived`；
+  consult 记录同样只有现场变化，另有一条既有 `ok=false` 失败记录与一条
+  `copilot-candidate/v1` 预检样本按原样报错，不涉及本版解析路径。
+- 运行时同步：`sync_runtime.py --apply --allow-dirty` 写入 7 个文件 → `--check` 缺失 0 /
+  不同 0（运行时 11.10.0）→ `--baseline` 13 文件 → `--verify-baseline` 通过；4 个未受管文件
+  原样保留，未 `--prune`。
+- 加载证据：新会话 `sess_8c16dc0d-b9c2-44e2-89ab-9c55493b4a1b` 的技能清单复述
+  「Copilot v11.10.0 … 高级问题解决顾问 … 六项能力」，本会话技能清单也已刷新为 11.10.0。
+
+**未验证 / 未执行**：未发起新的真实 REVIEW（本任务只需一次真实 CONSULT）；未 COMMIT / PUSH /
+PR / MERGE / TAG / RELEASE / DEPLOY；未运行 CI；DesignWise 的 13 轮原始记录、候选、工作区
+改动与素材均未触碰。候选身份见交付报告（工作区脏，HEAD `86ab6770`）。

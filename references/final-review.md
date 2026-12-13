@@ -163,13 +163,26 @@ python3 scripts/copilot_sol.py preflight --materials review.md \
 
 ## 4. 三种裁定（PASS / PARTIAL / BLOCKED）
 
+**评审只对候选缺陷与证据缺口负责。** finding 必须分类：
+
+| `kind` | 含义 | 是否阻止 PASS |
+|---|---|---|
+| `defect` | 候选中的可复现缺陷/错误行为（给文件/行号或可复现依据） | `blocking`/`major` 阻止 |
+| `evidence_gap` | 材料缺少某项强制条件所需原件，无法确认（指出缺哪份） | `blocking`/`major` 阻止 |
+| `process` | 评审流程、工具或调用方后续动作要求（如「响应后核销评审身份」） | 不阻止 |
+| `improvement` | 不阻塞的优化 | 不阻止 |
+| `limitation` | 范围内已知限制/剩余风险 | 不阻止 |
+
+历史回复没有 `kind` 时按 `defect` 读取，旧口径不变。`process` 不得写成候选缺陷，也不得用来
+判 BLOCKED；`must_fix` 只能来自 `defect` / `evidence_gap`。
+
 ### PARTIAL
 
 存在以下任一情况，且存在可行修复路径：
 
-- 强制完成条件未全部达成（`not_met` / `unverified`）。
+- 强制完成条件未全部达成（`not_met` / `unverified`），且该条件由模型或调用方负责。
 - 关键证据缺失、不可追溯，或不适用于该候选。
-- 存在实质缺陷，或未解决的重大风险。
+- 存在 `blocking` / `major` 的 `defect` 或 `evidence_gap`，或未解决的重大风险。
 
 必须写明：缺口逐条、原因、**可执行的修复方向**（`must_fix` 为空会被拒绝消费，
 `cognition_review_incomplete`；记录同时保留旧键 `next_actions`）。PARTIAL 不是终态：ZCode
@@ -181,14 +194,16 @@ REVIEW**。是否重新取得裁定，按任务是否仍要求最终裁定、问
 
 必须**同时**满足：
 
-1. 全部强制完成条件达成。
+1. 全部强制完成条件达成（`owner=tool` 的条件由工具核销，`owner=executor` 以调用方状态为准）。
 2. 候选与验收证据一致（证据跑在该候选上）。
 3. 证据充分、可追溯、可复现。
-4. 不存在实质未解决缺陷。
+4. 不存在 `blocking` / `major` 的 `defect` 或 `evidence_gap`。
 5. 模型身份、fallback 状态与原始结果有效。
 
-不构成阻塞的建议（`minor` / `info` / `RECOMMENDATIONS`）不得单独阻止 PASS；记录为建议即可。
-`NOT_VERIFIED` 不等于通过：强制条件里的 `unverified` 会把 `pass` 降级为 `partial`。
+`findings` 为空是合法的 PASS：旧问题已解决且没有新缺陷时，不要求制造新发现。
+不构成阻塞的 `process` / `improvement` / `limitation`、`minor` / `info` / `RECOMMENDATIONS`
+不得单独阻止 PASS。`NOT_VERIFIED` 不等于通过：强制条件里的 `unverified`（非工具/调用方所有）
+会把 `pass` 降级为 `partial`。
 
 ### BLOCKED
 
@@ -199,10 +214,11 @@ REVIEW**。是否重新取得裁定，按任务是否仍要求最终裁定、问
 - 存在真实外部限制。
 - 没有安全、可行的替代路径。
 
-必须写明：阻塞原因、影响与已尝试方案，并给出一条 `blocking` finding，同时带 `summary`、
-`evidence`、`impact`（影响）与 `release_conditions`（解除条件），并用 `must_fix` 列出需要
-用户决定或提供的事项；缺任一项即拒绝消费（`cognition_review_incomplete`）。技术困难、测试
-失败、方案不成熟**不构成** BLOCKED——那是 PARTIAL。
+必须写明：阻塞原因、影响与已尝试方案，并给出一条 `kind=defect|evidence_gap` 的 `blocking`
+finding，同时带 `summary`、`evidence`、`impact`（影响）与 `release_conditions`（解除条件），
+并用 `must_fix` 列出需要用户决定或提供的事项；缺任一项即拒绝消费
+（`cognition_review_incomplete`）。技术困难、测试失败、方案不成熟**不构成** BLOCKED——那是
+PARTIAL；流程未完成也不能判 BLOCKED。
 
 任何裁定（不只是 BLOCKED）都必须给出非空 `summary`（一句话结论）与非空 `review_scope`
 （实际审查的文件/路径），否则拒绝消费——没有范围声明的「通过」无法核对审的是哪一部分。
@@ -214,28 +230,57 @@ REVIEW**。是否重新取得裁定，按任务是否仍要求最终裁定、问
 ```text
 verdict == pass 且 条件清单为空              → partial（pass_with_criteria_problems）
 verdict == pass 且 条件有漏项/重复/未知/无依据 → partial（pass_with_criteria_problems）
-verdict == pass 且 任一条件 != met            → partial（pass_with_unmet_or_unverified_criteria）
-verdict == pass 且 有 blocking/major 发现     → partial（pass_with_blocking_or_major）
+verdict == pass 且 任一模型/调用方条件 != met → partial（pass_with_unmet_or_unverified_criteria）
+verdict == pass 且 有 blocking/major 的 defect/evidence_gap → partial（pass_with_blocking_or_major）
 ```
 
-条件对账是 1:1 的：请求里的每个 id 都必须在回复里出现且只出现一次，每项都要有 `evidence`；
-清单外的 id 视为伪造条件。`criteria_problems` 与 `binding_problems` 都会进记录。
+条件对账是 1:1 的：请求里的每个 id 都必须在回复里出现且只出现一次；模型负责的条件要有
+`evidence`，工具/调用方负责的条件由工具/调用方提供依据。清单外的 id 视为伪造条件。
+`criteria_problems` 与 `binding_problems` 都会进记录。
+
+**条件归属（`owner`）**：
+
+| owner | 谁能判 | 工具行为 |
+|---|---|---|
+| 缺省 / `model` | 评审模型按材料判断 | 保留模型状态；无依据会降级 PASS |
+| `tool` + `check` | 工具在调用结束后核销 | `review_identity`：身份有效且无 fallback/漂移 → met，否则 unverified；`candidate_binding`：候选回显一致且无漂移 → met，否则 not_met。模型状态存 `model_status`，不参与裁定 |
+| `executor` | 调用方（ZCode） | 以调用方 `status` 与 `evidence` 为准；声明 met 必须带依据，否则发送前拒绝 |
+
+`owner=tool` 用于「评审自身身份」「候选绑定」这类评审时不可得、只能由调用工具核销的条件；
+把它们交给模型判定会形成自指循环（每轮都以「本轮尚未核销」结束，下一轮又以同样理由开始）。
+`owner=executor` 用于调用方已持有原始事实的条件（如任务边界决定的效果证据），模型不得用
+`unverified` 覆盖调用方已声明的 `not_met` 或 `met`。没有归属时行为与历史一致。
+
+**历史问题核销（`history`）**：回复可给 `[{"id","status","basis"}]`，`status` 只接受
+`resolved` / `open` / `unverifiable` / `reopened`。`reopened` 必须在 `basis` 写本轮新证据，
+否则整条回复拒绝消费（`cognition_history_invalid`）。已 `resolved` 且无新证据的问题不得重新
+列为 finding；`history` 只记录生命周期，不替代 `criteria` 的逐项状态。
 
 记录字段：
 
 | 字段 | 含义 |
 |---|---|
 | `identity_valid` | `requested_model == actual_model` 且 `fallback_used=false` |
-| `binding_problems` | 条件问题 + `model-not-primary` 等绑定问题 |
+| `binding_problems` | 条件问题 + `model-not-primary`、`candidate-drift-during-call` 等绑定问题 |
 | `ruling_valid` | `mode == REVIEW` 且 `identity_valid` 且 `verdict` 合法 且 `binding_problems` 为空 |
 | `verdict_adjusted` | 被工具降级的项（空表示未降级） |
 | `verdict_original` | 模型原始回复的裁词（降级后仍保留，供人读报告如实标注） |
 | `request_key` | 复用指纹：模式 + 材料 + 候选 + 模型 + 图片 + 现场/问题 + 条件 |
+| `criteria` | 每项 `id` / `text` / `status` / `evidence`；`owner=tool` 行另存 `model_status`（模型自报，不参与裁定） |
+| `criteria_requested` | 发送时请求的条件清单（含 `owner` / `check` / `evidence`），`verify` 用它重放 |
+| `history` | 问题生命周期 `[{"id","status","basis"}]`，缺失视为空 |
+| `candidate_drift` | 调用窗口内候选变化（含 `reason`），有值即 `ruling_valid=false` |
 
 11.5.0 起的新记录另存历史 V5.4 字段别名：`must_fix`（= `next_actions`）、
 `not_verified`（= `unverified`）、`recommendations`、`review_scope`（= `scope`）；
 `MODEL_IDENTITY` 由 `requested_model` / `actual_model` / `fallback_used` / `reply_sha256`
 四项组成，任何一项缺失或矛盾都不是有效主模型裁定。历史记录的 `SOL_IDENTITY` 按同一语义读取。
+
+**重放规则**：`verify` 用记录里的 `criteria_requested` 重新解析 `reply_text`，再按与 `review`
+相同的归属规则重算 `criteria`、`history` 与裁定。11.10.0 之前没有 `owner` 的记录按三项
+（`id`/`status`/`evidence`）对账，不因新增字段改变历史 `request_key` 或 `criteria` 指纹；
+带 `owner` 的记录按六项（另含 `owner`/`check`/`evidence`）对账。`history` 必须能由原文推出，
+否则报 `history-not-derived-from-reply`。
 
 **展示以有效性为先**：Markdown 报告与 CLI 主结论先看 `ruling_valid`。无效时标题为
 `# FINAL REVIEW — 无有效裁定（原因）`，正文把 `verdict` 标成「原始回复裁词：X（无效，
@@ -295,6 +340,9 @@ partial」。
 | 用执行报告顶替评审 | 执行报告是 ZCode 自述，不是独立判断 |
 | 候选改了但沿用旧裁定 | 旧裁定只对旧候选有效 |
 | 有 `unverified` 条件仍判 PASS | 未验证≠通过，工具会硬化为 PARTIAL |
+| 把流程 / 优化 / 限制类建议当作阻塞 | 只有 `defect` / `evidence_gap` 能阻止 PASS；其余进 `recommendations` |
+| 已 `resolved` 的问题在没有新证据时重新列为 finding | 重新打开必须有 `basis`（本轮新证据），否则不是新问题 |
+| 由模型判定「本轮评审自身身份」或「候选是否绑定」 | 这两类条件应由工具核销（`owner=tool`），交给模型必然自指 |
 | 把失败记录当结论 | 失败记录 `ok=false` 且无 `verdict` |
 | 认为 PASS 附带提交授权 | PASS 是工程质量判断，不产生任何操作授权 |
 

@@ -191,6 +191,12 @@ ASSUMPTION 当成 EXECUTED 或独立验证；NOT_VERIFIED 项不得写成已通�
 用旧版本的测试结果顶替新候选的测试结果。候选身份只在需要绑定测试、评审与验收时给出
 （Commit SHA / Tree / 产物 SHA-256）；没有候选身份的证据必须写明它跑在哪个工作区与时间窗。
 
+评审回复的 `kind`（`defect` / `evidence_gap` / `process` / `improvement` / `limitation`）与
+`history.status`（`resolved` / `open` / `unverified` / `reopened`）是**模型对材料的分类**，
+不是新增证据：`kind=defect` 只表示模型认为该项阻塞判定，`history.status=resolved` 只表示
+模型认为该项已由材料中的证据关闭。ZCode 仍按自己的证据判断是否接受，`reopened` 必须在记录里
+带本轮新证据的 `basis`。
+
 ## 4. 证据写法
 
 每条关键证据至少包含：**命令** + **结果** + **时间** + **环境/候选**。
