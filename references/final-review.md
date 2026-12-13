@@ -4,22 +4,22 @@ FINAL REVIEW 是**按需发起**的独立工程审查，不是普通工程任务
 自主实施、测试和验证，向 ChatGPT 提交工作回报并由其产品验收即可完成；不要求 Copilot CONSULT
 或 FINAL REVIEW，CONSULT 也不自动触发 REVIEW。
 
-接口基线：ChatGPT 自定义指令 V6.0 / ZCode 全局规范 V11.0.0。本文件只按接口字段适配，
+接口基线：ChatGPT 自定义指令 V6.0 / ZCode 全局规范 V11.1.0。本文件只按接口字段适配，
 不保存其副本，也不据其推断授权。
 
-发起条件分两类，不等同：**用户或 ChatGPT 明确要求**独立审查时按该任务要求发起（只约束当前
-任务，不构成「每个任务必须 Copilot PASS」的默认规则）；否则由 ZCode 按风险判断是否值得发起——
-核心架构重构、安全/隐私/权限重大变化、重要数据迁移/删除、支付/广告链路重大变更、重大稳定性
-兼容性风险等信号是**需要核实的风险线索**，线索本身不构成发起理由，不命中也不强制；ZCode
-负责核实是否已经达到重大程度，**确认达到**的按本任务范围发起，确认只是常规改动或影响可忽略的
-不发起。ZCode 与 ChatGPT 对关键技术风险存在
-实质分歧**且**独立审查能显著降低该决策风险时，才把分歧作为发起理由；只有分歧、审查不能降险
-时不发起。任务收尾、PARTIAL、规模较大本身都不触发；也不得因任务完成后自动 REVIEW、因
-CONSULT 完成后自动 REVIEW、为取得 Copilot PASS 而 REVIEW、为补全治理流程而 REVIEW；普通开发、
-常规缺陷修复、普通 UI/文案改动、常规重构与性能优化、普通测试失败修复也不构成发起理由，属于
-ZCode 自主实施与验证的范围；也不通过 Stop Hook、自动提醒或其他隐式机制重建门禁。CONSULT 与
-FINAL REVIEW 独立判断，CONSULT 不自动升级 REVIEW。是否需要强制独立审查，由用户或 ChatGPT
-在任务中明确要求。
+发起条件分两类，不等同：**用户明确要求**独立审查时按该任务要求发起（包括 ChatGPT 明确转达
+的用户决定；ChatGPT 自身的技术建议不自动构成用户要求）；该要求只约束当前任务，只要求发起
+评审，不等于要求取得 `PASS`，也不构成「每个任务必须 Copilot PASS」的默认规则。否则由 ZCode
+按实际风险与审查价值判断是否值得发起——核心架构重构、安全/隐私/权限重大变化、重要数据迁移/
+删除、支付/广告链路重大变更、重大稳定性兼容性风险等信号是**需要核实的风险线索**，只用于
+评估审查价值，线索本身不构成发起理由，不命中也不强制；达到重大程度会提高发起价值，但
+**不自动构成强制**。ZCode 与 ChatGPT 对关键技术风险存在实质分歧**且**独立审查能显著降低该
+决策风险时，才把分歧作为发起理由；只有分歧、审查不能降险时不发起。任务收尾、PARTIAL、
+规模较大本身都不触发；也不得因任务完成后自动 REVIEW、因 CONSULT 完成后自动 REVIEW、为取得
+Copilot PASS 而 REVIEW、为补全治理流程而 REVIEW；普通开发、常规缺陷修复、普通 UI/文案改动、
+常规重构与性能优化、普通测试失败修复也不构成发起理由，属于 ZCode 自主实施与验证的范围；
+也不通过 Stop Hook、自动提醒或其他隐式机制重建门禁。CONSULT 与 FINAL REVIEW 独立判断，
+CONSULT 不自动升级 REVIEW。未发起 REVIEW 不豁免工程验证、证据采集与剩余风险披露。
 
 一旦发起，它审查的是**一个确定候选**与**一组确定条件**是否匹配；裁定只对本次审查的候选、
 范围与条件有效。
@@ -50,7 +50,7 @@ PASS**，评审范围外的建议也不得升级为强制条件；`NOT_VERIFIED`
 | 模式 | `review` | — |
 | 候选身份 | `candidate.candidate_sha256` 非空 | 拒绝发送（`cognition_candidate_missing`） |
 | 完成条件 | 至少一条，逐条编号，不重复 | 拒绝发送（`cognition_criteria_missing` / `_invalid` / `_duplicate`） |
-| 条件契约 | `--criteria v113`（本版本）、`--criteria original`（历史合同，仅历史复验），或任务自定义条件文件（历史 V5.4 ACCEPTANCE 的 C1..Cn）；只有显式选择 `original`/`v113` 时正文才与对应合同逐字一致且不得混用 | 显式合同漂移退出码 2（`criteria_contract_mismatch`）；自定义文件按任务书解析 |
+| 条件契约 | 任务书条件文件（历史 V5.4 ACCEPTANCE 的 C1..Cn 可直接使用）；`--criteria v113`（历史 V11.3.0 合同，只用于历史任务复验）或 `--criteria original`（历史合同，仅历史复验）；只有显式选择 `original`/`v113` 时正文才与对应合同逐字一致且不得混用 | 显式合同漂移退出码 2（`criteria_contract_mismatch`）；自定义文件按任务书解析 |
 | 模型 | **指定主模型**（`gpt-6.3-astra`） | 发送前拒绝（`cognition_model_not_primary`；CONSULT 同样适用） |
 | 候选现场 | 传入的候选 JSON 必须与 `workspace` 现场重采集一致 | 拒绝发送（`candidate-changed`，退出码 9） |
 | 材料小节 | 必须含「评审范围 / 关键证据 / 未验证事项 / 剩余风险」四个标题且有实质内容 | 拒绝发送（`cognition_materials_incomplete`，退出码 2） |
@@ -106,11 +106,11 @@ FINAL REVIEW 不要求另做大型材料包。ZCode 的正常工程回报已经�
   围栏代码块里的同名标题不算小节；更深一层的子标题属于上一级小节正文。
 
 条件来源按任务选择：新任务用其自身任务书定义的完成条件（自定义文件，历史 V5.4 ACCEPTANCE 的
-`C1..Cn` 直接可用），或本版本的版本化合同 `--criteria v113`（V113-01–V113-06，机器来源为
-`V113_CONDITIONS`，`criteria --contract v113 --json` 可复算）；`--criteria original` 保留历史
-兼容语义，直接用 `references/conditions.md` 的 C1–C10（机器唯一来源为 `ORIGINAL_CONDITIONS`，
-`criteria --json` 可复算 `CONTRACT-SHA256`），仅供历史任务复验，**不作为未来任务默认条件**。
-自定义文件格式（三选一）：
+`C1..Cn` 直接可用），或历史 V11.3.0 的版本化合同 `--criteria v113`（V113-01–V113-06，机器来源
+为 `V113_CONDITIONS`，`criteria --contract v113 --json` 可复算；只用于历史任务复验）；
+`--criteria original` 保留历史兼容语义，直接用 `references/conditions.md` 的 C1–C10（机器唯一
+来源为 `ORIGINAL_CONDITIONS`，`criteria --json` 可复算 `CONTRACT-SHA256`），仅供历史任务复验，
+**不作为未来任务默认条件**。自定义文件格式（三选一）：
 
 ```json
 [{"id": "C1", "text": "...", "status": "met"}]
@@ -133,11 +133,12 @@ C2: ...
 
 ```bash
 python3 scripts/copilot_sol.py preflight --materials review.md \
-    --candidate .copilot-sol/candidate.json --criteria v113
+    --candidate .copilot-sol/candidate.json --criteria criteria.json
 ```
 
-`--criteria` 用当前任务实际使用的条件来源：本版本任务用 `v113`，自定义任务用其条件文件，
-`original` 只用于历史任务复验。
+`--criteria` 用当前任务实际使用的条件来源（任务书条件文件）；`v113` / `original` 只用于历史
+任务复验。注意 `review` **必须**有非空条件清单，缺省会以 `cognition_criteria_missing` 拒绝；
+`preflight` 缺省 `--criteria` 只做「无条件」自检，`ready=true` 不代表 `review` 会接受。
 
 它检查：候选 JSON 是否仍等于现场（stale 即拒）、四个必需小节、条件契约、`request_inputs`
 能否复算 `request_key`；同时列出材料里已内联的原始件（`candidate_sha256`、`reply_sha256`、
@@ -156,8 +157,9 @@ python3 scripts/copilot_sol.py preflight --materials review.md \
 ## 3. 候选回显绑定
 
 请求里写明：回复 JSON 必须包含 `candidate_sha256` 字段并**逐字**回显请求中的值。
-回显不一致直接判定该裁定无效（`cognition_candidate_binding_mismatch`），记录不写入，
-退出码非零。这是防止「审了旧候选却报新候选 PASS」的机械闸门。
+回显不一致直接判定该裁定无效（`cognition_candidate_binding_mismatch`），退出码非零；已收到的
+原文仍保全，并写一条 `ok=false`、无 `verdict` 的失败记录供对账。这是防止「审了旧候选却报
+新候选 PASS」的机械闸门。
 
 ## 4. 三种裁定（PASS / PARTIAL / BLOCKED）
 
@@ -171,8 +173,9 @@ python3 scripts/copilot_sol.py preflight --materials review.md \
 
 必须写明：缺口逐条、原因、**可执行的修复方向**（`must_fix` 为空会被拒绝消费，
 `cognition_review_incomplete`；记录同时保留旧键 `next_actions`）。PARTIAL 不是终态：ZCode
-**集中修复**所有可解决缺口后重新提交一次候选，不逐条重跑完整 REVIEW；只对修复后仍然成立的
-开放项重新征集判断。
+**集中修复**所有可解决缺口并重新验证；候选变化、缺陷修复或旧证据失效都**不自动等于必须再次
+REVIEW**。是否重新取得裁定，按任务是否仍要求最终裁定、问题是否实质影响受审范围、是否有新的
+审查价值判断（§6），不为取得 PASS 循环评审。
 
 ### PASS
 
@@ -263,8 +266,8 @@ partial」。
 |---|---|
 | 注释、日志、纯文档、无关测试名 | 可复用（写明判断依据） |
 | 触及已审行为、依赖版本、构建配置、运行参数 | 受影响路径的证据需重取 |
-| 触及架构、安全、权限、数据模型、强制条件 | 必须重取证据并重新评审 |
-| APK/产物被重新构建 | 必须重新评审（`apk_sha256` 变化） |
+| 触及架构、安全、权限、数据模型、强制条件 | 旧裁定不能沿用，必须重取受影响证据；是否重新发起评审按 §4.1 判断 |
+| APK/产物被重新构建 | 旧裁定不能沿用（`apk_sha256` 变化），证据需重取；是否重新发起评审按 §4.1 判断 |
 | 新增提交但未触及上述内容 | 记录新的 `git_head`，复用仍有效的证据 |
 
 **旧 PASS 不会自动延伸到新候选。** 复用必须显式说明「哪些证据仍然有效、为什么」，不能只写
@@ -308,6 +311,7 @@ partial」。
 
 ## 9. 未发起 REVIEW 时
 
-没有发起 FINAL REVIEW 就没有 Copilot 裁定。ZCode 如实报告自身工程完成状态（`IMPLEMENTATION
-COMPLETE` / `TEST PASS` / `PARTIAL` / `BLOCKED`），由 ChatGPT 依据原始目标、完成条件与证据
-进行产品验收；不得把工程自评写成 Copilot PASS/BLOCKED，也不得为了形式补一次评审。
+没有发起 FINAL REVIEW 就没有 Copilot 裁定。ZCode 如实报告自身工程完成状态（`PASS` /
+`PARTIAL` / `BLOCKED`），由 ChatGPT 依据原始目标、完成条件与证据进行产品验收；不得把工程自评
+写成 Copilot PASS/BLOCKED，也不得为了形式补一次评审。旧版本记录里的 `IMPLEMENTATION COMPLETE`
+与 `TEST PASS` 按当时的完成声明读取，不改写原始内容，也不作为当前三态之外的新状态。

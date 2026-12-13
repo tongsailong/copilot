@@ -108,22 +108,22 @@ def consult_v5_data(**overrides) -> dict:
 
 class VersionTests(unittest.TestCase):
     def test_source_and_skill_versions_match(self):
-        self.assertEqual(CS.__version__, "11.9.0")
-        self.assertIn("Copilot v11.9.0", read("SKILL.md"))
+        self.assertEqual(CS.__version__, "11.9.1")
+        self.assertIn("Copilot v11.9.1", read("SKILL.md"))
 
     def test_project_rules_version_is_current(self):
-        self.assertIn("v11.9.0", read("AGENTS.md"))
+        self.assertIn("v11.9.1", read("AGENTS.md"))
         self.assertNotIn("v11.2.0", read("AGENTS.md"))
 
-    def test_interface_baseline_is_v60_and_v110(self):
-        """三方接口基线是 ChatGPT V6.0 / ZCode V11.0.0，不再停留在 V5.4/V10.8.0。"""
+    def test_interface_baseline_is_v60_and_v111(self):
+        """三方接口基线是 ChatGPT V6.0 / ZCode V11.1.0，不再停留在 V5.4/V10.8.0。"""
         for rel in ("SKILL.md", "AGENTS.md", "docs/PROJECT-CHARTER.md",
                     "references/consult.md", "references/final-review.md",
                     "references/runtime.md"):
             text = read(rel)
             self.assertIn("V6.0", text, f"{rel} 未同步 ChatGPT V6.0")
             self.assertNotIn("V10.5.0", text, f"{rel} 仍引用 ZCode V10.5.0")
-            self.assertIn("V11.0.0", text, f"{rel} 未同步 ZCode V11.0.0")
+            self.assertIn("V11.1.0", text, f"{rel} 未同步 ZCode V11.1.0")
 
     def test_product_acceptance_seven_items_documented(self):
         """PRODUCT ACCEPTANCE 七项由 ChatGPT 负责，Copilot 不实现验收。"""
@@ -235,13 +235,13 @@ class OptionalReviewDocTests(unittest.TestCase):
             self.assertIn(phrase, skill)
         self.assertIn("不命中也不强制", skill)
 
-    def test_confirmed_major_risk_triggers_review(self):
-        """风险线索要核实；确认达到重大程度时应当发起，未达到才不发起。"""
+    def test_major_risk_clue_does_not_force_review(self):
+        """风险线索要核实；达到重大程度也不自动构成强制，仍由 ZCode 判断。"""
         for rel in ("SKILL.md", "references/final-review.md"):
             text = read(rel)
             self.assertIn("需要核实的风险线索", text, rel)
-            self.assertIn("确认达到", text, rel)
-            self.assertIn("不发起", text, rel)
+            self.assertIn("不自动构成强制", text, rel)
+            self.assertIn("由 ZCode", text, rel)
         self.assertIn("不用 Hook、自动提醒", read("SKILL.md"))
 
     def test_disagreement_trigger_requires_both_conditions(self):
@@ -317,7 +317,8 @@ class TriggerPolicyTests(unittest.TestCase):
         window = f"{description} - {when}"[:250]
         for token in ("明确要求", "实质性", "重大方案分歧", "PARTIAL",
                       "普通开发", "Bug 修复", "UI", "常规重构",
-                      "性能优化", "测试失败修复", "任务规模", "复杂度", "关键词"):
+                      "性能优化", "测试失败修复", "任务规模", "复杂度", "关键词",
+                      "不构成审批", "既往结论"):
             self.assertIn(token, window, f"触发窗口缺少 {token}")
 
     def test_consult_requires_substantive_cognitive_gap(self):
@@ -338,8 +339,10 @@ class TriggerPolicyTests(unittest.TestCase):
     def test_first_partial_forced_consult_is_exception(self):
         for rel in ("SKILL.md", "references/consult.md"):
             text = read(rel)
-            self.assertIn("首次进入 PARTIAL", text, rel)
+            self.assertIn("首次", text, rel)
+            self.assertIn("PARTIAL", text, rel)
             self.assertIn("强制", text, rel)
+            self.assertIn("既往", text, rel)
             self.assertIn("不受普通去重规则拦截", text, rel)
 
     def test_repeat_consult_needs_new_evidence(self):
@@ -354,6 +357,25 @@ class TriggerPolicyTests(unittest.TestCase):
             for phrase in ("任务完成后", "CONSULT 完成后", "Copilot PASS", "补全治理流程"):
                 self.assertIn(phrase, text, f"{rel} 缺少 REVIEW 禁止项：{phrase}")
             self.assertIn("CONSULT 不自动", text, rel)
+
+    def test_request_key_does_not_define_semantic_repetition(self):
+        """请求指纹只识别请求身份与缓存，不把排版/措辞变化当成新问题。"""
+        for rel in ("SKILL.md", "references/consult.md"):
+            text = re.sub(r"\s+", "", read(rel))
+            self.assertIn("只决定请求身份与缓存匹配", text, rel)
+            self.assertIn("排版", text, rel)
+            self.assertIn("不构成新证据", text, rel)
+
+    def test_candidate_change_does_not_force_rereview(self):
+        for rel in ("SKILL.md", "references/final-review.md"):
+            text = re.sub(r"\s+", "", read(rel))
+            self.assertIn("不自动等于必须再次REVIEW", text, rel)
+
+    def test_cost_authorization_is_not_export_authorization(self):
+        for rel in ("SKILL.md", "references/consult.md"):
+            text = re.sub(r"\s+", "", read(rel))
+            self.assertIn("对外传输授权", text, rel)
+            self.assertIn("超出边界须另行取得", text, rel)
 
     def test_review_is_independent_from_consult(self):
         skill = read("SKILL.md")

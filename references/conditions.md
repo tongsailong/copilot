@@ -88,7 +88,7 @@ Copilot 实际调用指定 SOL 主模型对最终候选做独立 FINAL REVIEW，
 | 入口 | 行为 |
 |---|---|
 | `review --criteria original` | 直接使用上表原文，编号顺序固定 |
-| `review --criteria <file>` | 使用自定义条件；若出现 `C1`–`C10` 保留编号，正文必须与上表逐字一致（空白折叠后比较），否则退出码 2（`criteria_contract_mismatch`） |
+| `review --criteria <file>` | 使用自定义条件；编号由任务书定义（历史 V5.4 的 `C1..Cn` 可直接使用），正文按任务书解析，**不**做 `criteria_contract_mismatch` 校验；只有显式 `original` / `v113` 才逐字校验对应历史合同 |
 | `criteria` | 打印合同表与 `CONTRACT-SHA256`，不联网 |
 | `criteria --file <file> --json` | 校验自定义条件文件，输出 `contract_ok` / `problems` |
 | 记录字段 `criteria_contract` | `mode` / `count` / `ids` / `criteria_sha256` / `contract_sha256`；`contract_sha256` 可事后复算 |

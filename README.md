@@ -26,7 +26,7 @@ CONSULT——不需要用户批准，咨询不是审批；收到建议后自行�
 |---|---|---|
 | **用户** | **产品方向**、目标、优先级、重大取舍、**全部操作授权**、最终业务接受 | Copilot 的 PASS 不产生任何授权 |
 | **ChatGPT（用户侧）** | 在用户确定的产品方向内，负责产品与市场研究、目标/业务规则/完成条件定义、方案与风险判断、传达用户已授予的授权，并按 PRODUCT ACCEPTANCE 七项做产品验收 | Copilot 不重新定义目标、不改写条件；不自行改变产品方向；不冒充工程执行者 |
-| **ZCode 主代理** | **唯一工程执行者与技术决策主体**：自主整体规划、连续执行、调查、方案、实现、构建、测试、修复、验证、交付；首次进入 PARTIAL 按全局规则强制发起一次 Copilot CONSULT | 不擅自改变产品目标或授权范围；普通任务自主验证并整理工作回报 |
+| **ZCode 主代理** | **唯一工程执行者与技术决策主体**：自主整体规划、连续执行、调查、方案、实现、构建、测试、修复、验证、交付；首次确认真实工程 PARTIAL 时按全局规则强制发起一次 Copilot CONSULT（既往结论不能替代） | 不擅自改变产品目标或授权范围；普通任务自主验证并整理工作回报 |
 | **Copilot（`gpt-6.3-astra`）** | 按需 CONSULT（含 CHALLENGE）建议与可选 FINAL REVIEW 独立评审 | 零工具、单轮；不执行、不接管技术决策、不治理；未发起即无裁定 |
 
 三条不可混淆的边界：
@@ -179,6 +179,7 @@ python3 -B scripts-sync/sync_runtime.py --check     # 复查：缺失 0、不同
 
 | 版本 | 要点 |
 |---|---|
+| **v11.9.1** | **规则纠偏**：对齐 ChatGPT V6.0 / ZCode V11.1.0。①首次真实工程 PARTIAL 以「ZCode 首次确认实际未满足的工程完成条件或实质缺口」为准，既往咨询结论不能替代，进度汇报、未运行的计划内验证、未得出结论与 REVIEW/产品验收 PARTIAL 不构成触发；强制 CONSULT 只豁免普通语义去重与有效缓存，不免除 journal、身份、材料与外发授权检查。②语义重复与机器请求指纹分离：指纹只决定请求身份与缓存匹配，排版/段序/字段名变化不算新证据。③REVIEW 去掉「确认重大风险即应当发起」的隐式门禁：用户明确要求必须执行，其余由 ZCode 按实际风险与审查价值判断；候选变化/修复不自动要求重审。④成本授权与对外传输授权分离，只有任务必需且不超数据边界的材料可发送。⑤修正 v113/自定义条件、`preflight` 缺省条件、journal 文件名与三态历史词的文档漂移。Provider、模型路由、Schema、脚本契约、候选绑定与历史记录不变 |
 | **v11.9.0** | **Astra 现场高级技术顾问与独立评审能力统一**：对齐 ChatGPT 自定义指令 V6.0 / ZCode 全局规范 V11.0.0。①角色收敛——Copilot 是 `gpt-6.3-astra` 驱动的现场高级技术顾问与独立评审者，`gpt-6.2-sol` 不再是独立协作角色，仅作可归因故障时的内部单次兜底；SOL 只作为历史记录、`copilot-sol-*` schema、`sol_call.py` / `copilot_sol.py`、`COPILOT_SOL_*` 环境变量与 `.copilot-sol/` 目录名保留。②能力明确为 CONSULT / CHALLENGE / REVIEW：CHALLENGE 是 CONSULT 的工作方式，复用同一次调用与 `challenges` 字段，不新增调用类型、审批阶段或门禁。③触发规则前移到 Skill `description` 前 250 字符；CONSULT 与 REVIEW 独立判断、都非默认门禁，首次 PARTIAL 强制 CONSULT 一次。④TASK 四项、工作回报、产品验收七项改为按需/参考结构，历史 V5.3/V5.4 六段 TASK、九项 REPORT、七项 PRODUCT ACCEPTANCE 按原名继续可读。Provider、模型路由、Schema、脚本契约、候选绑定、裁定硬化与历史记录不变 |
 | **v11.8.0** | **主认知模型切换为 GPT-6.3 Astra**：默认模型 `gpt-6.3-astra`，`gpt-6.2-sol` 退为唯一单次故障兜底；Provider 保持 `codex`、Responses API、`reasoning.effort=high`、`mode=standard`、零工具单轮不变。新记录统一写中性 `MODEL_IDENTITY`，不再把 Astra 的结果称为 SOL 结果；历史 `SOL_IDENTITY`、历史调用记录与旧 Schema 按原文可读、可复验，主模型检查按 `copilot_version` 选择当时主模型。CLI 与 `COPILOT_SOL_*` 环境变量保持兼容；按需触发策略、首次 PARTIAL 强制 CONSULT 规则不变 |
 | **v11.7.0** | **按需触发机制优化**：SOL 触发从「工程任务驱动」收敛为「实质性认知价值驱动」。①CONSULT 只在用户/ChatGPT 明确要求、实质性技术不确定性、多个重大方案需要独立比较、合理排查后仍无法解决或重大风险时发起；首次进入 PARTIAL 按全局协作规则强制一次且不受普通去重拦截；普通 Bug 修复、常规 UI/布局/交互、常规重构、有明确路径的性能优化、根因明确的测试修复不得因规模、复杂度或关键词触发。②FINAL REVIEW 独立按需，不因任务完成、规模、PARTIAL、CONSULT 完成、争取 SOL PASS 或补全治理流程而发起，CONSULT 不自动升级 REVIEW。③Skill `description` 前 250 字符（ZCode 技能清单实际可见窗口）前置正负触发规则。未新增 Hook、路由或评分系统；模型路由、候选绑定、裁定硬化、Schema 与历史记录不变 |

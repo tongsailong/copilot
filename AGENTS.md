@@ -17,17 +17,20 @@ Copilot 是 GPT-6.3 Astra 驱动的**现场高级技术顾问与独立评审者*
 它不登记任务、不维护状态机、不做计划与进度管理、不执行工程、不做技术决策、不替代用户授权、
 不发外部消息、不启动浏览器、不保存聊天记录。Copilot 不拥有第二套治理系统。
 
-当前基线 **v11.9.0**（三方协作接口 ChatGPT V6.0 / ZCode V11.0.0 + Astra 现场高级技术顾问与
+当前基线 **v11.9.1**（三方协作接口 ChatGPT V6.0 / ZCode V11.1.0 + Astra 现场高级技术顾问与
 独立评审 + 按需独立评审 + 按需触发 + 统一三态 + 通用咨询默认 + 调用日志 + 候选身份加固）。
-v11.9.0 只做角色与协作接口对齐，不改 Provider、模型路由、依赖、Schema 或脚本契约：`gpt-6.3-astra`
+v11.9.1 是一次规则纠偏：首次真实工程 PARTIAL 的定义与强制 CONSULT 不再被既往结论替代；语义
+去重与机器请求指纹分离；REVIEW 去除「重大风险即应当发起」的隐式门禁，风险线索只作审查价值
+评估；成本授权与对外传输授权分离；修正 v113 / 自定义条件、preflight 缺省条件、journal 路径与
+三态历史词的文档漂移。不改 Provider、模型路由、依赖、Schema 或脚本契约：`gpt-6.3-astra`
 是当前主认知模型，`gpt-6.2-sol` 只在可明确归因的模型级/传输级故障时作为内部单次兜底，不再是
 独立协作角色。Provider、Responses API、`reasoning.effort=high`、
 `mode=standard`、零工具单轮和全部按需触发策略保持不变。新记录使用中性 `MODEL_IDENTITY`，
 历史 `SOL_IDENTITY`、`copilot-sol-*` schema、`sol_call.py` / `copilot_sol.py`、`COPILOT_SOL_*`
 环境变量与 `.copilot-sol/` 目录名是**保留的底层兼容接口**，不改名、不迁移；历史调用记录与旧
 Schema 按原文继续可读、可复验（主模型检查按记录的
-`copilot_version` 选择当时主模型）。此前 v11.8.0 把主认知模型从 `gpt-6.2-sol` 切换为
-`gpt-6.3-astra`。v11.7.0 在 v11.6.0 基础上把 Copilot 触发从「工程任务
+`copilot_version` 选择当时主模型）。此前 v11.9.0 只做角色与协作接口对齐；v11.8.0 把主认知模型
+从 `gpt-6.2-sol` 切换为 `gpt-6.3-astra`。v11.7.0 在 v11.6.0 基础上把 Copilot 触发从「工程任务
 驱动」收敛为「实质性认知价值驱动」：Skill 元数据的 `description` 前 250 字符（ZCode 技能清单
 实际可见窗口）前置正向触发与反向排除；CONSULT 只在用户/ChatGPT 明确要求、存在实质性技术不
 确定性、多个重大方案需要独立比较、合理排查后仍无法解决或存在重大风险时发起，首次进入
