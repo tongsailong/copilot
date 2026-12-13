@@ -24,7 +24,7 @@ import sys
 import candidate_identity as CI
 import sol_call as SC
 
-__version__ = "11.9.1"
+__version__ = "11.10.0"
 
 DEFAULT_OUT = ".copilot-sol"
 TIMEOUT_DEFAULT = SC.DEFAULT_TIMEOUT
@@ -121,10 +121,14 @@ def load_criteria(path: str) -> list[dict]:
             if isinstance(item, str):
                 rows.append({"id": f"A{index}", "text": item})
             elif isinstance(item, dict):
-                rows.append({"id": str(item.get("id") or f"A{index}"),
-                             "text": str(item.get("text")
-                                         or item.get("description") or ""),
-                             "status": str(item.get("status") or "")})
+                row = {"id": str(item.get("id") or f"A{index}"),
+                       "text": str(item.get("text")
+                                   or item.get("description") or ""),
+                       "status": str(item.get("status") or "")}
+                for key in ("owner", "check", "evidence"):
+                    if item.get(key):
+                        row[key] = str(item[key])
+                rows.append(row)
             else:
                 raise SystemExit("--criteria 元素必须是字符串或对象")
         return rows
@@ -576,12 +580,23 @@ def render_markdown(record: dict) -> str:
         lines += ["## 完成条件", ""]
         criteria = record.get("criteria") or []
         if criteria:
-            lines += ["| ID | 状态 | 依据 |", "|---|---|---|"]
+            lines += ["| ID | 归属 | 状态 | 模型自报 | 依据 |", "|---|---|---|---|---|"]
             for item in criteria:
-                lines.append(f"| {item.get('id')} | {item.get('status')} | "
-                             f"{(item.get('evidence') or '').replace('|', '/')} |")
+                owner = str(item.get("owner") or "model")
+                if item.get("check"):
+                    owner += f"/{item['check']}"
+                lines.append(
+                    f"| {item.get('id')} | {owner} | {item.get('status')} | "
+                    f"{item.get('model_status') or '-'} | "
+                    f"{(item.get('evidence') or '').replace('|', '/')} |")
         else:
             lines.append("（未返回完成条件逐项结果）")
+        if record.get("history"):
+            lines += ["", "## 历史问题核销", ""]
+            lines += ["| ID | 状态 | 依据 |", "|---|---|---|"]
+            for item in record.get("history") or []:
+                lines.append(f"| {item.get('id')} | {item.get('status')} | "
+                             f"{(item.get('basis') or '').replace('|', '/')} |")
         lines += ["", "## Findings", ""]
         findings = record.get("findings") or []
         if findings:
@@ -590,6 +605,7 @@ def render_markdown(record: dict) -> str:
                 if item.get("line"):
                     where += f":{item['line']}"
                 lines.append(f"- [{item.get('severity')}] {item.get('id')} "
+                             f"({item.get('kind') or 'defect'}) "
                              f"{where} {item.get('summary') or ''}".rstrip())
                 if item.get("evidence"):
                     lines.append(f"  - 依据：{item['evidence']}")
@@ -632,7 +648,9 @@ def render_markdown(record: dict) -> str:
                     "不阻塞消费；消费方须核对 `evidence_gaps` 是否列全缺失证据）")
             lines += ["## 建议的下一步（next_actions）", ""]
             lines += _bullets(record.get("next_actions") or [])
-            for key, label in (("challenges", "对现有假设与方案的挑战"),
+            for key, label in (("solution", "可执行方案（按优先级）"),
+                               ("discoveries", "主动发现（材料未问但影响目标）"),
+                               ("challenges", "对现有假设与方案的挑战"),
                                ("options", "可行方案（收益 / 代价）"),
                                ("risks", "风险"),
                                ("evidence_gaps", "证据缺口（NOT_VERIFIED）"),
@@ -1167,10 +1185,18 @@ def cmd_review(args: argparse.Namespace) -> int:
                      "mixed": mixed_after, "at": _stamp()}
     if drift:
         record["candidate_drift"] = drift
-        record.setdefault("binding_problems", []).append(
-            "candidate-index-mixed-during-call"
-            if drift.get("reason") == "index-worktree-mixed"
-            else "candidate-drift-during-call")
+        # 候选漂移同时使工具核销的 candidate_binding 条件失效：按调用后的现场重算
+        # 条件状态，再记录绑定问题，保证记录与 verify 重放同一口径。
+        SC.apply_criteria_ownership(
+            record, criteria, identity_valid=record.get("identity_valid"),
+            candidate_echo_ok=True, candidate_drift=True)
+        binding = list(record.get("criteria_problems") or [])
+        if str(record.get("requested_model")) != SC.DEFAULT_MODEL:
+            binding.append("model-not-primary")
+        binding.append("candidate-index-mixed-during-call"
+                       if drift.get("reason") == "index-worktree-mixed"
+                       else "candidate-drift-during-call")
+        record["binding_problems"] = binding
         record["ruling_valid"] = False
     if contract_mode:
         contract = SC.contract_by_name(criteria_mode)

@@ -17,12 +17,19 @@ Copilot 是 GPT-6.3 Astra 驱动的**现场高级技术顾问与独立评审者*
 它不登记任务、不维护状态机、不做计划与进度管理、不执行工程、不做技术决策、不替代用户授权、
 不发外部消息、不启动浏览器、不保存聊天记录。Copilot 不拥有第二套治理系统。
 
-当前基线 **v11.9.1**（三方协作接口 ChatGPT V6.0 / ZCode V11.1.0 + Astra 现场高级技术顾问与
-独立评审 + 按需独立评审 + 按需触发 + 统一三态 + 通用咨询默认 + 调用日志 + 候选身份加固）。
-v11.9.1 是一次规则纠偏：首次真实工程 PARTIAL 的定义与强制 CONSULT 不再被既往结论替代；语义
-去重与机器请求指纹分离；REVIEW 去除「重大风险即应当发起」的隐式门禁，风险线索只作审查价值
-评估；成本授权与对外传输授权分离；修正 v113 / 自定义条件、preflight 缺省条件、journal 路径与
-三态历史词的文档漂移。不改 Provider、模型路由、依赖、Schema 或脚本契约：`gpt-6.3-astra`
+当前基线 **v11.10.0**（三方协作接口 ChatGPT V6.0 / ZCode V11.1.0 + Astra 高级问题解决顾问
+与按需独立评审 + 六项能力 + 按需触发 + 统一三态 + 调用日志 + 候选身份加固）。
+v11.10.0 针对 13 轮真实 REVIEW 记录的结构性循环做能力与协议治理：CONSULT 增加向后兼容的
+可选 `solution`（P0/P1/P2 可执行方案单元）与 `discoveries`（有界主动发现）；finding 按
+`defect` / `evidence_gap` / `process` / `improvement` / `limitation` 分类，只有前两类能阻止
+PASS；条件归属 `owner=model|tool|executor`，评审自身身份与候选绑定由工具核销，`executor`
+条件以调用方状态与依据为准；问题生命周期 `history`（resolved/open/unverifiable/reopened），
+`reopened` 必须带本轮新证据，已解决问题不得无新证据重提；REVIEW 允许零 finding，不再为
+追求 PASS 重复整轮评审。此前 v11.9.1 是一次规则纠偏：首次真实工程 PARTIAL 的定义与强制
+CONSULT 不再被既往结论替代；语义去重与机器请求指纹分离；REVIEW 去除「重大风险即应当发起」
+的隐式门禁，风险线索只作审查价值评估；成本授权与对外传输授权分离；修正 v113 / 自定义条件、
+preflight 缺省条件、journal 路径与三态历史词的文档漂移。上述两版均不改 Provider、模型路由、
+依赖、Schema 或脚本契约：`gpt-6.3-astra`
 是当前主认知模型，`gpt-6.2-sol` 只在可明确归因的模型级/传输级故障时作为内部单次兜底，不再是
 独立协作角色。Provider、Responses API、`reasoning.effort=high`、
 `mode=standard`、零工具单轮和全部按需触发策略保持不变。新记录使用中性 `MODEL_IDENTITY`，
@@ -186,10 +193,14 @@ v10.3.0 及更早的 Dot 协作/治理层已整体退役：
   `--force` 需说明变化点。
 - **发起 REVIEW 前必须有最终工程验证**：测试/构建/运行证据先完成，再发起裁定；REVIEW 不能替代验证。
 - **候选绑定**：REVIEW 缺 `candidate_sha256` 或条件清单直接拒绝发送；回复必须逐字回显候选摘要。
-- **裁定硬化**：`pass` 在条件为空、条件漏项/重复/清单外/无依据、任一条件非 `met`、或存在
-  `blocking`/`major` 发现时单向降级为 `partial`；`minor`/`info`/`recommendations` 不阻止 PASS。
-  PARTIAL 必须给可执行 `must_fix`（记录同时保留旧键 `next_actions`），BLOCKED 必须有带说明的
-  `blocking` 发现。不得绕过或放宽该逻辑。
+- **裁定硬化**：`pass` 在条件为空、条件漏项/重复/清单外/无依据、任一模型/调用方条件非 `met`、
+  或存在 `blocking`/`major` 的 `defect`/`evidence_gap` 时单向降级为 `partial`；
+  `process`/`improvement`/`limitation`、`minor`/`info` 与 `recommendations` 不阻止 PASS。
+  `owner=tool` 的 `review_identity` / `candidate_binding` 由工具核销，模型自报存
+  `model_status` 不参与裁定；`owner=executor` 以调用方状态与依据为准。PARTIAL 必须给可执行
+  `must_fix`（记录同时保留旧键 `next_actions`），BLOCKED 必须有 `kind=defect|evidence_gap`
+  的带说明 `blocking` 发现。已 `resolved` 的问题无新证据（`history.basis`）不得重提。
+  不得绕过或放宽该逻辑。
 - **失败不等于结论**：失败落 `ok=false` 记录且无 `verdict`；已收到的原文与 `reply_sha256` 一并
   保留。不得据此声称任何裁定。
 - **旧结论不沿用**：候选或材料变化后，`verify` 按记录里的候选重采集（含 APK/显式文件）并报

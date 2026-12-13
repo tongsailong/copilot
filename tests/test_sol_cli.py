@@ -1727,5 +1727,28 @@ class FailureRecordTests(unittest.TestCase):
         self.assertNotIn("verdict", record)
 
 
+class CriteriaOwnershipLoadingTests(unittest.TestCase):
+    def test_load_criteria_preserves_owner_check_and_evidence(self):
+        import copilot_sol as CLImod
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "criteria.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"criteria": [
+                    {"id": "C1", "text": "普通条件"},
+                    {"id": "C2", "text": "评审身份已核销", "owner": "tool",
+                     "check": "review_identity"},
+                    {"id": "C3", "text": "真实产品效果", "owner": "executor",
+                     "status": "not_met", "evidence": "任务边界禁止修改业务项目"},
+                ]}, fh, ensure_ascii=False)
+            rows = CLImod.load_criteria(path)
+        by_id = {row["id"]: row for row in rows}
+        self.assertEqual(by_id["C1"], {"id": "C1", "text": "普通条件",
+                                       "status": ""})
+        self.assertEqual(by_id["C2"]["owner"], "tool")
+        self.assertEqual(by_id["C2"]["check"], "review_identity")
+        self.assertEqual(by_id["C3"]["status"], "not_met")
+        self.assertEqual(by_id["C3"]["evidence"], "任务边界禁止修改业务项目")
+
+
 if __name__ == "__main__":
     unittest.main()

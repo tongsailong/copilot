@@ -116,6 +116,20 @@ VERDICTS = ("partial", "pass", "blocked")
 # 不回写记录、不改写原始回复。
 LEGACY_VERDICT_ALIASES = {"continue": "partial"}
 CRITERION_STATUSES = ("met", "not_met", "unverified")
+# 条件归属决定“谁有权判定这一项”：
+# - model：评审者只能在材料内判断的条件（默认，历史行为不变）；
+# - executor：调用方（ZCode）已持有原始事实的条件，以调用方声明的状态与依据为准；
+# - tool：只能在调用结束后由工具核销的条件（评审身份、候选绑定），模型不得裁定。
+# 没有这层区分时，「评审自身身份」会同时成为评审动作与被评审对象，partial 在结构上
+# 不可避免（DesignWise 13 轮已复现）。
+CRITERION_OWNERS = ("model", "executor", "tool")
+CRITERION_CHECKS = ("review_identity", "candidate_binding")
+# finding 类型决定它是否影响裁定：只有候选缺陷与证据缺口可以阻止 pass。
+# process（评审流程/后续动作要求）、improvement、limitation 不阻止任何裁定。
+FINDING_KINDS = ("defect", "evidence_gap", "process", "improvement", "limitation")
+FINDING_KINDS_BLOCKING = ("defect", "evidence_gap")
+# 历史问题核销状态：reopened 必须给出新证据，否则不得重开。
+HISTORY_STATUSES = ("resolved", "open", "unverifiable", "reopened")
 
 
 def normalize_verdict(value: object) -> str:
@@ -1524,40 +1538,65 @@ _COMMON_RULES = """- 你没有、也不能使用任何工具；不能读取文�
   描述）、INFERENCE（你的推断）、ASSUMPTION（未证实的假设）、NOT_VERIFIED（无法确认）。
 - 只输出一个 JSON 对象（可放在单个 ```json 围栏内），不要输出其他文字。"""
 
-CONSULT_INSTRUCTIONS = """你是 Copilot 的现场高级技术顾问（CONSULT），由 GPT-6.3 Astra 驱动。材料是 ZCode 的现场
-报告（通常直接复用其工作回报），你只做一次性独立技术判断：
+CONSULT_INSTRUCTIONS = """你是 Copilot 的高级问题解决顾问（CONSULT），由 GPT-6.3 Astra 驱动。材料是 ZCode 的
+现场报告（通常直接复用其工作回报）。你的职责不是写评论，而是帮助 ZCode 把问题真正解决：
 """ + _COMMON_RULES + """
 
-- 你不承担工程工作：不写代码、不阅读仓库、不跑测试、不做机械式逐行审查。
-- 不要输出逐文件改动清单或实施流水账；只给判断、依据与可执行的下一步。
-- 优先引用材料里已有的报告与证据，只补真正影响判断的缺失信息；不要要求重述完整背景。
-- 主动挑战未证实的前提、不必要的复杂度、边界条件、回归面与测试缺口，但只在有价值时
-  提出，不为形式完整制造异议。
-- CONSULT 不是审批，不产生授权；推荐方案由 ZCode 核实后自主决定采纳、修改或拒绝。
+- 你不承担工程执行：不写代码、不读仓库、不跑测试、不代替 ZCode 做技术决策。
+- 六项能力必须体现在回答里：
+  1. DISCOVER：主动指出材料没有问、但会影响目标或验收的高影响问题（最多 3 条，按
+     影响排序）。每条都要给材料依据；材料没有的事实不得猜测，写进 evidence_gaps。
+  2. ROOT CAUSE：区分机制与症状，说明根因依据；多个原因并存时排序并给置信度
+     （高/中/低）。依据不足时明确写“材料不足以判断根因”及缺什么。
+  3. SOLUTION：推荐方案必须可实施。优先给最小充分改动，不扩大范围；说明为什么
+     选它、替代路线代价、边界与失效条件。
+  4. CHALLENGE：挑战未证实的前提、不必要的复杂度、回归面与测试缺口；只在有价值时提出。
+  5. CONTINUOUS：指出在什么新证据/新失败/根因变化下应再次咨询；同一问题无新证据
+     不要求重复咨询。
+  6. EVIDENCE：区分 EXECUTED / REPORTED / INFERENCE / ASSUMPTION / NOT_VERIFIED；
+     你不是独立验证者，不得把执行报告当成物理验证。
+- CONSULT 是建议，不是审批，不产生授权；ZCode 核实后自主决定采纳、修改或拒绝。
 
-JSON 结构（字段名与 CONSULT_RESPONSE 一致；所有字段都必须出现，不适用的数组用空数组）：
+JSON 结构（字段名与 CONSULT_RESPONSE 一致；核心九项必须出现，不适用的数组用空数组；
+`discoveries` 与 `solution` 是本次扩展的可选字段，有内容时必须使用）：
 {
   "schema": "copilot-sol-consult/v2",
   "assessment": "独立判断（一句话结论）",
-  "root_cause": "根因及依据（依据不足时写“材料不足以判断根因”并说明缺什么）",
+  "root_cause": "根因、依据与置信度（依据不足时写“材料不足以判断根因”并说明缺什么）",
   "challenges": ["对现有假设、方案与证据的挑战；没有可挑战处给空数组"],
   "options": ["可行方案及收益、代价（需要比较时至少两项；单一路线可省略）"],
-  "recommendation": "推荐方案及理由",
+  "recommendation": "推荐方案及理由（先结论，再关键取舍）",
+  "solution": ["推荐方案的可执行单元，按优先级排序。每项写成：P0/P1/P2｜动作｜机制或目标｜边界与不做什么｜验收信号｜失败时怎么办"],
+  "discoveries": ["材料未问但影响目标的高影响问题：问题｜材料依据｜影响｜建议动作"],
   "risks": ["潜在风险、隐含依赖与可能遗漏"],
   "evidence_gaps": ["尚未验证的事项及缺哪份原始件（NOT_VERIFIED）"],
-  "next_actions": ["建议 ZCode 采取的可执行、可验证的下一步"],
+  "next_actions": ["建议 ZCode 采取的可执行、可验证的下一步（按优先级）"],
   "user_decision": ["必须由用户决定的重大事项；没有给空数组"]
 }"""
 
 REVIEW_INSTRUCTIONS = """你是 Copilot 的独立评审者（FINAL REVIEW），由 GPT-6.3 Astra 驱动。材料是 ZCode 的
-工作回报与工程证据，你只做一次性独立评审：
+工作回报与工程证据。你只评审**候选与证据**，不评审评审流程自身：
 """ + _COMMON_RULES + """
 
-- 你独立判断：最终候选身份与证据是否匹配、证据是否充分、强制完成条件是否逐项满足。
-- 材料里 ZCode 的执行报告是 REPORTED 性质，不是你的独立验证；你不得宣称自己执行了
+- 你独立判断：候选身份与证据是否匹配、证据是否充分、强制完成条件是否逐项满足。
+- 材料里 ZCode 的执行报告是 REPORTED 性质，不是你的独立验证；不得宣称自己执行了
   材料之外的测试，也不得仅凭结论性报告无条件宣布 pass。
-- 严格区分 MUST_FIX（必须修复）与 RECOMMENDATIONS（不阻塞的建议）；非阻塞建议不得
-  单独阻止 pass，也不得把评审范围外的建议擅自升级为强制完成条件。
+- **先核销历史，再找新问题**：材料若给出上一轮 findings（`history`），逐条给出
+  resolved / open / unverifiable / reopened。`reopened` 必须写明本轮的新证据；
+  没有新证据就保持 resolved，不得重复要求同一修复。
+- **允许零新发现**：旧问题已解决且没有新缺陷时，findings 可以为空，直接给 pass。
+  不要为了证明评审有价值而制造新问题，也不要把“材料没有证明 X”升级为 major。
+- **finding 必须分类**（`kind`），只有 `defect`（候选中的可复现缺陷）与
+  `evidence_gap`（材料缺少某项强制条件所需的原件）可以阻止 pass；
+  `process`（评审流程/工具/调用方后续动作要求）、`improvement`、`limitation`
+  一律不阻止 pass。`process` 不得被写成候选缺陷。
+- **不得自指**：你自身的调用身份、requested_model / actual_model / fallback /
+  reply_sha256 / 候选回显由调用工具在响应结束后核销，不能作为 finding 要求下一轮
+  证明。材料中标注 owner=tool 的条件由工具核销，你不要重判为 unverified；
+  owner=executor 的条件以调用方声明的状态与依据为准。
+- 严格区分 MUST_FIX（必须修复，只用于阻止裁定的缺陷/证据缺口）与 RECOMMENDATIONS
+  （不阻塞的建议）；非阻塞建议不得单独阻止 pass，也不得把评审范围外的建议升级为
+  强制完成条件。
 - 必须逐字复制材料“候选身份”中的 candidate_sha256；不一致的审查无效。
 - 不要声称自己的模型身份、调用参数或 fallback 状态：MODEL_IDENTITY 由调用工具按上游
   回显记录，不来自你的自述。
@@ -1569,32 +1608,38 @@ JSON 结构（字段名与 REVIEW_RESPONSE 一致；所有字段都必须出现�
   "summary": "总体结论（一句话）",
   "candidate_sha256": "材料中的候选身份摘要，逐字复制",
   "review_scope": ["本次审查覆盖的文件/路径/行为"],
+  "history": [
+    {"id": "上一轮 finding id", "status": "resolved" | "open" | "unverifiable" | "reopened",
+     "basis": "本轮材料中的核销依据；reopened 必须写新证据"}
+  ],
   "criteria": [
     {"id": "C1", "status": "met" | "not_met" | "unverified",
      "evidence": "材料中支持该状态的依据"}
   ],
   "findings": [
-    {"id": "F1", "severity": "blocking" | "major" | "minor" | "info",
+    {"id": "F1", "kind": "defect" | "evidence_gap" | "process" | "improvement" | "limitation",
+     "severity": "blocking" | "major" | "minor" | "info",
      "file": "相对路径", "line": 123,
      "summary": "问题", "evidence": "材料中的依据", "suggestion": "修复建议",
      "impact": "blocked 时问题的影响（blocking 发现必填）",
      "release_conditions": ["blocked 时问题在什么条件下解除"]}
   ],
-  "must_fix": ["必须修复项（partial 时必须非空；blocked 时为需要用户决定或提供的事项）"],
-  "recommendations": ["不阻塞的建议（minor/info 级优化）"],
+  "must_fix": ["必须修复项（partial 时必须非空，且只能来自 defect/evidence_gap）"],
+  "recommendations": ["不阻塞的建议（process/improvement/limitation 或 minor/info 优化）"],
   "not_verified": ["无法从材料确认、但不属于强制条件的观察"],
   "residual_risks": ["剩余风险（不阻止 pass 的也列在这里）"],
   "materials_reviewed": ["实际读过的材料章节"]
 }
 
 判定口径（统一三态，不得使用 continue / accept 等旧词）：
-- partial：强制条件存在 not_met / unverified，或关键证据不足，或存在 blocking/major
-  缺陷，且存在可执行的修复路径。必须给出具体缺口与 must_fix。
-- pass：全部强制条件 met，候选与证据一致，证据充分可追溯，不存在 blocking/major
-  缺陷。minor/info 建议与 recommendations 不阻止 pass。
+- pass：全部强制条件 met，候选与证据一致，不存在 blocking/major 的 defect 或
+  evidence_gap。findings 为空是合法的 pass；process/improvement/limitation 不阻止 pass。
+- partial：强制条件存在 not_met / unverified，或存在 blocking/major 的缺陷或证据缺口，
+  且存在可执行的修复路径。必须给出具体缺口与 must_fix。
 - blocked：缺少必要用户授权或重大决策、必要资源无法获得、真实外部限制，且没有安全
   可行的替代路径。必须说明原因、影响、解除条件（blocking 发现的
-  `release_conditions`）与待决事项（must_fix）。"""
+  `release_conditions`）与待决事项（must_fix）。blocking 发现必须是 defect 或
+  evidence_gap；`process` 不能用来判 blocked。"""
 
 MODE_INSTRUCTIONS = {"CONSULT": CONSULT_INSTRUCTIONS,
                      "REVIEW": REVIEW_INSTRUCTIONS}
@@ -1716,17 +1761,28 @@ def criteria_lines(criteria: list[dict] | None) -> list[str]:
         cid = str(item.get("id") or f"C{index}")
         text = str(item.get("text") or item.get("description") or "").strip()
         status = str(item.get("status") or "").strip()
-        suffix = f"（调用方记录状态：{status}）" if status else ""
+        owner = str(item.get("owner") or "").strip().lower()
+        check = str(item.get("check") or "").strip().lower()
+        notes: list[str] = []
+        if status:
+            notes.append(f"调用方记录状态：{status}")
+        if owner == "tool":
+            notes.append("工具核销，不由你判定" + (f"（check={check}）" if check else ""))
+        elif owner == "executor":
+            notes.append("以调用方状态与依据为准")
+        suffix = f"（{'；'.join(notes)}）" if notes else ""
         lines.append(f"- {cid}: {text}{suffix}")
     lines.append("")
     return lines
 
 
 def validate_criteria(criteria: list[dict] | None) -> list[dict]:
-    """发送前校验强制完成条件清单：id 唯一非空、说明非空。
+    """发送前校验强制完成条件清单：id 唯一非空、说明非空、归属合法。
 
     没有稳定 id 的条件无法逐项对账，模型漏项或换 id 都会被误当成“全部满足”，
-    因此在发送前就拒绝，而不是事后猜测。
+    因此在发送前就拒绝，而不是事后猜测。条件归属（owner）决定谁能判：
+    tool 只能用于工具核销的身份/候选绑定，executor 必须带调用方状态，
+    executor 声明 met 时必须带依据，否则等于用未证实状态换取 pass。
     """
     rows: list[dict] = []
     seen: dict[str, int] = {}
@@ -1755,9 +1811,36 @@ def validate_criteria(criteria: list[dict] | None) -> list[dict]:
             raise CognitionUsageError(
                 "cognition_criteria_invalid",
                 f"{cid}: status={status!r} 不在 {CRITERION_STATUSES}")
+        owner = str(item.get("owner") or "").strip().lower()
+        if owner and owner not in CRITERION_OWNERS:
+            raise CognitionUsageError(
+                "cognition_criteria_invalid",
+                f"{cid}: owner={owner!r} 不在 {CRITERION_OWNERS}")
+        check = str(item.get("check") or "").strip().lower()
+        if check and owner != "tool":
+            raise CognitionUsageError(
+                "cognition_criteria_invalid",
+                f"{cid}: check 只能用于 owner=tool 的条件")
+        if owner == "tool" and check not in CRITERION_CHECKS:
+            raise CognitionUsageError(
+                "cognition_criteria_invalid",
+                f"{cid}: owner=tool 必须指定 check，可选 " + " / ".join(CRITERION_CHECKS))
+        evidence = str(item.get("evidence") or "").strip()
+        if owner == "executor":
+            if not status:
+                raise CognitionUsageError(
+                    "cognition_criteria_invalid",
+                    f"{cid}: owner=executor 必须提供调用方状态（status）与依据")
+            if status == "met" and not evidence:
+                raise CognitionUsageError(
+                    "cognition_criteria_invalid",
+                    f"{cid}: 调用方声明 met 但未提供依据（evidence），"
+                    "不能用未证实状态换取 pass")
         row = {"id": cid, "text": text}
-        if status:
-            row["status"] = status
+        for field, value in (("status", status), ("owner", owner),
+                             ("check", check), ("evidence", evidence)):
+            if value:
+                row[field] = value
         rows.append(row)
     if not rows:
         raise CognitionUsageError("cognition_criteria_missing",
@@ -1766,11 +1849,23 @@ def validate_criteria(criteria: list[dict] | None) -> list[dict]:
 
 
 def criteria_identity(criteria: list[dict] | None) -> str:
-    """条件清单的稳定摘要（复用键与记录核对都用它）。"""
-    rows = [[str(item.get("id") or "").strip(),
-             str(item.get("text") or item.get("description") or "").strip(),
-             str(item.get("status") or "").strip().lower()]
-            for item in criteria or [] if isinstance(item, dict)]
+    """条件清单的稳定摘要（复用键与记录核对都用它）。
+
+    只在字段存在时追加 owner/check/evidence：历史清单只有 id/text/status，
+    重算结果与旧 request_key 保持一致。
+    """
+    rows = []
+    for item in criteria or []:
+        if not isinstance(item, dict):
+            continue
+        row = [str(item.get("id") or "").strip(),
+               str(item.get("text") or item.get("description") or "").strip(),
+               str(item.get("status") or "").strip().lower()]
+        for field in ("owner", "check", "evidence"):
+            value = str(item.get(field) or "").strip()
+            if value:
+                row.append(value if field != "owner" else value.lower())
+        rows.append(row)
     return hashlib.sha256(
         _canonical_text(rows).encode("utf-8")).hexdigest()
 
@@ -2064,13 +2159,23 @@ def build_prompt(materials: str, *, mode: str = "CONSULT",
             "## 裁定要求",
             "",
             "逐项对照强制完成条件给出 met/not_met/unverified；`criteria` 必须与上方条件"
-            "清单逐一对应（不增、不减、不重复），每项都要写依据；判断候选身份与证据是否"
-            "一致；非阻塞建议不得单独阻止 pass。",
+            "清单逐一对应（不增、不减、不重复），每项都要写依据。标注 owner=tool 的条件"
+            "由工具核销，按材料给出的工具事实采信；owner=executor 的条件以调用方状态为准；"
+            "其余条件由你判断。判断候选身份与证据是否一致；非阻塞建议不得单独阻止 pass。",
+            "",
+            "**先核销历史，再找新问题**：材料若给出上一轮 findings，用 `history` 逐条给出"
+            " resolved / open / unverifiable / reopened；reopened 必须写明本轮新证据，"
+            "没有新证据不得重开。旧问题已解决且没有新缺陷时，允许零新发现直接 pass。",
+            "",
+            "**finding 必须分类**：只有 `kind=defect` 或 `kind=evidence_gap` 的"
+            " blocking/major 发现会影响裁定；`process` / `improvement` / `limitation`"
+            " 不阻止 pass。评审自身身份、fallback、reply_sha256 与候选回显由工具核销，"
+            "不要写成要求下一轮证明的 finding。",
             "",
             "**一次评审给全**：请在本次回复里一次性给出裁定、全部发现与全部下一步，"
             "不要把这份材料已经能判断的问题留到下一轮“逐步发现”。只有材料本身缺少"
-            "可供独立核验的原始件时，才把它写进 `unverified` 并明确指出缺什么，"
-            "不得据此推断“已验证”，也不得据此虚构 blocking 之外的新证据。",
+            "可供独立核验的原始件时，才把它写进 `not_verified` 或 `evidence_gap` 并"
+            "明确指出缺什么，不得据此推断“已验证”，也不得据此虚构 blocking 之外的新证据。",
             "",
             REVIEW_OUTPUT_CONTRACT,
             "",
@@ -2105,7 +2210,9 @@ def build_prompt(materials: str, *, mode: str = "CONSULT",
         "",
         "## 输出要求",
         "",
-        "给出针对本次问题的判断、依据与明确的下一步执行指令；未知项写入 unverified。"
+        "给出针对本次问题的判断、依据与明确的下一步执行指令；有推荐方案时用 `solution`"
+        " 给出可执行单元（优先级/动作/机制/边界/验收信号/失败处理），材料未问但影响"
+        "目标的问题写进 `discoveries`；未知项写入 `evidence_gaps`。"
         "你的输出是认知输入，由 ZCode 主 agent 决定是否采纳以及如何实现。",
         "",
         consult_output_contract(resolved_type, needs_comparison=compare),
@@ -2239,17 +2346,22 @@ CONSULT_FIELD_DOCS = {
 # 一致。v1 的 judgment/strategy/alternatives/next_steps 等旧字段仍可解析，但只用于
 # 重放 11.5.0 之前的记录。
 CONSULT_V5_FIELDS = ("assessment", "root_cause", "challenges", "options",
-                     "recommendation", "risks", "evidence_gaps",
-                     "next_actions", "user_decision")
+                     "recommendation", "solution", "discoveries", "risks",
+                     "evidence_gaps", "next_actions", "user_decision")
 CONSULT_V5_TEXT_FIELDS = ("assessment", "root_cause", "recommendation")
-CONSULT_V5_LIST_FIELDS = ("challenges", "options", "risks", "evidence_gaps",
-                          "next_actions", "user_decision")
+CONSULT_V5_LIST_FIELDS = ("challenges", "options", "solution", "discoveries",
+                          "risks", "evidence_gaps", "next_actions",
+                          "user_decision")
 CONSULT_V5_FIELD_DOCS = {
     "assessment": "独立判断（一句话结论）",
-    "root_cause": "根因及依据（依据不足时写“材料不足以判断根因”并说明缺什么）",
+    "root_cause": "根因、依据与置信度（依据不足时写“材料不足以判断根因”并说明缺什么）",
     "challenges": "对现有假设、方案与证据的挑战",
     "options": "可行方案及收益、代价（需要比较时至少两项）",
     "recommendation": "推荐方案及理由",
+    "solution": ("推荐方案的可执行单元（P0/P1/P2｜动作｜机制或目标｜边界｜验收信号｜"
+                 "失败处理）；有推荐方案时应给出"),
+    "discoveries": ("材料未问但影响目标的高影响问题（问题｜依据｜影响｜建议动作）；"
+                    "最多 3 条，材料没有的事实不得猜测"),
     "risks": "潜在风险、隐含依赖与可能遗漏",
     "evidence_gaps": "尚未验证的事项及缺哪份原始件（NOT_VERIFIED）",
     "next_actions": "建议 ZCode 采取的可执行、可验证的下一步",
@@ -2444,7 +2556,8 @@ def consult_output_contract(problem_type: str = "", needs_comparison=None,
         f"## 输出契约（CONSULT_RESPONSE / {label}）",
         "",
         "只输出**单个 JSON 对象**（可放在一个 ```json 围栏内），不要附加任何叙述；"
-        "字段名与 CONSULT_RESPONSE 九项一致。",
+        "字段名与 CONSULT_RESPONSE 核心九项一致（`solution` / `discoveries` 是本次"
+        "扩展的可选字段：有推荐方案或主动发现时必须使用，没有则省略或给空数组）。",
         "",
         "- `schema`: 固定为 `copilot-sol-consult/v2`",
         "",
@@ -2466,7 +2579,10 @@ def consult_output_contract(problem_type: str = "", needs_comparison=None,
         "- 判断要区分事实（材料中已采集/已核对）、执行报告（REPORTED）、推断（INFERENCE）"
         "与未知（NOT_VERIFIED）；未知项写进 `evidence_gaps`。",
         "- 简单问题直接给 `assessment` 与 `next_actions` 即可；复杂问题按需补充根因、"
-        "方案、风险与证据缺口，不为满足格式编造内容。",
+        "方案、风险与证据缺口，不为满足格式编造内容。有推荐方案时，用 `solution` 给出"
+        "按优先级排序的可执行单元（动作/机制/边界/验收信号/失败处理）。",
+        "- 材料没有问、但会影响目标或验收的高影响问题写进 `discoveries`（最多 3 条，"
+        "每条带材料依据）；没有就省略，不要为显示主动性编造问题。",
         "- 回答篇幅与问题规模匹配：不要为填满九项扩写，也不要复述材料原文；"
         "结论先行，依据只写支撑判断所必需的部分。",
         "- 根因无法判断时写“材料不足以判断根因”，并在 `evidence_gaps` 说明缺什么证据；"
@@ -2487,9 +2603,14 @@ REVIEW_RESPONSE 九项一致：
 - `status`（必填）：`pass` / `partial` / `blocked` 之一
 - `summary`：裁定理由摘要
 - `review_scope`（字符串数组）：实际审查的范围（REVIEW_SCOPE）
+- `history`（对象数组，可选）：上一轮 finding 的核销结果
+  `{"id": "F1", "status": "resolved|open|unverifiable|reopened", "basis": "本轮依据"}`；
+  `reopened` 必须在 `basis` 写明本轮新证据，没有新证据不得重开
 - `criteria`（对象数组，必填）：**与上方条件清单逐项对应**，
   `{"id": "C1", "status": "met|not_met|unverified", "evidence": "依据"}`
-- `findings`（对象数组）：`{"id": "F1", "severity": "blocking|major|minor|info", "file": "...", "line": 0, "summary": "...", "evidence": "...", "suggestion": "...", "impact": "blocking 时的影响", "release_conditions": ["解除条件"]}`
+- `findings`（对象数组）：`{"id": "F1", "kind": "defect|evidence_gap|process|improvement|limitation", "severity": "blocking|major|minor|info", "file": "...", "line": 0, "summary": "...", "evidence": "...", "suggestion": "...", "impact": "blocking 时的影响", "release_conditions": ["解除条件"]}`；
+  只有 `defect` / `evidence_gap` 的 blocking/major 会影响裁定，`process` /
+  `improvement` / `limitation` 不阻止 pass
 - `must_fix`（字符串数组，MUST_FIX）：`partial` 时**必须**给出可执行修复方向；`blocked` 时必须列出需要用户决定或提供的事项
 - `recommendations`（字符串数组）：不阻塞的建议（minor/info 级优化）
 - `not_verified`（字符串数组，NOT_VERIFIED）：无法验证的事项
@@ -2498,13 +2619,15 @@ REVIEW_RESPONSE 九项一致：
 
 硬性要求：`criteria` 不得漏项、重复或出现清单外的 id，**每项都要写依据**；
 `summary` 与 `review_scope` 必须非空；`partial` 必须有 `must_fix`（包括由 pass 降级而来的
-partial）；`blocked` 必须有 blocking 发现，且同时写明摘要、材料依据、`impact`（影响）与
-`release_conditions`（缺任一项即拒绝消费）。`MODEL_IDENTITY` 由调用工具按上游回显记录
-（requested_model / actual_model / fallback / reply_sha256），不要自己声称模型身份。
+partial）；`blocked` 必须有 `kind` 为 defect/evidence_gap 的 blocking 发现，且同时写明
+摘要、材料依据、`impact`（影响）与 `release_conditions`（缺任一项即拒绝消费）。
+`MODEL_IDENTITY` 由调用工具按上游回显记录（requested_model / actual_model / fallback /
+reply_sha256），不要自己声称模型身份；也不要要求下一轮“核销本轮评审身份”。
 不把评审范围外的建议升级为 MUST_FIX；非阻塞建议写进 `recommendations`。
-判定口径：所有强制完成条件 met、证据适用于该候选、无 blocking/major 实质缺陷才可
-`pass`；`minor`/`info` 建议与 `recommendations` 不阻止 pass；存在可行修复路径时用
-`partial`；只有缺少授权/决策、必要资源不可得或真实外部限制且无安全替代时才 `blocked`。
+判定口径：所有强制完成条件 met、证据适用于该候选、无 blocking/major 的 defect 或
+evidence_gap 才可 `pass`；`minor`/`info`、`process`/`improvement`/`limitation` 与
+`recommendations` 不阻止 pass；存在可行修复路径时用 `partial`；只有缺少授权/决策、
+必要资源不可得或真实外部限制且无安全替代时才 `blocked`。
 **状态词只用 PASS / PARTIAL / BLOCKED**，`continue`、`accept` 等旧词不再被接受为独立状态。
 
 能力边界（先说明再裁定）：你是零工具、单轮评审者，不能执行命令、读取仓库、重算
@@ -2738,7 +2861,138 @@ def _criteria_normalize(value: object) -> list[dict]:
     return rows
 
 
-def normalize_review(data: dict, *, expected_ids: list[str] | None = None) -> dict:
+def _history_normalize(value: object) -> list[dict]:
+    """历史问题核销：resolved / open / unverifiable / reopened。
+
+    `reopened` 必须给出本轮新证据（basis）；没有依据的重开会在下一轮把已修复问题
+    再次变成 MUST_FIX，正是评审循环的直接来源。
+    """
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise CognitionResponseError("cognition_history_invalid",
+                                     "history 必须是对象数组")
+    rows: list[dict] = []
+    for index, item in enumerate(value, start=1):
+        if not isinstance(item, dict):
+            raise CognitionResponseError("cognition_history_invalid",
+                                         f"history 第 {index} 项不是对象")
+        hid = _text(item.get("id"))
+        if not hid:
+            raise CognitionResponseError("cognition_history_invalid",
+                                         f"history 第 {index} 项缺少 id")
+        status = _text(item.get("status")).lower()
+        if status not in HISTORY_STATUSES:
+            raise CognitionResponseError(
+                "cognition_history_invalid",
+                f"{hid}: status={status!r} 不在 {HISTORY_STATUSES}")
+        basis = _text(item.get("basis"))
+        if status == "reopened" and not basis:
+            raise CognitionResponseError(
+                "cognition_history_invalid",
+                f"{hid}: reopened 必须在 basis 写明本轮新证据；没有新证据不得重开。")
+        rows.append({"id": hid, "status": status, "basis": basis})
+    return rows
+
+
+def _criteria_problems(rows: list[dict], expected_ids: list[str] | None,
+                       *, evidence_exempt_ids: set[str] | None = None) -> list[str]:
+    """条件对账：漏项/重复/未知 id/空依据都会让“全部 met”变得不可信。
+
+    工具核销与调用方状态类条件的依据来自工具/调用方，不由模型提供，因此对它们
+    豁免“无依据”检查；漏项、重复与清单外 id 仍然照常拒绝。
+    """
+    problems: list[str] = []
+    exempt = {str(item).casefold() for item in evidence_exempt_ids or ()}
+    seen: set[str] = set()
+    for row in rows:
+        key = str(row.get("id") or "").casefold()
+        if key in seen:
+            problems.append(f"criterion-duplicated:{row.get('id')}")
+        seen.add(key)
+        if key not in exempt and not _text(row.get("evidence")):
+            problems.append(f"criterion-without-evidence:{row.get('id')}")
+    expected = [str(item).strip() for item in expected_ids or [] if str(item).strip()]
+    if expected:
+        expected_keys = {item.casefold(): item for item in expected}
+        for row in rows:
+            if str(row.get("id") or "").casefold() not in expected_keys:
+                problems.append(f"criterion-unknown:{row.get('id')}")
+        for want in expected:
+            if want.casefold() not in seen:
+                problems.append(f"criterion-missing:{want}")
+    if not rows:
+        problems.append("criteria-empty")
+    return problems
+
+
+def apply_criteria_ownership(result: dict, requested: list[dict] | None, *,
+                             identity_valid: bool | None = None,
+                             candidate_echo_ok: bool | None = None,
+                             candidate_drift: bool = False) -> dict:
+    """按条件归属覆盖模型自报状态，使评审时不可得的条件由有权方裁定。
+
+    - `tool`：评审身份/候选绑定只能由工具在调用期核销。身份有效且无漂移记 met，
+      候选回显不一致或调用期间漂移记 not_met，其余记 unverified。模型状态保留在
+      `model_status`，但不再参与裁定。
+    - `executor`：调用方持有原始事实，以调用方状态与依据为准；模型状态仅留痕。
+    - `model`（默认）：保留模型判断，行为与历史一致。
+
+    条件问题清单在覆盖后重算：工具/调用方补上的依据参与“无依据”检查，模型漏项、
+    重复与清单外 id 仍照常拒绝。
+    """
+    rows = [item for item in requested or [] if isinstance(item, dict)]
+    by_id = {str(item.get("id") or "").casefold(): item for item in rows}
+    reconciled: list[dict] = []
+    for row in result.get("criteria") or []:
+        if not isinstance(row, dict):
+            continue
+        source = by_id.get(str(row.get("id") or "").casefold(), {})
+        owner = str(source.get("owner") or "model").strip().lower()
+        check = str(source.get("check") or "").strip().lower()
+        new = dict(row)
+        new["owner"] = owner
+        if owner == "executor":
+            declared = str(source.get("status") or "").strip().lower()
+            new["model_status"] = row.get("status")
+            new["status"] = (declared if declared in CRITERION_STATUSES
+                             else "unverified")
+            if source.get("evidence"):
+                new["evidence"] = str(source["evidence"])
+        elif owner == "tool":
+            new["model_status"] = row.get("status")
+            if check:
+                new["check"] = check
+            if check == "review_identity":
+                ok = bool(identity_valid) and not candidate_drift
+                new["status"] = "met" if ok else "unverified"
+                new["evidence"] = (
+                    "tool-attested: requested_model==actual_model, fallback=false"
+                    if ok else
+                    "tool-attested: 主模型身份无效、发生兜底或调用期间现场漂移")
+            elif check == "candidate_binding":
+                ok = bool(candidate_echo_ok) and not candidate_drift
+                new["status"] = "met" if ok else "not_met"
+                new["evidence"] = (
+                    "tool-attested: 回复候选回显与请求候选一致"
+                    if ok else
+                    "tool-attested: 候选回显不符或调用期间候选漂移")
+            else:
+                new["status"] = "unverified"
+                new["evidence"] = "tool-attested: 未实现的检查项"
+        reconciled.append(new)
+    result["criteria"] = reconciled
+    result["criteria_problems"] = _criteria_problems(
+        reconciled, [str(item.get("id") or "") for item in rows],
+        evidence_exempt_ids={str(item.get("id") or "").casefold()
+                             for item in rows
+                             if str(item.get("owner") or "").lower()
+                             in ("tool", "executor")})
+    return result
+
+
+def normalize_review(data: dict, *, expected_ids: list[str] | None = None,
+                     expected_criteria: list[dict] | None = None) -> dict:
     """校验并归一化 FINAL REVIEW 输出，并对 pass 做确定性 fail-closed 收窄。
 
     - 状态只能是 partial / pass / blocked（旧 CONTINUE 读取时归一为 partial）；
@@ -2794,6 +3048,13 @@ def normalize_review(data: dict, *, expected_ids: list[str] | None = None) -> di
         if severity not in SEVERITIES:
             raise CognitionResponseError("cognition_severity_invalid",
                                          f"{item.get('id') or index}: {severity!r}")
+        # 历史回复没有 kind：按 defect 读取，保持当时的判定口径（major 一律阻止 pass）。
+        # 新回复可用 kind 区分候选缺陷、证据缺口与流程要求。
+        kind = _text(item.get("kind")).lower() or "defect"
+        if kind not in FINDING_KINDS:
+            raise CognitionResponseError(
+                "cognition_finding_kind_invalid",
+                f"{item.get('id') or index}: kind={kind!r} 不在 {FINDING_KINDS}")
         finding_id = _text(raw_id).upper() or f"F{index}"
         if finding_id in used_ids:
             suffix = 1
@@ -2805,6 +3066,7 @@ def normalize_review(data: dict, *, expected_ids: list[str] | None = None) -> di
         used_ids.add(finding_id)
         findings.append({
             "id": finding_id,
+            "kind": kind,
             "severity": severity,
             "file": _optional_string(item, "file", finding_id),
             "line": _line(item.get("line")),
@@ -2817,6 +3079,7 @@ def normalize_review(data: dict, *, expected_ids: list[str] | None = None) -> di
         })
     findings.sort(key=lambda item: SEVERITIES.index(item["severity"]))
     criteria = _criteria_normalize(data.get("criteria"))
+    history = _history_normalize(data.get("history"))
     # MUST_FIX 与 next_actions 是同一件事：v2 用 V5.4 名字，v1 用旧名字；
     # 记录里两个键都保留，报告与下游都读得到。
     if contract == "v2":
@@ -2837,37 +3100,29 @@ def normalize_review(data: dict, *, expected_ids: list[str] | None = None) -> di
         recommendations = None
 
     # 条件对账：漏项/重复/未知 id/空依据都会让“全部 met”变得不可信。
-    criteria_problems: list[str] = []
-    seen: set[str] = set()
-    for row in criteria:
-        key = row["id"].casefold()
-        if key in seen:
-            criteria_problems.append(f"criterion-duplicated:{row['id']}")
-        seen.add(key)
-        if not row["evidence"]:
-            criteria_problems.append(f"criterion-without-evidence:{row['id']}")
-    expected = [str(item).strip() for item in expected_ids or [] if str(item).strip()]
-    if expected:
-        expected_keys = {item.casefold(): item for item in expected}
-        for row in criteria:
-            if row["id"].casefold() not in expected_keys:
-                criteria_problems.append(f"criterion-unknown:{row['id']}")
-        for want in expected:
-            if want.casefold() not in seen:
-                criteria_problems.append(f"criterion-missing:{want}")
-    if not criteria:
-        criteria_problems.append("criteria-empty")
+    expected_rows = [item for item in expected_criteria or []
+                     if isinstance(item, dict)]
+    if expected_rows:
+        expected_ids = [str(item.get("id") or "") for item in expected_rows
+                        if item.get("id")] or expected_ids
+    non_model = {str(item.get("id") or "").casefold(): item
+                 for item in expected_rows
+                 if str(item.get("owner") or "").lower() in ("tool", "executor")}
+    criteria_problems = _criteria_problems(
+        criteria, expected_ids, evidence_exempt_ids=set(non_model))
 
     if verdict == "blocked":
         blocking = [item for item in findings
                     if item["severity"] == "blocking"
+                    and item["kind"] in FINDING_KINDS_BLOCKING
                     and item["summary"] and item["evidence"] and item["impact"]
                     and item["release_conditions"]]
         if not blocking:
             raise CognitionResponseError(
                 "cognition_review_incomplete",
-                "BLOCKED 必须给出 blocking 发现，并同时写明问题摘要、材料依据、影响与"
-                "解除条件（release_conditions）；缺任一项即拒绝消费。")
+                "BLOCKED 必须给出 kind=defect/evidence_gap 的 blocking 发现，并同时写明"
+                "问题摘要、材料依据、影响与解除条件（release_conditions）；"
+                "process 类要求不能用来判 blocked，缺任一项即拒绝消费。")
         if not next_actions:
             raise CognitionResponseError(
                 "cognition_review_incomplete",
@@ -2882,13 +3137,29 @@ def normalize_review(data: dict, *, expected_ids: list[str] | None = None) -> di
             "review_scope 为空：终审必须写明实际审查的范围（改了哪些文件/路径）。")
 
     adjusted: list[str] = []
+    # 只有候选缺陷与证据缺口能阻止 pass；process（评审流程/后续动作要求）、
+    # improvement、limitation 不参与硬化，从机制上消除“评审自身身份未核销”
+    # 这类自指条件造成的永久 partial。
     hardened = [item["id"] for item in findings
-                if item["severity"] in ("blocking", "major")]
+                if item["severity"] in ("blocking", "major")
+                and item["kind"] in FINDING_KINDS_BLOCKING]
+
+    def _verdict_status(row: dict) -> str:
+        """裁定用的条件状态：工具/调用方拥有的条件不采信模型自报。"""
+        source = non_model.get(str(row.get("id") or "").casefold())
+        if source is None:
+            return str(row.get("status") or "")
+        if str(source.get("owner") or "").lower() == "tool":
+            # 工具核销：身份或候选绑定失败会使 ruling_valid=false，不靠 verdict 表达。
+            return "met"
+        declared = str(source.get("status") or "").strip().lower()
+        return declared if declared in CRITERION_STATUSES else "unverified"
+
     if verdict == "pass":
         if criteria_problems:
             verdict = "partial"
             adjusted.append("pass_with_criteria_problems")
-        elif any(item["status"] != "met" for item in criteria):
+        elif any(_verdict_status(item) != "met" for item in criteria):
             verdict = "partial"
             adjusted.append("pass_with_unmet_or_unverified_criteria")
         if hardened:
@@ -2907,6 +3178,7 @@ def normalize_review(data: dict, *, expected_ids: list[str] | None = None) -> di
         "scope": _string_list(scope, "review_scope"),
         "criteria": criteria,
         "criteria_problems": criteria_problems,
+        "history": history,
         "findings": findings,
         "unverified": _string_list(not_verified, "not_verified"),
         "residual_risks": _string_list(data.get("residual_risks"),
@@ -2926,12 +3198,14 @@ def normalize_review(data: dict, *, expected_ids: list[str] | None = None) -> di
 
 
 def parse_review_output(text: str,
-                        expected_ids: list[str] | None = None) -> dict:
+                        expected_ids: list[str] | None = None,
+                        *, expected_criteria: list[dict] | None = None) -> dict:
     cleaned = str(text or "").lstrip("\ufeff").strip()
     if not cleaned:
         raise CognitionResponseError("cognition_output_empty", "输出为空")
     return normalize_review(_parse_json_text(cleaned, REVIEW_SCHEMAS),
-                            expected_ids=expected_ids)
+                            expected_ids=expected_ids,
+                            expected_criteria=expected_criteria)
 
 def _no_duplicates(pairs):
     seen = {}
@@ -3301,7 +3575,7 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
              timeout: float, transport, api_key: str | None,
              base_url: str | None, instructions: str,
              max_output_tokens: int | None, effort: str,
-             expected_criteria: list[str] | None = None,
+             expected_criteria: list[dict] | None = None,
              problem_type: str = "",
              needs_comparison: bool | None = None,
              journal_hook=None) -> dict:
@@ -3505,7 +3779,8 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
     text_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
     try:
         if resolved_mode == "REVIEW":
-            parsed = parse_review_output(text, expected_ids=expected_criteria)
+            parsed = parse_review_output(
+                text, expected_criteria=expected_criteria)
         else:
             resolved_type = problem_type or GENERAL_CONSULT_TYPE
             parsed = parse_consult_output(
@@ -3622,7 +3897,7 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
                 "cognition_candidate_missing",
                 "最终裁定必须绑定候选身份（candidate_sha256）；未提供候选，未发送请求。")
         criteria = validate_criteria(criteria)
-        expected_criteria = [item["id"] for item in criteria]
+        expected_criteria = list(criteria)
     prompt = build_prompt(materials, mode=resolved_mode, question=question,
                           candidate=candidate, criteria=criteria,
                           context=context,
@@ -3721,9 +3996,12 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
         result["candidate"] = candidate
         result["candidate_sha256"] = expected
         # 保存原请求清单：事后复核要以“当时的条件”重放原文，而不是只比存储字段。
+        # owner/check/evidence 一并保存：工具核销与调用方状态必须能按原请求重算。
         result["criteria_requested"] = [
-            {"id": item["id"], "text": item.get("text") or "",
-             "status": item.get("status") or ""} for item in criteria or []]
+            {key: item[key] for key in
+             ("id", "text", "status", "owner", "check", "evidence")
+             if item.get(key)}
+            for item in criteria or []]
     elif candidate:
         result["candidate"] = candidate
         result["candidate_sha256"] = str(
@@ -3735,6 +4013,11 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
         and _text(result.get("requested_model")) == _text(result.get("actual_model"))
         and not result.get("fallback_used"))
     result["identity_valid"] = identity_valid
+    if resolved_mode == "REVIEW":
+        # 候选回显在上面的分支已核对；身份也就绪。工具核销类条件在这里按工具事实
+        # 落定，调用方状态类条件以调用方为准，模型自报状态只留痕。
+        apply_criteria_ownership(result, criteria, identity_valid=identity_valid,
+                                 candidate_echo_ok=True, candidate_drift=False)
     # 中性身份块：新记录统一写 `model_identity`，不再把任何模型的结果称作 SOL 角色；
     # 历史记录里的 `SOL_IDENTITY` 概念按旧名继续可读（见 record_problem）。
     result["model_identity"] = {
@@ -3967,25 +4250,64 @@ def record_problem(record: dict, *, candidate: dict | None = None,
         # 用记录里的 criteria_requested 重放；重放得到的绑定问题还要和记录逐条
         # 对账，不能直接采信记录里写的 criteria_problems。
         if raw_digest:
+            identity_ok_early = bool(
+                requested and requested == actual
+                and record.get("fallback_used") is False)
             try:
                 reparsed = parse_review_output(
-                    reply_text, expected_ids=requested_ids or None)
+                    reply_text, expected_criteria=requested_rows or None)
             except CognitionError as exc:
                 problems.append(
                     f"reply-not-parseable:{str(getattr(exc, 'code', '') or exc)}")
                 reparsed = None
             if reparsed is not None:
+                parsed_echo = str(reparsed.get("candidate_sha256_echo") or "")
+                # 条件归属必须在重放阶段按同一规则重新落定，否则“记录里工具核销
+                # 为 met”无法从原文与工具事实复算出来。
+                apply_criteria_ownership(
+                    reparsed, requested_rows,
+                    identity_valid=identity_ok_early,
+                    candidate_echo_ok=(parsed_echo
+                                       == str(record.get("candidate_sha256") or "")),
+                    candidate_drift=bool(record.get("candidate_drift")))
                 if reparsed["verdict"] != verdict:
                     problems.append("verdict-not-derived-from-reply")
-                recorded = [(str(item.get("id") or ""),
-                             str(item.get("status") or ""),
-                             str(item.get("evidence") or ""))
-                            for item in record.get("criteria") or []]
-                replayed = [(row["id"], row["status"], row["evidence"])
-                            for row in reparsed["criteria"]]
+                recorded_rows = [item for item in record.get("criteria") or []
+                                 if isinstance(item, dict)]
+                # 新记录保存了归属与模型自报状态；历史记录只有 id/status/evidence，
+                # 按旧三元组逐字比较。
+                extended = any("owner" in item for item in recorded_rows)
+                if extended:
+                    recorded = [(str(item.get("id") or ""),
+                                 str(item.get("status") or ""),
+                                 str(item.get("evidence") or ""),
+                                 str(item.get("owner") or ""),
+                                 str(item.get("check") or ""),
+                                 str(item.get("model_status") or ""))
+                                for item in recorded_rows]
+                    replayed = [(row["id"], row["status"], row["evidence"],
+                                 row.get("owner", ""), row.get("check", ""),
+                                 row.get("model_status", ""))
+                                for row in reparsed["criteria"]]
+                else:
+                    recorded = [(str(item.get("id") or ""),
+                                 str(item.get("status") or ""),
+                                 str(item.get("evidence") or ""))
+                                for item in recorded_rows]
+                    replayed = [(row["id"], row["status"], row["evidence"])
+                                for row in reparsed["criteria"]]
                 if recorded != replayed:
                     # 只比 id 不够：同一 id 被改写状态或依据，就等于改写了结论。
                     problems.append("criteria-not-derived-from-reply")
+                if "history" in record and [
+                        (str(item.get("id") or ""),
+                         str(item.get("status") or ""),
+                         str(item.get("basis") or ""))
+                        for item in record.get("history") or []
+                        if isinstance(item, dict)] != [
+                        (item["id"], item["status"], item["basis"])
+                        for item in reparsed.get("history") or []]:
+                    problems.append("history-not-derived-from-reply")
                 replayed_problems = [str(item)
                                      for item in reparsed["criteria_problems"]]
                 if replayed_problems != stored_problems:

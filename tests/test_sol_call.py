@@ -1408,5 +1408,163 @@ class ConsultQualityTests(unittest.TestCase):
         self.assertEqual(parsed["quality_hints"], ["evidence-gaps-absent"])
 
 
+class ReviewProblemSolvingTests(unittest.TestCase):
+    """评审只对候选缺陷与证据缺口负责；流程要求不再制造永久 partial。"""
+
+    def _pass_data(self, **findings) -> dict:
+        data = json.loads(json.dumps(REVIEW_OK))
+        data["findings"] = list(findings.get("findings") or [])
+        return data
+
+    def test_process_major_finding_does_not_block_pass(self):
+        data = self._pass_data(findings=[{
+            "id": "F1", "kind": "process", "severity": "major",
+            "summary": "评审身份应在响应后核销"}])
+        parsed = SC.normalize_review(data)
+        self.assertEqual(parsed["verdict"], "pass")
+        self.assertEqual(parsed["verdict_adjusted"], [])
+
+    def test_improvement_and_limitation_do_not_block_pass(self):
+        data = self._pass_data(findings=[
+            {"id": "F1", "kind": "improvement", "severity": "major",
+             "summary": "可选优化"},
+            {"id": "F2", "kind": "limitation", "severity": "blocking",
+             "summary": "已知范围限制"}])
+        self.assertEqual(SC.normalize_review(data)["verdict"], "pass")
+
+    def test_defect_major_still_blocks_pass(self):
+        data = self._pass_data(findings=[{
+            "id": "F1", "kind": "defect", "severity": "major",
+            "summary": "真实缺陷"}])
+        data["next_actions"] = ["修复 F1"]
+        parsed = SC.normalize_review(data)
+        self.assertEqual(parsed["verdict"], "partial")
+
+    def test_evidence_gap_major_still_blocks_pass(self):
+        data = self._pass_data(findings=[{
+            "id": "F1", "kind": "evidence_gap", "severity": "major",
+            "summary": "缺原始测试输出"}])
+        data["next_actions"] = ["补原始测试输出"]
+        self.assertEqual(SC.normalize_review(data)["verdict"], "partial")
+
+    def test_missing_kind_defaults_to_defect_for_history_compatibility(self):
+        data = self._pass_data(findings=[{
+            "id": "F1", "severity": "major", "summary": "历史回复无 kind"}])
+        data["next_actions"] = ["修复 F1"]
+        parsed = SC.normalize_review(data)
+        self.assertEqual(parsed["findings"][0]["kind"], "defect")
+        self.assertEqual(parsed["verdict"], "partial")
+
+    def test_unknown_kind_rejected(self):
+        data = self._pass_data(findings=[{
+            "id": "F1", "kind": "nitpick", "severity": "minor",
+            "summary": "x"}])
+        with self.assertRaises(SC.CognitionResponseError) as ctx:
+            SC.normalize_review(data)
+        self.assertEqual(ctx.exception.code, "cognition_finding_kind_invalid")
+
+    def test_blocked_requires_defect_or_evidence_gap(self):
+        data = self._pass_data(findings=[{
+            "id": "F1", "kind": "process", "severity": "blocking",
+            "summary": "流程未完成", "evidence": "材料", "impact": "无法收口",
+            "release_conditions": ["完成核销"]}])
+        data["verdict"] = "blocked"
+        data["next_actions"] = ["完成核销"]
+        with self.assertRaises(SC.CognitionResponseError):
+            SC.normalize_review(data)
+
+    def test_history_is_normalized(self):
+        data = self._pass_data()
+        data["history"] = [{"id": "F1", "status": "resolved",
+                            "basis": "本轮测试已覆盖"}]
+        parsed = SC.normalize_review(data)
+        self.assertEqual(parsed["history"], [{
+            "id": "F1", "status": "resolved", "basis": "本轮测试已覆盖"}])
+
+    def test_reopened_history_requires_new_basis(self):
+        data = self._pass_data()
+        data["history"] = [{"id": "F1", "status": "reopened", "basis": ""}]
+        with self.assertRaises(SC.CognitionResponseError) as ctx:
+            SC.normalize_review(data)
+        self.assertEqual(ctx.exception.code, "cognition_history_invalid")
+
+    def test_tool_owned_criterion_is_not_judged_by_model(self):
+        criteria = [{"id": "C1", "text": "评审身份已核销",
+                     "owner": "tool", "check": "review_identity"}]
+        data = self._pass_data()
+        data["criteria"] = [{"id": "C1", "status": "unverified",
+                             "evidence": ""}]
+        parsed = SC.normalize_review(data, expected_criteria=criteria)
+        # 模型说 unverified 不阻止 pass：这一项只能由工具核销；模型也没有提供依据，
+        # 但工具会补上，因此不产生“无依据”问题。
+        self.assertEqual(parsed["verdict"], "pass")
+        self.assertEqual(parsed["criteria_problems"], [])
+        SC.apply_criteria_ownership(parsed, criteria, identity_valid=True,
+                                    candidate_echo_ok=True)
+        self.assertEqual(parsed["criteria"][0]["status"], "met")
+        self.assertEqual(parsed["criteria"][0]["model_status"], "unverified")
+
+    def test_tool_owned_identity_failure_marks_unverified(self):
+        criteria = [{"id": "C1", "text": "评审身份已核销",
+                     "owner": "tool", "check": "review_identity"}]
+        data = self._pass_data()
+        data["criteria"] = [{"id": "C1", "status": "met",
+                             "evidence": "模型声称"}]
+        parsed = SC.normalize_review(data, expected_criteria=criteria)
+        SC.apply_criteria_ownership(parsed, criteria, identity_valid=False,
+                                    candidate_echo_ok=True)
+        self.assertEqual(parsed["criteria"][0]["status"], "unverified")
+
+    def test_executor_owned_criterion_uses_declared_status(self):
+        criteria = [{"id": "C1", "text": "真实产品效果已证明",
+                     "owner": "executor", "status": "not_met",
+                     "evidence": "任务边界禁止改业务项目"}]
+        data = self._pass_data()
+        data["criteria"] = [{"id": "C1", "status": "met",
+                             "evidence": "模型声称"}]
+        data["next_actions"] = ["按任务边界接受该限制"]
+        parsed = SC.normalize_review(data, expected_criteria=criteria)
+        self.assertEqual(parsed["verdict"], "partial")
+        SC.apply_criteria_ownership(parsed, criteria, identity_valid=True,
+                                    candidate_echo_ok=True)
+        self.assertEqual(parsed["criteria"][0]["status"], "not_met")
+        self.assertEqual(parsed["criteria"][0]["evidence"],
+                         "任务边界禁止改业务项目")
+
+    def test_criteria_identity_unchanged_without_ownership(self):
+        rows = [{"id": "C1", "text": "条件", "status": "met"}]
+        expected = hashlib.sha256(
+            SC._canonical_text([["C1", "条件", "met"]]).encode("utf-8")
+        ).hexdigest()
+        self.assertEqual(SC.criteria_identity(rows), expected)
+        owned = [dict(rows[0], owner="tool", check="review_identity")]
+        self.assertNotEqual(SC.criteria_identity(owned), expected)
+
+
+class PromptCapabilityTests(unittest.TestCase):
+    def test_review_prompt_requires_kinds_history_and_no_self_reference(self):
+        text = SC.REVIEW_INSTRUCTIONS
+        for marker in ("kind", "defect", "evidence_gap", "process", "history",
+                       "resolved", "reopened", "允许零新发现", "不得自指"):
+            self.assertIn(marker, text, marker)
+
+    def test_consult_prompt_requires_solution_units_and_discoveries(self):
+        text = SC.CONSULT_INSTRUCTIONS
+        for marker in ("DISCOVER", "ROOT CAUSE", "SOLUTION", "CONTINUOUS",
+                       "solution", "discoveries", "验收信号"):
+            self.assertIn(marker, text, marker)
+
+    def test_consult_accepts_solution_and_discoveries(self):
+        data = dict(V5_CONSULT_OK,
+                    solution=["P0｜改提示词｜消除自指｜只改评审协议｜"
+                              "process 不阻止 pass｜回滚提示词"],
+                    discoveries=["材料未问：13 轮记录未绑定历史｜材料只给汇总｜"
+                                 "无法判断重复率｜先做结构化重放"])
+        parsed = SC.parse_consult_output(
+            json.dumps(data, ensure_ascii=False), problem_type="general")
+        self.assertEqual(len(parsed["solution"]), 1)
+        self.assertEqual(len(parsed["discoveries"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

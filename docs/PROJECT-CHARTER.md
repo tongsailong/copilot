@@ -1,23 +1,23 @@
-# 项目章程：Copilot × ZCode 协作系统（v11.9.1）
+# 项目章程：Copilot × ZCode 协作系统（v11.10.0）
 
 本文件固定协作职责，不随阶段推进变化；能力与进度见 `ROADMAP.md`、`STATUS.md`。
 现行协作基线是用户要求、ChatGPT 自定义指令 V6.0 与用户级 `AGENTS.md` V11.1.0；本仓库不保存其
 副本、不维护版本映射，只按其中的接口字段适配（见 `SKILL.md` §1.1）。
 
-## 角色分工（v11.9.1）
+## 角色分工（v11.10.0）
 
 | 角色 | 负责 | 边界 |
 |---|---|---|
 | **用户** | **产品方向**、业务目标、优先级、重大取舍与**全部操作授权** | 最终业务接受权；授权只来自用户 |
 | **ChatGPT（用户侧）** | 在用户确定的产品方向内，负责需求与市场研究、产品与业务判断、目标与完成条件定义、方案与风险判断、传达用户已授予的授权，并按 PRODUCT ACCEPTANCE 七项（STATUS / TASK / CANDIDATE / ACCEPTANCE_RESULTS / EVIDENCE_ASSESSMENT / REMAINING / DECISION，参考结构）做产品验收；判断是否需要额外独立技术审查 | 不自行改变产品方向；不假装拥有本地执行能力；不包办工程技术步骤；产品验收不冒充测试或独立审查；GOAL / PRODUCT RULES / BOUNDARIES / ACCEPTANCE 四项按需使用，不强制固定模板 |
 | **ZCode 主代理** | **唯一工程执行者与技术决策主体**：自主整体规划、连续执行、现场调查、方案选择、实施、调试、测试、修复、验证、交付；对技术路线与结果负责；首次确认真实工程 PARTIAL 时按 V11.1.0 强制发起 Copilot CONSULT 并核验调用身份 | 不改变业务目标与规则；不扩大授权；高风险动作须授权；普通任务自主验证并整理工作回报 |
-| **Copilot（`gpt-6.3-astra`）** | 现场高级技术顾问与独立评审者：CONSULT（含 CHALLENGE）与可选 FINAL REVIEW；材料组织、候选与请求绑定、模型身份 / fallback / 推理强度核验、原始结果与 SHA-256 留存、重复调用去重由实现层完成 | 零工具、单轮；不执行工程、不接管技术决策、不写任务状态、不产生授权；不是审批节点；对 ZCode 发起的有效 CONSULT 请求不增加风险门槛或人工审批；不承担任务治理 |
+| **Copilot（`gpt-6.3-astra`）** | 高级问题解决顾问与按需独立评审者：CONSULT（主动发现、根因、可执行方案、CHALLENGE）与可选 FINAL REVIEW；材料组织、候选与请求绑定、模型身份 / fallback / 推理强度核验、原始结果与 SHA-256 留存、重复调用去重由实现层完成 | 零工具、单轮；不执行工程、不接管技术决策、不写任务状态、不产生授权；不是审批节点；对 ZCode 发起的有效 CONSULT 请求不增加风险门槛或人工审批；不承担任务治理 |
 
 **能力，不是角色**：
 
 | 能力 | 用途 | 边界 |
 |---|---|---|
-| **CONSULT** | 任意阶段的一次独立技术咨询：材料复用 ZCode 的工作回报，输出九项 CONSULT_RESPONSE（`assessment` / `root_cause` / `challenges` / `options` / `recommendation` / `risks` / `evidence_gaps` / `next_actions` / `user_decision`）；默认通用模式不按关键词分类、不强制备选；证据不足应写 `evidence_gaps`；篇幅与问题规模匹配 | 零工具、单轮、建议性；不执行工程、不接管技术决策、不写状态、不产生授权；不自动触发 REVIEW |
+| **CONSULT** | 任意阶段的一次独立技术咨询：材料复用 ZCode 的工作回报，输出九项 CONSULT_RESPONSE（`assessment` / `root_cause` / `challenges` / `options` / `recommendation` / `risks` / `evidence_gaps` / `next_actions` / `user_decision`）与可选 `solution` / `discoveries`；默认通用模式不按关键词分类、不强制备选；证据不足应写 `evidence_gaps`；篇幅与问题规模匹配 | 零工具、单轮、建议性；不执行工程、不接管技术决策、不写状态、不产生授权；不自动触发 REVIEW |
 | **CHALLENGE** | 技术挑战：挑战隐含假设、指出证据缺口与边界条件、反向论证、比较更简单的替代 | 是 CONSULT 的工作方式，复用同一次调用与 `challenges` 字段；不新增调用类型、审批阶段或门禁 |
 | **FINAL REVIEW（可选）** | 按需独立评审：用户明确要求（含 ChatGPT 转达的用户决定）时执行；其余由 ZCode 按实际风险与审查价值按需发起，风险线索不自动构成强制。以五段 REVIEW_REQUEST 绑定最终候选身份与完成条件，输出九项 REVIEW_RESPONSE（`status` / `review_scope` / `candidate` / `findings` / `must_fix` / `recommendations` / `not_verified` / `residual_risks` / `MODEL_IDENTITY`；历史键名 `SOL_IDENTITY` 仍可读），只出 `PASS`/`PARTIAL`/`BLOCKED` | 不是普通任务默认门禁；未发起即无 Copilot 裁定；不替代测试/构建/真机证据；`PASS` 不产生 COMMIT/PUSH/PR/MERGE/RELEASE/DEPLOY 授权；`MODEL_IDENTITY` 由工具记录，模型自述不作身份证据 |
 
