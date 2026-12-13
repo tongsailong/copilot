@@ -9,9 +9,9 @@
     copilot_sol.py verify   --record R.json [--candidate C.json]
     copilot_sol.py doctor
 
-设计边界：本工具只做“发一次 SOL 请求 / 校验一次记录 / 计算候选身份”。它不登记
+设计边界：本工具只做“发一次 Copilot 请求 / 校验一次记录 / 计算候选身份”。它不登记
 任务、不维护状态机、不调用 Dot、不启动浏览器、不改授权。CONSULT 与 REVIEW 都是
-建议与裁定，工程执行与技术决策仍在 ZCode。
+建议与评审，工程执行与技术决策仍在 ZCode。
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ import sys
 import candidate_identity as CI
 import sol_call as SC
 
-__version__ = "11.8.0"
+__version__ = "11.9.0"
 
 DEFAULT_OUT = ".copilot-sol"
 TIMEOUT_DEFAULT = SC.DEFAULT_TIMEOUT
@@ -618,7 +618,7 @@ def render_markdown(record: dict) -> str:
             lines += ["", f"> {AUTHORIZATION_BOUNDARY}", ""]
         else:
             lines += ["", "> 本记录无有效裁定：上方的原始回复与原始摘要不作为结论，"
-                          "SOL PASS 提示不适用，且不产生任何操作授权；任何操作仍须由"
+                          "Copilot PASS 提示不适用，且不产生任何操作授权；任何操作仍须由"
                           "用户单独授权。", ""]
     else:
         if "assessment" in record:
@@ -820,7 +820,7 @@ def print_summary(record: dict, paths: tuple[str, str]) -> None:
         if valid:
             print(AUTHORIZATION_BOUNDARY)
         else:
-            print("无有效裁定：原始回复与摘要不作为结论，SOL PASS 提示不适用，"
+            print("无有效裁定：原始回复与摘要不作为结论，Copilot PASS 提示不适用，"
                   "且不产生任何操作授权；任何操作仍须由用户单独授权。")
     else:
         if record.get("problem_type"):
@@ -1018,7 +1018,7 @@ def cmd_consult(args: argparse.Namespace) -> int:
         # 按无效结果返回非零，不能因为“CONSULT 没有裁定”就让无效输出以 0 退出。
         print("身份无效（identity_valid=false，fallback_used="
               f"{record.get('fallback_used')}）：不是指定主模型的 CONSULT 结论，"
-              "不得作为 SOL 建议使用。", file=sys.stderr)
+              "不得作为 Copilot 建议使用。", file=sys.stderr)
         return 9
     return 0
 
@@ -1216,7 +1216,7 @@ def cmd_review(args: argparse.Namespace) -> int:
     if not record.get("ruling_valid"):
         reasons = ", ".join(record.get("binding_problems") or []) or (
             "请求模型与实际模型不一致或发生了 fallback")
-        print(f"裁定无效（{reasons}）：该结果不得作为 SOL 最终裁定。",
+        print(f"裁定无效（{reasons}）：该结果不得作为 Copilot 最终评审结论。",
               file=sys.stderr)
         return 9
     return 0
@@ -1528,10 +1528,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="copilot_sol.py",
-        description="Copilot SOL 调用入口：CONSULT 现场咨询 / FINAL REVIEW 最终裁定。")
+        description="Copilot 调用入口：CONSULT 现场咨询 / FINAL REVIEW 独立评审。")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    consult = sub.add_parser("consult", help="向 SOL 发起一次现场认知咨询")
+    consult = sub.add_parser("consult", help="向 Copilot 发起一次现场技术咨询")
     _common_call_args(consult)
     consult.add_argument("--question", default="", help="本次需要判断的事项")
     consult.add_argument(
