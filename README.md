@@ -1,18 +1,20 @@
-# Copilot — SOL 现场咨询与按需独立评审（ZCode Skill）
+# Copilot — Astra 现场技术顾问与按需独立评审（ZCode Skill）
 
-**On-site SOL CONSULT & on-demand FINAL REVIEW for ZCode**
+**On-site CONSULT / CHALLENGE & on-demand FINAL REVIEW for ZCode, powered by GPT-6.3 Astra**
 
 [![CI](https://github.com/tongsailong/copilot/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tongsailong/copilot/actions/workflows/ci.yml)
 
-Copilot 是运行在 ZCode 内的一条**独立认知通道**，只做两件事：
+Copilot 是运行在 ZCode 内的 **GPT-6.3 Astra 现场高级技术顾问与独立评审者**，只提供三项能力：
 
-1. **CONSULT** — 任意工程阶段的一次现场咨询：问题本质、根因判断、当前方案的问题、可选路线与
+1. **CONSULT** — 任意工程阶段的一次独立技术咨询：问题本质、根因判断、当前方案的问题、可选路线与
    优先级、风险取舍、明确的下一步执行建议。
-2. **FINAL REVIEW（可选）** — 按需发起的独立审查，绑定最终候选身份与完成条件，只输出
+2. **CHALLENGE** — 技术挑战，是 CONSULT 的工作方式：挑战隐含假设、指出证据缺口与边界条件、
+   反向论证、比较更简单的替代。复用同一次调用与 `challenges` 字段，不是新增调用或审批阶段。
+3. **FINAL REVIEW（可选）** — 按需发起的独立评审，绑定最终候选身份与完成条件，只输出
    `PASS` / `PARTIAL` / `BLOCKED`。它不是普通任务的默认门禁：普通任务由 ZCode 自主实施、
    测试和验证，向 ChatGPT 提交工作回报并由其产品验收；CONSULT 不自动触发 REVIEW。
 
-它**不**登记任务、**不**维护状态机、**不**做计划与进度管理、**不**执行工程、**不**做技术决策、
+它**不**登记任务、**不**维护状态机、**不**做计划与进度管理、**不**执行工程、**不**接管技术决策、
 **不**替代用户授权、**不**发外部消息、**不**启动浏览器、**不**保存聊天记录。
 
 ZCode 遇到根因不明、连续失败、重大技术分歧、实质风险或强制条件缺口时，可以**主动**发起
@@ -24,8 +26,8 @@ CONSULT——不需要用户批准，咨询不是审批；收到建议后自行�
 |---|---|---|
 | **用户** | **产品方向**、目标、优先级、重大取舍、**全部操作授权**、最终业务接受 | Copilot 的 PASS 不产生任何授权 |
 | **ChatGPT（用户侧）** | 在用户确定的产品方向内，负责产品与市场研究、目标/业务规则/完成条件定义、方案与风险判断、传达用户已授予的授权，并按 PRODUCT ACCEPTANCE 七项做产品验收 | Copilot 不重新定义目标、不改写条件；不自行改变产品方向；不冒充工程执行者 |
-| **ZCode 主代理** | **唯一工程执行者与技术决策主体**：自主整体规划、连续执行、调查、方案、实现、构建、测试、修复、验证、交付 | 不擅自改变产品目标或授权范围；普通任务自主验证并按九项 REPORT 回报 |
-| **Copilot + SOL** | 按需 CONSULT 建议与可选 FINAL REVIEW 裁定 | 零工具、单轮；不执行、不决策、不治理；未发起即无裁定 |
+| **ZCode 主代理** | **唯一工程执行者与技术决策主体**：自主整体规划、连续执行、调查、方案、实现、构建、测试、修复、验证、交付；首次进入 PARTIAL 按全局规则强制发起一次 Copilot CONSULT | 不擅自改变产品目标或授权范围；普通任务自主验证并整理工作回报 |
+| **Copilot（`gpt-6.3-astra`）** | 按需 CONSULT（含 CHALLENGE）建议与可选 FINAL REVIEW 独立评审 | 零工具、单轮；不执行、不接管技术决策、不治理；未发起即无裁定 |
 
 三条不可混淆的边界：
 
@@ -64,8 +66,8 @@ python3 ~/.zcode/skills/copilot/scripts/copilot_sol.py verify \
 ## 运行环境
 
 - **Python 3.10+**（开发与验证环境 3.12；CI 矩阵 **3.10 / 3.12**）。**仅用标准库**，无第三方依赖。
-- **SOL 通道（可选）**：本机 OpenAI 兼容端点 `http://127.0.0.1:8317/v1`（Responses API），
-  默认模型 `gpt-6.3-astra`，`gpt-6.2-sol` 仅作唯一单次兜底目标（不可显式指定）；
+- **Copilot 通道（可选）**：本机 OpenAI 兼容端点 `http://127.0.0.1:8317/v1`（Responses API），
+  主认知模型 `gpt-6.3-astra`，`gpt-6.2-sol` 仅作唯一单次兜底目标（不可显式指定，也不是独立协作角色）；
   凭据来自 `CUSTOM_127_API_KEY` 或 `~/.zcode/v2/provider_config.json`。非本机地址一律拒绝。
   没有该环境时 `doctor` 会如实报告，`consult` / `review` 明确失败而不会伪造结论。
 
@@ -108,13 +110,13 @@ python3 -B scripts-sync/sync_runtime.py --verify-baseline
 ```
 
 CI 的安全边界（外部 PR 的代码视为不可信）：普通 `pull_request` 事件、`permissions: contents: read`、
-`persist-credentials: false`、不引用 Secrets、不调用 SOL、不访问本机 Provider、只做只读检查、
+`persist-credentials: false`、不引用 Secrets、不调用 Copilot、不访问本机 Provider、只做只读检查、
 Action 固定到完整 commit SHA。
 
 ## 安全边界
 
 - **授权**：commit、push、发布、部署、付费、生产数据与 Provider/安全策略修改都须用户明确授权；
-  Copilot 命令本身不构成授权，SOL 的 PASS 也不构成授权。
+  Copilot 命令本身不构成授权，Copilot 的 PASS 也不构成授权。
 - **不伪造**：模型身份以运行期回显为准（`requested_model == actual_model` 且 `fallback=false`）；
   解析失败、截断、身份不符一律显式失败，失败记录 `ok=false` 且**不含 verdict**。
 - **不沿用旧结论**：REVIEW 绑定 `candidate_sha256` 并要求模型逐字回显；`verify` 按记录里的候选
@@ -125,9 +127,9 @@ Action 固定到完整 commit SHA。
 
 ## 已知限制
 
-- **只做两件事**：没有任务台账、没有状态机、没有计划器、没有门禁、没有自动提醒、没有浏览器桥。
-  需要任务管理时用 ZCode 自身与用户约定，Copilot 不提供。
-- **SOL 零工具**：材料是它认知的上限。材料不完整时结论会失真，需补材料重问。
+- **只提供能力，不做治理**：没有任务台账、没有状态机、没有计划器、没有门禁、没有自动提醒、没有
+  浏览器桥。需要任务管理时用 ZCode 自身与用户约定，Copilot 不提供。
+- **Copilot 零工具**：材料是它认知的上限。材料不完整时结论会失真，需补材料重问。
 - **兜底不算裁定**：可归因的模型级/传输级故障允许 `gpt-6.2-sol` 接管一次，结果标记
   `fallback_used=true`，不能作为最终裁定；正式调用（CONSULT / REVIEW）显式指定兜底模型会在
   发送前被拒绝（`cognition_model_not_primary`）。`COPILOT_SOL_FALLBACK=off` 可整体关闭兜底。
@@ -140,7 +142,7 @@ Action 固定到完整 commit SHA。
 copilot/
 ├── SKILL.md                     # Skill 入口与规则（分发）
 ├── scripts/                     # 运行时脚本（分发）
-│   ├── sol_call.py              # 唯一 SOL 调用实现：传输、身份、兜底、解析、记录核验
+│   ├── sol_call.py              # 唯一 Copilot 远程调用实现：传输、身份、兜底、解析、记录核验（历史文件名）
 │   ├── copilot_sol.py           # CLI：consult / review / evidence / verify / doctor
 │   ├── candidate_identity.py    # copilot-candidate/v1 候选摘要
 │   ├── lib_common.py            # 脱敏与摘要
@@ -177,6 +179,7 @@ python3 -B scripts-sync/sync_runtime.py --check     # 复查：缺失 0、不同
 
 | 版本 | 要点 |
 |---|---|
+| **v11.9.0** | **Astra 现场高级技术顾问与独立评审能力统一**：对齐 ChatGPT 自定义指令 V6.0 / ZCode 全局规范 V11.0.0。①角色收敛——Copilot 是 `gpt-6.3-astra` 驱动的现场高级技术顾问与独立评审者，`gpt-6.2-sol` 不再是独立协作角色，仅作可归因故障时的内部单次兜底；SOL 只作为历史记录、`copilot-sol-*` schema、`sol_call.py` / `copilot_sol.py`、`COPILOT_SOL_*` 环境变量与 `.copilot-sol/` 目录名保留。②能力明确为 CONSULT / CHALLENGE / REVIEW：CHALLENGE 是 CONSULT 的工作方式，复用同一次调用与 `challenges` 字段，不新增调用类型、审批阶段或门禁。③触发规则前移到 Skill `description` 前 250 字符；CONSULT 与 REVIEW 独立判断、都非默认门禁，首次 PARTIAL 强制 CONSULT 一次。④TASK 四项、工作回报、产品验收七项改为按需/参考结构，历史 V5.3/V5.4 六段 TASK、九项 REPORT、七项 PRODUCT ACCEPTANCE 按原名继续可读。Provider、模型路由、Schema、脚本契约、候选绑定、裁定硬化与历史记录不变 |
 | **v11.8.0** | **主认知模型切换为 GPT-6.3 Astra**：默认模型 `gpt-6.3-astra`，`gpt-6.2-sol` 退为唯一单次故障兜底；Provider 保持 `codex`、Responses API、`reasoning.effort=high`、`mode=standard`、零工具单轮不变。新记录统一写中性 `MODEL_IDENTITY`，不再把 Astra 的结果称为 SOL 结果；历史 `SOL_IDENTITY`、历史调用记录与旧 Schema 按原文可读、可复验，主模型检查按 `copilot_version` 选择当时主模型。CLI 与 `COPILOT_SOL_*` 环境变量保持兼容；按需触发策略、首次 PARTIAL 强制 CONSULT 规则不变 |
 | **v11.7.0** | **按需触发机制优化**：SOL 触发从「工程任务驱动」收敛为「实质性认知价值驱动」。①CONSULT 只在用户/ChatGPT 明确要求、实质性技术不确定性、多个重大方案需要独立比较、合理排查后仍无法解决或重大风险时发起；首次进入 PARTIAL 按全局协作规则强制一次且不受普通去重拦截；普通 Bug 修复、常规 UI/布局/交互、常规重构、有明确路径的性能优化、根因明确的测试修复不得因规模、复杂度或关键词触发。②FINAL REVIEW 独立按需，不因任务完成、规模、PARTIAL、CONSULT 完成、争取 SOL PASS 或补全治理流程而发起，CONSULT 不自动升级 REVIEW。③Skill `description` 前 250 字符（ZCode 技能清单实际可见窗口）前置正负触发规则。未新增 Hook、路由或评分系统；模型路由、候选绑定、裁定硬化、Schema 与历史记录不变 |
 | **v11.6.0** | **协作能力与 SOL 高推理配置**：对齐 ChatGPT 自定义指令 V5.4 / ZCode V10.8.0。①角色分工明确——PARTIAL 强制 CONSULT 由 ZCode 检测与触发，Copilot 对有效请求不另设风险门槛或人工审批、不监控 ZCode、不注册 Hook；Dot 任务治理留在仓库外，Copilot 只做 CONSULT 调度与取证。②CONSULT 与 FINAL REVIEW 两条正式路径出站请求都**显式携带** `reasoning.effort="high"`（构造层与传输前各校验一次，不允许经适配层丢失或静默降级），`mode="standard"` 不变。③推理强度证据分层 `reasoning_evidence`：`request`（请求参数已验证，绑定 `request_sha256`）与 `request+echo`（上游回显一致）；回显与 reasoning tokens 都不构成对上游实际算力的独立验证，`actual_effort_independently_verified` 恒为 `False`，回显缺失不再拒收而如实降层记录。④CONSULT 证据不足应写 `evidence_gaps`（缺失只记诊断提示 `quality_hints`，不拒收），答复篇幅与问题规模匹配。模型路由、候选绑定、裁定硬化、Schema 与历史记录不变 |

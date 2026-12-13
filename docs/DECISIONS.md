@@ -10,6 +10,31 @@
 已确认 = 当前执行依据；建议 = 尚未采纳，需要用户授权；待决 = 需要业务或授权决定。
 本文件不把建议或规划写成既成事实。
 
+## v11.9.0 新增决策（2026-12-13，Astra 现场高级技术顾问与独立评审能力统一）
+
+1. **Copilot 的定位收敛为「GPT-6.3 Astra 驱动的现场高级技术顾问与独立评审者」。** 三项能力：
+   CONSULT、CHALLENGE、REVIEW。依据：ChatGPT 自定义指令 V6.0 / ZCode 全局规范 V11.0.0；
+   旧文中「SOL 认知顾问」「SOL 裁定者」的独立角色定位与 V6.0 冲突。
+
+2. **SOL 不再是独立协作角色。** 界面与角色表述统一为 Copilot；`gpt-6.2-sol` 只保留为可明确
+   归因故障时的内部单次兜底。历史 `SOL_IDENTITY`、`copilot-sol-*` schema、`sol_call.py` /
+   `copilot_sol.py`、`COPILOT_SOL_*` 与 `.copilot-sol/` 是保留的底层兼容接口，不改名、不迁移，
+   历史记录与旧 Schema 按原文可读、可复验。
+
+3. **CHALLENGE 是 CONSULT 的工作方式，不是新能力层。** 复用同一次调用与 `challenges` 字段，
+   不新增调用类型、审批阶段、门禁或自动 REVIEW。依据：V6.0 把技术挑战定义为咨询中的一种
+   工作方式；新增独立阶段会重新引入用户明确要求移除的治理负担。
+
+4. **协作接口基线升级为 ChatGPT V6.0 / ZCode V11.0.0。** TASK 四项（GOAL / PRODUCT RULES /
+   BOUNDARIES / ACCEPTANCE）、工作回报与 PRODUCT ACCEPTANCE 七项改为按需/参考结构，不再是
+   强制模板；历史 V5.3/V5.4 的六段 TASK、九项 REPORT、七项 PRODUCT ACCEPTANCE 按原名继续
+   可读。CONSULT_REQUEST 六段与 REVIEW_REQUEST 五段作为保留的兼容材料结构继续使用。
+
+5. **触发与三态逻辑不变。** CONSULT 与 REVIEW 独立判断、都不是默认门禁；首次进入 PARTIAL
+   按 V11.0.0 强制 CONSULT 一次且不受普通去重拦截；模型主/兜底、身份核验、推理强度、
+   候选绑定、裁定硬化、Schema 与命令接口逐字保留。依据：本次只做角色与接口对齐，
+   明确不授权模型配置变更与无关功能升级。
+
 ## v11.8.0 新增决策（2026-12-12，主认知模型切换）
 
 1. **正式主模型统一为 `gpt-6.3-astra`。** `DEFAULT_MODEL`、CONSULT、首次 PARTIAL 强制

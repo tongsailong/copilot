@@ -3,14 +3,14 @@
 本文件描述 `scripts/` 的实际行为：传输契约、身份核验、兜底判定、退出码、记录结构。
 它是实现说明，不是新的规则来源；规则见 `SKILL.md`。
 
-接口基线：ChatGPT 自定义指令 V5.4 / ZCode 全局规范 V10.8.0。本仓库只按其接口字段适配，
+接口基线：ChatGPT 自定义指令 V6.0 / ZCode 全局规范 V11.0.0。本仓库只按其接口字段适配，
 不保存其副本，也不据其推断授权。
 
 ## 1. 文件与职责
 
 | 文件 | 职责 | 依赖 |
 |---|---|---|
-| `scripts/sol_call.py` | 唯一的 SOL 调用实现：构造请求、发送、身份核验、解析、裁定硬化、记录核验 | 仅标准库 + `lib_common` |
+| `scripts/sol_call.py` | 唯一的模型调用实现（保留历史文件名）：构造请求、发送、身份核验、解析、裁定硬化、记录核验 | 仅标准库 + `lib_common` |
 | `scripts/copilot_sol.py` | 唯一命令行入口：`consult` / `review` / `preflight` / `criteria` / `evidence` / `verify` / `doctor` | `sol_call`、`candidate_identity` |
 | `scripts/candidate_identity.py` | 候选身份摘要（Git 树/状态/文件/APK），确定性、可复算 | 仅标准库 |
 | `scripts/lib_common.py` | 脱敏与摘要工具 | 仅标准库 |
@@ -113,7 +113,7 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
 - 兜底最多 1 次，使用**同一材料、同一问题、同一强度、零工具**；不再换第三个模型，
   不换 Provider，不写默认模型。
 - 兜底结果 `fallback_used=true`，`verify` 判为无效裁定；CONSULT 的兜底结果同样以退出码 9
-  返回，报告标题标明「兜底结果」，不得当作 SOL 建议。`COPILOT_SOL_FALLBACK=off` 可整体关闭兜底。
+  返回，报告标题标明「兜底结果」，不得当作 Copilot 建议。`COPILOT_SOL_FALLBACK=off` 可整体关闭兜底。
 
 ## 5. 退出码
 
@@ -268,7 +268,7 @@ REVIEW 记录还要过请求指纹关：缺 `request_inputs` 报 `request-finger
 裁定词读取时归一为三态：记录或原文里的 `continue` 按 `partial` 处理（`verdict` 字段的旧值
 同理），`verdict_original` 仍保留原文裁词；归一不回写记录、不改写 `reply_text`，因此 11.4.0
 之前的记录仍可原样 `verify`。`accept` 不参与归一并被拒绝（`cognition_verdict_invalid`）：
-它只属于已退役的 ChatGPT 产品验收记录，不是 SOL 裁定词。
+它只属于已退役的 ChatGPT 产品验收记录，不是 Copilot 裁定词。
 
 ## 9. 配置自检
 
@@ -352,7 +352,7 @@ python3 scripts-sync/sync_runtime.py --check
 - `test_sol_cli.py`：失败不产生裁定、失败记录保留兜底与原文、缺候选被拒、未知模型被拒、
   CONSULT 身份无效退出 9、CONSULT 优先级渲染、verify 三态（含 `record:no-candidate`）、
   旧候选发送前被拒、视觉问题无图拒绝与文字降级留证、兜底 CONSULT 以 9 退出、调用期间候选漂移
-  判无效、图片完整性、doctor、evidence、无 Dot 依赖、分发集合恰为 SOL 层。
+  判无效、图片完整性、doctor、evidence、无 Dot 依赖、分发集合恰为 Copilot 分发层。
 - `test_contract_preflight.py`：原始合同编号/顺序/摘要、C9 不含历史叙述、条件漂移/缺失/多出/
   重排检测、`A{n}` 自有编号放行、空白折叠不算漂移、`critical`→`blocking`、提示词含一次性与
   能力边界、`criteria` CLI、`--force` 缺理由退出 2、`preflight` 的 ready/小节/旧候选/原件披露、

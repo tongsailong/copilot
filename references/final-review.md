@@ -1,21 +1,21 @@
 # FINAL REVIEW 最终裁定契约（可选能力）
 
 FINAL REVIEW 是**按需发起**的独立工程审查，不是普通工程任务的默认门禁。普通任务由 ZCode
-自主实施、测试和验证，向 ChatGPT 提交工作回报并由其产品验收即可完成；不要求 SOL CONSULT
+自主实施、测试和验证，向 ChatGPT 提交工作回报并由其产品验收即可完成；不要求 Copilot CONSULT
 或 FINAL REVIEW，CONSULT 也不自动触发 REVIEW。
 
-接口基线：ChatGPT 自定义指令 V5.4 / ZCode 全局规范 V10.8.0。本文件只按接口字段适配，
+接口基线：ChatGPT 自定义指令 V6.0 / ZCode 全局规范 V11.0.0。本文件只按接口字段适配，
 不保存其副本，也不据其推断授权。
 
 发起条件分两类，不等同：**用户或 ChatGPT 明确要求**独立审查时按该任务要求发起（只约束当前
-任务，不构成「每个任务必须 SOL PASS」的默认规则）；否则由 ZCode 按风险判断是否值得发起——
+任务，不构成「每个任务必须 Copilot PASS」的默认规则）；否则由 ZCode 按风险判断是否值得发起——
 核心架构重构、安全/隐私/权限重大变化、重要数据迁移/删除、支付/广告链路重大变更、重大稳定性
 兼容性风险等信号是**需要核实的风险线索**，线索本身不构成发起理由，不命中也不强制；ZCode
 负责核实是否已经达到重大程度，**确认达到**的按本任务范围发起，确认只是常规改动或影响可忽略的
 不发起。ZCode 与 ChatGPT 对关键技术风险存在
 实质分歧**且**独立审查能显著降低该决策风险时，才把分歧作为发起理由；只有分歧、审查不能降险
 时不发起。任务收尾、PARTIAL、规模较大本身都不触发；也不得因任务完成后自动 REVIEW、因
-CONSULT 完成后自动 REVIEW、为取得 SOL PASS 而 REVIEW、为补全治理流程而 REVIEW；普通开发、
+CONSULT 完成后自动 REVIEW、为取得 Copilot PASS 而 REVIEW、为补全治理流程而 REVIEW；普通开发、
 常规缺陷修复、普通 UI/文案改动、常规重构与性能优化、普通测试失败修复也不构成发起理由，属于
 ZCode 自主实施与验证的范围；也不通过 Stop Hook、自动提醒或其他隐式机制重建门禁。CONSULT 与
 FINAL REVIEW 独立判断，CONSULT 不自动升级 REVIEW。是否需要强制独立审查，由用户或 ChatGPT
@@ -24,7 +24,7 @@ FINAL REVIEW 独立判断，CONSULT 不自动升级 REVIEW。是否需要强制�
 一旦发起，它审查的是**一个确定候选**与**一组确定条件**是否匹配；裁定只对本次审查的候选、
 范围与条件有效。
 
-请求与回复按 ChatGPT V5.4 的结构组织（11.5.0 起，`copilot-sol-final-review/v2`）：
+请求与回复按保留的兼容结构组织（历史 V5.4；11.5.0 起，`copilot-sol-final-review/v2`）：
 
 | REVIEW_REQUEST | 绑定方式 | REVIEW_RESPONSE | 约束 |
 |---|---|---|---|
@@ -50,7 +50,7 @@ PASS**，评审范围外的建议也不得升级为强制条件；`NOT_VERIFIED`
 | 模式 | `review` | — |
 | 候选身份 | `candidate.candidate_sha256` 非空 | 拒绝发送（`cognition_candidate_missing`） |
 | 完成条件 | 至少一条，逐条编号，不重复 | 拒绝发送（`cognition_criteria_missing` / `_invalid` / `_duplicate`） |
-| 条件契约 | `--criteria v113`（本版本）、`--criteria original`（历史合同，仅历史复验），或任务自定义条件文件（V5.4 ACCEPTANCE，C1..Cn）；只有显式选择 `original`/`v113` 时正文才与对应合同逐字一致且不得混用 | 显式合同漂移退出码 2（`criteria_contract_mismatch`）；自定义文件按任务书解析 |
+| 条件契约 | `--criteria v113`（本版本）、`--criteria original`（历史合同，仅历史复验），或任务自定义条件文件（历史 V5.4 ACCEPTANCE 的 C1..Cn）；只有显式选择 `original`/`v113` 时正文才与对应合同逐字一致且不得混用 | 显式合同漂移退出码 2（`criteria_contract_mismatch`）；自定义文件按任务书解析 |
 | 模型 | **指定主模型**（`gpt-6.3-astra`） | 发送前拒绝（`cognition_model_not_primary`；CONSULT 同样适用） |
 | 候选现场 | 传入的候选 JSON 必须与 `workspace` 现场重采集一致 | 拒绝发送（`candidate-changed`，退出码 9） |
 | 材料小节 | 必须含「评审范围 / 关键证据 / 未验证事项 / 剩余风险」四个标题且有实质内容 | 拒绝发送（`cognition_materials_incomplete`，退出码 2） |
@@ -58,7 +58,7 @@ PASS**，评审范围外的建议也不得升级为强制条件；`NOT_VERIFIED`
 | 工具 | 零工具、单轮；出站显式 `effort=high`、`mode=standard`（构造层与传输前各校验一次，不依赖默认值、不允许经适配层丢失） | 构造/传输前缺失或降级即拒绝发送（`cognition_reasoning_missing` / `_effort_lost` / `_mode_invalid`）；上游回显存在但不符即拒绝消费（`_effort_mismatch` / `_mode_mismatch`）；无回显不拒绝，记录层降为 `reasoning_evidence.level="request"` |
 
 显式请求兜底模型 `gpt-6.2-sol` 做正式调用（CONSULT 或 REVIEW）不会发出请求：备用模型的结果
-永远不是有效裁定，也不冒充 SOL 的判断。
+永远不是有效裁定，也不冒充 Copilot 的判断。
 兜底路径只用于**已发起的主模型调用**发生可归因故障时的单次接续，且结果标 `fallback_used=true`、
 `ruling_valid=false`。
 
@@ -105,7 +105,7 @@ FINAL REVIEW 不要求另做大型材料包。ZCode 的正常工程回报已经�
 - 四个必需小节缺失或空着 → `cognition_materials_incomplete`（退出码 2），与材料长短无关。
   围栏代码块里的同名标题不算小节；更深一层的子标题属于上一级小节正文。
 
-条件来源按任务选择：新任务用其自身任务书定义的完成条件（自定义文件，V5.4 ACCEPTANCE 的
+条件来源按任务选择：新任务用其自身任务书定义的完成条件（自定义文件，历史 V5.4 ACCEPTANCE 的
 `C1..Cn` 直接可用），或本版本的版本化合同 `--criteria v113`（V113-01–V113-06，机器来源为
 `V113_CONDITIONS`，`criteria --contract v113 --json` 可复算）；`--criteria original` 保留历史
 兼容语义，直接用 `references/conditions.md` 的 C1–C10（机器唯一来源为 `ORIGINAL_CONDITIONS`，
@@ -123,7 +123,7 @@ C1: ...
 C2: ...
 ```
 逐行格式默认状态为 `unverified`——未声明即未验证，工具不做有利推定。
-**编号规则**：自定义文件的编号由任务书定义（V5.4 的 C1、C2…均可），文本不套用历史合同；
+**编号规则**：自定义文件的编号由任务书定义（历史 V5.4 的 C1、C2…均可），文本不套用历史合同；
 只有显式 `--criteria original` / `--criteria v113` 才逐字校验 C1–C10 / V113-xx 正文，并禁止
 两份合同混用（发送前退出 2）。`critical` 严重级别按 `blocking` 处理。
 
@@ -229,7 +229,7 @@ verdict == pass 且 有 blocking/major 发现     → partial（pass_with_blocki
 | `verdict_original` | 模型原始回复的裁词（降级后仍保留，供人读报告如实标注） |
 | `request_key` | 复用指纹：模式 + 材料 + 候选 + 模型 + 图片 + 现场/问题 + 条件 |
 
-11.5.0 起的新记录另存 V5.4 字段别名：`must_fix`（= `next_actions`）、
+11.5.0 起的新记录另存历史 V5.4 字段别名：`must_fix`（= `next_actions`）、
 `not_verified`（= `unverified`）、`recommendations`、`review_scope`（= `scope`）；
 `MODEL_IDENTITY` 由 `requested_model` / `actual_model` / `fallback_used` / `reply_sha256`
 四项组成，任何一项缺失或矛盾都不是有效主模型裁定。历史记录的 `SOL_IDENTITY` 按同一语义读取。
@@ -238,7 +238,7 @@ verdict == pass 且 有 blocking/major 发现     → partial（pass_with_blocki
 `# FINAL REVIEW — 无有效裁定（原因）`，正文把 `verdict` 标成「原始回复裁词：X（无效，
 不作为裁定）」，并保留原始摘要与 `reply_text`；不会出现无有效限定的 `FINAL REVIEW — PASS`。
 CLI 次级输出同样受限：`summary` 改标为 `original_summary（无效，不作为结论）`，不再打印
-正式的 `SOL PASS 仅为…` 提示，页脚明确「本记录无有效裁定…不产生任何操作授权」。
+正式的 `Copilot PASS 仅为…` 提示，页脚明确「本记录无有效裁定…不产生任何操作授权」。
 
 `ruling_valid == false` 的记录**不能**被用作最终裁定；`verify` 命令以此为准（退出码 9），并会
 重新解析记录里的 `reply_text`：用记录保存的原请求条件清单（`criteria_requested`）重放，核对
@@ -288,7 +288,7 @@ partial」。
 | 反例 | 为什么无效 |
 |---|---|
 | 「测试都过了，所以 PASS」 | 测试结果不是独立验证；还需条件逐项对照与候选绑定 |
-| 「SOL 说没问题」但记录 `ruling_valid=false` | 身份或 fallback 无效，裁定不可消费 |
+| 「Copilot 说没问题」但记录 `ruling_valid=false` | 身份或 fallback 无效，裁定不可消费 |
 | 用执行报告顶替评审 | 执行报告是 ZCode 自述，不是独立判断 |
 | 候选改了但沿用旧裁定 | 旧裁定只对旧候选有效 |
 | 有 `unverified` 条件仍判 PASS | 未验证≠通过，工具会硬化为 PARTIAL |
@@ -308,6 +308,6 @@ partial」。
 
 ## 9. 未发起 REVIEW 时
 
-没有发起 FINAL REVIEW 就没有 SOL 裁定。ZCode 如实报告自身工程完成状态（`IMPLEMENTATION
+没有发起 FINAL REVIEW 就没有 Copilot 裁定。ZCode 如实报告自身工程完成状态（`IMPLEMENTATION
 COMPLETE` / `TEST PASS` / `PARTIAL` / `BLOCKED`），由 ChatGPT 依据原始目标、完成条件与证据
-进行产品验收；不得把工程自评写成 SOL PASS/BLOCKED，也不得为了形式补一次评审。
+进行产品验收；不得把工程自评写成 Copilot PASS/BLOCKED，也不得为了形式补一次评审。

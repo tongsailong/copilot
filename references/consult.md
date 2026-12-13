@@ -3,7 +3,7 @@
 CONSULT 是 Copilot 在任意工程阶段提供的一次认知咨询。它解决**问题**，不是审批节点，
 不改变执行主体，不产生授权。
 
-接口基线：ChatGPT 自定义指令 V5.4 / ZCode 全局规范 V10.8.0。V10.8.0 起「首次进入 PARTIAL
+接口基线：ChatGPT 自定义指令 V6.0 / ZCode 全局规范 V11.0.0。V11.0.0 起「首次进入 PARTIAL
 必须发起 CONSULT」由 ZCode 负责检测与触发；Copilot 不为有效请求另设风险门槛或人工审批，
 也不监控 ZCode、不注册 Hook、不做后台巡检。
 
@@ -13,11 +13,14 @@ CONSULT 是 Copilot 在任意工程阶段提供的一次认知咨询。它解决
 - **不自动触发 FINAL REVIEW**：咨询结束后按 ZCode 自身的验证结果继续推进；只有出现新的
   重大风险或明确的独立审查需求时，才考虑另行发起 REVIEW。CONSULT 与 FINAL REVIEW 是两项
   独立能力，不建立强制关联。
-- **不是决策**：SOL 给判断与建议，ZCode 核实后自行决定采纳、部分采纳或拒绝；重大不采纳
+- **不是决策**：Copilot 给判断与建议，ZCode 核实后自行决定采纳、部分采纳或拒绝；重大不采纳
   需要在交付说明里写理由。
-- **不是证据**：SOL 没有文件读取能力，它读到的是 ZCode 提供的材料。SOL 说「已读代码」
+- **不是证据**：Copilot 没有工具，它读到的是 ZCode 提供的材料。Copilot 说「已读代码」
   不代表代码真的被读过；CONSULT 结论不能当作测试、构建或真机运行证据。
 - **不是终点**：CONSULT 不产生任务状态，不登记 Finding 台账，不影响任何完成条件。
+- **CHALLENGE 是工作方式**：需要技术挑战时（隐含假设、证据缺口、边界条件、副作用、反向
+  论证、更简单的替代），在 `--question` 中明确要求即可。它复用同一次 CONSULT、同一个
+  `challenges` 字段，不新增调用类型、审批阶段或门禁。
 
 ## 2. 何时发起（按需）
 
@@ -28,8 +31,8 @@ CONSULT 是 Copilot 在任意工程阶段提供的一次认知咨询。它解决
 
 | 条件 | 例子 |
 |---|---|
-| 用户或 ChatGPT 明确要求 | 「问一下 SOL」「让 Copilot 看看这个根因」 |
-| **首次进入 PARTIAL** | 按 ZCode 全局协作规则（V10.8.0）强制执行一次；不受普通去重规则拦截 |
+| 用户或 ChatGPT 明确要求 | 「问一下 Copilot」「让 Copilot 看看这个根因」 |
+| **首次进入 PARTIAL** | 按 ZCode 全局协作规则（V11.0.0）强制执行一次；不受普通去重规则拦截 |
 | 实质性技术不确定性 | 影响关键决策、验收或风险判断，现有证据无法收敛 |
 | 多个重大技术方案需要比较 | 两个方案各有重大代价，需要独立判断 |
 | 合理排查后仍无法解决 | 同一测试连挂 3 次，改了三处仍未定位；构建/部署反复失败且原因不清 |
@@ -46,15 +49,15 @@ CONSULT 是 Copilot 在任意工程阶段提供的一次认知咨询。它解决
 关键阻塞时才允许重新发起（请求指纹与去重见 §6）。调用失败或模型身份无法核验时如实记录，
 不伪造成功，继续其他已授权工作。
 
-## 3. 材料模板（CONSULT_REQUEST 六段）
+## 3. 材料模板（CONSULT_REQUEST 六段，兼容结构）
 
-一次合格的 CONSULT 材料至少包含六段（V5.4 的 CONSULT_REQUEST）。ZCode 的 REPORT 九项已经
-覆盖大部分内容，整段复用即可，不另做大型材料包。
+一次合格的 CONSULT 材料建议包含六段（历史 V5.4 的 CONSULT_REQUEST；V6.0 下不是强制报告
+模板）。ZCode 的工作回报已覆盖大部分内容，整段复用即可，不另做大型材料包。
 
 | 段 | 内容 | 可复用的 REPORT |
 |---|---|---|
 | TASK | 任务与当前迭代：目标、完成条件编号 | TASK / RESULT |
-| QUESTION | 需要 SOL 判断的具体问题 | 必填（`--question` 或材料小节） |
+| QUESTION | 需要 Copilot 判断的具体问题 | 必填（`--question` 或材料小节） |
 | CONTEXT | 现场状态、候选身份、已尝试方案及结果、关键代码/日志/测试证据 | CANDIDATE / CHANGES / VERIFICATION |
 | CURRENT_HYPOTHESIS | ZCode 当前根因判断或方案倾向及依据 | RESULT / REMAINING |
 | CONSTRAINTS | 授权、范围、接口、时间与不可违反的边界 | SCOPE 与「不授权」部分 |
@@ -89,7 +92,7 @@ CONSULT 是 Copilot 在任意工程阶段提供的一次认知咨询。它解决
 - 约束：<不能改的东西、时间/环境限制>
 - 已知风险：<>
 
-## 需要 SOL 判断的事项（QUESTION / EXPECTED_OUTPUT）
+## 需要 Copilot 判断的事项（QUESTION / EXPECTED_OUTPUT）
 1. <具体问题一>
 2. <具体问题二>
 ```
@@ -109,8 +112,9 @@ python3 scripts/copilot_sol.py consult \
 不会用模板拼出来的提示词冒充「有材料」。
 
 **判断事项必填**：`--question` 与材料小节二选一。材料里的小节名认「本次问题 / 需要判断的事项 /
-需要 SOL 判断的事项 / 需要解决的具体问题 / 判断事项 / 待判断问题 / QUESTION」，编号、空格与
-「SOL」字样不影响识别。两者都没有时命令以 `cognition_question_missing`（退出码 2）拒绝发送
+需要 Copilot 判断的事项 / 需要解决的具体问题 / 判断事项 / 待判断问题 / QUESTION」，编号、
+空格与「SOL」字样不影响识别（旧材料兼容）。两者都没有时命令以 `cognition_question_missing`
+（退出码 2）拒绝发送
 ——没有明确题目的咨询，结论无从核对。
 
 ### 视觉问题必须有真实像素
@@ -138,7 +142,8 @@ python3 scripts/copilot_sol.py consult --materials m.md \
 
 ## 4. 合格答复的判据（CONSULT_RESPONSE 九项 + 按需类型）
 
-11.5.0 起，新调用按 V5.4 的 CONSULT_RESPONSE 九项校验（`copilot-sol-consult/v2`）：
+11.5.0 起，新调用按保留的 CONSULT_RESPONSE 九项校验（`copilot-sol-consult/v2`；历史字段与
+V5.4 一致）：
 `assessment` / `root_cause` / `challenges` / `options` / `recommendation` / `risks` /
 `evidence_gaps` / `next_actions` / `user_decision`。默认是**通用咨询**
 （`problem_type=general`）：工具不按关键词给问题分类，也不由关键词推导「要不要比较」；
@@ -166,7 +171,7 @@ python3 scripts/copilot_sol.py consult --materials m.md \
   证据不足」却把 `evidence_gaps` 留空时，记录 `quality_hints=["evidence-gaps-absent"]` 作为
   **诊断提示**，不拒收——说「判断不了」而不说缺什么，缺口由 ZCode 在消费时核对补问。不硬拒的
   原因：自由文本关键词无法可靠区分否定用法、带结论的局部保留与真正的未回答，硬拒会误杀。
-- **篇幅与问题规模匹配**（V10.8.0）：不为填满九项扩写，也不复述材料原文；结论先行，依据只写
+- **篇幅与问题规模匹配**（V11.0.0）：不为填满九项扩写，也不复述材料原文；结论先行，依据只写
   支撑判断所必需的部分。简单问题的合格答复可以很短。
 - **不强制备选**：只在确实需要比较方案时才给多条路线；单一路线可行时直接给推荐结论。
   一旦给出 `options` 就至少两项——单项「备选」既不是比较，也无法核对取舍。
@@ -178,7 +183,7 @@ python3 scripts/copilot_sol.py consult --materials m.md \
   与验证结果；CONSULT 是建议不是审批，也不自动触发 FINAL REVIEW。
 - 视觉问题仍必须有真实像素（§3「视觉问题必须有真实像素」），文字材料不得冒充「已看画面」。
 - 历史重放只用于复验，不影响新调用：v11.2.1 记录按严格九项契约；v11.3.0 记录按当时的类型化
-  契约（含关键词比较判定）；11.3.1 起的记录按通用契约；11.5.0 起按九项契约（V5.4 字段一致）。
+  契约（含关键词比较判定）；11.3.1 起的记录按通用契约；11.5.0 起按九项契约（历史 V5.4 字段一致）。
   `copilot-sol-consult/v1` 回复仍按原规则解析，v1 字段名（`judgment` / `next_steps` /
   `unverified` 等）只在重放旧记录时出现。记录里的 `problem_type` / `needs_comparison` 与
   原文摘要绑定，`verify` 会从原请求重算；实现细节见 `references/runtime.md`。
@@ -188,7 +193,7 @@ python3 scripts/copilot_sol.py consult --materials m.md \
 | 现象 | 处理 |
 |---|---|
 | 答复只复述材料，没给下一步 | 补一句「请给出可执行的下一步与验证方法」再问一次 |
-| 答复要求读文件/跑命令 | 说明 SOL 零工具，把材料补上 |
+| 答复要求读文件/跑命令 | 说明 Copilot 零工具，把材料补上 |
 | 答复明显基于错误前提 | 指出前提错误、补证据，重新提问 |
 | 两次同类提问结论矛盾 | 以材料更完整、时间更近的一次为准，并在报告中说明 |
 | 调用失败（超时/5xx/认证） | 如实记录；可重试一次；不把失败当结论 |
@@ -203,7 +208,7 @@ python3 scripts/copilot_sol.py consult --materials m.md \
   「再问一次」不算理由。
 - 材料或候选变化后才值得重问。仅「想再看看」不构成重问理由。
 - 兜底结果（`fallback_used=true`）不是主模型结论：CLI 以退出码 9 返回、报告标题标明
-  「兜底结果」，不得当作 SOL 建议采纳。
+  「兜底结果」，不得当作 Copilot 建议采纳。
 - 每次调用在 `.copilot-sol/journal/` 留调用日志（发送前登记、原文先落盘）。上一次同键调用
   未收敛（或 `completed` 却找不到记录）时再次发送被拒绝（退出码 9）并打印已有原文；确认无
   有效结果后用 `--force --reason "..."` 重试，旧日志按时间戳留档。状态机与字段见

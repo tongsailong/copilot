@@ -9,6 +9,58 @@
 > 仍没有 `--model` 开关。历史段落里的旧名只作事实与审计记录，不代表当前角色、模型、命令或
 > 默认配置。
 
+## v11.9.0 现场（2026-12-13，Astra 现场高级技术顾问与独立评审能力统一）
+
+对齐 ChatGPT 自定义指令 V6.0 / ZCode 全局规范 V11.0.0：Copilot 收敛为 `gpt-6.3-astra`
+驱动的现场高级技术顾问与独立评审者，能力为 CONSULT / CHALLENGE / REVIEW；`gpt-6.2-sol`
+不再作为独立协作角色，仅保留为可归因故障时的内部单次兜底。仓库 `main`（HEAD `45c5ad7d`）；
+本轮改动**未 COMMIT / PUSH / PR / MERGE / RELEASE / DEPLOY / Tag**，未改 Provider、凭据、
+模型路由、用户级全局 `AGENTS.md`、ChatGPT 自定义指令或其他 Skill。
+
+**改动**
+
+- `SKILL.md`：`description` 改为 347 字符的 V6.0 版本（前 250 字符含版本、Astra 定位、三项
+  能力、正向触发、首次 PARTIAL 强制 CONSULT 与普通开发/Bug/UI/重构/性能/测试失败排除）；
+  标题与角色表改为「Astra 现场技术顾问与独立评审」，删除 SOL 独立角色与 Dot 行；§1.1 基线
+  升级为 V6.0 / V11.0.0，TASK 四项、工作回报与产品验收七项改为按需/参考结构；新增 §3.3.1
+  CHALLENGE（CONSULT 的工作方式，不新增调用/审批/门禁）；§5 明确 Copilot 角色、Astra 主模型
+  与 `gpt-6.2-sol` 内部兜底的分离，并声明 `copilot-sol-*` schema、`sol_call.py` /
+  `copilot_sol.py`、`COPILOT_SOL_*`、`.copilot-sol/` 为保留兼容接口。
+- `references/consult.md` / `final-review.md` / `runtime.md` / `evidence.md` /
+  `design-review.md`：角色表述改 Copilot，基线改 V6.0 / V11.0.0，历史 V5.4 材料结构标注为
+  兼容结构；CHALLENGE 明确复用同一调用与 `challenges` 字段。
+- `AGENTS.md` / `README.md` / `docs/PROJECT-CHARTER.md`：基线改 v11.9.0 / V6.0 / V11.0.0；
+  角色表删除 SOL 行，新增 Copilot（Astra）与三项能力；CHALLENGE 标注为 CONSULT 工作方式。
+- `docs/DECISIONS.md`：新增 v11.9.0 决策 5 条（定位收敛、SOL 不再为角色、CHALLENGE 非新层、
+  接口基线升级、触发与三态不变）。
+- `scripts/sol_call.py`：CONSULT / REVIEW 提示词角色改为 Copilot 的现场高级技术顾问 /
+  独立评审者（Astra 驱动）；非合同用户可见文案与注释改 Copilot。`ORIGINAL_CONDITIONS`、
+  V113 合同、schema 字符串、模型常量与传输逻辑未改。
+- `scripts/copilot_sol.py`：`__version__ = "11.9.0"`；CLI 描述与错误文案改 Copilot。
+- `tests/test_collaboration_policy.py`：版本、接口基线、角色词与禁止项断言更新到新基线，
+  未删除或放宽其他断言；`manifests/source-baseline.sha256` 已重建。
+
+**验证**
+
+- `python3 -m compileall -q scripts`：通过。
+- `python3 -B -m unittest discover -s tests -p 'test_*.py'`：`Ran 414 tests` / `OK`
+  （29.592s，基线重建后复跑）。
+- `python3 -B scripts-sync/sync_runtime.py --baseline`：写入 13 个 Git 跟踪文件；
+  `--verify-baseline`：通过。
+- `python3 -B scripts-sync/sync_runtime.py --apply --allow-dirty`：写入 8 个文件，运行时版本
+  11.9.0；`--check`：缺失 0、不同 0；13 个分发文件逐文件 SHA-256 全部 MATCH；运行时 4 个
+  未受管文件保留未动。
+- 实际加载核验：新会话 `sess_7352ba54-83d3-41b9-905a-2c81021bcb4b` 读到技能清单
+  `Copilot v11.9.0（三方协作接口 V6.0）…`，并正确复述三项能力、CHALLENGE 与 CONSULT 的
+  关系、主模型 `gpt-6.3-astra` 与兜底 `gpt-6.2-sol`。
+
+**未验证 / 剩余**
+
+- 本轮未发起真实 CONSULT / FINAL REVIEW 调用，模型身份与上游回显未在本轮重新取证；
+  沿用 v11.8.0 的真实调用结论，不冒充本轮证据。
+- 仓库改动未提交、未推送；`docs/` 与 `AGENTS.md`、`README.md` 不分发，运行时只同步 13 个
+  分发文件。
+
 ## v11.8.0 现场（2026-12-12，主认知模型切换）
 
 把 Copilot 主认知模型从 `gpt-6.2-sol` 切换为 `gpt-6.3-astra`，`gpt-6.2-sol` 退为唯一单次

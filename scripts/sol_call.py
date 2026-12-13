@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SOL 调用客户端：CONSULT（现场认知咨询）与 REVIEW（最终独立裁定）。
+"""Copilot 调用客户端（历史文件名）：CONSULT（现场技术咨询）与 REVIEW（最终独立评审）。
 
 本模块是 Copilot Skill 唯一的远程调用通道。它只做三件事：构建一次零工具请求、
 发送一次请求、校验并解析回复。它不读任务状态、不写任务登记、不调用 Dot、不启动
@@ -713,7 +713,7 @@ def validate_effort(effort: str) -> str:
     if not value:
         raise CognitionUsageError(
             "cognition_effort_missing",
-            "未指定推理强度；SOL 调用统一使用 high，不允许缺失时回退到 medium。")
+            "未指定推理强度；Copilot 调用统一使用 high，不允许缺失时回退到 medium。")
     if value == "high":
         return value
     raise CognitionUsageError(
@@ -734,7 +734,7 @@ def assert_reasoning_pinned(payload: dict, *, stage: str = "请求体") -> None:
     if not isinstance(reasoning, dict):
         raise CognitionUsageError(
             "cognition_reasoning_missing",
-            f"{stage} 缺少 reasoning 对象：正式 SOL 调用必须显式携带 "
+            f"{stage} 缺少 reasoning 对象：正式 Copilot 调用必须显式携带 "
             f"effort={REASONING_EFFORT}，不依赖模型默认值。")
     effort = str(reasoning.get("effort") or "").strip().lower()
     if effort != REASONING_EFFORT:
@@ -1524,8 +1524,8 @@ _COMMON_RULES = """- 你没有、也不能使用任何工具；不能读取文�
   描述）、INFERENCE（你的推断）、ASSUMPTION（未证实的假设）、NOT_VERIFIED（无法确认）。
 - 只输出一个 JSON 对象（可放在单个 ```json 围栏内），不要输出其他文字。"""
 
-CONSULT_INSTRUCTIONS = """你是 Copilot 的 SOL 现场认知顾问（CONSULT）。材料是 ZCode 的现场
-报告（通常直接复用其 REPORT 九项），你只做一次性独立认知判断：
+CONSULT_INSTRUCTIONS = """你是 Copilot 的现场高级技术顾问（CONSULT），由 GPT-6.3 Astra 驱动。材料是 ZCode 的现场
+报告（通常直接复用其工作回报），你只做一次性独立技术判断：
 """ + _COMMON_RULES + """
 
 - 你不承担工程工作：不写代码、不阅读仓库、不跑测试、不做机械式逐行审查。
@@ -1549,8 +1549,8 @@ JSON 结构（字段名与 CONSULT_RESPONSE 一致；所有字段都必须出现
   "user_decision": ["必须由用户决定的重大事项；没有给空数组"]
 }"""
 
-REVIEW_INSTRUCTIONS = """你是 Copilot 的最终独立裁定者（FINAL REVIEW）。材料是 ZCode 的
-工作回报与工程证据，你只做一次性独立审查：
+REVIEW_INSTRUCTIONS = """你是 Copilot 的独立评审者（FINAL REVIEW），由 GPT-6.3 Astra 驱动。材料是 ZCode 的
+工作回报与工程证据，你只做一次性独立评审：
 """ + _COMMON_RULES + """
 
 - 你独立判断：最终候选身份与证据是否匹配、证据是否充分、强制完成条件是否逐项满足。
@@ -2048,7 +2048,7 @@ def build_prompt(materials: str, *, mode: str = "CONSULT",
                  needs_comparison: bool | None = None) -> str:
     """拼装一次完整上下文：可选背景 + 候选身份 + 完成条件 + 材料 + 本次问题。"""
     resolved = normalize_mode(mode)
-    lines = [f"# Copilot SOL {resolved} 材料", ""]
+    lines = [f"# Copilot {resolved} 材料", ""]
     if str(context or "").strip():
         lines += ["## 任务背景（调用方声明）", "", str(context).strip(), ""]
     lines += candidate_lines(candidate)
@@ -3337,7 +3337,7 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
     if not _is_local_cpa_url(base):
         raise CognitionUsageError(
             "cognition_route_not_local",
-            f"SOL 调用只允许本机 CPA 出口（http(s)://127.0.0.1:8317，"
+            f"Copilot 调用只允许本机 CPA 出口（http(s)://127.0.0.1:8317，"
             f"无 userinfo），拒绝 {_safe_url(base)}；未解析凭据、未发送请求。")
     url = base + ENDPOINT
     key = api_key if api_key is not None else resolve_api_key()
@@ -3577,7 +3577,7 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
             api_key: str | None = None, base_url: str | None = None,
             instructions: str = "", images: list[dict] | None = None,
             problem_type: str = "", journal_hook=None) -> dict:
-    """发起一次 SOL 调用（CONSULT 或 REVIEW）；任何异常都显式失败。
+    """发起一次 Copilot 调用（CONSULT 或 REVIEW）；任何异常都显式失败。
 
     REVIEW 额外要求候选身份、逐项对账的条件清单与**指定主模型**：没有
     `candidate.candidate_sha256` 的最终裁定没有对象；条件清单不合法直接拒绝发送；
@@ -3592,11 +3592,11 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
     validate_materials(materials, resolved_mode)
     requested = resolve_model(model)
     # 正式调用一律只认指定主模型：显式换模型不是“另一种意见”，而是另一个模型的
-    # 结果，不能冒充 SOL 的判断或裁定。备用模型只允许由兜底路径接管同一次调用。
+    # 结果，不能冒充 Copilot 的判断或裁定。备用模型只允许由兜底路径接管同一次调用。
     if requested != DEFAULT_MODEL:
         raise CognitionUsageError(
             "cognition_model_not_primary",
-            f"正式 SOL 调用必须使用指定主模型 {DEFAULT_MODEL}；本次请求是 "
+            f"正式 Copilot 调用必须使用指定主模型 {DEFAULT_MODEL}；本次请求是 "
             f"{requested!r}，未发送。")
     resolved_problem_type = ""
     needs_comparison: bool | None = None
@@ -3735,7 +3735,7 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
         and _text(result.get("requested_model")) == _text(result.get("actual_model"))
         and not result.get("fallback_used"))
     result["identity_valid"] = identity_valid
-    # 中性身份块：新记录统一写 `model_identity`，不再把任何模型的结果称作 SOL；
+    # 中性身份块：新记录统一写 `model_identity`，不再把任何模型的结果称作 SOL 角色；
     # 历史记录里的 `SOL_IDENTITY` 概念按旧名继续可读（见 record_problem）。
     result["model_identity"] = {
         "requested_model": _text(result.get("requested_model")),
@@ -3770,12 +3770,12 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
 
 
 def run_consult(materials: str, **kwargs) -> dict:
-    """一次 SOL CONSULT（工程现场认知咨询）。"""
+    """一次 Copilot CONSULT（工程现场技术咨询）。"""
     return run_sol(materials, mode="CONSULT", **kwargs)
 
 
 def run_review(materials: str, **kwargs) -> dict:
-    """一次 SOL FINAL REVIEW（最终独立裁定）。"""
+    """一次 Copilot FINAL REVIEW（最终独立评审）。"""
     return run_sol(materials, mode="REVIEW", **kwargs)
 
 
@@ -3835,7 +3835,7 @@ def _record_is_typed(record: dict) -> bool:
 
 def record_problem(record: dict, *, candidate: dict | None = None,
                    materials: str | None = None) -> list[str]:
-    """检查一条调用记录能否作为有效 SOL 结果；返回问题列表（空表示有效）。
+    """检查一条调用记录能否作为有效 Copilot 结果；返回问题列表（空表示有效）。
 
     只做确定性核对：模型身份、fallback、原始结果完整性、候选与材料是否仍与记录
     一致。它不重新判断工程质量，也不把记录升级成通过。
@@ -4030,7 +4030,7 @@ def record_problem(record: dict, *, candidate: dict | None = None,
             problems.append("ruling-flag-not-recomputed")
     elif raw_digest:
         # CONSULT 是建议，没有 ruling；但记录里展示的结论必须能从原文重放出来，
-        # 否则“记录说推荐了 X”无法证明是 SOL 说的。
+        # 否则“记录说推荐了 X”无法证明是 Copilot 说的。
         # 重放必须用记录里声明的问题类型：v11.2.1 记录没有该字段，按 legacy
         # 严格九项重放；v11.3.0 类型化记录按当时的比较意图重放；11.3.1 起的记录
         # 按灵活契约重放（不再用关键词推导比较）。声明了类型但指纹里也有类型时

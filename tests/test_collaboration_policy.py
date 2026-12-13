@@ -108,22 +108,22 @@ def consult_v5_data(**overrides) -> dict:
 
 class VersionTests(unittest.TestCase):
     def test_source_and_skill_versions_match(self):
-        self.assertEqual(CS.__version__, "11.8.0")
-        self.assertIn("Copilot v11.8.0", read("SKILL.md"))
+        self.assertEqual(CS.__version__, "11.9.0")
+        self.assertIn("Copilot v11.9.0", read("SKILL.md"))
 
     def test_project_rules_version_is_current(self):
-        self.assertIn("v11.8.0", read("AGENTS.md"))
+        self.assertIn("v11.9.0", read("AGENTS.md"))
         self.assertNotIn("v11.2.0", read("AGENTS.md"))
 
-    def test_interface_baseline_is_v54_and_v108(self):
-        """三方接口基线是 ChatGPT V5.4 / ZCode V10.8.0，不再停留在 V5.3/V10.5.0。"""
+    def test_interface_baseline_is_v60_and_v110(self):
+        """三方接口基线是 ChatGPT V6.0 / ZCode V11.0.0，不再停留在 V5.4/V10.8.0。"""
         for rel in ("SKILL.md", "AGENTS.md", "docs/PROJECT-CHARTER.md",
                     "references/consult.md", "references/final-review.md",
                     "references/runtime.md"):
             text = read(rel)
-            self.assertIn("V5.4", text, f"{rel} 未同步 ChatGPT V5.4")
+            self.assertIn("V6.0", text, f"{rel} 未同步 ChatGPT V6.0")
             self.assertNotIn("V10.5.0", text, f"{rel} 仍引用 ZCode V10.5.0")
-            self.assertIn("V10.8.0", text, f"{rel} 未同步 ZCode V10.8.0")
+            self.assertIn("V11.0.0", text, f"{rel} 未同步 ZCode V11.0.0")
 
     def test_product_acceptance_seven_items_documented(self):
         """PRODUCT ACCEPTANCE 七项由 ChatGPT 负责，Copilot 不实现验收。"""
@@ -168,7 +168,7 @@ class OptionalReviewDocTests(unittest.TestCase):
     def test_final_review_reference_is_optional(self):
         text = read("references/final-review.md")
         self.assertIn("按需发起", text)
-        self.assertIn("没有发起 FINAL REVIEW 就没有 SOL 裁定", text)
+        self.assertIn("没有发起 FINAL REVIEW 就没有 Copilot 裁定", text)
 
     def test_consult_does_not_trigger_review(self):
         for rel in ("references/consult.md", "SKILL.md"):
@@ -185,7 +185,7 @@ class OptionalReviewDocTests(unittest.TestCase):
         self.assertIn("`PASS`、`PARTIAL` 或 `BLOCKED`", skill)
         self.assertIn("ChatGPT", skill)
         charter = read("docs/PROJECT-CHARTER.md")
-        for word in ("ZCode 工程结果", "SOL 独立评审", "ChatGPT 产品验收"):
+        for word in ("ZCode 工程结果", "Copilot 独立评审", "ChatGPT 产品验收"):
             self.assertIn(word, charter)
 
     def test_blocked_does_not_freeze_unrelated_work(self):
@@ -289,16 +289,16 @@ class OptionalReviewDocTests(unittest.TestCase):
         self.assertEqual(parsed["verdict_original"], "continue")
 
     def test_accept_belongs_to_historical_product_acceptance_only(self):
-        """`ACCEPT` 只属已退役的产品验收记录，不是 SOL 裁定词。"""
+        """`ACCEPT` 只属已退役的产品验收记录，不是 Copilot 裁定词。"""
         self.assertNotIn("accept", SC.LEGACY_VERDICT_ALIASES)
         self.assertEqual(SC.normalize_verdict("ACCEPT"), "")
-        self.assertIn("ACCEPT` 不是 SOL 裁定词", read("references/evidence.md"))
+        self.assertIn("ACCEPT` 不是 Copilot 裁定词", read("references/evidence.md"))
         self.assertIn("已退役的 ChatGPT 产品验收记录里",
                       read("docs/PROJECT-CHARTER.md"))
 
 
 class TriggerPolicyTests(unittest.TestCase):
-    """v11.7.0：SOL 触发按实质性认知价值判断，清单可见窗口必须含正负规则。"""
+    """v11.7.0：Copilot 触发按实质性认知价值判断，清单可见窗口必须含正负规则。"""
 
     def _frontmatter(self) -> tuple[str, str]:
         text = read("SKILL.md")
@@ -351,7 +351,7 @@ class TriggerPolicyTests(unittest.TestCase):
     def test_review_has_no_automatic_triggers(self):
         for rel in ("SKILL.md", "references/final-review.md"):
             text = read(rel)
-            for phrase in ("任务完成后", "CONSULT 完成后", "SOL PASS", "补全治理流程"):
+            for phrase in ("任务完成后", "CONSULT 完成后", "Copilot PASS", "补全治理流程"):
                 self.assertIn(phrase, text, f"{rel} 缺少 REVIEW 禁止项：{phrase}")
             self.assertIn("CONSULT 不自动", text, rel)
 
