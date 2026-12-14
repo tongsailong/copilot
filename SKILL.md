@@ -1,6 +1,6 @@
 ---
 name: copilot
-description: "Copilot v11.11.1。GPT-6.3 Astra 高级问题解决顾问/按需评审：主动发现、根因分析、可执行方案、挑战假设、持续咨询、证据分析、执行反馈修订；CONSULT 按需，首次真实工程 PARTIAL 强制一次（既往结论不能替代），用户明确要求或实质性不确定性、重大方案分歧可咨询；REVIEW 非门禁；建议与评审不构成审批。普通开发、Bug 修复、UI、常规重构、性能优化、测试失败修复不因任务规模、复杂度或关键词触发。"
+description: "Copilot v11.11.6。GPT-6.3 Astra 高级问题解决顾问/按需评审：主动发现、根因分析、可执行方案、挑战假设、持续咨询、证据分析、执行反馈修订；CONSULT 按需，首次真实工程 PARTIAL 强制一次（来源不限，既往结论不能替代），用户明确要求或实质性不确定性、重大方案分歧可咨询；REVIEW 非门禁；建议与评审不构成审批。普通开发、Bug 修复、UI、常规重构、性能优化、测试失败修复不因任务规模、复杂度或关键词触发。"
 when_to_use: >
   ①用户或 ChatGPT 明确要求「问 Copilot」「找 Copilot 咨询」「让 Copilot 挑战这个方案」
   「让 Copilot 终审」→ 加载；
@@ -14,7 +14,7 @@ when_to_use: >
   阶段 → 不加载，由 ZCode 自主处理；只是提及 Copilot/SOL 或复述历史也不加载。
 ---
 
-# copilot：Astra 高级问题解决顾问与按需独立评审（v11.11.1）
+# copilot：Astra 高级问题解决顾问与按需独立评审（v11.11.6）
 
 **GPT 负责想清楚，ZCode 负责做好，Copilot 负责让两者形成高效闭环。**
 
@@ -66,9 +66,14 @@ Copilot 是由 **GPT-6.3 Astra** 驱动的高级技术顾问：在 ZCode 内提�
 2. 实质技术不确定性可能改变关键决策、验收或风险判断；多个重大方案需独立比较；合理自主
    排查后仍无法解决；发现重大安全、隐私、权限或数据完整性风险。
 3. **首次确认真实工程 PARTIAL**：首次确认当前任务存在未满足的工程完成条件或实质工程缺口
-   时，按全局规则强制 CONSULT 一次。这是唯一不按认知缺口判断的强制触发，不受普通去重规则
-   拦截，**既往**咨询结论不能替代；单纯进度汇报、尚未运行的计划内验证、尚未得出结论、
-   REVIEW / 产品验收的 PARTIAL 都不构成真实工程 PARTIAL。
+   时，按全局规则强制 CONSULT 一次。判定只看工程状态与验收条件，**不看来源**（问题来源
+   不决定触发）：ZCode
+   自主调查、测试、REVIEW、CONSULT 或用户反馈发现并经 ZCode 确认的缺口同样成立。这是唯一
+   不按认知缺口判断的强制触发，不受普通去重规则拦截，**既往**咨询结论不能替代；单纯进度
+   汇报、尚未运行的计划内验证、尚未得出结论，以及 REVIEW / 产品验收**自身范围**的
+   PARTIAL（材料不全、过程受阻、要求补充材料）不构成真实工程 PARTIAL；但其中指出的真实
+   工程缺口一经 ZCode 确认，即属于该触发。同一任务只强制一次，后续新缺口按需判断，记录见
+   §3.4。
 
 不加载：普通开发、普通 Bug 修复、根因明确的 Bug 修复、常规 UI、布局和交互调整、常规重构、
 有明确路径的性能优化、根因明确的测试失败修复。不得仅仅因为任务规模较大、仅仅因为任务比较
@@ -133,11 +138,53 @@ python3 scripts/copilot_sol.py consult --materials now.md --question "上一轮�
 记录原因后继续**不受影响的其他授权内工作**。视觉问题（界面/画面判断）必须带真实图片；
 纯文字咨询需显式 `--allow-text-visual --reason`，且不算视觉评审。
 
+### 3.4 首次工程 PARTIAL 事件记录
+
+首次工程 `PARTIAL` 的强制咨询必须与该事件显式绑定，不靠时间接近推断。发起时用
+`--partial-event` 指向事件 JSON（建议 `.copilot-sol/partial-event.json`）：
+
+```json
+{
+  "task_id": "sess_...", "event_time": "2026-12-13T21:38:08+08:00",
+  "trigger_source": "review", "finding_id": "REVIEW-1/F9",
+  "evidence": "review-*.json verdict=partial；13 findings（11 major）",
+  "status_transition": "in_progress → PARTIAL", "consult_attempted": true
+}
+```
+
+工具校验必填字段、`event_time` 带时区、`status_transition` 必须**整串**等于唯一合法转换
+`in_progress → PARTIAL`（`->` 与 `→` 等义；拒绝未知来源状态、`PARTIAL → PARTIAL`、多段
+状态链、大小写变体与行尾附加文本，以及零宽字符、Unicode 格式/双向控制字符、Unicode
+连字符等伪装），并拒绝 `consult_attempted=false` 的事件绑定（发起调用本身即一次真实尝试）。
+
+同一 `task_id` 的首次绑定在**用户级登记区**内全局唯一，与 `--out` 无关（`COPILOT_PARTIAL_SCOPE`
+可覆盖，仅用于测试/隔离验证）：换输出目录不能绕过；并发调用由不删除的文件锁串行化，后到者
+以退出码 9 停止且不发送；已有成功绑定（`ok` / `invalid_identity`）时 `--force` 也不放行。
+首次登记冻结事件身份 `event_sha256`（含时间与箭头的归一化），之后换 `finding_id` /
+`evidence` / `event_time` 等任一字段都按身份冲突（退出码 2）拒绝，不能当作同一事件的重试。
+只有**能证明未发送**（`transport_entered=false`）的失败才允许 `--force --reason` 按原事件
+重试，新记录与原失败记录并存；进入传输后结果不明（`response_lost` / `indeterminate`）的尝试
+保持未决，须先按 journal 对账，不能凭 `--force` 接管（退出码 9）。修复前写入当前 `--out` 的历史
+成功记录仍作为既有绑定被发现，升级后不会二次绑定；历史失败记录缺少本次登记区的 journal
+证据，按未决失败关闭，不凭 `--force` 重发。
+
+记录事实：事件与本次调用的 `request_key`、`actual_model`、`fallback_used`、
+`consult_result` 及传输/阶段事实写在同一份记录里，失败记录同样保留；`consult_attempted`
+只声明“本次已尝试发起”，不能证明请求已发出或模型已收到；
+`transport_entered` / `response_received` / `consult_journal_status` 记录传输事实，
+`consult_state` 由它们派生（`succeeded` / `responded` / `failed_before_send` /
+`send_unknown` / `unknown`）。进入传输层不等于请求已写出，无响应一律记 `send_unknown`，
+不得表述为“已发送”；身份不符等“已收到回复但拒绝消费”记为 `responded`，不是成功。
+所有参数/事件校验失败统一退出码 2。事件字段与失败原因取自真实执行记录，不补造；后续新缺口
+按需判断。
+
 ## 4. FINAL REVIEW（可选）
 
 **不是普通工程任务的默认完成条件。** 普通任务由 ZCode 自主实施、测试、验证并提交工作回报，
 由 ChatGPT 产品验收即可；只有**需要独立审查时发起**（用户/ChatGPT 明确要求，或 ZCode 判断有
-实际审查价值）。REVIEW 的 PASS / PARTIAL / BLOCKED 只是独立评审意见。
+实际审查价值）。REVIEW 的 PASS / PARTIAL / BLOCKED 只是独立评审意见，也是评审范围的状态；
+它不自动改变正式工程任务状态，但其中确认的真实工程缺口按 §2 第 3 条由 ZCode 独立判定并
+触发首次工程 PARTIAL，不因来源是 REVIEW 而豁免。
 
 发起条件分两类，**不等同**：
 
@@ -192,6 +239,10 @@ REVIEW**。PASS 不产生任何交付授权。完整判定表与失效规则见 
   `high`、`mode=standard`，记录区分 `request` / `request+echo`，回显不等于上游算力验证。
 - 原始回复全文与 `sha256` 必须落盘；journal 先于解析（`in_flight`/`response_lost` 时退出码 9，
   不自动重发）。失败如实记录 `ok=false`、无 verdict，保留已收原文与逐次尝试。
+- journal 只有“确实不存在”才允许新调用：损坏/截断/不可读/归属不明/`completed` 但记录缺失
+  一律失败关闭（退出码 9，`--force` 也不放行，不删除、不覆盖该文件），诊断原因一并打印；
+  发送前状态未可靠持久化（文件/目录 fsync 失败）则退出 7、不进入网络；同一 `request_key`
+  用 `flock` 串行化，拿不到锁退出 9、不等待。
 - 不新增/切换 Provider，不改路由与凭据，不伪造调用或裁定。实现细节见 `references/runtime.md`。
 
 ## 6. 候选与证据失效
@@ -237,7 +288,8 @@ python3 scripts/copilot_sol.py doctor
 
 产物写入 Git 忽略的 `.copilot-sol/`：调用记录 `<name>.json/.md`（原始回复、身份回显、尝试、
 耗时、摘要、`reply_source`；失败也落 `ok=false` 且无 verdict）；`journal/<request_key前32位>.json`
-（发送前登记请求指纹、候选/材料摘要、模型、逐次尝试与已收原文，阻止中断后盲重发）。
+（发送前登记请求指纹、候选/材料摘要、模型、逐次尝试与已收原文，阻止中断后盲重发；
+同键 `flock` 串行化、唯一临时文件 + fsync + 目录 fsync 原子落盘；旧 journal 按内容复制留档）。
 `request_inputs` 存请求摘要而不抄材料正文，可选含 `problem_type` 与 `feedback_sha256`；
 带反馈的 CONSULT 记录另有 `feedback`（父记录 `request_key`/`reply_sha256`、反馈摘要、
 文件引用），不复制原文。历史记录逐字保留，`verify` 按实际 schema 重放。

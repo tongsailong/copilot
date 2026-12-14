@@ -1566,5 +1566,158 @@ class PromptCapabilityTests(unittest.TestCase):
         self.assertEqual(len(parsed["discoveries"]), 1)
 
 
+class ReasoningConfigTests(unittest.TestCase):
+    """effort 三值同源：configured → resolved → serialized，缺一即失败关闭。"""
+
+    def test_three_values_come_from_the_final_serialized_bytes(self):
+        seen = {}
+
+        def transport(url, key, body, timeout):
+            seen.update(json.loads(json.dumps(body)))
+            return response(json.dumps(V5_CONSULT_OK, ensure_ascii=False))
+
+        result = SC.run_consult("材料", question="如何修？", api_key="test",
+                                transport=transport)
+        config = result["reasoning_config"]
+        self.assertEqual(config["schema"], "copilot-reasoning-config/v1")
+        # 三个值都来自同一份最终序列化字节，而不是三次独立渲染。
+        self.assertEqual(config["configured_effort"], "high")
+        self.assertEqual(config["resolved_effort"], "high")
+        self.assertEqual(config["serialized_effort"], "high")
+        self.assertEqual(config["requested_mode"], "standard")
+        # mode 未显式序列化时如实记 None，不把默认值冒充为已发送字段。
+        self.assertIsNone(config["serialized_mode"])
+        self.assertEqual(config["echo_state"], "matched")
+        self.assertEqual(config["anomalies"], [])
+        expected = hashlib.sha256(
+            json.dumps(seen, ensure_ascii=False, sort_keys=True)
+            .encode("utf-8")).hexdigest()
+        self.assertEqual(config["request_sha256"], expected)
+        self.assertEqual(result["request_sha256"], expected)
+        # Responses API 用嵌套 reasoning；不得出现 Chat Completions 的顶层字段。
+        self.assertNotIn("reasoning_effort", seen)
+        self.assertEqual(seen["reasoning"], {"effort": "high"})
+
+    def test_review_and_feedback_paths_send_high_at_transport_boundary(self):
+        review_seen = {}
+
+        def review_transport(url, key, body, timeout):
+            review_seen.update(json.loads(json.dumps(body)))
+            return response(json.dumps(REVIEW_OK, ensure_ascii=False))
+
+        review = SC.run_review(
+            REVIEW_MATERIALS, candidate={"candidate_sha256": "abc123"},
+            criteria=[{"id": "C1", "text": "x"}], api_key="test",
+            transport=review_transport)
+        self.assertEqual(review_seen["reasoning"], {"effort": "high"})
+        self.assertNotIn("reasoning_effort", review_seen)
+        self.assertEqual(review["reasoning_config"]["serialized_effort"],
+                         "high")
+        expected = hashlib.sha256(
+            json.dumps(review_seen, ensure_ascii=False, sort_keys=True)
+            .encode("utf-8")).hexdigest()
+        self.assertEqual(review["reasoning_config"]["request_sha256"], expected)
+
+        feedback_seen = {}
+
+        def feedback_transport(url, key, body, timeout):
+            feedback_seen.update(json.loads(json.dumps(body)))
+            return response(json.dumps(V5_CONSULT_OK, ensure_ascii=False))
+
+        feedback = SC.run_consult(
+            "材料", question="如何修？", api_key="test",
+            prior_consult={"request_key": "rk",
+                           "judgment": "上一轮结论"},
+            feedback="执行反馈：A 已修复",
+            transport=feedback_transport)
+        self.assertEqual(feedback_seen["reasoning"], {"effort": "high"})
+        self.assertEqual(feedback["reasoning_config"]["serialized_effort"],
+                         "high")
+
+    def test_equivalently_spelled_high_normalizes_to_one_value(self):
+        text = json.dumps(V5_CONSULT_OK, ensure_ascii=False)
+        result = SC.run_consult("材料", question="如何修？", api_key="test",
+                                effort=" HIGH ", transport=transport_for(text))
+        config = result["reasoning_config"]
+        self.assertEqual(config["configured_effort"], "high")
+        self.assertEqual(config["resolved_effort"], "high")
+        self.assertEqual(config["serialized_effort"], "high")
+        self.assertEqual(config["anomalies"], [])
+
+    def test_medium_or_missing_effort_is_rejected_before_send(self):
+        calls = []
+
+        def transport(url, key, body, timeout):
+            calls.append(1)
+            return response(json.dumps(V5_CONSULT_OK, ensure_ascii=False))
+
+        with self.assertRaises(SC.CognitionUsageError) as ctx:
+            SC.run_consult("材料", question="如何修？", api_key="test",
+                           effort="medium", transport=transport)
+        self.assertEqual(ctx.exception.code, "cognition_effort_not_pinned")
+        with self.assertRaises(SC.CognitionUsageError) as ctx:
+            SC.run_consult("材料", question="如何修？", api_key="test",
+                           effort="", transport=transport)
+        self.assertEqual(ctx.exception.code, "cognition_effort_missing")
+        self.assertEqual(calls, [])
+
+    def test_echo_missing_stays_request_only_but_still_serializes_high(self):
+        text = json.dumps(V5_CONSULT_OK, ensure_ascii=False)
+        result = SC.run_consult(
+            "材料", question="如何修？", api_key="test",
+            transport=transport_for(text, effort="", mode=""))
+        config = result["reasoning_config"]
+        self.assertEqual(config["serialized_effort"], "high")
+        self.assertEqual(config["echo_state"], "missing")
+        # 无回显时只证明“请求携带 high”，不冒充上游实际算力已验证。
+        self.assertEqual(result["reasoning_evidence"]["level"], "request")
+        self.assertFalse(result["reasoning_verified"])
+        self.assertIsNone(result["reasoning_evidence"]["upstream_echo"])
+
+    def test_fallback_attempts_also_explicitly_send_high(self):
+        text = json.dumps(V5_CONSULT_OK, ensure_ascii=False)
+        seen = []
+
+        def transport(url, key, body, timeout):
+            seen.append(json.loads(json.dumps(body)))
+            if body["model"] == SC.DEFAULT_MODEL:
+                return response(text, model="gpt-other")
+            return response(text, model=SC.FALLBACK_MODEL)
+
+        result = SC.run_consult("材料", question="如何修？", api_key="test",
+                                transport=transport)
+        self.assertTrue(result["fallback_used"])
+        self.assertEqual(len(seen), 2)
+        for body in seen:
+            self.assertEqual(body["reasoning"], {"effort": "high"})
+            self.assertNotIn("reasoning_effort", body)
+        self.assertEqual(result["reasoning_config"]["serialized_effort"],
+                         "high")
+        self.assertEqual(result["reasoning_config"]["echo_state"], "matched")
+        # 兜底仍是无效结果：强度没有降级，但身份不是指定主模型。
+        self.assertFalse(result["identity_valid"])
+
+    def test_failed_first_attempt_keeps_reasoning_config(self):
+        text = json.dumps(V5_CONSULT_OK, ensure_ascii=False)
+
+        def transport(url, key, body, timeout):
+            if body["model"] == SC.DEFAULT_MODEL:
+                return response(text, model="gpt-other")
+            return response(text, model=SC.FALLBACK_MODEL)
+
+        result = SC.run_consult("材料", question="如何修？", api_key="test",
+                                transport=transport)
+        first = result["attempts"][0]
+        self.assertFalse(first["ok"])
+        config = first["reasoning_config"]
+        self.assertEqual(config["configured_effort"], "high")
+        self.assertEqual(config["resolved_effort"], "high")
+        self.assertEqual(config["serialized_effort"], "high")
+        # 失败尝试的配置绑定它自己的请求体，不与最终兜底请求混淆。
+        self.assertEqual(len(config["request_sha256"]), 64)
+        self.assertNotEqual(config["request_sha256"],
+                            result["request_sha256"])
+
+
 if __name__ == "__main__":
     unittest.main()

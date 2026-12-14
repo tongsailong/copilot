@@ -10,6 +10,96 @@
 已确认 = 当前执行依据；建议 = 尚未采纳，需要用户授权；待决 = 需要业务或授权决定。
 本文件不把建议或规划写成既成事实。
 
+## v11.11.6 新增决策（2026-12-14，journal 持久化与并发安全最小修复）
+
+1. **“不存在”只能由 `lstat` 的 `ENOENT` 证明。** 存在但不可读、截断、非法 JSON、非对象、
+   未知 schema、缺失或未知 status、`request_key`/事件身份不符、`completed` 但记录缺失，
+   一律按损坏失败关闭（退出 9，`--force --reason` 也不放行），打印 `call-indeterminate`
+   与具体 reason；不删除、不覆盖、不自动归档、不绕过去“修好”它。历史 journal 缺字段不因此
+   被拒，只有字段存在且不符才拒绝。合法未决状态（prepared/in_flight/response_lost/
+   indeterminate）仍保留原有的显式 `--force --reason` 重试通道。
+2. **同键调用串行化，不等待、不并发发送。** per-request `flock`（`.lock` 只增不删、非阻塞）
+   覆盖检查 → 发送 → 终态提交；拿不到锁退出 9。锁顺序固定为“首次 PARTIAL 绑定锁 →
+   journal 锁”，不形成环。保护范围限于同一 `--out` 同一 `request_key`。
+3. **关键状态必须在进入传输前可靠落盘。** 唯一临时文件（`mkstemp`）+ 文件 fsync +
+   `os.replace` + 目录 fsync；目录 fsync 只容忍该文件系统不支持的
+   `EINVAL`/`ENOTSUP`/`EOPNOTSUPP`/`EBADF`，其余错误与文件级失败同样退出 7。若失败发生在
+   `os.replace` 之后，磁盘上可能已是 `in_flight`：诊断如实报告磁盘真实状态，并说明
+   `prepared` 与 `in_flight` 都阻止自动重发，不谎称“保持 prepared”。
+   旧 journal 改为**复制**留档（`<stem>.<UTC 时间戳>.json`），主路径全程不消失，
+   消除“归档后、新写前”的空窗。
+4. **发送阶段持久化失败阻止发送，不伪造发送事实。** `_emit(phase="send")` 异常不再被吞：
+   标记 `journal_persist_failed=True`、`request_attempted=False`、
+   `send_observed="not_attempted"` 后上抛，传输层零调用。磁盘状态按失败位置区分：替换前失败
+   留下 `prepared`；替换后目录 fsync 失败留下 `in_flight`（保守方向——we 未进入传输却记成
+   可能已进入，两者都阻止自动重发）。选择保守状态而不是回滚重写：回滚本身是第二
+   write，可能以同样方式失败并制造新的不确定性。诊断实测报告真实状态，不谎称 prepared。
+   `raw`/`attempt_failed` 阶段记录失败仍只吞掉（远程结果已发生）。
+5. **核心不变量：无法证明请求尚未发送，就绝不能自动重发。** 状态枚举、`send_unknown`
+   保守语义、F2/F6/F8/F9 机制、Provider/模型路由与 `reasoning.effort=high` 均不变；
+   v11.11.5 披露的三项残余风险（损坏即不存在、固定 `.tmp` 互抢、无 fsync）在本轮关闭。
+
+## v11.11.5 新增决策（2026-12-14，传输状态表述与 I/O 错误契约）
+
+1. **进入传输不等于请求已写出。** 人读标签只陈述已核实事实：`in_flight` /
+   `response_lost` 记“发送结果未知”，`not_sent` 记“未进入传输”，`responded`
+   只在确实收到回复时使用；不据传输标记推断上游已收件，不把无响应写成“已发出”。
+2. **CLI 文件系统错误统一退出码 7，输入解码错误仍为 2。** 非 UTF-8 材料、文件缺失/
+   权限不足/读取失败、输出目录不可创建、journal 与记录写入失败均走 7；绑定登记、
+   未决状态等既有专用码不变。转换在各调用点显式进行，不在 `main` 泛捕 `OSError`。
+3. **持久化失败不产生成功证据、不触发自动重发。** 记录写不进去时返回 7，journal
+   保持真实传输状态（`in_flight` / `response_lost`），既不改写成 `failed_before_send`，
+   也不把请求标成 `completed`；未收敛状态继续阻止同键自动重发。
+4. **已知残余风险（本轮只披露，未扩大修复范围）。** journal 损坏或不可读时被当作
+   “无 journal”，顺序重试可能重发；固定 `.tmp` 文件名在并发同 key 写入时可能互抢；
+   journal 写入无 fsync。后续如需收紧，须单独评估并授权。
+
+## v11.11.4 新增决策（2026-12-14，V11.11.2 机制缺陷修复与 effort 取证）
+
+1. **首次 PARTIAL 绑定以用户级登记区为唯一权威。** `--out` 只决定记录位置，不决定绑定唯一性；
+   同一 `task_id` 在登记 scope 内只能成功绑定一次。查重、预留、发送、终态提交由不删除的
+   `flock` 锁串行化，同任务并发后者退出 9。事件身份在首次登记时冻结，改 `finding_id` /
+   `evidence` / `event_time` 即冲突（退出码 2）；只有 journal 证明未发送的失败可按原身份
+   `--force --reason` 重试，成功终态后 `--force` 也不放行。未决尝试须先对账，不能接管。
+   当前 `--out` 的旧成功记录仍作为兼容证据被发现；旧失败记录没有本次登记区的 journal，
+   无法证明未发送，按未决失败关闭。
+2. **状态转换按正式枚举整串校验。** 唯一合法转换是 `in_progress → PARTIAL`（`->` 等义）；
+   拒绝未知状态、多段链、大小写变体、附加文本、零宽字符、Unicode 格式/双向控制字符与
+   连字符伪装。校验不再依赖 substring 或宽松正则。
+3. **咨询阶段语义分层。** `consult_attempted` 保持“已尝试发起”的原义；新增
+   `transport_entered`、`response_received`、`consult_journal_status` 记录传输事实，并由
+   `consult_state` 派生 `succeeded` / `responded` / `failed_before_send` / `send_unknown` /
+   `unknown`。进入传输层不等于请求已写出（连接建立前失败也记 `transport_entered=true`），
+   无响应统一记 `send_unknown`，不得表述为“已发送”。身份不符等已收到回复的拒绝记
+   `responded`，不得当成功。
+4. **退出码一致。** 参数/用法/事件校验失败统一 2，不再出现字符串 `SystemExit` 落成 1；
+   绑定登记损坏或发送结果未定统一 9。
+5. **effort 三值同源。** `configured_effort` → `resolved_effort` → `serialized_effort` 均在
+   记录中并列，异常在发送前拒绝；`echo_state` 单独记录上游回显。默认与兜底路径都显式 high，
+   不以模型目录默认值或省略参数冒充“已证明 High”。
+6. **按 FINAL REVIEW 反馈修正（MODIFIED）。** 评审指出“进入传输”不等于“请求已写出”；
+   实测传输标记在调用传输函数前置位，连接建立前失败也会落成 `transport_entered=true`。
+   据此把该分支从 `sent_no_result` 改为 `send_unknown`（发送状态不明、禁止盲目重试），
+   并补充连接阶段失败、事件时间篡改、journal 崩溃窗口对账与 REVIEW/反馈路径的传输边界
+   测试。同时把失败重试从“读登记布尔值”收紧为“重读 journal 且必须为 prepared/not_sent”，
+   并把没有 journal 的旧失败记录改为未决失败关闭，避免崩溃窗口或旧记录被 `--force` 当成
+   未发送而重复付费。评审的其余五项为材料证据缺口，不是代码缺陷；已在补充材料中提供实现
+   原文与原始测试输出。
+
+## v11.11.2 新增决策（2026-12-13，首次工程 PARTIAL 来源与事件绑定）
+
+1. **REVIEW / 产品验收的 PARTIAL 是范围状态，不是工程状态。** 评审材料不全、评审过程受阻或
+   要求补充材料，不自动把正式工程任务置为 `PARTIAL`，也不单独触发 CONSULT。但其中指出的
+   真实工程缺口（含「缺失证据本身就是当前任务验收条件」）一经 ZCode 核实确认，就属于工程
+   `PARTIAL`，必须触发一次首次工程 PARTIAL CONSULT。问题来源不决定是否触发。
+2. **事件与真实调用显式绑定。** 新增 `--partial-event`：校验 `task_id`、`event_time`（必须带
+   时区）、`trigger_source`（zcode/review/test/consult/user/other）、`finding_id`、
+   `evidence`、`status_transition`（`<原状态> → PARTIAL`），并把事件与本次真实调用的
+   `request_key`、`actual_model`、`fallback_used`、`consult_result` 写入同一份记录；失败记录
+   同样保留。带事件时不复用历史缓存，禁止把事件之前或无关的调用倒算成首次 PARTIAL 的咨询。
+3. **同一任务只强制一次。** 已进入 `PARTIAL` 后出现新缺口不重复触发首次强制调用；新问题是
+   否另行 CONSULT 按既有按需规则判断。历史记录与 REVIEW 原文不改写。
+
 ## v11.11.1 新增决策（2026-12-13，反馈轮输出性能优化）
 
 1. **反馈轮只报决策增量，不重新展开父记录。** 真实 T3 对照显示 11.11.0 输出比 11.10.0 多

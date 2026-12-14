@@ -3646,7 +3646,9 @@ def _read_response_body(stream) -> tuple[bytes, str]:
 
 def _post_once(url: str, key: str, body: dict, timeout: float) -> dict:
     http_client, socket, urllib_error, urllib_request = _network()
-    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    # 与 `_attempt` 计算 request_sha256 的渲染完全一致（sort_keys），
+    # 保证摘要绑定的是实际发出的字节。
+    data = json.dumps(body, ensure_ascii=False, sort_keys=True).encode("utf-8")
     request = urllib_request.Request(
         url, data=data, method="POST",
         headers={"Authorization": "Bearer " + key,
@@ -3807,6 +3809,9 @@ def _attempt_facts(exc: object, model: str) -> dict:
         "response_id": str(getattr(exc, "response_id", "") or ""),
         "reply_source": str(getattr(exc, "reply_source", "") or ""),
     }
+    reasoning_config = getattr(exc, "reasoning_config", None)
+    if isinstance(reasoning_config, dict):
+        facts["reasoning_config"] = reasoning_config
     reply_text = getattr(exc, "reply_text", "")
     if isinstance(reply_text, str) and reply_text:
         facts["reply_text"] = reply_text
@@ -3827,8 +3832,9 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
              journal_hook=None) -> dict:
     """发送一次请求并校验回复；任何异常都显式抛出，不静默降级。
 
-    `journal_hook` 在发送前与收到原始回复后（解析/校验之前）各被调用一次。回调失败
-    不会打断调用——但至少在发送前，调用方已把请求状态落盘，中断后不会盲重发。
+    `journal_hook` 在发送前与收到原始回复后（解析/校验之前）各被调用一次。
+    发送阶段的回调失败会**中止发送**：调用方无法证明“请求状态已可靠落盘”时，
+    不能把请求交给传输层。答复后的回调失败仍只记录，不掩盖已发生的远程结果。
     """
     def _emit(**event) -> None:
         if journal_hook is None:
@@ -3836,7 +3842,11 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
         try:
             journal_hook(event)
         except Exception:  # noqa: BLE001 - 记录失败不掩盖已发生的远程结果
-            pass
+            if str(event.get("phase") or "") == "send":
+                # 发送前登记没落盘：调用方无法证明“未发送”已持久化，
+                # 不得进入传输。标记异常后重抛，由 CLI 按 I/O 失败退出。
+                raise
+        return
     resolved_mode = normalize_mode(mode)
     payload = build_payload(
         prompt, mode=resolved_mode, model=model, effort=effort,
@@ -3861,17 +3871,61 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
             f"无 userinfo），拒绝 {_safe_url(base)}；未解析凭据、未发送请求。")
     url = base + ENDPOINT
     key = api_key if api_key is not None else resolve_api_key()
-    body_sha = hashlib.sha256(
-        json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
-    ).hexdigest()
+    # 只序列化一次：同一份字节用于计算 request_sha256、提取 serialized_effort
+    # 和实际发送，避免“记录的 body”与“发出的 body”来自两次不同渲染。
+    body_text = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    body_sha = hashlib.sha256(body_text.encode("utf-8")).hexdigest()
+    serialized = json.loads(body_text)
+    serialized_reasoning = (serialized.get("reasoning")
+                            if isinstance(serialized.get("reasoning"), dict)
+                            else {})
+    serialized_effort = str(serialized_reasoning.get("effort") or "")
+    reasoning_config = {
+        "schema": "copilot-reasoning-config/v1",
+        # 与 validate_effort 同口径归一（大小写/空白不构成另一个档位），
+        # 但仍逐值比对：任何不是 high 的取值都会在下面失败关闭。
+        "configured_effort": str(effort or "").strip().lower(),
+        "resolved_effort": resolved_effort,
+        "serialized_effort": serialized_effort,
+        "requested_mode": REASONING_MODE,
+        "serialized_mode": serialized_reasoning.get("mode"),
+        "endpoint": ENDPOINT,
+        "request_sha256": body_sha,
+        "echo_state": "not_received",
+        "anomalies": [],
+    }
+    if reasoning_config["configured_effort"] != resolved_effort:
+        reasoning_config["anomalies"].append("configured-not-resolved")
+    if serialized_effort != resolved_effort:
+        reasoning_config["anomalies"].append("resolved-not-serialized")
+    if (serialized_reasoning.get("mode") not in (None, REASONING_MODE)):
+        reasoning_config["anomalies"].append("serialized-mode-not-standard")
+    if reasoning_config["anomalies"]:
+        raise CognitionUsageError(
+            "cognition_reasoning_serialization_mismatch",
+            "最终序列化请求体的 reasoning 与配置不一致："
+            + ", ".join(reasoning_config["anomalies"]) + "；未发送请求。")
     started = time.monotonic()
     public_images = image_public_metadata(images)
     transport_entered = False
     try:
-        # 发送前把“即将发出”的事实交出去：调用方据此把请求指纹与状态落盘，
-        # 客户端中断后能区分“未发送”与“已发出但结果未知”。
-        _emit(phase="send", model=model, request_sha256=body_sha,
-              mode=resolved_mode)
+        # 发送前把“即将进入传输”的事实交出去：调用方据此把请求指纹与状态落盘，
+        # 客户端中断后能区分“确认未进入传输”与“已进入传输但结果未知”；进入
+        # 传输本身不证明请求已经写出。
+        try:
+            _emit(phase="send", model=model, request_sha256=body_sha,
+                  mode=resolved_mode)
+        except Exception as exc:
+            # 发送前登记未能可靠落盘：此刻不能进入传输，否则“无法证明请求
+            # 尚未发送”。标记事实供 CLI 区分（不是 CognitionError，不触发
+            # 兜底重试），磁盘 journal 保持上一版登记。
+            try:
+                exc.journal_persist_failed = True
+                exc.request_attempted = False
+                exc.send_observed = "not_attempted"
+            except Exception:
+                pass
+            raise
         transport_entered = True
         response = (transport or _post_once)(url, key, payload, timeout)
         if isinstance(response, dict):
@@ -3885,6 +3939,13 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
                              if getattr(exc, "response_received", False)
                              else ("unknown" if transport_entered
                                    else "not_attempted"))
+        exc.reasoning_config = dict(
+            reasoning_config, echo_state=(
+                "matched" if getattr(exc, "response_received", False)
+                and getattr(exc, "reasoning_echo_matched", False)
+                else ("mismatch" if getattr(exc, "reasoning_echo_present", False)
+                      else ("not_received" if not getattr(
+                          exc, "response_received", False) else "missing"))))
         _emit(phase="attempt_failed", model=model,
               request_attempted=transport_entered,
               send_observed=exc.send_observed,
@@ -3962,6 +4023,11 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
         request_sha256=body_sha, requested_effort=resolved_effort,
         echo=(reasoning_resolved if echo_present else None),
         echo_matched=reasoning_verified)
+    reasoning_config["echo_state"] = (
+        "matched" if reasoning_verified
+        else ("mismatch" if echo_present else "missing"))
+    if echo_present and not reasoning_verified:
+        reasoning_config["anomalies"].append("echo-mismatch")
     unexpected.extend(find_tool_activity(response))
     result_id = str(response.get("id") or "")
     # 原始回复先在解析/裁定校验之前落盘：即使随后身份或结构校验失败、或调用方
@@ -3989,6 +4055,13 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
                               if isinstance(model_resolved, str) else "")
         exc.request_attempted = transport_entered
         exc.send_observed = "response_received"
+        # 走到 _reject 时回复已经完整收到：这是“已发送且已响应”的拒绝，
+        # 不能因为结果失败就记成 response_received=false（那会把 responded
+        # 误判成 send_unknown，丢失可对账的传输事实）。
+        exc.response_received = True
+        exc.reasoning_echo_present = echo_present
+        exc.reasoning_echo_matched = reasoning_verified
+        exc.reasoning_config = dict(reasoning_config)
         if not getattr(exc, "image_delivery", None):
             exc.image_delivery = image_delivery(
                 images, payload, failure={"code": str(exc.code)})
@@ -4080,6 +4153,9 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
         "reply_chars": len(raw_text),
         # 推理强度证据分层：request（请求参数已验证）/ request+echo（回显一致）。
         "reasoning_evidence": echo_facts,
+        # 三个值来自同一份最终序列化字节：configured（调用方）→ resolved
+        # （payload）→ serialized（实际 body）；异常直接拒绝发送。
+        "reasoning_config": reasoning_config,
         "usage": usage,
         "usage_available": usage_raw is not None,
         "latency_ms": elapsed_ms,
@@ -4217,6 +4293,7 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
         "reply_sha256": str(result.get("reply_sha256") or ""),
         "reply_source": str(result.get("reply_source") or ""),
         "reply_chars": len(str(result.get("reply_text") or "")),
+        "reasoning_config": result.get("reasoning_config"),
     })
     result["requested_model"] = requested
     result["actual_model"] = str(result.get("model_resolved") or "")
