@@ -262,6 +262,208 @@ class ConsultRenderTests(unittest.TestCase):
             SC.run_consult = original
 
 
+class PartialEventTests(unittest.TestCase):
+    """v11.11.2：首次工程 PARTIAL 事件必须与真实 CONSULT 调用显式绑定。"""
+
+    def setUp(self):
+        # 绑定登记区是用户级持久状态；测试必须用独立 scope，不能污染真实登记。
+        self._scope = tempfile.TemporaryDirectory()
+        self._scope_env = os.environ.get("COPILOT_PARTIAL_SCOPE")
+        os.environ["COPILOT_PARTIAL_SCOPE"] = self._scope.name
+
+    def tearDown(self):
+        if self._scope_env is None:
+            os.environ.pop("COPILOT_PARTIAL_SCOPE", None)
+        else:
+            os.environ["COPILOT_PARTIAL_SCOPE"] = self._scope_env
+        self._scope.cleanup()
+
+    def _event(self, tmp: str, **overrides) -> str:
+        event = {
+            "task_id": "sess_02e502d1-dfd4-4c02-b618-56d4ab03055c",
+            "event_time": "2026-12-13T21:38:08+08:00",
+            "trigger_source": "review",
+            "finding_id": "REVIEW-1/F9",
+            "evidence": "review-1.json verdict=partial；13 findings（11 major）",
+            "status_transition": "in_progress → PARTIAL",
+            "consult_attempted": True,
+        }
+        event.update(overrides)
+        path = os.path.join(tmp, "partial-event.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(event, fh, ensure_ascii=False)
+        return path
+
+    def _record(self) -> dict:
+        return {
+            "mode": "CONSULT", "requested_model": "gpt-6.3-astra",
+            "actual_model": "gpt-6.3-astra", "fallback_used": False,
+            "identity_valid": True, "attempts_count": 1, "latency_ms": 1,
+            "materials_sha256": "m" * 64, "reply_text": "{}",
+            "judgment": "先修 A", "essence": "本质", "root_cause": "根因",
+            "root_cause_evidence": "依据", "approach_problems": "问题",
+            "alternatives": ["甲", "乙"], "tradeoffs": ["取舍"],
+            "next_steps": ["做 A"], "risks": ["风险"],
+        }
+
+    def _materials(self, tmp: str) -> str:
+        path = os.path.join(tmp, "m.md")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("任务：修复缓存键。根因尚未完全定位。")
+        return path
+
+    def _run(self, CLImod, materials: str, out: str, event: str) -> int:
+        return CLImod.main(["consult", "--materials", materials,
+                            "--question", "根因为何？",
+                            "--partial-event", event, "--out", out])
+
+    def test_event_binds_request_key_identity_and_result(self):
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import copilot_sol as CLImod
+            import sol_call as SC
+        finally:
+            sys.path.pop(0)
+        original = SC.run_consult
+        calls = []
+        SC.run_consult = lambda *args, **kwargs: (calls.append(1)
+                                                  or dict(self._record()))
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                materials = self._materials(tmp)
+                event = self._event(tmp)
+                out = os.path.join(tmp, "out")
+                self.assertEqual(self._run(CLImod, materials, out, event), 0)
+                files = [name for name in os.listdir(out)
+                         if name.endswith(".json")]
+                with open(os.path.join(out, files[0]), encoding="utf-8") as fh:
+                    record = json.load(fh)
+                block = record["partial_event"]
+                self.assertEqual(block["actual_model"], record["actual_model"])
+                self.assertFalse(block["fallback_used"])
+                self.assertEqual(block["consult_result"], "ok")
+                self.assertTrue(block["consult_attempted"])
+                self.assertEqual(block["event_time"],
+                                 "2026-12-13T21:38:08+08:00")
+                self.assertEqual(block["status_transition"],
+                                 "in_progress → PARTIAL")
+                self.assertEqual(len(block["event_sha256"]), 64)
+                journal_dir = os.path.join(out, "journal")
+                journal_name = [name for name in os.listdir(journal_dir)
+                                if name.endswith(".json")][0]
+                with open(os.path.join(journal_dir, journal_name),
+                          encoding="utf-8") as fh:
+                    journal = json.load(fh)
+                self.assertEqual(block["request_key"],
+                                 journal["request_key"])
+                self.assertEqual(journal["partial_event"]["event_sha256"],
+                                 block["event_sha256"])
+                # 同一 task_id 已成功绑定：唯一性约束拒绝再次绑定。
+                self.assertEqual(self._run(CLImod, materials, out, event), 2)
+                self.assertEqual(len(calls), 1)
+                # 换 task_id 带事件：必须真实调用，不能复用同一请求的缓存。
+                event2 = self._event(tmp, task_id="sess-other-task")
+                self.assertEqual(self._run(CLImod, materials, out, event2), 0)
+                self.assertEqual(len(calls), 2)
+        finally:
+            SC.run_consult = original
+
+    def test_event_time_without_timezone_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            materials = self._materials(tmp)
+            event = self._event(tmp, event_time="2026-12-13T21:38:08")
+            proc = run_cli(["consult", "--materials", materials,
+                            "--question", "根因为何？",
+                            "--partial-event", event,
+                            "--out", os.path.join(tmp, "out")])
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(b"event_time", proc.stderr)
+            self.assertFalse(os.path.isdir(os.path.join(tmp, "out"))
+                             and os.listdir(os.path.join(tmp, "out")))
+
+    def test_transition_must_point_to_partial(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            materials = self._materials(tmp)
+            event = self._event(tmp, status_transition="in_progress → PASS")
+            proc = run_cli(["consult", "--materials", materials,
+                            "--question", "根因为何？",
+                            "--partial-event", event,
+                            "--out", os.path.join(tmp, "out")])
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(b"status_transition", proc.stderr)
+
+    def test_partial_self_and_multi_transition_are_rejected(self):
+        """首次进入 PARTIAL 不接受 PARTIAL→PARTIAL 或多段状态链。"""
+        for transition in ("PARTIAL → PARTIAL", "in_progress → PARTIAL → PASS"):
+            with tempfile.TemporaryDirectory() as tmp:
+                materials = self._materials(tmp)
+                event = self._event(tmp, status_transition=transition)
+                proc = run_cli(["consult", "--materials", materials,
+                                "--question", "根因为何？",
+                                "--partial-event", event,
+                                "--out", os.path.join(tmp, "out")])
+                self.assertNotEqual(proc.returncode, 0, transition)
+                self.assertIn(b"status_transition", proc.stderr)
+
+    def test_false_consult_attempted_is_rejected(self):
+        """consult_attempted=false 与“正在发起真实调用”矛盾，必须在发送前拒绝。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            materials = self._materials(tmp)
+            event = self._event(tmp, consult_attempted=False)
+            proc = run_cli(["consult", "--materials", materials,
+                            "--question", "根因为何？",
+                            "--partial-event", event,
+                            "--out", os.path.join(tmp, "out")])
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(b"consult_attempted", proc.stderr)
+            self.assertFalse(os.path.isdir(os.path.join(tmp, "out"))
+                             and os.listdir(os.path.join(tmp, "out")))
+
+    def test_failed_consult_keeps_event_record(self):
+        """调用失败也必须留下真实失败与事件关联，不伪造模型结果。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            materials = self._materials(tmp)
+            event = self._event(tmp)
+            out = os.path.join(tmp, "out")
+            home = os.path.join(tmp, "home")
+            os.makedirs(home)
+            env = {key: value for key, value in os.environ.items()
+                   if key != "CUSTOM_127_API_KEY"}
+            env["HOME"] = home
+            proc = run_cli(["consult", "--materials", materials,
+                            "--question", "根因为何？",
+                            "--partial-event", event, "--out", out], env=env)
+            self.assertNotEqual(proc.returncode, 0)
+            files = [name for name in os.listdir(out) if name.endswith(".json")]
+            self.assertTrue(files, "失败也必须写记录")
+            with open(os.path.join(out, files[0]), encoding="utf-8") as fh:
+                record = json.load(fh)
+            self.assertFalse(record["ok"])
+            block = record["partial_event"]
+            self.assertEqual(block["consult_result"], "failed")
+            self.assertTrue(block["consult_attempted"])
+            self.assertTrue(block.get("error"))
+            self.assertEqual(block["request_key"], record["request_key"])
+            # 首次绑定失败后，不带 --force 的重试被拒绝，且不产生第二条记录。
+            retry = run_cli(["consult", "--materials", materials,
+                             "--question", "根因为何？",
+                             "--partial-event", event, "--out", out], env=env)
+            self.assertEqual(retry.returncode, 2)
+            self.assertIn(b"retry", retry.stderr)
+            self.assertEqual(len([name for name in os.listdir(out)
+                                  if name.endswith(".json")]), 1)
+            # 明确 --force --reason 才允许重试同一事件；新记录与原失败记录并存。
+            forced = run_cli(["consult", "--materials", materials,
+                              "--question", "根因为何？",
+                              "--partial-event", event, "--out", out,
+                              "--force", "--reason", "重试同一事件"],
+                             env=env)
+            self.assertNotEqual(forced.returncode, 0)
+            records = [name for name in os.listdir(out)
+                       if name.endswith(".json")]
+            self.assertEqual(len(records), 2)
+
+
 class ConsultFallbackTests(unittest.TestCase):
     """兜底 CONSULT 不是主模型结论：必须非零退出并在报告里标明。"""
 
@@ -1748,6 +1950,1367 @@ class CriteriaOwnershipLoadingTests(unittest.TestCase):
         self.assertEqual(by_id["C2"]["check"], "review_identity")
         self.assertEqual(by_id["C3"]["status"], "not_met")
         self.assertEqual(by_id["C3"]["evidence"], "任务边界禁止修改业务项目")
+
+
+class PartialBindingUniquenessTests(unittest.TestCase):
+    """F2：同一 task_id 的首次 PARTIAL 绑定在登记 scope 内全局唯一。
+
+    `--out` 只是记录目录，不是唯一性权威；换目录、换事件身份、并发调用都不能
+    绕过首次绑定，也不能在成功后再次绑定。
+    """
+
+    TASK = "sess-f2-binding-uniqueness"
+
+    def setUp(self):
+        self._scope = tempfile.TemporaryDirectory()
+        self._scope_env = os.environ.get("COPILOT_PARTIAL_SCOPE")
+        os.environ["COPILOT_PARTIAL_SCOPE"] = self._scope.name
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import copilot_sol as CLImod
+            import sol_call as SC
+        finally:
+            sys.path.pop(0)
+        self.CLI = CLImod
+        self.SC = SC
+        self._original = SC.run_consult
+
+    def tearDown(self):
+        self.SC.run_consult = self._original
+        if self._scope_env is None:
+            os.environ.pop("COPILOT_PARTIAL_SCOPE", None)
+        else:
+            os.environ["COPILOT_PARTIAL_SCOPE"] = self._scope_env
+        self._scope.cleanup()
+
+    def _materials(self, tmp: str) -> str:
+        path = os.path.join(tmp, "m.md")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("任务：修复 F2。根因尚未完全定位。")
+        return path
+
+    def _event(self, tmp: str, name: str = "event.json", **overrides) -> str:
+        event = {
+            "task_id": self.TASK,
+            "event_time": "2026-12-13T21:38:08+08:00",
+            "trigger_source": "review",
+            "finding_id": "REVIEW-1/F2",
+            "evidence": "review verdict=partial",
+            "status_transition": "in_progress → PARTIAL",
+            "consult_attempted": True,
+        }
+        event.update(overrides)
+        path = os.path.join(tmp, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(event, fh, ensure_ascii=False)
+        return path
+
+    def _record(self) -> dict:
+        return {
+            "mode": "CONSULT", "requested_model": "gpt-6.3-astra",
+            "actual_model": "gpt-6.3-astra", "fallback_used": False,
+            "identity_valid": True, "attempts_count": 1, "latency_ms": 1,
+            "request_attempted": True, "response_received": True,
+            "materials_sha256": "m" * 64, "reply_text": "{}",
+            "judgment": "先修 A", "essence": "本质", "root_cause": "根因",
+            "root_cause_evidence": "依据", "approach_problems": "问题",
+            "alternatives": ["甲", "乙"], "tradeoffs": ["取舍"],
+            "next_steps": ["做 A"], "risks": ["风险"],
+        }
+
+    def _run(self, materials: str, out: str, event: str,
+             *extra: str) -> int:
+        return self.CLI.main(["consult", "--materials", materials,
+                              "--question", "根因为何？",
+                              "--partial-event", event, "--out", out,
+                              *extra])
+
+    def _records(self, out: str) -> list[tuple[str, dict]]:
+        rows = []
+        if not os.path.isdir(out):
+            return rows
+        for name in sorted(os.listdir(out)):
+            if name.endswith(".json"):
+                path = os.path.join(out, name)
+                with open(path, encoding="utf-8") as fh:
+                    rows.append((path, json.load(fh)))
+        return rows
+
+    def test_cross_out_duplicate_rejected_without_second_call(self):
+        calls = []
+        self.SC.run_consult = lambda *a, **k: (calls.append(1)
+                                               or self._record())
+        with tempfile.TemporaryDirectory() as tmp:
+            materials = self._materials(tmp)
+            event = self._event(tmp)
+            out_a = os.path.join(tmp, "out-a")
+            out_b = os.path.join(tmp, "out-b")
+            self.assertEqual(self._run(materials, out_a, event), 0)
+            # 换 --out 不是新的绑定对象：登记区与输出目录无关。
+            self.assertEqual(self._run(materials, out_b, event), 2)
+            self.assertEqual(self._run(materials, out_b, event, "--force",
+                                      "--reason", "换目录重绑"), 2)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(self._records(out_b), [])
+
+    def test_retry_requires_readable_not_sent_journal(self):
+        """登记里的 transport_entered=false 不能单独放行重试。"""
+        def fail(*args, **kwargs):
+            raise self.SC.CognitionError("probe_not_sent", "未进入传输层")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            materials = self._materials(tmp)
+            event = self._event(tmp)
+            out = os.path.join(tmp, "out")
+            self.SC.run_consult = fail
+            self.assertEqual(self._run(materials, out, event), 3)
+            entry = self.CLI.read_partial_binding(self.TASK)["attempts"][-1]
+            self.assertEqual(entry["state"], "failed")
+            self.assertFalse(entry["transport_entered"])
+            os.unlink(entry["journal_path"])
+            calls = []
+            self.SC.run_consult = lambda *a, **k: (calls.append(1)
+                                                   or self._record())
+            self.assertEqual(self._run(materials, out, event, "--force",
+                                      "--reason", "journal 丢失后重试"), 9)
+            self.assertEqual(calls, [])
+
+    def test_confirmed_not_sent_failure_allows_same_event_retry(self):
+        def fail(*args, **kwargs):
+            raise self.SC.CognitionError("probe_not_sent", "未进入传输层")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            materials = self._materials(tmp)
+            event = self._event(tmp)
+            sha = self.CLI.load_partial_event(event)["event_sha256"]
+            out = os.path.join(tmp, "out")
+            self.SC.run_consult = fail
+            self.assertEqual(self._run(materials, out, event), 3)
+            # 首次失败后无声重试被拒绝，且不产生第二条记录。
+            self.assertEqual(self._run(materials, out, event), 2)
+            self.assertEqual(len(self._records(out)), 1)
+            self.SC.run_consult = lambda *a, **k: self._record()
+            self.assertEqual(self._run(materials, out, event, "--force",
+                                      "--reason", "按原事件重试"), 0)
+            records = self._records(out)
+            self.assertEqual(len(records), 2)
+            failed = [row for _, row in records
+                      if row["partial_event"]["consult_result"] == "failed"]
+            ok = [row for _, row in records
+                  if row["partial_event"]["consult_result"] == "ok"]
+            self.assertEqual(len(failed), 1)
+            self.assertEqual(len(ok), 1)
+            self.assertEqual(failed[0]["partial_event"]["binding_state"],
+                             "failed")
+            self.assertFalse(failed[0]["partial_event"]["transport_entered"])
+            block = ok[0]["partial_event"]
+            self.assertEqual(block["binding_state"], "ok")
+            self.assertEqual(block["binding_attempt"], 2)
+            self.assertEqual(block["event_sha256"], sha)
+            self.assertEqual(block["original_event_sha256"], sha)
+
+    def test_changed_event_identity_cannot_retry_failed_binding(self):
+        def fail(*args, **kwargs):
+            raise self.SC.CognitionError("probe_not_sent", "未进入传输层")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            materials = self._materials(tmp)
+            event = self._event(tmp)
+            sha = self.CLI.load_partial_event(event)["event_sha256"]
+            out = os.path.join(tmp, "out")
+            self.SC.run_consult = fail
+            self.assertEqual(self._run(materials, out, event), 3)
+            changed = self._event(tmp, "changed.json",
+                                  finding_id="REVIEW-1/OTHER",
+                                  evidence="另一条证据")
+            self.SC.run_consult = lambda *a, **k: self._record()
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc = self._run(materials, out, changed, "--force",
+                               "--reason", "换身份重试")
+            self.assertEqual(rc, 2)
+            self.assertIn("identity_conflict", stderr.getvalue())
+            # 原事件仍可按既有身份重试。
+            self.assertEqual(self._run(materials, out, event, "--force",
+                                      "--reason", "原身份重试"), 0)
+            registry = self.CLI.read_partial_binding(self.TASK)
+            self.assertEqual(registry["original_event_sha256"], sha)
+            self.assertEqual([row["state"] for row in registry["attempts"]],
+                             ["failed", "ok"])
+            self.assertEqual(len(self._records(out)), 2)
+
+    def test_event_time_is_part_of_frozen_identity(self):
+        """改 event_time 也是改事件身份：不能借 --force 绕过首次绑定。"""
+        def fail(*args, **kwargs):
+            raise self.SC.CognitionError("probe_not_sent", "未进入传输层")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            materials = self._materials(tmp)
+            event = self._event(tmp)
+            out = os.path.join(tmp, "out")
+            self.SC.run_consult = fail
+            self.assertEqual(self._run(materials, out, event), 3)
+            moved = self._event(tmp, "moved.json",
+                                event_time="2026-12-13T21:38:09+08:00")
+            self.SC.run_consult = lambda *a, **k: self._record()
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc = self._run(materials, out, moved, "--force",
+                               "--reason", "改时间重试")
+            self.assertEqual(rc, 2)
+            self.assertIn("identity_conflict", stderr.getvalue())
+            # 只有原始事件身份可以重试。
+            self.assertEqual(self._run(materials, out, event, "--force",
+                                      "--reason", "原身份重试"), 0)
+
+    def test_concurrent_binding_is_busy_without_calling_model(self):
+        calls = []
+        self.SC.run_consult = lambda *a, **k: (calls.append(1)
+                                               or self._record())
+        with tempfile.TemporaryDirectory() as tmp:
+            materials = self._materials(tmp)
+            event = self._event(tmp)
+            handle = self.CLI.acquire_partial_binding_lock(self.TASK)
+            self.assertIsNotNone(handle)
+            try:
+                rc = self._run(materials, os.path.join(tmp, "out"), event)
+            finally:
+                self.CLI.release_partial_binding_lock(handle)
+            self.assertEqual(rc, 9)
+            self.assertEqual(calls, [])
+            self.assertEqual(self._records(
+                os.path.join(tmp, "out")), [])
+
+    def _reserve(self, tmp: str, event: str, journal_status: str) -> dict:
+        """直接构造“进程崩溃后留下的未决登记 + journal”，不需要真实发送。"""
+        loaded = self.CLI.load_partial_event(event)
+        journal = os.path.join(tmp, "journal.json")
+        with open(journal, "w", encoding="utf-8") as fh:
+            json.dump({"schema": self.CLI.CALL_JOURNAL_SCHEMA,
+                       "status": journal_status}, fh)
+        self.CLI.append_binding_attempt(
+            self.TASK, loaded, request_key="probe", journal_path=journal)
+        return loaded
+
+    def test_interrupted_after_send_is_unresolved_even_with_force(self):
+        calls = []
+        self.SC.run_consult = lambda *a, **k: (calls.append(1)
+                                               or self._record())
+        with tempfile.TemporaryDirectory() as tmp:
+            materials = self._materials(tmp)
+            event = self._event(tmp)
+            self._reserve(tmp, event, self.CLI.JOURNAL_IN_FLIGHT)
+            out = os.path.join(tmp, "out")
+            self.assertEqual(self._run(materials, out, event), 9)
+            self.assertEqual(self._run(materials, out, event, "--force",
+                                      "--reason", "强制接管"), 9)
+            self.assertEqual(calls, [])
+            self.assertEqual(self._records(out), [])
+            registry = self.CLI.read_partial_binding(self.TASK)
+            self.assertEqual(registry["attempts"][-1]["state"], "unresolved")
+
+    def test_crash_before_send_is_retryable_only_by_force(self):
+        calls = []
+        self.SC.run_consult = lambda *a, **k: (calls.append(1)
+                                               or self._record())
+        with tempfile.TemporaryDirectory() as tmp:
+            materials = self._materials(tmp)
+            event = self._event(tmp)
+            self._reserve(tmp, event, self.CLI.JOURNAL_PREPARED)
+            out = os.path.join(tmp, "out")
+            self.assertEqual(self._run(materials, out, event), 2)
+            self.assertEqual(calls, [])
+            self.assertEqual(self._run(materials, out, event, "--force",
+                                      "--reason", "未发送，按原事件重试"), 0)
+            self.assertEqual(len(calls), 1)
+            states = [row["state"] for row in
+                      self.CLI.read_partial_binding(self.TASK)["attempts"]]
+            self.assertEqual(states, ["failed", "ok"])
+
+    def test_completed_journal_recovers_duplicate_without_new_call(self):
+        calls = []
+        self.SC.run_consult = lambda *a, **k: (calls.append(1)
+                                               or self._record())
+        with tempfile.TemporaryDirectory() as tmp:
+            materials = self._materials(tmp)
+            event = self._event(tmp)
+            loaded = self._reserve(tmp, event,
+                                   self.CLI.JOURNAL_COMPLETED)
+            record = os.path.join(tmp, "record.json")
+            with open(record, "w", encoding="utf-8") as fh:
+                json.dump({"ok": True, "partial_event": {
+                    "event_sha256": loaded["event_sha256"],
+                    "consult_result": "ok"}}, fh)
+            journal = os.path.join(tmp, "journal.json")
+            with open(journal, "w", encoding="utf-8") as fh:
+                json.dump({"schema": self.CLI.CALL_JOURNAL_SCHEMA,
+                           "status": self.CLI.JOURNAL_COMPLETED,
+                           "record_path": record}, fh)
+            self.assertEqual(
+                self._run(materials, os.path.join(tmp, "out"), event), 2)
+            self.assertEqual(calls, [])
+
+    def test_corrupt_registry_fails_closed(self):
+        calls = []
+        self.SC.run_consult = lambda *a, **k: (calls.append(1)
+                                               or self._record())
+        with tempfile.TemporaryDirectory() as tmp:
+            materials = self._materials(tmp)
+            event = self._event(tmp)
+            path = self.CLI.partial_binding_path(self.TASK)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("{not json")
+            self.assertEqual(self._run(materials,
+                                       os.path.join(tmp, "out"), event), 9)
+            self.assertEqual(calls, [])
+
+    def _legacy(self, out: str, block: dict) -> str:
+        os.makedirs(out, exist_ok=True)
+        path = os.path.join(out, "consult-legacy.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"ok": True, "partial_event": block}, fh,
+                      ensure_ascii=False)
+        return path
+
+    def test_legacy_out_record_prevents_rebind_after_upgrade(self):
+        calls = []
+        self.SC.run_consult = lambda *a, **k: (calls.append(1)
+                                               or self._record())
+        with tempfile.TemporaryDirectory() as tmp:
+            materials = self._materials(tmp)
+            event = self._event(tmp)
+            sha = self.CLI.load_partial_event(event)["event_sha256"]
+            out = os.path.join(tmp, "out")
+            self._legacy(out, {"task_id": self.TASK, "event_sha256": sha,
+                               "consult_result": "ok"})
+            self.assertEqual(self._run(materials, out, event), 2)
+            self.assertEqual(calls, [])
+
+    def test_legacy_failed_record_without_journal_is_unresolved(self):
+        calls = []
+        self.SC.run_consult = lambda *a, **k: (calls.append(1)
+                                               or self._record())
+        with tempfile.TemporaryDirectory() as tmp:
+            materials = self._materials(tmp)
+            event = self._event(tmp)
+            sha = self.CLI.load_partial_event(event)["event_sha256"]
+            out = os.path.join(tmp, "out")
+            self._legacy(out, {"task_id": self.TASK, "event_sha256": sha,
+                               "consult_result": "failed"})
+            # 旧记录没有 journal，无法证明未发送：即使 --force 也失败关闭。
+            self.assertEqual(self._run(materials, out, event), 9)
+            self.assertEqual(self._run(materials, out, event, "--force",
+                                      "--reason", "原身份重试"), 9)
+            self.assertEqual(calls, [])
+            self.assertEqual(len(self._records(out)), 1)
+            # 改身份仍按冲突拒绝。
+            changed = self._event(tmp, "changed.json",
+                                  finding_id="REVIEW-1/OTHER")
+            self.assertEqual(self._run(materials, out, changed, "--force",
+                                      "--reason", "换身份"), 2)
+            self.assertEqual(calls, [])
+
+
+class PartialTransitionContractTests(unittest.TestCase):
+    """F6：状态转换按正式枚举全匹配，只有一次合法转换。"""
+
+    ACCEPTED = ("in_progress → PARTIAL",
+                "in_progress -> PARTIAL",
+                " in_progress → PARTIAL ",
+                "in_progress  ->  PARTIAL")
+    REJECTED = (
+        "IN_PROGRESS → PARTIAL",
+        "in_progress → partial",
+        "banana → PARTIAL",
+        "PASS → PARTIAL",
+        "BLOCKED → PARTIAL",
+        "PARTIAL → PARTIAL",
+        "in_progress → PARTIAL → PASS",
+        "in_progress -> PARTIAL → PASS",
+        "in_progress → PARTIAL extra",
+        "in_progress → PARTIAL\n",
+        "in_progress\t→ PARTIAL",
+        "in_progress\u200b → PARTIAL",
+        "in_pro\u200bgress → PARTIAL",
+        "in_progress →\u200b PARTIAL",
+        "in_progress ➔ PARTIAL",
+        "in\u2011progress → PARTIAL",
+        "in_progress\u00a0→ PARTIAL",
+        "in_progress → PARTIAL\u202e",
+    )
+
+    def _load(self, transition: str) -> dict:
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import copilot_sol as CLImod
+        finally:
+            sys.path.pop(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "event.json")
+            event = {
+                "task_id": "sess-f6",
+                "event_time": "2026-12-13T21:38:08+08:00",
+                "trigger_source": "review",
+                "finding_id": "F6",
+                "evidence": "evidence",
+                "status_transition": transition,
+                "consult_attempted": True,
+            }
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(event, fh, ensure_ascii=False)
+            return CLImod.load_partial_event(path)
+
+    def test_legal_transitions_normalize_to_one_canonical_form(self):
+        shas = set()
+        for transition in self.ACCEPTED:
+            parsed = self._load(transition)
+            self.assertEqual(parsed["status_transition"],
+                             "in_progress → PARTIAL", transition)
+            shas.add(parsed["event_sha256"])
+        # `->` 与 `→` 是同一正式转换，不能产生两个事件身份。
+        self.assertEqual(len(shas), 1)
+
+    def test_unknown_multi_segment_and_disguised_transitions_rejected(self):
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import copilot_sol as CLImod
+        finally:
+            sys.path.pop(0)
+        for transition in self.REJECTED:
+            with self.assertRaises(CLImod.CliUsageError, msg=repr(transition)):
+                self._load(transition)
+
+    def test_rejected_transition_exits_2_in_subprocess(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            materials = os.path.join(tmp, "m.md")
+            with open(materials, "w", encoding="utf-8") as fh:
+                fh.write("材料")
+            for transition in ("PASS → PARTIAL", "in_progress → PARTIAL → PASS",
+                               "in_pro\u200bgress → PARTIAL"):
+                event = os.path.join(tmp, "event.json")
+                with open(event, "w", encoding="utf-8") as fh:
+                    json.dump({
+                        "task_id": "sess-f6-subprocess",
+                        "event_time": "2026-12-13T21:38:08+08:00",
+                        "trigger_source": "review",
+                        "finding_id": "F6",
+                        "evidence": "evidence",
+                        "status_transition": transition,
+                        "consult_attempted": True,
+                    }, fh, ensure_ascii=False)
+                proc = run_cli(["consult", "--materials", materials,
+                                "--question", "根因为何？",
+                                "--partial-event", event,
+                                "--out", os.path.join(tmp, "out")])
+                self.assertEqual(proc.returncode, 2, (transition,
+                                                      proc.stderr))
+                self.assertIn(b"status_transition", proc.stderr)
+                self.assertNotIn(b"SystemExit", proc.stderr)
+
+
+class ConsultStageSemanticsTests(unittest.TestCase):
+    """F8：consult_attempted 只声明“尝试”，成功/失败由传输事实派生。"""
+
+    TASK = "sess-f8-stage-semantics"
+
+    def setUp(self):
+        self._scope = tempfile.TemporaryDirectory()
+        self._scope_env = os.environ.get("COPILOT_PARTIAL_SCOPE")
+        os.environ["COPILOT_PARTIAL_SCOPE"] = self._scope.name
+        self._key_env = os.environ.get("CUSTOM_127_API_KEY")
+        self._home_env = os.environ.get("HOME")
+        os.environ["CUSTOM_127_API_KEY"] = "test-key"
+        self._fallback_env = os.environ.get("COPILOT_SOL_FALLBACK")
+        os.environ.pop("COPILOT_SOL_FALLBACK", None)
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import copilot_sol as CLImod
+            import sol_call as SC
+        finally:
+            sys.path.pop(0)
+        self.CLI = CLImod
+        self.SC = SC
+        self._original_post = SC._post_once
+        self._original_key = SC.resolve_api_key
+        # 单元测试绝不触碰真实网络：任何未显式替换的发送都直接失败。
+        SC._post_once = self._network_guard
+
+    @staticmethod
+    def _network_guard(*args, **kwargs):
+        raise AssertionError("单元测试不得发起真实网络调用")
+
+    def tearDown(self):
+        self.SC._post_once = self._original_post
+        self.SC.resolve_api_key = self._original_key
+        for name, value in (("CUSTOM_127_API_KEY", self._key_env),
+                            ("HOME", self._home_env),
+                            ("COPILOT_SOL_FALLBACK", self._fallback_env),
+                            ("COPILOT_PARTIAL_SCOPE", self._scope_env)):
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        self._scope.cleanup()
+
+    def _materials(self, tmp: str) -> str:
+        path = os.path.join(tmp, "m.md")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("任务：修复 F8。根因尚未完全定位。")
+        return path
+
+    def _event(self, tmp: str) -> str:
+        path = os.path.join(tmp, "event.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({
+                "task_id": self.TASK,
+                "event_time": "2026-12-13T21:38:08+08:00",
+                "trigger_source": "review",
+                "finding_id": "REVIEW-1/F8",
+                "evidence": "review verdict=partial",
+                "status_transition": "in_progress → PARTIAL",
+                "consult_attempted": True,
+            }, fh, ensure_ascii=False)
+        return path
+
+    def _run(self, tmp: str, event: str, *extra: str) -> int:
+        return self.CLI.main([
+            "consult", "--materials", self._materials(tmp),
+            "--question", "根因为何？", "--partial-event", event,
+            "--out", os.path.join(tmp, "out"), *extra])
+
+    def _envelope(self, text: str, model: str) -> dict:
+        return {
+            "id": "resp_probe", "model": model,
+            "reasoning": {"effort": "high", "mode": "standard"},
+            "status": "completed",
+            "output": [{"type": "message", "status": "completed",
+                        "content": [{"type": "output_text", "text": text}]}],
+            "usage": {"input_tokens": 1, "output_tokens": 1,
+                      "total_tokens": 2},
+            "_http_status": 200,
+        }
+
+    def _single_record(self, tmp: str) -> tuple[str, dict]:
+        out = os.path.join(tmp, "out")
+        paths = [os.path.join(out, name) for name in sorted(os.listdir(out))
+                 if name.endswith(".json")]
+        self.assertEqual(len(paths), 1)
+        with open(paths[0], encoding="utf-8") as fh:
+            return paths[0], json.load(fh)
+
+    def test_success_records_transport_journal_and_registry_consistency(self):
+        text = json.dumps(CONSULT_MIN, ensure_ascii=False)
+        self.SC._post_once = lambda url, key, body, timeout: self._envelope(
+            text, body.get("model"))
+        with tempfile.TemporaryDirectory() as tmp:
+            event = self._event(tmp)
+            self.assertEqual(self._run(tmp, event), 0)
+            path, record = self._single_record(tmp)
+            block = record["partial_event"]
+            self.assertTrue(block["consult_attempted"])
+            self.assertEqual(block["consult_state"], "succeeded")
+            self.assertTrue(block["transport_entered"])
+            self.assertTrue(block["response_received"])
+            self.assertEqual(block["consult_journal_status"], "completed")
+            self.assertEqual(record["call_journal"]["status"], "completed")
+            with open(record["call_journal"]["path"], encoding="utf-8") as fh:
+                journal = json.load(fh)
+            self.assertEqual(journal["status"], "completed")
+            self.assertEqual(journal["request_key"], record["request_key"])
+            registry = self.CLI.read_partial_binding(self.TASK)
+            entry = registry["attempts"][-1]
+            self.assertEqual(entry["state"], "ok")
+            self.assertEqual(entry["record_path"], path)
+            self.assertEqual(entry["event_sha256"], block["event_sha256"])
+            self.assertTrue(entry["transport_entered"])
+            self.assertTrue(entry["response_received"])
+
+    def test_responded_but_identity_invalid_is_not_success(self):
+        text = json.dumps(CONSULT_MIN, ensure_ascii=False)
+        self.SC._post_once = lambda url, key, body, timeout: self._envelope(
+            text, "gpt-other")
+        os.environ["COPILOT_SOL_FALLBACK"] = "off"
+        with tempfile.TemporaryDirectory() as tmp:
+            event = self._event(tmp)
+            self.assertEqual(self._run(tmp, event), 9)
+            _, record = self._single_record(tmp)
+            self.assertFalse(record["ok"])
+            block = record["partial_event"]
+            # 事件仍声明“尝试过”，但没有成功结果；不能把 responded 当成功。
+            self.assertTrue(block["consult_attempted"])
+            self.assertEqual(block["consult_result"], "failed")
+            self.assertEqual(block["error"],
+                             "cognition_model_identity_mismatch")
+            self.assertEqual(block["consult_state"], "responded")
+            self.assertTrue(block["transport_entered"])
+            self.assertTrue(block["response_received"])
+            self.assertEqual(block["consult_journal_status"], "invalid")
+            self.assertEqual(block["binding_state"], "failed")
+
+    def test_pre_send_credential_failure_is_not_attempted_transport(self):
+        # 凭据缺失发生在传输入口之前；用受控异常证明“未发送”，不走真实解析。
+        def missing_key(*args, **kwargs):
+            raise self.SC.CognitionUsageError(
+                "cognition_credentials_missing", "no key")
+        self.SC.resolve_api_key = missing_key
+        with tempfile.TemporaryDirectory() as tmp:
+            event = self._event(tmp)
+            self.assertEqual(self._run(tmp, event), 2)
+            _, record = self._single_record(tmp)
+            block = record["partial_event"]
+            self.assertTrue(block["consult_attempted"])
+            self.assertEqual(block["consult_state"],
+                             "failed_before_send")
+            self.assertFalse(block["transport_entered"])
+            self.assertFalse(block["response_received"])
+            self.assertEqual(block["consult_journal_status"], "not_sent")
+            self.assertEqual(block["binding_state"], "failed")
+
+    def test_timeout_after_send_is_unknown_not_sent(self):
+        def timeout(url, key, body, request_timeout):
+            raise self.SC.CognitionTimeoutError(
+                "cognition_timeout", "timeout", error_class="client_timeout")
+        self.SC._post_once = timeout
+        with tempfile.TemporaryDirectory() as tmp:
+            event = self._event(tmp)
+            self.assertEqual(self._run(tmp, event), 4)
+            _, record = self._single_record(tmp)
+            block = record["partial_event"]
+            self.assertTrue(block["consult_attempted"])
+            # 进入传输层但未收到响应：可能是连接前失败，也可能是已发出后丢结果，
+            # 不能断言“已发送”，只能记发送状态不明。
+            self.assertEqual(block["consult_state"], "send_unknown")
+            self.assertTrue(block["transport_entered"])
+            self.assertFalse(block["response_received"])
+            self.assertEqual(block["consult_journal_status"],
+                             "response_lost")
+            self.assertEqual(block["binding_state"], "failed")
+
+    def test_connection_stage_failure_is_unknown_and_not_retryable(self):
+        def refused(url, key, body, request_timeout):
+            raise self.SC.CognitionUpstreamError(
+                "cognition_transport_error", "connection refused",
+                error_class=self.SC.NETWORK_ERROR)
+        self.SC._post_once = refused
+        with tempfile.TemporaryDirectory() as tmp:
+            event = self._event(tmp)
+            self.assertEqual(self._run(tmp, event), 3)
+            _, record = self._single_record(tmp)
+            block = record["partial_event"]
+            self.assertEqual(block["consult_state"], "send_unknown")
+            self.assertTrue(block["transport_entered"])
+            self.assertFalse(block["response_received"])
+            self.assertEqual(block["consult_journal_status"],
+                             "response_lost")
+            self.assertEqual(block["binding_state"], "failed")
+            # 发送状态不明的失败不得仅凭 --force 重发。
+            self.SC._post_once = self._network_guard
+            calls = []
+            original = self.CLI.SC.run_consult
+            self.CLI.SC.run_consult = lambda *a, **k: (calls.append(1) or {})
+            try:
+                self.assertEqual(self._run(tmp, event, "--force",
+                                           "--reason", "强制重试"), 9)
+            finally:
+                self.CLI.SC.run_consult = original
+            self.assertEqual(calls, [])
+
+
+class ExitCodeConsistencyTests(unittest.TestCase):
+    """F9：参数/事件校验失败统一 2，不再落成 Python 的 1。"""
+
+    def test_partial_event_validation_failures_exit_2(self):
+        cases = {
+            "event_time": ("event_time", "2026-12-13T21:38:08"),
+            "transition": ("status_transition", "PASS → PARTIAL"),
+            "missing_field": ("finding_id", ""),
+            "unknown_field": ("unknown_field", "x"),
+            "not_attempted": ("consult_attempted", False),
+        }
+        for label, (key, value) in cases.items():
+            with tempfile.TemporaryDirectory() as tmp:
+                materials = os.path.join(tmp, "m.md")
+                with open(materials, "w", encoding="utf-8") as fh:
+                    fh.write("材料")
+                event = {
+                    "task_id": "sess-f9-" + label,
+                    "event_time": "2026-12-13T21:38:08+08:00",
+                    "trigger_source": "review",
+                    "finding_id": "F9",
+                    "evidence": "evidence",
+                    "status_transition": "in_progress → PARTIAL",
+                    "consult_attempted": True,
+                }
+                if key in event:
+                    event[key] = value
+                else:
+                    event[key] = value
+                path = os.path.join(tmp, "event.json")
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump(event, fh, ensure_ascii=False)
+                out = os.path.join(tmp, "out")
+                proc = run_cli(["consult", "--materials", materials,
+                                "--question", "根因为何？",
+                                "--partial-event", path, "--out", out])
+                self.assertEqual(proc.returncode, 2, (label, proc.stderr))
+                self.assertIn(b"sol-error:", proc.stderr)
+                self.assertFalse(os.path.isdir(out) and os.listdir(out),
+                                 label)
+
+    def test_usage_errors_are_typed_not_string_systemexit(self):
+        with open(CLI, encoding="utf-8") as fh:
+            source = fh.read()
+        self.assertIsNone(re.search(r'SystemExit\(\s*[f]?["\']', source))
+        self.assertIn("class CliUsageError", source)
+
+
+class CliErrorContractTests(unittest.TestCase):
+    """C2/C3/C4：文件读取与持久化异常遵守退出码契约，不伪造成功。"""
+
+    def _materials(self, tmp: str,
+                   text: str = "任务：排查根因。根因待定位。\n") -> str:
+        path = os.path.join(tmp, "m.md")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        return path
+
+    def _env(self, tmp: str) -> dict:
+        home = os.path.join(tmp, "home")
+        os.makedirs(home, exist_ok=True)
+        env = {key: value for key, value in os.environ.items()
+               if key != "CUSTOM_127_API_KEY"}
+        env["HOME"] = home
+        return env
+
+    def _assert_clean_error(self, proc, code: int) -> None:
+        self.assertEqual(proc.returncode, code,
+                         proc.stderr.decode("utf-8", "replace"))
+        self.assertIn(b"sol-error:", proc.stderr)
+        self.assertNotIn(b"Traceback", proc.stderr)
+
+    def test_non_utf8_materials_is_usage_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "m.md")
+            with open(path, "wb") as fh:
+                fh.write(b"materials \xff\xfe not utf-8")
+            out = os.path.join(tmp, "out")
+            proc = run_cli(["consult", "--materials", path,
+                            "--question", "根因为何？", "--out", out],
+                           env=self._env(tmp))
+            self._assert_clean_error(proc, 2)
+            self.assertFalse(os.path.isdir(out) and os.listdir(out))
+
+    def test_missing_materials_is_filesystem_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = os.path.join(tmp, "nope.md")
+            out = os.path.join(tmp, "out")
+            proc = run_cli(["consult", "--materials", missing,
+                            "--question", "根因为何？", "--out", out],
+                           env=self._env(tmp))
+            self._assert_clean_error(proc, 7)
+
+    def test_unreadable_materials_is_filesystem_error(self):
+        if os.geteuid() == 0:
+            self.skipTest("root 忽略文件权限位")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._materials(tmp)
+            os.chmod(path, 0o000)
+            try:
+                proc = run_cli(["consult", "--materials", path,
+                                "--question", "根因为何？",
+                                "--out", os.path.join(tmp, "out")],
+                               env=self._env(tmp))
+            finally:
+                os.chmod(path, 0o644)
+            self._assert_clean_error(proc, 7)
+
+    def test_readonly_output_dir_is_filesystem_error(self):
+        if os.geteuid() == 0:
+            self.skipTest("root 忽略目录权限位")
+        with tempfile.TemporaryDirectory() as tmp:
+            materials = self._materials(tmp)
+            out = os.path.join(tmp, "out")
+            os.makedirs(out)
+            os.chmod(out, 0o555)
+            try:
+                proc = run_cli(["consult", "--materials", materials,
+                                "--question", "根因为何？", "--out", out],
+                               env=self._env(tmp))
+            finally:
+                os.chmod(out, 0o755)
+            self._assert_clean_error(proc, 7)
+            self.assertNotIn(b"record:", proc.stdout)
+
+    def test_journal_write_failure_exits_7_before_send(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            materials = self._materials(tmp)
+            out = os.path.join(tmp, "out")
+            os.makedirs(out)
+            # journal 目录位置被普通文件占用 → makedirs/open 必然失败。
+            with open(os.path.join(out, "journal"), "w",
+                      encoding="utf-8") as fh:
+                fh.write("not a directory")
+            proc = run_cli(["consult", "--materials", materials,
+                            "--question", "根因为何？", "--out", out],
+                           env=self._env(tmp))
+            self._assert_clean_error(proc, 7)
+            self.assertNotIn(b"record:", proc.stdout)
+            self.assertFalse([name for name in os.listdir(out)
+                              if name.endswith(".json")])
+
+    def _load_cli(self):
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import copilot_sol as CLImod
+            import sol_call as SC
+        finally:
+            sys.path.pop(0)
+        return CLImod, SC
+
+    @staticmethod
+    def _consult_record() -> dict:
+        return {
+            "mode": "CONSULT", "requested_model": "gpt-6.3-astra",
+            "actual_model": "gpt-6.3-astra", "fallback_used": False,
+            "identity_valid": True, "attempts_count": 1, "latency_ms": 1,
+            "request_attempted": True, "response_received": True,
+            "materials_sha256": "m" * 64, "reply_text": "{}",
+            "judgment": "先修 A", "essence": "本质", "root_cause": "根因",
+            "root_cause_evidence": "依据", "approach_problems": "问题",
+            "alternatives": ["甲", "乙"], "tradeoffs": ["取舍"],
+            "next_steps": ["做 A"], "risks": ["风险"],
+        }
+
+    def test_record_write_failure_exits_7_and_blocks_resend(self):
+        CLImod, SC = self._load_cli()
+        original_run, original_write = SC.run_consult, CLImod.write_record
+        calls: list[int] = []
+
+        def fake_run(materials_text, **kwargs) -> dict:
+            calls.append(1)
+            hook = kwargs.get("journal_hook")
+            hook({"phase": "send", "model": "gpt-6.3-astra",
+                  "request_sha256": "s" * 64, "mode": "CONSULT"})
+            hook({"phase": "raw", "reply_text": "{}",
+                  "reply_sha256": hashlib.sha256(b"{}").hexdigest(),
+                  "response_id": "resp_1", "model_resolved": "gpt-6.3-astra",
+                  "http_status": 200, "reply_source": "upstream_text"})
+            return dict(self._consult_record())
+
+        def boom(*args, **kwargs):
+            raise CLImod.CliFsError("测试注入：记录写入失败")
+
+        SC.run_consult = fake_run
+        CLImod.write_record = boom
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                materials = self._materials(tmp)
+                out = os.path.join(tmp, "out")
+                argv = ["consult", "--materials", materials,
+                        "--question", "根因为何？", "--out", out]
+                errors = io.StringIO()
+                with contextlib.redirect_stderr(errors):
+                    code = CLImod.main(argv)
+                self.assertEqual(code, 7)
+                self.assertIn("cognition_audit_write_failed",
+                              errors.getvalue())
+                self.assertNotIn("Traceback", errors.getvalue())
+                self.assertFalse([name for name in os.listdir(out)
+                                  if name.endswith(".json")])
+                journals = [name for name in os.listdir(
+                    os.path.join(out, "journal")) if name.endswith(".json")]
+                self.assertEqual(len(journals), 1, journals)
+                with open(os.path.join(out, "journal", journals[0]),
+                          encoding="utf-8") as fh:
+                    stored = json.load(fh)
+                # 已进入传输但记录没写：不得记成 completed 或 failed_before_send。
+                self.assertEqual(stored["status"], "in_flight")
+                # 同请求再次执行不会自动重发。
+                with contextlib.redirect_stderr(io.StringIO()):
+                    retry = CLImod.main(argv)
+                self.assertEqual(retry, 9)
+                self.assertEqual(len(calls), 1)
+        finally:
+            SC.run_consult = original_run
+            CLImod.write_record = original_write
+
+    def test_failure_record_write_failure_exits_7_and_blocks_resend(self):
+        CLImod, SC = self._load_cli()
+        original_run = SC.run_consult
+        original_write = CLImod.write_failure
+        calls: list[int] = []
+
+        def fake_run(materials_text, **kwargs) -> dict:
+            calls.append(1)
+            hook = kwargs.get("journal_hook")
+            hook({"phase": "send", "model": "gpt-6.3-astra",
+                  "request_sha256": "s" * 64, "mode": "CONSULT"})
+            exc = SC.CognitionTimeoutError("cognition_timeout", "超时")
+            exc.request_attempted = True
+            raise exc
+
+        def boom(*args, **kwargs):
+            raise CLImod.CliFsError("测试注入：失败记录写入失败")
+
+        SC.run_consult = fake_run
+        CLImod.write_failure = boom
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                materials = self._materials(tmp)
+                out = os.path.join(tmp, "out")
+                argv = ["consult", "--materials", materials,
+                        "--question", "根因为何？", "--out", out]
+                errors = io.StringIO()
+                with contextlib.redirect_stderr(errors):
+                    code = CLImod.main(argv)
+                self.assertEqual(code, 7)
+                text = errors.getvalue()
+                self.assertIn("cognition_audit_write_failed", text)
+                self.assertIn("cognition_timeout", text)
+                self.assertNotIn("Traceback", text)
+                self.assertFalse([name for name in os.listdir(out)
+                                  if name.endswith(".json")])
+                journals = [name for name in os.listdir(
+                    os.path.join(out, "journal")) if name.endswith(".json")]
+                with open(os.path.join(out, "journal", journals[0]),
+                          encoding="utf-8") as fh:
+                    stored = json.load(fh)
+                # 进入传输但无原文：保持 response_lost，不伪造 not_sent。
+                self.assertEqual(stored["status"], "response_lost")
+                with contextlib.redirect_stderr(io.StringIO()):
+                    retry = CLImod.main(argv)
+                self.assertEqual(retry, 9)
+                self.assertEqual(len(calls), 1)
+        finally:
+            SC.run_consult = original_run
+            CLImod.write_failure = original_write
+
+
+class JournalFailCloseTests(unittest.TestCase):
+    """V11.11.6：journal 损坏/不可读失败关闭、并发锁、发送前持久化失败阻止发送。"""
+
+    def _load_cli(self):
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import copilot_sol as CLImod
+            import sol_call as SC
+        finally:
+            sys.path.pop(0)
+        return CLImod, SC
+
+    def _materials(self, tmp: str,
+                   text: str = "任务：排查根因。根因待定位。\n") -> str:
+        path = os.path.join(tmp, "m.md")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        return path
+
+    def _key(self, SC, text: str = "任务：排查根因。根因待定位。\n",
+             question: str = "根因为何？") -> str:
+        return SC.request_identity(
+            mode="CONSULT",
+            materials_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            candidate_sha256="", model=SC.resolve_model(""),
+            images_sha256=SC.images_digest([]), context="", question=question,
+            criteria=None, problem_type="")
+
+    def _seed(self, CLI, out: str, key: str, payload) -> str:
+        path = CLI.journal_path(out, key)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(payload if isinstance(payload, str)
+                     else json.dumps(payload, ensure_ascii=False))
+        return path
+
+    def _run(self, CLI, materials: str, out: str, **extra) -> int:
+        argv = ["consult", "--materials", materials, "--question", "根因为何？",
+                "--out", out]
+        for flag, value in extra.items():
+            argv.extend([flag, value])
+        return CLI.main(argv)
+
+    def test_corrupt_journal_blocks_resend_without_calling_model(self):
+        CLI, SC = self._load_cli()
+        original_run = SC.run_consult
+        calls: list[int] = []
+        SC.run_consult = lambda *a, **k: (calls.append(1) or {})
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                materials = self._materials(tmp)
+                out = os.path.join(tmp, "out")
+                key = self._key(SC)
+                path = self._seed(CLI, out, key, '{"schema": "copilot-sol-')
+                errors = io.StringIO()
+                with contextlib.redirect_stderr(errors):
+                    code = self._run(CLI, materials, out)
+                self.assertEqual(code, 9)
+                self.assertEqual(calls, [], "损坏 journal 不等于从未调用")
+                text = errors.getvalue()
+                self.assertIn("invalid-json", text)
+                self.assertIn("未自动重发", text)
+                with open(path, encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), '{"schema": "copilot-sol-',
+                                     "损坏证据不得被覆盖或清理")
+        finally:
+            SC.run_consult = original_run
+
+    def test_unreadable_journal_blocks_resend(self):
+        if os.geteuid() == 0:
+            self.skipTest("root 忽略文件权限位")
+        CLI, SC = self._load_cli()
+        original_run = SC.run_consult
+        calls: list[int] = []
+        SC.run_consult = lambda *a, **k: (calls.append(1) or {})
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                materials = self._materials(tmp)
+                out = os.path.join(tmp, "out")
+                key = self._key(SC)
+                path = self._seed(CLI, out, key, {
+                    "schema": CLI.CALL_JOURNAL_SCHEMA,
+                    "status": CLI.JOURNAL_IN_FLIGHT})
+                os.chmod(path, 0o000)
+                try:
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        code = self._run(CLI, materials, out)
+                finally:
+                    os.chmod(path, 0o644)
+                self.assertEqual(code, 9)
+                self.assertEqual(calls, [])
+        finally:
+            SC.run_consult = original_run
+
+    def test_journal_directory_and_unknown_status_fail_closed(self):
+        CLI, SC = self._load_cli()
+        original_run = SC.run_consult
+        calls: list[int] = []
+        SC.run_consult = lambda *a, **k: (calls.append(1) or {})
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                materials = self._materials(tmp)
+                out = os.path.join(tmp, "out")
+                key = self._key(SC)
+                path = CLI.journal_path(out, key)
+                os.makedirs(path)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(self._run(CLI, materials, out), 9)
+                self.assertEqual(calls, [])
+                os.rmdir(path)
+                self._seed(CLI, out, key, {
+                    "schema": CLI.CALL_JOURNAL_SCHEMA, "status": "weird"})
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(self._run(CLI, materials, out), 9)
+                self.assertEqual(calls, [])
+        finally:
+            SC.run_consult = original_run
+
+    def test_completed_without_record_blocks_resend(self):
+        CLI, SC = self._load_cli()
+        original_run = SC.run_consult
+        calls: list[int] = []
+        SC.run_consult = lambda *a, **k: (calls.append(1) or {})
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                materials = self._materials(tmp)
+                out = os.path.join(tmp, "out")
+                key = self._key(SC)
+                self._seed(CLI, out, key, {
+                    "schema": CLI.CALL_JOURNAL_SCHEMA,
+                    "status": CLI.JOURNAL_COMPLETED, "request_key": key})
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(self._run(CLI, materials, out), 9)
+                self.assertEqual(calls, [])
+        finally:
+            SC.run_consult = original_run
+
+    def test_journal_lock_busy_preserves_completed_state(self):
+        """并发同键：拿不到锁的一侧退出 9，不覆盖已完成状态、不发送。"""
+        CLI, SC = self._load_cli()
+        original_run = SC.run_consult
+        calls: list[int] = []
+        SC.run_consult = lambda *a, **k: (calls.append(1) or {})
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                materials = self._materials(tmp)
+                out = os.path.join(tmp, "out")
+                key = self._key(SC)
+                record_path = os.path.join(tmp, "record.json")
+                with open(record_path, "w", encoding="utf-8") as fh:
+                    fh.write("{}")
+                path = self._seed(CLI, out, key, {
+                    "schema": CLI.CALL_JOURNAL_SCHEMA,
+                    "status": CLI.JOURNAL_COMPLETED,
+                    "request_key": key, "record_path": record_path})
+                before = open(path, encoding="utf-8").read()
+                handle = CLI.acquire_journal_lock(path)
+                self.assertIsNotNone(handle)
+                try:
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        code = self._run(CLI, materials, out)
+                finally:
+                    CLI.release_journal_lock(handle)
+                self.assertEqual(code, 9)
+                self.assertEqual(calls, [])
+                with open(path, encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), before)
+                # 锁释放后同请求正常进入复用判定（不重复发送）。
+                original_reuse = CLI.find_reusable
+                CLI.find_reusable = lambda *a, **k: {
+                    "path": record_path, "record": {"mode": "CONSULT"}}
+                try:
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        self.assertEqual(self._run(CLI, materials, out), 0)
+                finally:
+                    CLI.find_reusable = original_reuse
+                self.assertEqual(calls, [])
+        finally:
+            SC.run_consult = original_run
+
+    def test_send_hook_persistence_failure_never_enters_transport(self):
+        """真实 sol_call 路径：发送阶段钩子落盘失败 ⇒ 传输层调用次数为 0。"""
+        CLI, SC = self._load_cli()
+        transport_calls: list[int] = []
+
+        def transport(url, key, payload, timeout):
+            transport_calls.append(1)
+            raise AssertionError("发送前落盘失败时不得进入传输层")
+
+        def hook(event):
+            if event.get("phase") == "send":
+                raise CLI.CliFsError("测试注入：发送前 journal 落盘失败")
+
+        with self.assertRaises(CLI.CliFsError) as caught:
+            SC.run_consult("材料：现场事实。", question="根因为何？",
+                           transport=transport, api_key="test-key",
+                           base_url="http://127.0.0.1:8317/v1",
+                           timeout=5, journal_hook=hook)
+        self.assertEqual(transport_calls, [])
+        self.assertTrue(getattr(caught.exception, "journal_persist_failed",
+                                False))
+        self.assertFalse(getattr(caught.exception, "request_attempted", True))
+
+    def test_corrupt_journal_blocks_even_with_force(self):
+        """C4：损坏 journal 连 --force 也不放行，且不删除、不覆盖、不归档。"""
+        CLI, SC = self._load_cli()
+        original_run = SC.run_consult
+        calls: list[int] = []
+        SC.run_consult = lambda *a, **k: (calls.append(1) or {})
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                materials = self._materials(tmp)
+                out = os.path.join(tmp, "out")
+                path = self._seed(CLI, out, self._key(SC),
+                                  '{"schema": "copilot-sol-call-journal/v1",')
+                before = open(path, encoding="utf-8").read()
+                argv = ["consult", "--materials", materials,
+                        "--question", "根因为何？", "--out", out,
+                        "--force", "--reason", "已人工核实"]
+                errors = io.StringIO()
+                with contextlib.redirect_stderr(errors):
+                    code = CLI.main(argv)
+                self.assertEqual(code, 9)
+                self.assertIn("call-indeterminate", errors.getvalue())
+                self.assertIn("problem: invalid-json", errors.getvalue())
+                self.assertEqual(calls, [], "损坏 journal 不得触发任何调用")
+                with open(path, encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), before, "不得覆盖损坏的 journal")
+                leftovers = [name for name in os.listdir(
+                    os.path.dirname(path))
+                    if name.endswith(".json") and name != os.path.basename(path)]
+                self.assertEqual(leftovers, [], "不得自动归档/移动")
+        finally:
+            SC.run_consult = original_run
+
+    def test_review_broken_journal_blocks_even_with_force(self):
+        """C4：REVIEW 入口同样对 broken journal 失败关闭（--force 不放行）。"""
+        CLI, SC = self._load_cli()
+        original_review = SC.run_review
+        calls: list[int] = []
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = os.path.join(tmp, "repo")
+                os.makedirs(root)
+                for args in (["init", "-q"],
+                             ["config", "user.email", "t@example.com"],
+                             ["config", "user.name", "tester"]):
+                    subprocess.run(["git", "-C", root] + args, check=True,
+                                   stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+                with open(os.path.join(root, "a.txt"), "w",
+                          encoding="utf-8") as fh:
+                    fh.write("v1\n")
+                subprocess.run(["git", "-C", root, "add", "a.txt"],
+                               check=True, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+                subprocess.run(["git", "-C", root, "commit", "-q", "-m",
+                                "init"], check=True,
+                               stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+                sys.path.insert(0, SCRIPTS)
+                try:
+                    import candidate_identity as CI
+                finally:
+                    sys.path.pop(0)
+                candidate = CI.capture(root)
+                cand_path = os.path.join(tmp, "c.json")
+                with open(cand_path, "w", encoding="utf-8") as fh:
+                    json.dump(candidate, fh)
+                materials = os.path.join(tmp, "m.md")
+                with open(materials, "w", encoding="utf-8") as fh:
+                    fh.write(REVIEW_MATERIALS)
+                criteria = os.path.join(tmp, "cr.md")
+                with open(criteria, "w", encoding="utf-8") as fh:
+                    fh.write("A1: 条件一\n")
+
+                def fake_review(*args, **kwargs):
+                    calls.append(1)
+                    return _review_record(candidate["candidate_sha256"],
+                                          ["A1"])
+
+                SC.run_review = fake_review
+                out = os.path.join(tmp, "out")
+                argv = ["review", "--materials", materials,
+                        "--candidate", cand_path, "--criteria", criteria,
+                        "--out", out]
+                with contextlib.redirect_stderr(io.StringIO()):
+                    first = CLI.main(argv)
+                self.assertEqual(first, 0)
+                journal_dir = os.path.join(out, "journal")
+                journals = [name for name in os.listdir(journal_dir)
+                            if name.endswith(".json")]
+                self.assertEqual(len(journals), 1, journals)
+                path = os.path.join(journal_dir, journals[0])
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write("{broken")
+                calls.clear()
+                errors = io.StringIO()
+                with contextlib.redirect_stderr(errors):
+                    second = CLI.main(argv + ["--force", "--reason",
+                                              "已人工核实"])
+                self.assertEqual(second, 9)
+                self.assertIn("call-indeterminate", errors.getvalue())
+                self.assertEqual(calls, [], "损坏 journal 不得触发 REVIEW")
+                with open(path, encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), "{broken")
+        finally:
+            SC.run_review = original_review
+
+    def test_cli_journal_persist_failure_exits_7_keeps_prepared_and_blocks(self):
+        CLI, SC = self._load_cli()
+        original_run = SC.run_consult
+        original_save = CLI.CallJournal.save
+        calls: list[int] = []
+
+        def fake_run(materials_text, **kwargs) -> dict:
+            calls.append(1)
+            hook = kwargs["journal_hook"]
+            try:
+                hook({"phase": "send", "model": "gpt-6.3-astra",
+                      "request_sha256": "s" * 64, "mode": "CONSULT"})
+            except Exception as exc:
+                exc.journal_persist_failed = True
+                exc.request_attempted = False
+                exc.send_observed = "not_attempted"
+                raise
+            raise AssertionError("发送阶段落盘失败必须中止")
+
+        def flaky_save(self):
+            if self.state.get("status") == CLI.JOURNAL_IN_FLIGHT:
+                raise CLI.CliFsError("测试注入：发送前 journal 落盘失败")
+            original_save(self)
+
+        SC.run_consult = fake_run
+        CLI.CallJournal.save = flaky_save
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                materials = self._materials(tmp)
+                out = os.path.join(tmp, "out")
+                key = self._key(SC)
+                errors = io.StringIO()
+                with contextlib.redirect_stderr(errors):
+                    code = self._run(CLI, materials, out)
+                self.assertEqual(code, 7)
+                self.assertIn("cognition_journal_persist_failed",
+                              errors.getvalue())
+                self.assertNotIn("Traceback", errors.getvalue())
+                with open(CLI.journal_path(out, key),
+                          encoding="utf-8") as fh:
+                    self.assertEqual(json.load(fh)["status"],
+                                     CLI.JOURNAL_PREPARED,
+                                     "磁盘状态保持 prepared，不伪装已发送")
+                self.assertFalse([name for name in os.listdir(out)
+                                  if name.endswith(".json")])
+                with contextlib.redirect_stderr(io.StringIO()):
+                    retry = self._run(CLI, materials, out)
+                self.assertEqual(retry, 9)
+                self.assertEqual(len(calls), 1, "不得自动重发")
+        finally:
+            SC.run_consult = original_run
+            CLI.CallJournal.save = original_save
+
+    def test_cli_dir_fsync_failure_after_replace_blocks_and_reports_disk_truth(
+            self):
+        """C6：真实 save 路径在 os.replace 之后目录 fsync 失败 → 退出 7、
+        传输零调用、磁盘状态如实报告（in_flight）、不会自动重发。"""
+        import errno
+
+        CLI, SC = self._load_cli()
+        original_run = SC.run_consult
+        original_fsync_dir = CLI._fsync_dir
+        calls: list[int] = []
+        strict_calls: list[int] = []
+
+        def flaky_dir(path, *, strict=False):
+            if strict:
+                strict_calls.append(1)
+                if len(strict_calls) == 2:
+                    raise OSError(errno.EIO, "测试注入：目录 fsync 失败")
+            return original_fsync_dir(path, strict=strict)
+
+        def fake_run(materials_text, **kwargs) -> dict:
+            calls.append(1)
+            hook = kwargs["journal_hook"]
+            try:
+                hook({"phase": "send", "model": "gpt-6.3-astra",
+                      "request_sha256": "s" * 64, "mode": "CONSULT"})
+            except Exception as exc:
+                exc.journal_persist_failed = True
+                exc.request_attempted = False
+                exc.send_observed = "not_attempted"
+                raise
+            raise AssertionError("目录 fsync 失败必须中止发送")
+
+        SC.run_consult = fake_run
+        CLI._fsync_dir = flaky_dir
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                materials = self._materials(tmp)
+                out = os.path.join(tmp, "out")
+                key = self._key(SC)
+                errors = io.StringIO()
+                with contextlib.redirect_stderr(errors):
+                    code = self._run(CLI, materials, out)
+                self.assertEqual(code, 7)
+                text = errors.getvalue()
+                self.assertIn("cognition_journal_persist_failed", text)
+                self.assertNotIn("Traceback", text)
+                # os.replace 已发生：磁盘上是真实状态 in_flight（不是 prepared）。
+                with open(CLI.journal_path(out, key),
+                          encoding="utf-8") as fh:
+                    self.assertEqual(json.load(fh)["status"],
+                                     CLI.JOURNAL_IN_FLIGHT)
+                self.assertIn("in_flight", text,
+                              "诊断必须报告磁盘真实状态，不得谎称 prepared")
+                self.assertFalse([name for name in os.listdir(
+                    os.path.join(out, "journal")) if ".tmp." in name])
+                with contextlib.redirect_stderr(io.StringIO()):
+                    retry = self._run(CLI, materials, out)
+                self.assertEqual(retry, 9, "in_flight 同样阻止自动重发")
+                self.assertEqual(len(calls), 1, "不得自动重发")
+        finally:
+            SC.run_consult = original_run
+            CLI._fsync_dir = original_fsync_dir
 
 
 if __name__ == "__main__":

@@ -7385,3 +7385,106 @@ PUSH / PR / MERGE / RELEASE / DEPLOY**，未改 Provider、模型路由、凭据
 **未验证 / 未执行**：官方运行时替换、源码同步 `--apply`/`--check`（边界禁止）；更大样本的
 统计显著性与分阶段延迟（无服务端阶段数据）；V11.10.0 与 B/C 的 T3 受控 token 对比（材料
 结构不同）；候选在真实新会话中的 Skill 加载回归。
+
+## v11.11.2 规则一致性修复现场（2026-12-13，REVIEW PARTIAL 与首次工程 PARTIAL）
+
+**问题**：v11.11.1 的「REVIEW / 产品验收的 PARTIAL 都不构成真实工程 PARTIAL」与 ZCode
+V12.0.0 §4.2 的「不触发：… REVIEW 或产品验收范围的 PARTIAL」同源歧义：来源为 REVIEW 的
+真实工程缺口可能被误判为评审范围问题，逃掉首次工程 PARTIAL 的强制 CONSULT。历史执行缺口
+见 `~/.zcode/AGENTS-audit.md` §10.2（首次真实 PARTIAL 21:38:08，22:12:25 的 CONSULT 由
+REVIEW-5 触发，不得倒算）。
+
+**改动**：`SKILL.md` §2 第 3 条与 §3.4、`references/consult.md` 触发表、
+`references/final-review.md` §4；新增 `--partial-event`（copilot_sol.py）把
+`task_id` / `event_time`（带时区）/ `trigger_source` / `finding_id` / `evidence` /
+`status_transition` 与本次真实调用的 `request_key` / `actual_model` / `fallback_used` /
+`consult_result` 写在同一份记录；失败记录同样保留；带事件时不复用历史缓存。版本
+`11.11.2`，Provider/模型路由/`sol_call.py` 不变。
+
+**验证**：定向测试覆盖事件绑定、时区/状态迁移校验、失败留证、缓存不复用；全量测试与
+隔离 HOME 验证结果见本轮交付报告。**未执行**：官方运行时替换、`sync_runtime --apply`、
+任何 Git 交付动作。
+
+## v11.11.4 现场（2026-12-14，V11.11.2 机制缺陷修复与 effort 取证）
+
+**问题**：V11.11.2 候选的首次 PARTIAL 绑定只扫描当前 `--out` 的记录，换目录即可二次绑定；
+查重与写入之间无并发保护；事件身份可被 `finding_id` / `evidence` / `event_time` 改写；
+状态转换用宽松匹配，可被 `PASS → PARTIAL`、多段链、零宽字符与 Unicode 混淆绕过；
+`consult_attempted` 被当成“模型已收到请求”；部分参数错误以字符串 `SystemExit` 退出 1；
+effort 只有请求层校验，没有 configured / resolved / serialized 三值取证。
+
+**改动**：用户级绑定登记区（`COPILOT_PARTIAL_SCOPE` / XDG state）按 `task_id` 唯一，锁覆盖
+查重→预留→发送→提交；事件身份首次登记冻结，只有 journal 证明未发送的失败可按原身份
+`--force --reason` 重试；`in_progress → PARTIAL` 整串匹配并拒绝零宽/Unicode 伪装；
+`partial_event` 增记 `transport_entered` / `response_received` / `consult_journal_status` /
+`consult_state`；参数与事件校验统一退出码 2；`sol_call` 记录 `configured_effort` /
+`resolved_effort` / `serialized_effort` 与 `echo_state`，已收到回复的拒绝补记
+`response_received=true`。v11.11.4 按 FINAL REVIEW 修正：进入传输但无响应统一记
+`send_unknown`（不冒充“已发送”），失败重试须重读 journal 证明未发送（旧失败记录无 journal
+按未决关闭），并补连接阶段失败、事件时间篡改、journal 崩溃窗口与 REVIEW/反馈传输边界的测试。
+
+**验证**：全量 `505 tests OK`。定向探针：跨 `--out` 重复绑定 `rc=2` 且不二次调用；改身份
+`rc=2`、原事件重试 `rc=0` 且两条记录并存；并发 `rc=[0,9]`、单条成功绑定；F6 十六例矩阵
+0 偏差；F8 未发送→`failed_before_send`、进入传输但无响应→`send_unknown`、成功→`succeeded`；
+F9 `rc=2`。真实调用记录扫描 45 条全部 `high`，未发现真实 Medium 调用证据。
+
+**未执行**：官方运行时替换、`sync_runtime --apply`、任何 Git 交付动作、Provider/模型路由/
+凭据修改。原 V11.11.2 候选与历史记录保持原样。
+
+## v11.11.5 现场（2026-12-14，传输状态表述与 CLI I/O 错误契约修复）
+
+**问题**：V11.11.4 的人读状态标签把 `in_flight` 写成“已发出”、把 `response_lost` 写成
+“确认发出”，超出了“进入传输”的实际事实；CLI 对非 UTF-8 材料、文件缺失/不可读、输出
+目录不可写、journal 与调用记录写入失败等文件系统错误，仍可能泄露 Python traceback 或
+落成非约定退出码。
+
+**改动**：`JOURNAL_STATUS_LABELS` / `render_unresolved_call` 统一为“进入传输 ≠ 请求已写出”：
+`in_flight` 与 `response_lost` 明确“发送结果未知”，`not_sent` 明确“未进入传输”，
+`responded` 只在收到回复时使用；`references/runtime.md` 增补人读标签与机器状态一一对应。
+新增 `CliFsError`（退出码 7）：非 UTF-8 输入解码 → 2；文件缺失、权限不足、读取失败、
+输出目录创建失败、journal / `write_failure` / `write_record` / 证据文件写入失败 → 7；
+绑定登记冲突等既有专用错误保持原退出码。记录写失败不伪造成功记录，journal 保持真实
+传输状态（`in_flight` / `response_lost` 不改写成 `failed_before_send`），未收敛状态
+阻止自动重发。`sol_call.py` 只改发送前注释，未改传输实现。
+
+**验证**：全量 `516 tests OK`；新增 11 个定向测试（标签真实性、非 UTF-8 → 2、缺失/
+不可读/只读输出 → 7、`write_record` / `write_failure` 失败 → 7 且不重发）。F10/F15
+探针：缺失/损坏/错配 journal 不产生重复成功绑定，错配 completed 不被复用，写中断
+保持上一版有效状态；并发同 key 写固定 `.tmp` 名可复现保存互抢与瞬时非法 JSON 读取；
+journal 无 fsync。上述并发与“损坏/不可读 journal 视为无 journal”属既有残余风险，
+本轮按边界只披露、未扩大修复范围。
+
+**未执行**：官方运行时替换、`sync_runtime --apply`、任何 Git 交付动作、Provider/模型路由/
+凭据修改。V11.11.4 原候选与历史记录保持原样。
+
+## v11.11.6 现场（2026-12-14，journal 持久化与并发安全最小修复）
+
+**候选**：Git worktree `/media/vdb/projects/copilot-worktrees/v11.11.6`，分支
+`copilot-v11.11.6`，基线 `49a7021f`（= v11.11.5 候选 HEAD）。未 commit、未 push。
+
+**问题**：V11.11.5 披露的三项残余风险——①`read_journal` 把损坏/不可读与“不存在”归并，
+顺序重试可能重发；②`CallJournal.save` 用固定 `<journal>.tmp`，同键并发互抢，且无 fsync；
+③`_emit` 吞掉所有阶段异常，发送前 journal 落盘失败仍继续进入 `transport()`。
+
+**改动**（仅 `scripts/copilot_sol.py`、`scripts/sol_call.py` 与对应文档/测试；schema、
+Provider、模型路由、传输实现不变）：严格 `lstat` 读取（absent/ok/broken 三态 + 归属校验）、
+per-request `flock`、`mkstemp` 唯一临时文件 + 文件/目录 fsync、复制式 journal 归档、
+发送阶段钩子异常上抛并在 CLI 侧保留 `prepared` + 退出 7。
+
+**REVIEW 后加固**（真实 FINAL REVIEW 首轮 verdict=partial，F17/F18 两条 major）：①损坏/
+不可读/归属不明/`completed` 但记录缺失的 journal 现在连 `--force --reason` 也不放行（不删除、
+不覆盖、不自动归档），只保留合法未决状态的原显式重试通道；②发送阶段目录 fsync 失败若发生在
+`os.replace` 之后，磁盘可能是 `in_flight`（保守方向，`prepared` 与 `in_flight` 都阻止自动
+重发）；诊断改为实测报告真实状态，不回滚重写（回滚是第二次写入，可能以同样方式失败）；
+③新增真实 save 路径的“替换后目录 fsync 失败”CLI 贯通测试与目录 fsync errno 白名单测试，
+CONSULT/REVIEW 两个入口的 `--force` 失败关闭各有专测。
+
+**第二轮 REVIEW 后修订**（F20 major）：C7 原措辞“磁盘 journal 保持 prepared”与替换后失败的
+实测 `in_flight` 冲突。按实测行为修订判据：替换前失败磁盘为 `prepared`，替换后失败磁盘为
+`in_flight`（保守），两者都保持零传输、退出 7、普通重试 9、真实状态诊断与未决证据完整；
+不制造假状态，也不为回滚引入新的写入窗口。
+
+**验证**：定向故障注入（8 项）+ 相关模块测试 + 一次全量回归 + baseline 核验，结果见交付报告。
+
+**未执行**：官方运行时替换、`sync_runtime --apply`、任何 Git 交付动作、Provider/模型路由/
+凭据修改。原 V11.11.5 候选与历史记录保持原样。

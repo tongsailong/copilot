@@ -16,18 +16,51 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
+import re
+import socket
+import stat
 import sys
+import tempfile
+import unicodedata
+from datetime import datetime, timezone
+
+try:  # 仅本机 POSIX 锁；Windows 没有 flock 时显式拒绝绑定，不退化成无锁。
+    import fcntl
+except ImportError:  # pragma: no cover - 本技能只在 POSIX 运行
+    fcntl = None
 
 import candidate_identity as CI
 import sol_call as SC
 
-__version__ = "11.11.1"
+__version__ = "11.11.6"
 
 DEFAULT_OUT = ".copilot-sol"
 TIMEOUT_DEFAULT = SC.DEFAULT_TIMEOUT
+
+
+class CliUsageError(Exception):
+    """用户输入/参数错误：统一退出码 2，不再用字符串 SystemExit 落成 1。
+
+    只承接“调用方给了坏输入”这一层；运行期占用、绑定状态损坏、候选漂移等
+    现场问题仍按各自专用退出码处理，避免把内部故障误报成用法错误。
+    """
+
+
+class BindingStateError(Exception):
+    """首次绑定登记区不可读/结构未知/身份冲突：拒绝发送，退出码 9。"""
+
+
+class CliFsError(Exception):
+    """文件系统与持久化 I/O 错误：统一退出码 7（审计/记录写入失败）。
+
+    只承接“读写磁盘失败”这一层：输入解码错误仍属调用方输入问题（退出码 2），
+    绑定登记/锁冲突等既有专用错误仍走各自退出码。调用点显式转换，不在 main
+    里泛捕 `OSError`，避免把程序缺陷也伪装成 I/O 失败。
+    """
 AUTHORIZATION_BOUNDARY = (
     "FINAL REVIEW PASS 仅为工程质量裁定，不产生 COMMIT / PUSH / PR / MERGE / "
     "RELEASE / DEPLOY 或任何新的操作授权；这些动作仍须由用户分别授权。")
@@ -56,13 +89,33 @@ EVIDENCE_MARKERS = {
 
 # ── 输入 ───────────────────────────────────────────────────────────────────
 def read_text(path: str, label: str) -> str:
+    """读取调用方输入文本。
+
+    错误分类按既有退出码契约：非 UTF-8 属于输入解码错误（2）；文件不存在、
+    权限不足与其他读取失败属于文件系统 I/O 错误（7）。两条路径都不允许把
+    Python traceback 暴露给用户。
+    """
     if path == "-":
-        return sys.stdin.read()
+        try:
+            return sys.stdin.read()
+        except UnicodeDecodeError as exc:
+            raise CliUsageError(
+                f"{label} 从 stdin 读到的内容不是 UTF-8 文本（{exc.reason}，"
+                f"位置 {exc.start}）：请改为 UTF-8 输入") from None
+        except OSError as exc:
+            raise CliFsError(f"{label} 读取 stdin 失败：{exc}") from None
     resolved = os.path.abspath(os.path.expanduser(path))
     if not os.path.isfile(resolved):
-        raise SystemExit(f"{label} 不存在：{resolved}")
-    with open(resolved, "r", encoding="utf-8") as handle:
-        return handle.read()
+        raise CliFsError(f"{label} 不存在或不是普通文件：{resolved}")
+    try:
+        with open(resolved, "r", encoding="utf-8") as handle:
+            return handle.read()
+    except UnicodeDecodeError as exc:
+        raise CliUsageError(
+            f"{label} 不是 UTF-8 文本（{exc.reason}，位置 {exc.start}）："
+            f"请转成 UTF-8 后重试：{resolved}") from None
+    except OSError as exc:
+        raise CliFsError(f"{label} 读取失败：{resolved}：{exc}") from None
 
 
 def read_materials(paths: list[str]) -> str:
@@ -76,7 +129,7 @@ def read_materials(paths: list[str]) -> str:
     materials = "\n\n".join(chunks)
     # 空材料不能靠“拼装后的提示词”间接兜底：提示词自带模板，永远非空。
     if not materials.strip():
-        raise SystemExit("--materials 为空：CONSULT/REVIEW 必须提供实际工程材料。")
+        raise CliUsageError("--materials 为空：CONSULT/REVIEW 必须提供实际工程材料。")
     return materials
 
 
@@ -85,10 +138,565 @@ def read_json(path: str, label: str) -> dict:
     try:
         value = json.loads(text)
     except ValueError as exc:
-        raise SystemExit(f"{label} 不是合法 JSON：{exc}")
+        raise CliUsageError(f"{label} 不是合法 JSON：{exc}")
     if not isinstance(value, dict):
-        raise SystemExit(f"{label} 必须是 JSON 对象")
+        raise CliUsageError(f"{label} 必须是 JSON 对象")
     return value
+
+
+PARTIAL_EVENT_SCHEMA = "copilot-partial-event/v1"
+PARTIAL_EVENT_REQUIRED = ("task_id", "event_time", "trigger_source",
+                          "finding_id", "evidence", "status_transition")
+PARTIAL_EVENT_TRIGGERS = ("zcode", "review", "test", "consult", "user", "other")
+# 正式状态转换表：只承认任务执行态进入结果态 PARTIAL。当前现场唯一的正式转换
+# 是 `in_progress → PARTIAL`；其他来源（PASS/BLOCKED/未知状态）不是首次进入，
+# 不能拿来绑定首次 PARTIAL 咨询。
+PARTIAL_TRANSITIONS = {"in_progress": "PARTIAL"}
+PARTIAL_TRANSITION_CANONICAL = "in_progress → PARTIAL"
+_TRIGGER_ALIASES = {
+    "评审": "review", "咨询": "consult", "测试": "test",
+    "用户": "user", "其他": "other", "其它": "other",
+}
+
+
+def _forbidden_control_char(text: str) -> str:
+    """返回第一个不允许出现在状态转换里的字符；没有则返回空串。
+
+    零宽字符、Unicode 格式字符（Cf）和双向控制符可以把 `banana` 伪装成合法
+    状态，也可以在渲染时隐藏非法来源。这里按码点拒绝，而不是先 normalize 再
+    接受：规范化会把“看起来像”的输入变成另一个身份，掩盖真实输入。
+    """
+    for ch in text:
+        if ch in "\u200b\u200c\u200d\u2060\ufeff":
+            return f"U+{ord(ch):04X}"
+        if unicodedata.category(ch) == "Cf":
+            return f"U+{ord(ch):04X}"
+        if "\u202a" <= ch <= "\u202e" or "\u2066" <= ch <= "\u2069":
+            return f"U+{ord(ch):04X}"
+        if ch.isspace() and ch != " ":
+            return f"U+{ord(ch):04X}"
+    return ""
+
+
+def load_partial_event(path: str) -> dict | None:
+    """首次工程 PARTIAL 事件记录：与本次 CONSULT 显式绑定，不靠时间接近推断。
+
+    只校验“事件记录本身可核对”：必填字段、时间带时区、状态迁移指向 PARTIAL、
+    触发来源在已知集合内。事件是否真实发生由 ZCode 按执行记录负责，工具不
+    凭材料自述代替真实证据，只把事件与本次真实调用绑定后落盘。
+    """
+    raw_path = str(path or "").strip()
+    if not raw_path:
+        return None
+    event = read_json(raw_path, "--partial-event")
+    missing = [key for key in PARTIAL_EVENT_REQUIRED
+               if not str(event.get(key) or "").strip()]
+    if missing:
+        raise CliUsageError("--partial-event 缺少必填字段：" + "、".join(missing))
+    unknown = sorted(set(event) - set(PARTIAL_EVENT_REQUIRED)
+                     - {"consult_attempted"})
+    if unknown:
+        raise CliUsageError("--partial-event 含未知字段：" + "、".join(unknown))
+    stamp_raw = str(event["event_time"]).strip()
+    try:
+        parsed = datetime.fromisoformat(stamp_raw.replace("Z", "+00:00"))
+    except ValueError:
+        raise CliUsageError("--partial-event.event_time 必须是 ISO 8601 时间")
+    if parsed.tzinfo is None:
+        raise CliUsageError("--partial-event.event_time 必须带时区（如 +08:00 或 Z）")
+    source = str(event["trigger_source"]).strip().lower()
+    source = _TRIGGER_ALIASES.get(source, source)
+    if source not in PARTIAL_EVENT_TRIGGERS:
+        raise CliUsageError("--partial-event.trigger_source 只能是 "
+                            + "/".join(PARTIAL_EVENT_TRIGGERS))
+    transition_raw = str(event["status_transition"])
+    bad_char = _forbidden_control_char(transition_raw)
+    if bad_char:
+        raise CliUsageError(
+            "--partial-event.status_transition 含不允许的控制/零宽字符 "
+            f"({bad_char})：状态转换只能用可见 ASCII 空格与正式箭头书写")
+    # 只允许明确列出的转换；不 strip 任意空白，不用大小写折叠，不用 substring。
+    transition = transition_raw.strip(" ")
+    if not re.fullmatch(r"in_progress *(?:→|->) *PARTIAL", transition):
+        raise CliUsageError(
+            "--partial-event.status_transition 只允许正式转换 "
+            f"`{PARTIAL_TRANSITION_CANONICAL}`（来源必须是 "
+            + "、".join(sorted(PARTIAL_TRANSITIONS))
+            + "；目标必须是 PARTIAL；只能有一次转换）")
+    consulted = event.get("consult_attempted", True)
+    if not isinstance(consulted, bool):
+        raise CliUsageError("--partial-event.consult_attempted 必须是布尔值")
+    normalized = {
+        "task_id": str(event["task_id"]).strip(),
+        "event_time": stamp_raw,
+        "event_time_utc": parsed.astimezone(timezone.utc).isoformat(),
+        "trigger_source": source,
+        "finding_id": str(event["finding_id"]).strip(),
+        "evidence": str(event["evidence"]).strip(),
+        # 等义箭头统一成同一规范表示，避免 `->` 与 `→` 产生两个事件身份。
+        "status_transition": PARTIAL_TRANSITION_CANONICAL,
+        "consult_attempted": consulted,
+    }
+    canonical = json.dumps(normalized, ensure_ascii=False, sort_keys=True,
+                           separators=(",", ":"))
+    normalized["event_sha256"] = hashlib.sha256(
+        canonical.encode("utf-8")).hexdigest()
+    return normalized
+
+
+def partial_event_facts(event: dict, *, request_key: str, actual_model: str,
+                        fallback_used: bool, result: str,
+                        error: str = "", transport_entered: bool | None = None,
+                        response_received: bool | None = None,
+                        journal_status: str = "",
+                        binding: dict | None = None) -> dict:
+    """把事件与本次调用的真实身份、请求键和结果写在同一块记录里。
+
+    `consult_attempted` 保留已发布含义：事件声明“本次咨询已尝试”，不能单独
+    证明请求已发出。传输事实另列 `transport_entered` / `response_received` /
+    `consult_journal_status`，`consult_state` 只由这些事实派生，不凭结果猜测。
+    """
+    facts = {key: event[key] for key in PARTIAL_EVENT_REQUIRED}
+    facts.update({
+        "schema": PARTIAL_EVENT_SCHEMA,
+        "consult_attempted": bool(event.get("consult_attempted", True)),
+        "event_time_utc": event.get("event_time_utc", ""),
+        "event_sha256": event.get("event_sha256", ""),
+        "original_event_sha256": (binding or {}).get(
+            "original_event_sha256", event.get("event_sha256", "")),
+        "binding_attempt": (binding or {}).get("attempt"),
+        "binding_state": (binding or {}).get("state", ""),
+        "request_key": request_key,
+        "actual_model": actual_model,
+        "fallback_used": bool(fallback_used),
+        "consult_result": result,
+        "transport_entered": transport_entered,
+        "response_received": response_received,
+        "consult_journal_status": journal_status,
+        "consult_state": _consult_state(result, transport_entered,
+                                        response_received),
+    })
+    if error:
+        facts["error"] = error
+    if binding and binding.get("record_path"):
+        facts["record_path"] = binding["record_path"]
+    facts["recorded_at"] = _stamp()
+    return facts
+
+
+def _consult_state(result: str, transport_entered: bool | None,
+                   response_received: bool | None) -> str:
+    """由“传输是否进入 / 是否收到响应 / 业务结果”派生，不新增平行状态机。
+
+    进入传输层（`transport_entered=true`）只证明调用已经交给传输函数，不证明
+    请求已写出（连接建立前的 DNS/拒绝连接同样落在这里）。因此无响应时记
+    `send_unknown`，不能记成“已发送”；该状态也禁止仅凭 --force 重发。
+    """
+    if result == "ok":
+        return "succeeded"
+    if result == "invalid_identity":
+        return "responded"
+    if transport_entered is False:
+        return "failed_before_send"
+    if transport_entered is True and response_received is True:
+        return "responded"
+    if transport_entered is True:
+        return "send_unknown"
+    return "unknown"
+
+
+# ── 首次 PARTIAL 绑定登记区：与 --out 无关的唯一性权威 ────────────────────
+# 记录目录可以按任务/子命令切换（--out），绑定唯一性不能随之分裂。登记区放在
+# 用户级稳定目录，按 task_id 分文件；同一任务的“查重 + 预留 + 结果提交”由
+# 不删除的锁文件串行化。scope 可显式覆盖（测试/隔离验证），因此本机制只承诺
+# “同一有效 scope 内唯一”，不宣称跨 scope 或抵抗可修改登记区的同权限用户。
+PARTIAL_BINDINGS_SCHEMA = "copilot-partial-bindings/v1"
+PARTIAL_SCOPE_ENV = "COPILOT_PARTIAL_SCOPE"
+BINDING_STATES = ("reserved", "ok", "invalid_identity", "failed", "unresolved")
+BINDING_SUCCESS_STATES = ("ok", "invalid_identity")
+
+
+def partial_binding_scope() -> str:
+    override = str(os.environ.get(PARTIAL_SCOPE_ENV) or "").strip()
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    base = str(os.environ.get("XDG_STATE_HOME") or "").strip()
+    if not base:
+        base = os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(os.path.abspath(os.path.expanduser(base)),
+                        "copilot-sol", "partial-events")
+
+
+def _task_digest(task_id: str) -> str:
+    return hashlib.sha256(str(task_id).encode("utf-8")).hexdigest()
+
+
+def partial_binding_path(task_id: str) -> str:
+    return os.path.join(partial_binding_scope(), _task_digest(task_id) + ".json")
+
+
+def _binding_lock_path(task_id: str) -> str:
+    return os.path.join(partial_binding_scope(), ".locks",
+                        _task_digest(task_id) + ".lock")
+
+
+def acquire_partial_binding_lock(task_id: str):
+    """非阻塞拿同任务锁；拿不到返回 None（调用方按“进行中”退出 9）。
+
+    锁文件只增不删：删除会让两个进程各自拿到新 inode 的锁。
+    """
+    if fcntl is None:  # pragma: no cover - POSIX 专用
+        raise BindingStateError("当前平台不支持 flock，无法保证首次绑定唯一性")
+    path = _binding_lock_path(task_id)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        handle = open(path, "a+", encoding="utf-8")
+    except OSError as exc:
+        raise BindingStateError(f"绑定登记区不可用：{exc}") from exc
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return None
+    except OSError as exc:
+        handle.close()
+        raise BindingStateError(f"绑定锁不可用：{exc}") from exc
+    return handle
+
+
+def release_partial_binding_lock(handle) -> None:
+    if handle is None:
+        return
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        handle.close()
+
+
+def read_partial_binding(task_id: str) -> dict:
+    """读取登记；不存在返回空登记，损坏/未知 schema/任务不符一律拒绝发送。"""
+    path = partial_binding_path(task_id)
+    if not os.path.exists(path):
+        return {"schema": PARTIAL_BINDINGS_SCHEMA, "task_id": task_id,
+                "original_event_sha256": "", "attempts": [],
+                "created_at": "", "updated_at": ""}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError) as exc:
+        raise BindingStateError(f"绑定登记不可读：{path}：{exc}") from exc
+    if not isinstance(data, dict):
+        raise BindingStateError(f"绑定登记不是 JSON 对象：{path}")
+    if str(data.get("schema") or "") != PARTIAL_BINDINGS_SCHEMA:
+        raise BindingStateError(
+            f"绑定登记 schema 未知（{data.get('schema')!r}）：{path}")
+    if str(data.get("task_id") or "") != str(task_id):
+        raise BindingStateError(f"绑定登记 task_id 不符：{path}")
+    attempts = data.get("attempts")
+    if not isinstance(attempts, list):
+        raise BindingStateError(f"绑定登记 attempts 不是数组：{path}")
+    for entry in attempts:
+        if not isinstance(entry, dict) or entry.get("state") not in BINDING_STATES:
+            raise BindingStateError(f"绑定登记含未知尝试状态：{path}")
+    original = str(data.get("original_event_sha256") or "")
+    if attempts and not original:
+        raise BindingStateError(f"绑定登记缺 original_event_sha256：{path}")
+    return data
+
+
+def save_partial_binding(reg: dict) -> None:
+    """原子替换 + fsync：宁可保留上一版完整登记，也不留下半截 JSON。"""
+    directory = partial_binding_scope()
+    try:
+        os.makedirs(directory, exist_ok=True)
+    except OSError as exc:
+        raise BindingStateError(f"绑定登记区不可写：{exc}") from exc
+    path = os.path.join(directory, _task_digest(reg["task_id"]) + ".json")
+    temporary = path + ".tmp." + str(os.getpid())
+    reg["updated_at"] = _stamp()
+    try:
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(reg, handle, ensure_ascii=False, indent=1,
+                      sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        try:
+            dir_fd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    except OSError as exc:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise BindingStateError(f"绑定登记写入失败：{exc}") from exc
+
+
+def append_binding_attempt(task_id: str, event: dict, *, request_key: str,
+                           journal_path: str) -> dict:
+    """在锁内追加一条未决尝试；首次登记同时冻结原始事件身份。"""
+    reg = read_partial_binding(task_id)
+    if not reg.get("attempts"):
+        reg["created_at"] = _stamp()
+    if not reg.get("original_event_sha256"):
+        reg["original_event_sha256"] = event["event_sha256"]
+    entry = {
+        "attempt": len(reg["attempts"]) + 1,
+        "state": "reserved",
+        "event_sha256": event["event_sha256"],
+        "event": {key: event.get(key) for key in PARTIAL_EVENT_REQUIRED},
+        "request_key": request_key,
+        "journal_path": journal_path,
+        "record_path": "",
+        "consult_result": "",
+        "transport_entered": None,
+        "response_received": None,
+        "error": "",
+        "pid": os.getpid(),
+        "host": socket.gethostname(),
+        "at": _stamp(),
+    }
+    reg["attempts"].append(entry)
+    save_partial_binding(reg)
+    return entry
+
+
+def update_binding_attempt(task_id: str, attempt: int, **fields) -> dict:
+    reg = read_partial_binding(task_id)
+    for entry in reg["attempts"]:
+        if entry.get("attempt") == attempt:
+            entry.update(fields)
+            entry["updated_at"] = _stamp()
+            save_partial_binding(reg)
+            return entry
+    raise BindingStateError(f"绑定登记找不到 attempt={attempt}："
+                            f"{partial_binding_path(task_id)}")
+
+
+def _inspect_journal_file(path: str) -> tuple[str, dict | None, str]:
+    """严格读取 journal：`absent` / `ok` / `broken`。
+
+    “读不到”不等于“不存在”：只有 lstat 明确 ENOENT 才是 absent；权限不足、
+    I/O 错误、截断/非法 JSON、非普通文件、未知 schema 或未知 status 一律
+    broken。调用方对 broken 失败关闭，不能把它当成“从未调用”而自动重发。
+    """
+    if not path:
+        return "broken", None, "empty-path"
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return "absent", None, ""
+    except OSError as exc:
+        return "broken", None, f"lstat:{exc.errno}:{exc.strerror}"
+    if not stat.S_ISREG(info.st_mode):
+        kind = ("symlink" if stat.S_ISLNK(info.st_mode)
+                else "directory" if stat.S_ISDIR(info.st_mode)
+                else "non-regular")
+        return "broken", None, f"not-regular-file:{kind}"
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except OSError as exc:
+        return "broken", None, f"read:{exc.errno}:{exc.strerror}"
+    except ValueError:
+        return "broken", None, "invalid-json"
+    if not isinstance(data, dict):
+        return "broken", None, "not-a-mapping"
+    schema = str(data.get("schema") or "")
+    if schema and schema != CALL_JOURNAL_SCHEMA:
+        return "broken", None, f"unknown-schema:{schema}"
+    status_value = str(data.get("status") or "")
+    if status_value not in JOURNAL_STATUS_LABELS:
+        return "broken", None, f"unknown-status:{status_value or '(missing)'}"
+    return "ok", data, ""
+
+
+def _journal_owned(data: dict, *, request_key: str = "",
+                   event_sha256: str = "") -> str:
+    """归属校验：journal 里显式写了身份却与本请求不符时不可作为重试证据。"""
+    stored_key = str(data.get("request_key") or "")
+    if request_key and stored_key and stored_key != request_key:
+        return "request-key-mismatch"
+    block = data.get("partial_event")
+    stored_sha = (str(block.get("event_sha256") or "")
+                  if isinstance(block, dict) else "")
+    if event_sha256 and stored_sha and stored_sha != event_sha256:
+        return "event-identity-mismatch"
+    return ""
+
+
+def _journal_at(path: str, *, request_key: str = "",
+                event_sha256: str = "") -> dict | None:
+    """读取指定路径的 journal：不可用（缺失/损坏/归属不符）一律返回 None。"""
+    state, data, _reason = _inspect_journal_file(path)
+    if state != "ok":
+        return None
+    if _journal_owned(data, request_key=request_key,
+                      event_sha256=event_sha256):
+        return None
+    return data
+
+
+def _reconcile_pending_attempt(task_id: str, entry: dict) -> str:
+    """恢复未决尝试：只在本地证据能证明结果/未发送时收敛，否则保持未决。
+
+    返回 `duplicate`（已成功，禁止重发）、`not_sent`（可走失败重试判定）、
+    `unresolved`（发送结果不明，禁止仅凭 --force 接管）。
+    """
+    journal = _journal_at(
+        str(entry.get("journal_path") or ""),
+        request_key=str(entry.get("request_key") or ""),
+        event_sha256=str(entry.get("event_sha256") or ""))
+    if journal is None:
+        return "unresolved"
+    status = str(journal.get("status") or "")
+    if status == JOURNAL_COMPLETED:
+        record_path = str(journal.get("record_path") or "")
+        try:
+            with open(record_path, encoding="utf-8") as handle:
+                record = json.load(handle)
+        except (OSError, ValueError):
+            return "unresolved"
+        block = record.get("partial_event") if isinstance(record, dict) else None
+        if not isinstance(block, dict):
+            return "unresolved"
+        if str(block.get("event_sha256") or "") != str(entry.get("event_sha256")):
+            return "unresolved"
+        update_binding_attempt(
+            task_id, int(entry["attempt"]), state="ok",
+            record_path=record_path,
+            consult_result=str(block.get("consult_result") or "ok"),
+            transport_entered=True, response_received=True, error="")
+        return "duplicate"
+    if status in (JOURNAL_PREPARED, JOURNAL_NOT_SENT):
+        # journal 在发送前落盘，send hook 之前中断/失败 → 传输层未进入。
+        update_binding_attempt(
+            task_id, int(entry["attempt"]), state="failed",
+            transport_entered=False, response_received=None,
+            consult_result="failed", error=status or "interrupted")
+        return "not_sent"
+    if status == JOURNAL_INVALID:
+        update_binding_attempt(
+            task_id, int(entry["attempt"]), state="failed",
+            transport_entered=True, response_received=True,
+            consult_result="invalid_identity", error=status)
+        return "unresolved"
+    # in_flight / response_lost / indeterminate / 未知：无法证明未发送。
+    update_binding_attempt(
+        task_id, int(entry["attempt"]), state="unresolved",
+        transport_entered=True, consult_result="failed", error=status)
+    return "unresolved"
+
+
+def partial_binding_decision(task_id: str, reg: dict, event: dict, *,
+                             force: bool) -> tuple[str, dict | None]:
+    """锁内判定：new / retry / duplicate / conflict / retry_requires_force /
+    unresolved。调用方按返回值决定 rc 与提示，不在这里发请求。"""
+    digest = event["event_sha256"]
+    original = str(reg.get("original_event_sha256") or "")
+    if original and original != digest:
+        return "conflict", None
+    attempts = reg.get("attempts") or []
+    terminal = [item for item in attempts
+                if item.get("state") in BINDING_SUCCESS_STATES]
+    if terminal:
+        return "duplicate", terminal[-1]
+    pending = [item for item in attempts
+               if item.get("state") in ("reserved", "unresolved")]
+    if pending:
+        outcome = _reconcile_pending_attempt(task_id, pending[-1])
+        reg = read_partial_binding(task_id)
+        if outcome == "duplicate":
+            return "duplicate", [item for item in reg["attempts"]
+                                 if item.get("state") in BINDING_SUCCESS_STATES][-1]
+        if outcome != "not_sent":
+            return "unresolved", pending[-1]
+        attempts = reg.get("attempts") or []
+    failed = [item for item in attempts if item.get("state") == "failed"]
+    if failed:
+        last = failed[-1]
+        # 重试许可不能只信登记里的布尔值：必须仍有一份可读 journal 证明上次
+        # 停在发送之前。否则（journal 丢失/损坏/已被推进到 in_flight）一律按
+        # 未决处理，防止“尝试记录已写、journal 终态未提交”的崩溃窗口被 --force
+        # 当成未发送而重复付费。
+        journal = _journal_at(
+            str(last.get("journal_path") or ""),
+            request_key=str(last.get("request_key") or ""))
+        journal_status = str((journal or {}).get("status") or "")
+        if (last.get("transport_entered") is not False
+                or journal_status not in (JOURNAL_PREPARED, JOURNAL_NOT_SENT)):
+            return "unresolved", last
+        if not force:
+            return "retry_requires_force", last
+        return "retry", last
+    return "new", None
+
+
+def find_partial_binding(out_dir: str, task_id: str) -> tuple[str, dict] | None:
+    """查找同一 task_id 的既有首次绑定：登记区优先，当前 out 历史记录兜底。
+
+    登记区与 `--out` 无关，换目录不能绕过；当前 out 扫描只用于兼容修复前写入
+    的记录，不能反过来覆盖登记区的终态。
+    """
+    reg = read_partial_binding(task_id)
+    terminal = [item for item in reg.get("attempts") or []
+                if item.get("state") in BINDING_SUCCESS_STATES]
+    if terminal:
+        entry = terminal[-1]
+        return (str(entry.get("record_path") or partial_binding_path(task_id)),
+                _binding_entry_block(entry))
+    fallback = None
+    if os.path.isdir(out_dir):
+        for name in sorted(os.listdir(out_dir)):
+            if not name.endswith(".json"):
+                continue
+            path = os.path.join(out_dir, name)
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    record = json.load(handle)
+            except (OSError, ValueError):
+                continue
+            block = (record.get("partial_event")
+                     if isinstance(record, dict) else None)
+            if not isinstance(block, dict):
+                continue
+            if str(block.get("task_id") or "") != task_id:
+                continue
+            result = str(block.get("consult_result") or "")
+            if result in BINDING_SUCCESS_STATES:
+                return path, block
+            if result == "failed" and fallback is None:
+                fallback = (path, block)
+    if fallback is not None:
+        return fallback
+    failed = [item for item in reg.get("attempts") or []
+              if item.get("state") == "failed"]
+    if failed:
+        return partial_binding_path(task_id), _binding_entry_block(failed[-1])
+    return None
+
+
+def _binding_entry_block(entry: dict) -> dict:
+    state = str(entry.get("state") or "")
+    return {
+        "schema": PARTIAL_EVENT_SCHEMA,
+        "task_id": (entry.get("event") or {}).get("task_id", ""),
+        "event_sha256": entry.get("event_sha256", ""),
+        "consult_result": (str(entry.get("consult_result") or "")
+                           or ("ok" if state in BINDING_SUCCESS_STATES
+                               else "failed")),
+        "binding_state": state,
+        "record_path": entry.get("record_path", ""),
+        "error": entry.get("error", ""),
+    }
 
 
 def load_criteria(path: str) -> list[dict]:
@@ -111,11 +719,11 @@ def load_criteria(path: str) -> list[dict]:
         try:
             value = json.loads(text)
         except ValueError as exc:
-            raise SystemExit(f"--criteria 不是合法 JSON：{exc}")
+            raise CliUsageError(f"--criteria 不是合法 JSON：{exc}")
         if isinstance(value, dict):
             value = value.get("criteria")
         if not isinstance(value, list):
-            raise SystemExit("--criteria 必须是数组或含 criteria 数组的对象")
+            raise CliUsageError("--criteria 必须是数组或含 criteria 数组的对象")
         rows = []
         for index, item in enumerate(value, start=1):
             if isinstance(item, str):
@@ -130,7 +738,7 @@ def load_criteria(path: str) -> list[dict]:
                         row[key] = str(item[key])
                 rows.append(row)
             else:
-                raise SystemExit("--criteria 元素必须是字符串或对象")
+                raise CliUsageError("--criteria 元素必须是字符串或对象")
         return rows
     rows = []
     for line in text.splitlines():
@@ -143,7 +751,7 @@ def load_criteria(path: str) -> list[dict]:
         else:
             rows.append({"id": f"A{len(rows) + 1}", "text": item})
     if not rows:
-        raise SystemExit("--criteria 为空：最终裁定必须逐项对照强制完成条件")
+        raise CliUsageError("--criteria 为空：最终裁定必须逐项对照强制完成条件")
     return rows
 
 
@@ -165,7 +773,10 @@ def _stamp() -> str:
 
 def _out_dir(path: str) -> str:
     target = os.path.abspath(os.path.expanduser(path or DEFAULT_OUT))
-    os.makedirs(target, exist_ok=True)
+    try:
+        os.makedirs(target, exist_ok=True)
+    except OSError as exc:
+        raise CliFsError(f"输出目录不可用（创建失败）：{target}：{exc}") from None
     return target
 
 
@@ -184,12 +795,14 @@ JOURNAL_RESPONSE_LOST = "response_lost"
 JOURNAL_NOT_SENT = "not_sent"
 JOURNAL_INDETERMINATE = "indeterminate"
 JOURNAL_STATUS_LABELS = {
-    JOURNAL_PREPARED: "已登记、尚未确认发出",
-    JOURNAL_IN_FLIGHT: "已发出、尚未拿到可核对原文",
+    JOURNAL_PREPARED: "已登记、尚未进入传输",
+    # 进入传输函数不等于请求已经写出：连接建立前的 DNS/拒绝连接同样停在
+    # in_flight。这里只陈述已核实的事实，不推断上游是否收到请求。
+    JOURNAL_IN_FLIGHT: "已进入传输，但未拿到可核对原文（发送结果未知）",
     JOURNAL_COMPLETED: "已解析并写入记录",
     JOURNAL_INVALID: "收到原文但被拒绝或不可解析（原文已保全）",
-    JOURNAL_RESPONSE_LOST: "确认发出但没有拿到可核对原文",
-    JOURNAL_NOT_SENT: "发送前失败，请求未发出",
+    JOURNAL_RESPONSE_LOST: "已进入传输，没有拿到可核对原文（发送结果未知）",
+    JOURNAL_NOT_SENT: "发送前失败，未进入传输",
     JOURNAL_INDETERMINATE: "中断且无法判定是否产生有效结果",
 }
 # 未收敛状态：不能自动重发同一请求，除非显式 --force --reason。
@@ -202,47 +815,184 @@ def journal_path(out_dir: str, request_key: str) -> str:
                         f"{str(request_key or '')[:32] or 'unknown'}.json")
 
 
-def read_journal(out_dir: str, request_key: str) -> dict | None:
-    """读取同一请求的既有 journal；不存在或损坏时返回 None（不猜测状态）。"""
-    path = journal_path(out_dir, request_key)
+def _fsync_dir(path: str, *, strict: bool = False) -> bool:
+    """同步目录项。
+
+    部分文件系统不支持对目录 fsync（EINVAL/ENOTSUP），这不算失败；其余错误在
+    `strict` 下抛出——发送前的关键状态不能带着“目录项可能未持久化”的不确定性
+    进入网络。
+    """
     try:
-        with open(path, encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (OSError, ValueError):
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        if strict:
+            raise
+        return False
+    try:
+        os.fsync(fd)
+        return True
+    except OSError as exc:
+        if strict and exc.errno not in (errno.EINVAL, errno.ENOTSUP,
+                                        errno.EOPNOTSUPP, errno.EBADF):
+            raise
+        return False
+    finally:
+        os.close(fd)
+
+
+def _journal_lock_path(path: str) -> str:
+    return path + ".lock"
+
+
+def acquire_journal_lock(path: str):
+    """非阻塞 per-request 锁：检查 → 发送 → 终态提交期间串行化同一请求。
+
+    拿不到锁返回 None（调用方按“另一进程正在处理”退出 9，不等待、不发送）。
+    锁文件只增不删：删除会让两个进程各自拿到新 inode 的锁。
+    """
+    if fcntl is None:  # pragma: no cover - POSIX 专用
+        raise CliFsError("当前平台不支持 flock，无法保证同一请求的并发安全；"
+                         "未发送请求。")
+    lock_path = _journal_lock_path(path)
+    try:
+        os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+        handle = open(lock_path, "a+", encoding="utf-8")
+    except OSError as exc:
+        raise CliFsError(f"journal 锁不可用：{lock_path}：{exc}") from None
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
         return None
-    return data if isinstance(data, dict) else None
+    except OSError as exc:
+        handle.close()
+        raise CliFsError(f"journal 锁不可用：{lock_path}：{exc}") from None
+    return handle
+
+
+def release_journal_lock(handle) -> None:
+    if handle is None:
+        return
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        handle.close()
+
+
+def inspect_journal(out_dir: str, request_key: str) -> tuple[str, dict | None, str]:
+    """读取同一请求的 journal：`absent` / `ok` / `broken`（含归属校验）。"""
+    state, data, reason = _inspect_journal_file(
+        journal_path(out_dir, request_key))
+    if state == "ok":
+        reason = _journal_owned(data, request_key=request_key)
+        if reason:
+            return "broken", None, reason
+    return state, data, reason
 
 
 def archive_journal(path: str) -> str:
-    """覆盖前把旧 journal 移走：中断证据不因重试被销毁。"""
-    if not os.path.exists(path):
+    """覆盖前把旧 journal **复制**留档：中断证据不因重试被销毁。
+
+    不把主路径移走：主路径只由 `os.replace` 原子替换，避免“旧日志已归档、
+    新状态尚未写入”之间出现路径消失，被后来的进程误判成从未调用而自动重发。
+    复制失败且源文件存在时抛出 CliFsError——宁可停止，也不静默销毁发送结果
+    不明的证据。
+    """
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        raise CliFsError(f"旧 journal 状态不明，拒绝覆盖：{path}：{exc}") from None
+    if stat.S_ISDIR(info.st_mode):
+        # 目录不是可用 journal：留给后续 os.replace 失败关闭，不在这里删除。
+        return ""
+    if not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
         return ""
     stem, ext = os.path.splitext(path)
     target = f"{stem}.{_stamp()}{ext}"
+    directory = os.path.dirname(path) or "."
+    temporary = ""
     try:
-        os.replace(path, target)
-    except OSError:
-        return ""
+        with open(path, encoding="utf-8") as source:
+            raw = source.read()
+        handle, temporary = tempfile.mkstemp(
+            dir=directory, prefix=os.path.basename(target) + ".tmp.")
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+        temporary = ""
+        _fsync_dir(directory, strict=False)
+    except OSError as exc:
+        raise CliFsError(f"旧 journal 留档失败，拒绝覆盖：{path}：{exc}") from None
+    finally:
+        if temporary:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
     return target
 
 
 def unresolved_call(out_dir: str, request_key: str) -> dict | None:
-    """返回会阻止自动重发的既有调用；completed 但记录文件丢失同样算无法确认。"""
-    prior = read_journal(out_dir, request_key)
-    if not prior:
+    """返回会阻止自动重发的既有调用。
+
+    只有明确不存在才返回 None。损坏/不可读/归属不明的 journal 同样阻止重发
+    （保守失败关闭）；`completed` 但没有可核对记录文件也按无法确认处理。
+    """
+    path = journal_path(out_dir, request_key)
+    state, prior, reason = inspect_journal(out_dir, request_key)
+    if state == "absent":
         return None
+    if state == "broken":
+        return {"path": path, "broken": True, "broken_reason": reason}
     status = str(prior.get("status") or "")
     if status in JOURNAL_UNRESOLVED:
         return prior
     if status == JOURNAL_COMPLETED:
         record_path = str(prior.get("record_path") or "")
-        if record_path and not os.path.exists(record_path):
-            return prior
+        if not record_path or not os.path.isfile(record_path):
+            return dict(prior, broken=True, broken_reason=(
+                "completed-without-record" if not record_path
+                else "completed-record-missing"))
     return None
+
+
+def _journal_disk_status(out_dir: str, request_key: str) -> str:
+    """诊断用：只报告磁盘上可读到的 journal 状态，绝不据此放行发送。"""
+    try:
+        state, data, reason = inspect_journal(out_dir, request_key)
+    except Exception:  # noqa: BLE001 - 诊断信息不得掩盖原始异常
+        return "(unreadable)"
+    if state == "ok" and isinstance(data, dict):
+        return str(data.get("status") or "(missing)")
+    if state == "absent":
+        return "(absent)"
+    return f"(unusable: {reason or 'unknown'})"
 
 
 def render_unresolved_call(prior: dict, path: str) -> str:
     """未收敛调用的说明：先核实本地证据，再决定是否显式重试。"""
+    if prior.get("broken"):
+        reason = str(prior.get("broken_reason") or "unreadable")
+        lines = [
+            "call-indeterminate: 相同请求的本地 journal 存在但不可用"
+            "（损坏/不可读/归属不明/记录缺失），未自动重发。",
+            f"  journal: {path}",
+            f"  problem: {reason}",
+            f"  status: {prior.get('status') or '(unknown)'}",
+            f"  requested_model: {prior.get('requested_model') or ''}",
+            f"  request_sha256: {prior.get('request_sha256') or ''}",
+            "  journal 损坏、不可读或归属不明时无法证明请求尚未发送：本轮禁止"
+            "自动或显式重发（--force 也不放行），也不删除、不覆盖该文件。"
+            "先人工核对该文件与已有记录（必要时恢复到可读状态），再由你决定"
+            "后续动作；工具不会替你销毁这份证据。",
+        ]
+        return "\n".join(lines)
     status = str(prior.get("status") or "")
     label = JOURNAL_STATUS_LABELS.get(status, status or "(missing)")
     raw = prior.get("raw") if isinstance(prior.get("raw"), dict) else {}
@@ -293,23 +1043,44 @@ class CallJournal:
         }
 
     def save(self) -> None:
-        """原子写入：中断时宁可保留上一版完整 journal，也不留下半截 JSON。
+        """原子持久化：唯一临时文件 + 文件 fsync + 原子替换 + 目录 fsync。
 
-        首次写入前把同键旧日志移走留档：`invalid` / `not_sent` 等状态允许重试，但
-        旧日志里已收到的原文不能因为新一轮调用被覆盖。未收敛分支上层已显式归档，
-        这里对已移走的路径是空操作。
+        中断时宁可保留上一版完整 journal，也不留下半截 JSON；唯一临时名避免同一
+        请求的并发写互相覆盖。首次写入前把旧日志**复制**留档（不移动主路径），
+        否则“归档完成、新状态未写入”之间的路径消失会被误判成从未调用。目录项
+        持久化失败按 I/O 失败处理（退出码 7）：发送前的关键状态不能带着“可能
+        未落盘”的不确定性进入网络。
         """
         if not self._saved:
             archive_journal(self.path)
             self._saved = True
-        directory = os.path.dirname(self.path)
-        os.makedirs(directory, exist_ok=True)
-        temporary = self.path + ".tmp"
-        with open(temporary, "w", encoding="utf-8") as handle:
-            json.dump(self.state, handle, ensure_ascii=False, indent=1,
-                      sort_keys=True)
-            handle.write("\n")
-        os.replace(temporary, self.path)
+        directory = os.path.dirname(self.path) or "."
+        temporary = ""
+        try:
+            os.makedirs(directory, exist_ok=True)
+            handle, temporary = tempfile.mkstemp(
+                dir=directory, prefix=os.path.basename(self.path) + ".tmp.")
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                json.dump(self.state, stream, ensure_ascii=False, indent=1,
+                          sort_keys=True)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self.path)
+            temporary = ""
+            _fsync_dir(directory, strict=True)
+        except CliFsError:
+            raise
+        except OSError as exc:
+            # 落盘失败不能当作已登记：调用方按退出码 7 处理，且不据此认为请求
+            # 未发送。磁盘上的旧 journal（若有）保持原状，不做破坏性清理。
+            raise CliFsError(f"journal 写入失败：{self.path}：{exc}") from None
+        finally:
+            if temporary:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
 
     def _raw_entry(self, event: dict, at: str) -> dict:
         text = str(event.get("reply_text") or "")
@@ -382,7 +1153,10 @@ class CallJournal:
 
 
 def journal_failure_status(journal: CallJournal, exc: Exception) -> str:
-    """失败落 journal：原文已在 → invalid；确认发出无原文 → response_lost。"""
+    """失败落 journal：原文已在 → invalid；进入传输无原文 → response_lost。
+
+    `response_lost` 只表示“已进入传输、但没有可核对原文”，不表示确认发出。
+    """
     raw = journal.state.get("raw")
     if isinstance(raw, dict) and str(raw.get("reply_text") or ""):
         return JOURNAL_INVALID
@@ -402,6 +1176,20 @@ def mark_interrupted(journal: CallJournal) -> None:
         journal.finish(JOURNAL_INDETERMINATE, error="interrupted")
     except Exception:
         pass
+
+
+def _safe_finish(journal: CallJournal, status: str, *, record_path: str = "",
+                 error: str = "", extra: dict | None = None) -> str:
+    """收敛 journal 状态；失败返回说明而不是抛出。
+
+    用于“退出码已经由更根本的原因决定”的分支（如绑定登记失败仍须以 9 退出）：
+    journal 终态写不进去只能如实报告，不能掩盖原错误，也不能假装已收敛。
+    """
+    try:
+        journal.finish(status, record_path=record_path, error=error, extra=extra)
+    except CliFsError as exc:
+        return str(exc)
+    return ""
 
 
 def write_failure(out_dir: str, *, mode: str, exc: Exception,
@@ -461,11 +1249,29 @@ def write_failure(out_dir: str, *, mode: str, exc: Exception,
         if value is not None:
             record.setdefault(key, value)
     stem = f"{_stamp()}-{mode.lower()}-failed-{record['materials_sha256'][:8]}"
-    path = os.path.join(out_dir, stem + ".json")
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(record, handle, ensure_ascii=False, indent=1, sort_keys=True)
-        handle.write("\n")
+    path = os.path.join(out_dir, unique_stem(out_dir, stem) + ".json")
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(record, handle, ensure_ascii=False, indent=1,
+                      sort_keys=True)
+            handle.write("\n")
+    except OSError as exc:
+        raise CliFsError(f"失败记录写入失败：{path}：{exc}") from None
     return path
+
+
+def unique_stem(out_dir: str, stem: str) -> str:
+    """同一秒内的重复记录不能互相覆盖：冲突时追加序号。
+
+    失败重试与同一请求的多条事件记录都必须并存，否则“失败记录不被覆盖”
+    无法成立，也会让唯一性对账失去证据。
+    """
+    candidate = stem
+    index = 1
+    while os.path.exists(os.path.join(out_dir, candidate + ".json")):
+        index += 1
+        candidate = f"{stem}-{index}"
+    return candidate
 
 
 def write_record(out_dir: str, record: dict, *, name: str = "") -> tuple[str, str]:
@@ -473,15 +1279,22 @@ def write_record(out_dir: str, record: dict, *, name: str = "") -> tuple[str, st
     digest = str(record.get("prompt_sha256")
                  or record.get("materials_sha256") or "")[:8]
     stem = name or f"{_stamp()}-{mode}-{digest}"
+    if not name:
+        stem = unique_stem(out_dir, stem)
     # 记录自报调用器版本：历史记录与当前制品的证据要能区分（例如三态夹具）。
     record.setdefault("copilot_version", __version__)
     json_path = os.path.join(out_dir, stem + ".json")
-    with open(json_path, "w", encoding="utf-8") as handle:
-        json.dump(record, handle, ensure_ascii=False, indent=1, sort_keys=True)
-        handle.write("\n")
     md_path = os.path.join(out_dir, stem + ".md")
-    with open(md_path, "w", encoding="utf-8") as handle:
-        handle.write(render_markdown(record))
+    try:
+        with open(json_path, "w", encoding="utf-8") as handle:
+            json.dump(record, handle, ensure_ascii=False, indent=1,
+                      sort_keys=True)
+            handle.write("\n")
+        with open(md_path, "w", encoding="utf-8") as handle:
+            handle.write(render_markdown(record))
+    except OSError as exc:
+        # 写入失败不是成功：调用方据此返回 7，且不把 journal 标成 completed。
+        raise CliFsError(f"调用记录写入失败：{exc}") from None
     return json_path, md_path
 
 
@@ -721,6 +1534,14 @@ def render_markdown(record: dict) -> str:
     return "\n".join(lines)
 
 
+def _record_names(out_dir: str) -> list[str]:
+    """列出输出目录内的记录文件；目录不可读按持久化 I/O 错误（7）处理。"""
+    try:
+        return sorted(os.listdir(out_dir), reverse=True)
+    except OSError as exc:
+        raise CliFsError(f"输出目录不可读：{out_dir}：{exc}") from None
+
+
 def find_reusable(out_dir: str, *, mode: str, materials_sha: str,
                   candidate_sha: str, model: str, request_key: str,
                   images_sha: str = "") -> dict | None:
@@ -729,7 +1550,7 @@ def find_reusable(out_dir: str, *, mode: str, materials_sha: str,
     只比材料与候选不够：同一份材料换一个问题、换一组条件或换一段背景，就是另一个
     请求，必须重新付费调用。
     """
-    for name in sorted(os.listdir(out_dir), reverse=True):
+    for name in _record_names(out_dir):
         if not name.endswith(".json"):
             continue
         path = os.path.join(out_dir, name)
@@ -768,7 +1589,7 @@ def find_prior_review(out_dir: str, *, candidate_sha: str,
     换来一个措辞不同的答案。这里只做本地记录扫描：`--force --reason` 可显式
     放行（用于实质新证据驱动的增量复核），不需要新增任何台账。
     """
-    for name in sorted(os.listdir(out_dir), reverse=True):
+    for name in _record_names(out_dir):
         if not name.endswith(".json"):
             continue
         path = os.path.join(out_dir, name)
@@ -938,6 +1759,14 @@ def cmd_consult(args: argparse.Namespace) -> int:
     if getattr(args, "feedback", ""):
         feedback_text = read_text(args.feedback, "--feedback").strip()
     feedback_sha = SC.feedback_digest(prior_consult, feedback_text)
+    # 首次工程 PARTIAL 事件必须与本次真实调用的 request_key 绑定；带事件时
+    # 不复用历史缓存，避免把事件之前（或无关的）调用倒算成本次咨询。
+    partial_event = load_partial_event(getattr(args, "partial_event", ""))
+    if partial_event is not None and not partial_event.get("consult_attempted", True):
+        print("sol-error: cognition_partial_event_not_attempted: 事件声明 "
+              "consult_attempted=false，不能用它绑定本次真实调用；事件应在发起"
+              "首次 PARTIAL 咨询时写入并把该字段置为 true。", file=sys.stderr)
+        return 2
     # 视觉准入先于取图：视觉判断没有像素证据时拒绝调用，而不是让纯文字结果
     # 冒充视觉评审。显式降级必须给理由，并记录 satisfied=false。
     intent = SC.visual_intent(question, context)
@@ -977,78 +1806,342 @@ def cmd_consult(args: argparse.Namespace) -> int:
         context=context, question=question, criteria=None,
         problem_type=problem_type, feedback_sha256=feedback_sha)
     out_dir = _out_dir(args.out)
-    prior_call = unresolved_call(out_dir, request_key)
-    if prior_call is not None and not args.force:
-        print(render_unresolved_call(
-            prior_call, journal_path(out_dir, request_key)), file=sys.stderr)
-        return 9
-    if prior_call is not None:
-        archive_journal(journal_path(out_dir, request_key))
-    if not args.force:
-        hit = find_reusable(out_dir, mode="CONSULT", materials_sha=materials_sha,
-                            candidate_sha=candidate_sha, model=model,
-                            request_key=request_key, images_sha=images_sha)
-        if hit:
-            print(f"reuse: 相同请求已有 CONSULT 记录，未重复调用 -> {hit['path']}")
-            if args.json:
-                print(json.dumps(hit["record"], ensure_ascii=False, indent=1))
-            return 0
-    journal = CallJournal(
-        out_dir, request_key=request_key, mode="CONSULT",
-        materials_sha256=materials_sha, candidate_sha256=candidate_sha,
-        requested_model=model,
-        request_inputs=SC.request_input_facts(
-            mode="CONSULT", materials_sha256=materials_sha,
-            candidate_sha256=candidate_sha, model=model,
-            images_sha256=images_sha, context=context,
-            question=question, criteria=None,
-            problem_type=problem_type, feedback_sha256=feedback_sha),
-        problem_type=problem_type)
-    journal.save()
+    binding_lock = None
+    journal_lock = None
+    binding_entry = None
+    task_id = partial_event["task_id"] if partial_event is not None else ""
+    if partial_event is not None:
+        binding_lock = acquire_partial_binding_lock(task_id)
+        if binding_lock is None:
+            print("sol-error: cognition_partial_binding_busy: 任务 "
+                  f"{task_id} 的首次绑定正在另一进程中进行；并发调用不能各自"
+                  "建立成功绑定，请等该调用结束后再核实。", file=sys.stderr)
+            return 9
+        try:
+            registry = read_partial_binding(task_id)
+            action, detail = partial_binding_decision(
+                task_id, registry, partial_event, force=bool(args.force))
+            if action == "new":
+                # 兼容修复前写入的记录：登记区为空时，当前 `--out` 里同一任务的
+                # 历史记录仍是既有绑定的证据，不能在升级后被二次绑定。
+                legacy = find_partial_binding(out_dir, task_id)
+                if legacy is not None:
+                    legacy_path, legacy_block = legacy
+                    legacy_result = str(
+                        legacy_block.get("consult_result") or "")
+                    legacy_sha = str(
+                        legacy_block.get("event_sha256") or "")
+                    if legacy_result in BINDING_SUCCESS_STATES:
+                        action, detail = "duplicate", {
+                            "record_path": legacy_path, "attempt": None}
+                    elif legacy_result == "failed":
+                        # 旧记录没有本次登记区里的 journal 路径，无法证明“未发送”。
+                        # 失败关闭：只认身份冲突；其余一律按未决处理，不靠 --force
+                        # 放行，避免升级后把已发送的旧失败再发一次。
+                        if legacy_sha and legacy_sha != partial_event["event_sha256"]:
+                            action, detail = "conflict", {
+                                "original_event_sha256": legacy_sha}
+                        else:
+                            action, detail = "unresolved", {
+                                "attempt": None, "journal_path": ""}
+        except (BindingStateError, OSError) as exc:
+            release_partial_binding_lock(binding_lock)
+            print(f"sol-error: cognition_partial_binding_state: {exc}",
+                  file=sys.stderr)
+            return 9
+        if action == "conflict":
+            release_partial_binding_lock(binding_lock)
+            frozen = str(registry.get("original_event_sha256")
+                         or (detail or {}).get("original_event_sha256") or "")
+            print("sol-error: cognition_partial_event_identity_conflict: 任务 "
+                  f"{task_id} 的首次事件身份已冻结为 "
+                  f"{frozen}，本次提交的 "
+                  f"event_sha256={partial_event['event_sha256']} 不同。首次 "
+                  "PARTIAL 事件不可替换，换 finding_id/evidence/event_time "
+                  "不能作为同一事件的重试。", file=sys.stderr)
+            return 2
+        if action == "duplicate":
+            release_partial_binding_lock(binding_lock)
+            path = str((detail or {}).get("record_path")
+                       or partial_binding_path(task_id))
+            print("sol-error: cognition_partial_event_duplicate: 任务 "
+                  f"{task_id} 已有首次 PARTIAL 绑定（{path}）；同一任务只能"
+                  "绑定一次，--force 不放行已成功绑定，后续新缺口按需咨询。",
+                  file=sys.stderr)
+            return 2
+        if action == "unresolved":
+            release_partial_binding_lock(binding_lock)
+            entry = detail or {}
+            print("sol-error: cognition_partial_binding_unresolved: 任务 "
+                  f"{task_id} 存在发送结果未定的尝试（attempt="
+                  f"{entry.get('attempt')}，journal="
+                  f"{entry.get('journal_path') or '(missing)'}）；未拿到可核对"
+                  "结果前禁止仅凭 --force 重发，请先按 journal/记录对账。",
+                  file=sys.stderr)
+            return 9
+        if action == "retry_requires_force":
+            release_partial_binding_lock(binding_lock)
+            entry = detail or {}
+            print("sol-error: cognition_partial_event_retry: 任务 "
+                  f"{task_id} 的首次绑定曾失败（attempt="
+                  f"{entry.get('attempt')}，journal="
+                  f"{entry.get('journal_path') or '(missing)'}）；只有确认未"
+                  "发送（transport_entered=false）的失败才可用 --force --reason "
+                  "按原事件身份重试，并与原失败记录并存。", file=sys.stderr)
+            return 2
+        # 检查通过：锁持有到调用结束与登记提交完成，期间同任务并发调用退出 9。
     try:
-        record = SC.run_consult(
-            materials, question=question, candidate=candidate,
-            context=context, model=model,
-            timeout=args.timeout, images=images, problem_type=problem_type,
-            prior_consult=prior_consult, feedback=feedback_text,
-            journal_hook=journal.hook)
-    except SC.CognitionError as exc:
-        path = write_failure(out_dir, mode="CONSULT", exc=exc,
-                             materials=materials, candidate=candidate,
-                             model=model, request_key=request_key,
-                             extra={"visual_review": visual})
-        journal.finish(journal_failure_status(journal, exc),
-                       record_path=path,
-                       error=str(getattr(exc, "code", "") or ""))
-        print(f"failure-record: {path}", file=sys.stderr)
-        raise
-    except BaseException:
-        mark_interrupted(journal)
-        raise
-    record["visual_review"] = visual
-    if prior_consult is not None or feedback_text:
-        # 记录只留引用与摘要，不复制父记录或反馈原文；原文已随本次请求发送。
-        record.setdefault("feedback", {}).update({
-            "prior_record": str(getattr(args, "prior_consult", "") or ""),
-            "feedback_file": str(getattr(args, "feedback", "") or ""),
-            "feedback_text_sha256": (
-                hashlib.sha256(feedback_text.encode("utf-8")).hexdigest()
-                if feedback_text else ""),
-        })
-    record["call_journal"] = {
-        "schema": CALL_JOURNAL_SCHEMA,
-        "path": journal.path,
-        "status": JOURNAL_COMPLETED,
-        "request_sha256": journal.state.get("request_sha256", ""),
-        "attempts": journal.state.get("attempts", 0),
-        "raw_saved": bool(journal.state.get("raw")),
-    }
-    paths = write_record(out_dir, record, name=args.name)
-    journal.finish(
-        JOURNAL_COMPLETED, record_path=paths[0],
-        extra={"request_sha256": journal.state.get("request_sha256", ""),
-               "actual_model": record.get("actual_model"),
-               "fallback_used": record.get("fallback_used")})
+        # 同一请求的“检查 → 发送 → 终态提交”串行化：并发同键调用中只有一个
+        # 进程能进入网络；拿不到锁的一侧退出 9，不等待、不发送。
+        journal_lock = acquire_journal_lock(
+            journal_path(out_dir, request_key))
+        if journal_lock is None:
+            print("sol-error: cognition_call_in_progress: 同一请求正在另一进程"
+                  "中执行（journal 锁被占用）；未自动重发，请等该调用结束后"
+                  "再核实。", file=sys.stderr)
+            return 9
+        prior_call = unresolved_call(out_dir, request_key)
+        if prior_call is not None and (prior_call.get("broken")
+                                       or not args.force):
+            # 损坏/不可读/归属不明的 journal 连 --force 也不放行：无法证明
+            # 请求尚未发送时，任何自动或显式重发都可能重复付费。
+            print(render_unresolved_call(
+                prior_call, journal_path(out_dir, request_key)), file=sys.stderr)
+            return 9
+        if prior_call is not None:
+            archive_journal(journal_path(out_dir, request_key))
+        if not args.force and partial_event is None:
+            hit = find_reusable(out_dir, mode="CONSULT",
+                                materials_sha=materials_sha,
+                                candidate_sha=candidate_sha, model=model,
+                                request_key=request_key,
+                                images_sha=images_sha)
+            if hit:
+                print(f"reuse: 相同请求已有 CONSULT 记录，未重复调用 -> "
+                      f"{hit['path']}")
+                if args.json:
+                    print(json.dumps(hit["record"], ensure_ascii=False,
+                                     indent=1))
+                return 0
+        journal = CallJournal(
+            out_dir, request_key=request_key, mode="CONSULT",
+            materials_sha256=materials_sha, candidate_sha256=candidate_sha,
+            requested_model=model,
+            request_inputs=SC.request_input_facts(
+                mode="CONSULT", materials_sha256=materials_sha,
+                candidate_sha256=candidate_sha, model=model,
+                images_sha256=images_sha, context=context,
+                question=question, criteria=None,
+                problem_type=problem_type, feedback_sha256=feedback_sha),
+            problem_type=problem_type)
+        if partial_event is not None:
+            journal.state["partial_event"] = partial_event
+        journal.save()
+        if partial_event is not None:
+            try:
+                binding_entry = append_binding_attempt(
+                    task_id, partial_event, request_key=request_key,
+                    journal_path=journal.path)
+            except (BindingStateError, OSError) as exc:
+                note = _safe_finish(journal, JOURNAL_NOT_SENT,
+                                    error="binding_reserve_failed")
+                print(f"sol-error: cognition_partial_binding_state: {exc}",
+                      file=sys.stderr)
+                if note:
+                    print(f"sol-error: cognition_audit_write_failed: journal "
+                          f"未收敛（{note}）；未发送请求。", file=sys.stderr)
+                return 9
+        binding_fact = {
+            "attempt": (binding_entry or {}).get("attempt"),
+            "state": "reserved",
+            "original_event_sha256": (partial_event or {}).get(
+                "event_sha256", ""),
+        }
+        try:
+            record = SC.run_consult(
+                materials, question=question, candidate=candidate,
+                context=context, model=model,
+                timeout=args.timeout, images=images,
+                problem_type=problem_type,
+                prior_consult=prior_consult, feedback=feedback_text,
+                journal_hook=journal.hook)
+        except SC.CognitionError as exc:
+            attempts = getattr(exc, "attempts", []) or []
+            journal_status = journal_failure_status(journal, exc)
+            transport_entered = bool(
+                getattr(exc, "request_attempted", False))
+            response_received = bool(
+                getattr(exc, "response_received", False))
+            error_code = str(getattr(exc, "code", "") or type(exc).__name__)
+            failure_extra = {"visual_review": visual,
+                             "call_journal": {
+                                 "schema": CALL_JOURNAL_SCHEMA,
+                                 "path": journal.path,
+                                 "status": journal_status,
+                                 "request_sha256": journal.state.get(
+                                     "request_sha256", ""),
+                                 "attempts": journal.state.get("attempts", 0)}}
+            if partial_event is not None:
+                failure_extra["partial_event"] = partial_event_facts(
+                    partial_event, request_key=request_key,
+                    actual_model=str(getattr(exc, "model_resolved", "") or ""),
+                    fallback_used=any(
+                        str(item.get("model") or "") != model
+                        for item in attempts if isinstance(item, dict)),
+                    result="failed", error=error_code,
+                    transport_entered=transport_entered,
+                    response_received=response_received,
+                    journal_status=journal_status,
+                    binding={**binding_fact, "state": "failed"})
+            try:
+                path = write_failure(out_dir, mode="CONSULT", exc=exc,
+                                     materials=materials, candidate=candidate,
+                                     model=model, request_key=request_key,
+                                     extra=failure_extra)
+            except CliFsError as io_exc:
+                # 失败记录写不进去：不伪造记录，也不掩盖原始错误；journal 保持
+                # 真实传输状态（未收敛状态会阻止自动重发）。
+                note = _safe_finish(journal, journal_status, error=error_code)
+                print(
+                    "sol-error: cognition_audit_write_failed: 失败记录未写入"
+                    f"（{io_exc}）；原始错误 {error_code}。journal 保持 "
+                    f"{journal_status}，发送结果不明时不会自动重发。"
+                    + (f" journal 终态也写入失败：{note}" if note else ""),
+                    file=sys.stderr)
+                raise
+            if partial_event is not None:
+                try:
+                    update_binding_attempt(
+                        task_id, int(binding_entry["attempt"]),
+                        state="failed", consult_result="failed",
+                        record_path=path, error=error_code,
+                        transport_entered=transport_entered,
+                        response_received=response_received)
+                except (BindingStateError, OSError) as bind_exc:
+                    note = _safe_finish(
+                        journal, JOURNAL_INDETERMINATE, record_path=path,
+                        error="binding_commit_failed")
+                    print("sol-error: cognition_partial_binding_state: "
+                          f"{bind_exc}；失败记录已写，但绑定终态未提交，按未决"
+                          "处理。"
+                          + (f" journal 终态写入失败：{note}" if note else ""),
+                          file=sys.stderr)
+            note = _safe_finish(journal, journal_status, record_path=path,
+                                error=error_code)
+            print(f"failure-record: {path}", file=sys.stderr)
+            if note:
+                raise CliFsError(
+                    f"journal 终态写入失败：{note}；原始错误 {error_code}；"
+                    "失败记录已写，但发送状态未收敛，不允许自动重发")
+            raise
+        except BaseException as exc:
+            if getattr(exc, "journal_persist_failed", False):
+                # 发送前 journal 未能可靠持久化：传输未进入，磁盘 journal 保持
+                # 上一版 prepared（该状态本身阻止自动重发）。不把“没能写盘”
+                # 伪装成已发送，也不额外改写磁盘状态。
+                if partial_event is not None:
+                    try:
+                        update_binding_attempt(
+                            task_id, int(binding_entry["attempt"]),
+                            state="failed", consult_result="failed",
+                            error="journal_persist_failed",
+                            transport_entered=False,
+                            response_received=None)
+                    except (BindingStateError, OSError):
+                        pass
+                print(
+                    "sol-error: cognition_journal_persist_failed: 发送前的 "
+                    "journal 状态未能可靠持久化，已阻止发送（传输未进入）；"
+                    f"磁盘 journal 当前为 {_journal_disk_status(out_dir, request_key)}"
+                    f"（{JOURNAL_PREPARED} / {JOURNAL_IN_FLIGHT} 都阻止自动重发）。"
+                    f"请先修复 {journal.path} 的写入条件（权限/磁盘/目录）后核实。",
+                    file=sys.stderr)
+                raise
+            mark_interrupted(journal)
+            if partial_event is not None:
+                try:
+                    update_binding_attempt(
+                        task_id, int(binding_entry["attempt"]),
+                        state="unresolved", consult_result="failed",
+                        error="interrupted")
+                except (BindingStateError, OSError):
+                    pass
+            raise
+        record["visual_review"] = visual
+        if partial_event is not None:
+            record["partial_event"] = partial_event_facts(
+                partial_event, request_key=request_key,
+                actual_model=str(record.get("actual_model") or ""),
+                fallback_used=bool(record.get("fallback_used")),
+                result=("ok" if record.get("identity_valid")
+                        else "invalid_identity"),
+                transport_entered=bool(record.get("request_attempted", True)),
+                response_received=True,
+                journal_status=JOURNAL_COMPLETED,
+                binding={**binding_fact, "state": (
+                    "ok" if record.get("identity_valid")
+                    else "invalid_identity")})
+        if prior_consult is not None or feedback_text:
+            # 记录只留引用与摘要，不复制父记录或反馈原文；原文已随本次请求发送。
+            record.setdefault("feedback", {}).update({
+                "prior_record": str(getattr(args, "prior_consult", "") or ""),
+                "feedback_file": str(getattr(args, "feedback", "") or ""),
+                "feedback_text_sha256": (
+                    hashlib.sha256(feedback_text.encode("utf-8")).hexdigest()
+                    if feedback_text else ""),
+            })
+        record["call_journal"] = {
+            "schema": CALL_JOURNAL_SCHEMA,
+            "path": journal.path,
+            "status": JOURNAL_COMPLETED,
+            "request_sha256": journal.state.get("request_sha256", ""),
+            "attempts": journal.state.get("attempts", 0),
+            "raw_saved": bool(journal.state.get("raw")),
+        }
+        try:
+            paths = write_record(out_dir, record, name=args.name)
+        except CliFsError as io_exc:
+            # 已收到响应但记录没写进去：不生成成功记录，journal 保持真实传输
+            # 状态（未收敛），同键请求不会被自动重发。
+            print(f"sol-error: cognition_audit_write_failed: 已收到响应，但调用"
+                  f"记录未写入（{io_exc}）；journal 保持 "
+                  f"{journal.state.get('status')}，不会伪造成成功记录，也不会"
+                  "自动重发。", file=sys.stderr)
+            raise
+        if partial_event is not None:
+            try:
+                update_binding_attempt(
+                    task_id, int(binding_entry["attempt"]),
+                    state=("ok" if record.get("identity_valid")
+                           else "invalid_identity"),
+                    consult_result=("ok" if record.get("identity_valid")
+                                    else "invalid_identity"),
+                    record_path=paths[0], error="",
+                    transport_entered=True, response_received=True)
+            except (BindingStateError, OSError) as exc:
+                _safe_finish(journal, JOURNAL_INDETERMINATE,
+                             record_path=paths[0],
+                             error="binding_commit_failed")
+                print(f"sol-error: cognition_partial_binding_state: {exc}；"
+                      "记录已写，但绑定终态未提交，按未决处理。",
+                      file=sys.stderr)
+                return 9
+        note = _safe_finish(
+            journal, JOURNAL_COMPLETED, record_path=paths[0],
+            extra={"request_sha256": journal.state.get("request_sha256", ""),
+                   "actual_model": record.get("actual_model"),
+                   "fallback_used": record.get("fallback_used")})
+        if note:
+            # 记录已落盘，但 journal 终态没写进去：不宣称成功，按持久化失败退出；
+            # 磁盘上的 journal 仍是未收敛状态，同键请求不会被自动重发。
+            print(f"sol-error: cognition_audit_write_failed: 记录已写入 "
+                  f"{paths[0]}，但 journal 终态未提交（{note}）；"
+                  "该状态不会自动重发，请先按记录与 journal 对账。",
+                  file=sys.stderr)
+            return 7
+    finally:
+        release_journal_lock(journal_lock)
+        release_partial_binding_lock(binding_lock)
     if args.json:
         print(json.dumps(record, ensure_ascii=False, indent=1))
     else:
@@ -1067,7 +2160,7 @@ def cmd_review(args: argparse.Namespace) -> int:
     require_force_reason(args)
     materials = read_materials(args.materials)
     if not args.candidate:
-        raise SystemExit("review 必须提供 --candidate（候选身份 JSON）")
+        raise CliUsageError("review 必须提供 --candidate（候选身份 JSON）")
     candidate = read_json(args.candidate, "--candidate")
     workspace = str(candidate.get("workspace") or "")
     if not workspace:
@@ -1122,8 +2215,31 @@ def cmd_review(args: argparse.Namespace) -> int:
         candidate_sha256=candidate_sha, model=model, images_sha256=images_sha,
         context=context, question="", criteria=criteria)
     out_dir = _out_dir(args.out)
+    journal_lock = acquire_journal_lock(journal_path(out_dir, request_key))
+    if journal_lock is None:
+        print("sol-error: cognition_call_in_progress: 同一请求正在另一进程"
+              "中执行（journal 锁被占用）；未自动重发，请等该调用结束后再"
+              "核实。", file=sys.stderr)
+        return 9
+    try:
+        return _review_locked(
+            args, materials=materials, candidate=candidate, criteria=criteria,
+            contract_mode=contract_mode, model=model, images=images,
+            context=context, materials_sha=materials_sha,
+            candidate_sha=candidate_sha, images_sha=images_sha,
+            out_dir=out_dir, request_key=request_key, workspace=workspace)
+    finally:
+        release_journal_lock(journal_lock)
+
+def _review_locked(args: argparse.Namespace, *, materials: str,
+                   candidate: dict, criteria: list[dict], contract_mode: bool,
+                   model: str, images: list[dict], context: str,
+                   materials_sha: str, candidate_sha: str, images_sha: str,
+                   out_dir: str, request_key: str, workspace: str) -> int:
+    """review 后半段：在 journal 锁内完成检查、发送、终态提交与漂移复核。"""
     prior_call = unresolved_call(out_dir, request_key)
-    if prior_call is not None and not args.force:
+    if prior_call is not None and (prior_call.get("broken") or not args.force):
+        # 损坏/不可读/归属不明的 journal 连 --force 也不放行（同 consult）。
         print(render_unresolved_call(
             prior_call, journal_path(out_dir, request_key)), file=sys.stderr)
         return 9
@@ -1172,15 +2288,44 @@ def cmd_review(args: argparse.Namespace) -> int:
             timeout=args.timeout, images=images,
             journal_hook=journal.hook)
     except SC.CognitionError as exc:
-        path = write_failure(out_dir, mode="REVIEW", exc=exc,
-                             materials=materials, candidate=candidate,
-                             model=model, request_key=request_key)
-        journal.finish(journal_failure_status(journal, exc),
-                       record_path=path,
-                       error=str(getattr(exc, "code", "") or ""))
+        try:
+            path = write_failure(out_dir, mode="REVIEW", exc=exc,
+                                 materials=materials, candidate=candidate,
+                                 model=model, request_key=request_key)
+        except CliFsError as io_exc:
+            note = _safe_finish(
+                journal, journal_failure_status(journal, exc),
+                error=str(getattr(exc, "code", "") or ""))
+            print(
+                "sol-error: cognition_audit_write_failed: 失败记录未写入"
+                f"（{io_exc}）；原始错误 "
+                f"{str(getattr(exc, 'code', '') or type(exc).__name__)}。"
+                "journal 保持真实传输状态，发送结果不明时不会自动重发。"
+                + (f" journal 终态也写入失败：{note}" if note else ""),
+                file=sys.stderr)
+            raise
+        note = _safe_finish(
+            journal, journal_failure_status(journal, exc), record_path=path,
+            error=str(getattr(exc, "code", "") or ""))
         print(f"failure-record: {path}", file=sys.stderr)
+        if note:
+            raise CliFsError(
+                f"journal 终态写入失败：{note}；原始错误 "
+                f"{str(getattr(exc, 'code', '') or '')}；失败记录已写，但发送"
+                "状态未收敛，不允许自动重发")
         raise
-    except BaseException:
+    except BaseException as exc:
+        if getattr(exc, "journal_persist_failed", False):
+            # 发送前 journal 未能可靠持久化：传输未进入，磁盘 journal 保持
+            # prepared（该状态本身阻止自动重发）；不改写磁盘状态、不伪装成功。
+            print(
+                "sol-error: cognition_journal_persist_failed: 发送前的 journal "
+                "状态未能可靠持久化，已阻止发送（传输未进入）；磁盘 journal 当前为 "
+                f"{_journal_disk_status(out_dir, request_key)}"
+                f"（{JOURNAL_PREPARED} / {JOURNAL_IN_FLIGHT} 都阻止自动重发）。"
+                f"请先修复 {journal.path} 的写入条件（权限/磁盘/目录）后核实。",
+                file=sys.stderr)
+            raise
         mark_interrupted(journal)
         raise
     # 远程裁定可能耗时一分多钟：返回后必须再采一次现场。期间候选变了，这份裁定
@@ -1239,13 +2384,26 @@ def cmd_review(args: argparse.Namespace) -> int:
         "attempts": journal.state.get("attempts", 0),
         "raw_saved": bool(journal.state.get("raw")),
     }
-    paths = write_record(out_dir, record, name=args.name)
-    journal.finish(
-        JOURNAL_COMPLETED, record_path=paths[0],
+    try:
+        paths = write_record(out_dir, record, name=args.name)
+    except CliFsError as io_exc:
+        print(f"sol-error: cognition_audit_write_failed: 已收到裁定，但调用记录"
+              f"未写入（{io_exc}）；journal 保持 "
+              f"{journal.state.get('status')}，不会伪造成成功记录，也不会"
+              "自动重发。", file=sys.stderr)
+        raise
+    note = _safe_finish(
+        journal, JOURNAL_COMPLETED, record_path=paths[0],
         extra={"request_sha256": journal.state.get("request_sha256", ""),
                "actual_model": record.get("actual_model"),
                "fallback_used": record.get("fallback_used"),
                "ruling_valid": record.get("ruling_valid")})
+    if note:
+        print(f"sol-error: cognition_audit_write_failed: 记录已写入 "
+              f"{paths[0]}，但 journal 终态未提交（{note}）；"
+              "该状态不会自动重发，请先按记录与 journal 对账。",
+              file=sys.stderr)
+        return 7
     if args.json:
         print(json.dumps(record, ensure_ascii=False, indent=1))
     else:
@@ -1488,9 +2646,12 @@ def cmd_evidence(args: argparse.Namespace) -> int:
     text = json.dumps(candidate, ensure_ascii=False, indent=1)
     if args.out:
         target = os.path.abspath(os.path.expanduser(args.out))
-        os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
-        with open(target, "w", encoding="utf-8") as handle:
-            handle.write(text + "\n")
+        try:
+            os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+            with open(target, "w", encoding="utf-8") as handle:
+                handle.write(text + "\n")
+        except OSError as exc:
+            raise CliFsError(f"证据文件写入失败：{target}：{exc}") from None
         if not args.json:
             print(target)
     if args.json or not args.out:
@@ -1592,6 +2753,13 @@ def build_parser() -> argparse.ArgumentParser:
     consult.add_argument(
         "--feedback", default="",
         help="ZCode 执行反馈文件：真实执行结果/变化点/新证据（可选，CONSULT）")
+    consult.add_argument(
+        "--partial-event", default="",
+        help="首次工程 PARTIAL 事件 JSON：把 event_time/finding_id/evidence 与"
+             "本次真实调用的 request_key、模型身份和结果绑定（可选，CONSULT；"
+             "带事件时不复用历史缓存）。同一 task_id 在用户级登记区内只能成功"
+             "绑定一次，换 --out 不能绕过；事件身份首次登记后冻结；只有确认"
+             "未发送的失败可按原身份 --force --reason 重试。校验失败退出码 2")
     consult.set_defaults(func=cmd_consult)
 
     review = sub.add_parser("review", help="对最终候选发起一次 FINAL REVIEW")
@@ -1656,6 +2824,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
+    except CliUsageError as exc:
+        # 用户输入/参数问题统一退出码 2（与 argparse 和文档一致）。
+        print(f"sol-error: {exc}", file=sys.stderr)
+        return 2
+    except CliFsError as exc:
+        # 文件系统/持久化 I/O 失败统一退出码 7：不伪装成用法错误，也不暴露
+        # Python traceback。写入失败绝不返回 0。
+        print(f"sol-error: cli_io_error: {exc}", file=sys.stderr)
+        return 7
     except SC.CognitionError as exc:
         # 失败如实报告；不写任何带 verdict 的记录（C8.11）。
         print(f"sol-error: {exc.code}: {exc.detail}", file=sys.stderr)

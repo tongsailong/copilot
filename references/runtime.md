@@ -31,8 +31,9 @@ Base URL  : http://127.0.0.1:8317/v1（本机 CPA；非该地址直接拒绝）
 Endpoint  : POST /responses（OpenAI Responses API）
 模型      : gpt-6.3-astra（默认，也是 CONSULT / REVIEW 唯一可用的正式模型）
              gpt-6.2-sol（仅作为可归因故障时的单次兜底目标；显式请求正式调用会被拒绝）
-推理      : reasoning.effort = "high"（出站请求显式携带，构造层与传输前各校验一次）
-            reasoning.mode = "standard"（固定期望值，不可降级）
+推理      : reasoning.effort = "high"（出站请求显式携带；构造层、最终序列化层、传输前各校验一次）
+            reasoning.mode = "standard"（固定期望值，不可降级；未显式序列化时记录为 null，
+            不把默认值冒充为已发送字段）
 工具      : 不发送 tools/functions；tool_choice = "none"
 采样参数  : 禁止 temperature / top_p / logprobs / 惩罚项等
 请求数    : 1 次（+ 至多 1 次可归因故障的兜底接管）
@@ -41,6 +42,14 @@ Endpoint  : POST /responses（OpenAI Responses API）
 凭据      : CUSTOM_127_API_KEY 环境变量，或 ~/.zcode/v2/provider_config.json；
             ~/.reasonix/.env 只作为本地 CPA 地址下的补充来源
 ```
+
+每次调用在记录 `reasoning_config`（`copilot-reasoning-config/v1`）中并列三个值：
+`configured_effort`（调用参数）→ `resolved_effort`（payload）→ `serialized_effort`
+（实际发送字节）；三者不一致在发送前以 `cognition_reasoning_serialization_mismatch`
+失败关闭。`echo_state` 另记上游回显结果（`matched` / `mismatch` / `missing`），
+`anomalies` 记录不一致项；回显缺失不拒绝消费，但只按 `reasoning_evidence.level="request"`
+记录。默认参数与兜底尝试同样显式携带 high，不依赖模型目录默认值，也不因省略参数而冒充
+“已证明 High”。
 
 硬失败（发送前拒绝）：非本机 CPA 地址、注册表外模型、CONSULT/REVIEW 请求非主模型
 （`cognition_model_not_primary`）、CONSULT 缺判断事项（`cognition_question_missing`）、
@@ -120,16 +129,19 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
 | 码 | 含义 |
 |---|---|
 | 0 | 成功（REVIEW 还需 `ruling_valid=true`，否则 9） |
-| 2 | 参数/用法/模型不支持/候选或条件缺失（发送前拒绝） |
+| 2 | 参数/用法/模型不支持/候选或条件缺失/事件身份冲突或重复绑定/需 `--force` 的绑定重试/**非 UTF-8 输入解码错误**（发送前拒绝） |
 | 3 | 上游失败 |
 | 4 | 超时 |
 | 5 | 模型返回工具调用 |
 | 6 | 响应形态/解析失败 |
-| 7 | 审计/记录写入失败 |
+| 7 | 审计/记录写入失败；**文件系统 I/O 错误**（输入文件不存在或权限不足、输出目录不可写、journal 与记录/失败记录写入失败） |
 | 8 | 额度问题 |
-| 9 | 身份不符、fallback、原文缺失或不符、裁定无效、候选/材料已变化、同名调用未收敛（journal 保护） |
+| 9 | 身份不符、fallback、原文缺失或不符、裁定无效、候选/材料已变化、同名调用未收敛（journal 保护）、绑定登记损坏或发送结果未定 |
 
-失败时 stderr 输出 `sol-error: <code>: <detail>`（脱敏并限长），并写一条 `ok=false` 记录。
+失败时 stderr 输出 `sol-error: <code>: <detail>`（脱敏并限长），能落盘时同时写一条
+`ok=false` 记录（失败记录自身写不进去时按 7 报告，不伪造记录）。
+输入解码与文件系统错误不暴露 Python traceback；写入失败不返回 0、不伪造成功记录，也不把
+已进入传输的调用改写成 `failed_before_send`。持久化失败后同键请求保持未收敛，禁止自动重发。
 
 ## 6. 记录结构
 
@@ -169,7 +181,7 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
                      "question_sha256": "<sha256>", "criteria_sha256": "<sha256>"},
   "request_key": "<完整请求指纹>",
   "reply_source": "upstream_text",
-  "copilot_version": "11.11.1",
+  "copilot_version": "11.11.6",
   "model_identity": {"requested_model": "gpt-6.3-astra",
                      "actual_model": "gpt-6.3-astra",
                      "fallback_used": false, "identity_valid": true,
@@ -244,16 +256,68 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
 
 - 发送前写 `prepared`：请求指纹、`request_inputs`、`materials_sha256`、`candidate_sha256`、
   `requested_model`、模式与 `problem_type`。
-- 发送时转 `in_flight` 并计一次尝试；**原文先落盘**再解析（`raw`：`reply_text`、
+- 交给传输函数时转 `in_flight` 并计一次尝试——它只证明“已进入传输”，不证明请求已经写出
+  （连接建立前的 DNS/拒绝连接同样停在这里）；**原文先落盘**再解析（`raw`：`reply_text`、
   `reply_sha256`、`response_id`、`model_resolved`、`http_status`、`reasoning`、`usage`）。
   拿到原文不等于有有效结论，状态仍是 `in_flight`。
 - 只有记录成功写盘后才转 `completed` 并记 `record_path`；解析/校验失败转 `invalid` 但保留
-  原文；发送前失败转 `not_sent`；发出后没有原文转 `response_lost`；进程被中断（Ctrl-C、宿主
-  退出）转 `indeterminate`——此时无法判定上游是否已处理，哪怕已收到半截原文也照样保留。
+  原文；发送前失败转 `not_sent`（明确未进入传输）；进入传输但没有拿到原文转 `response_lost`
+  （发送结果未知，不表述为“已发出”）；进程被中断（Ctrl-C、宿主退出）转 `indeterminate`
+  ——此时无法判定上游是否已处理，哪怕已收到半截原文也照样保留。
+- 人读标签与机器状态一一对应：`prepared`=已登记、尚未进入传输；`in_flight`=已进入传输，
+  但未拿到可核对原文（发送结果未知）；`response_lost`=已进入传输、没有可核对原文（发送结果
+  未知）；`not_sent`=发送前失败、未进入传输；`completed`=已解析并写入记录；`invalid`=收到
+  原文但被拒绝或不可解析（原文已保全）；`indeterminate`=中断且无法判定是否产生有效结果。
 - 再次发起同一 `request_key` 时，上次停在 `prepared` / `in_flight` / `response_lost` /
-  `indeterminate`，或 `completed` 但 `record_path` 不存在，CLI 拒绝发送（退出码 9）并打印
-  已有原文与状态；`--force --reason` 才重试，旧日志按时间戳改名留档（`os.replace`），不删除。
-- 日志原子写入（临时文件 + `os.replace`）；不保存 API Key、`Authorization` 或任何凭据。
+  `indeterminate`，CLI 拒绝发送（退出码 9）并打印已有原文与状态；`--force --reason` 才重试，
+  旧日志**按内容复制**为 `<stem>.<UTC 时间戳>.json` 留档（唯一临时名 + `os.replace`，
+  主路径全程不消失），不删除。
+- **损坏/不可读/归属不明/`completed` 但记录缺失的 journal 连 `--force` 也不放行**：这类
+  状态无法证明请求尚未发送，自动或显式重发都可能重复付费；工具不删除、不覆盖、不自动归档
+  该文件，只打印诊断，要求先人工核对该文件与已有记录。
+- **严格读取**：只有 `lstat` 报 `ENOENT` 才算“不存在”；存在但不可读（`EACCES`/`EIO`/目录/
+  符号链接/非普通文件）、非法 JSON、非对象、未知 `schema`、缺失或未知 `status`、
+  `request_key` 或事件身份存在且不符、`completed` 但记录缺失——一律按**损坏**失败关闭
+  （退出 9，打印 `call-indeterminate` 与具体 reason），不当作“没有记录”而自动重发。
+  历史 journal 缺 `request_key`/`schema` 字段时不算不符；只有字段存在且不匹配才拒绝。
+- **同键并发串行化**：每次调用先取 per-request `flock`（`<journal>.lock`，只增不删，非阻塞），
+  覆盖“检查 → 发送 → 终态提交”；拿不到锁打印 `cognition_call_in_progress` 并退出 9，
+  不等待、不发送。锁顺序固定为“首次 PARTIAL 绑定锁 → journal 锁”，无环。
+- **原子写入与持久化**：`save()` 用 `tempfile.mkstemp` 唯一临时文件 → `flush` +
+  `fsync(file)` → `os.replace` → 目录 fsync；其余 `OSError` 一律抛 `CliFsError`（退出 7）。
+  目录 fsync 只容忍 `EINVAL`/`ENOTSUP`/`EOPNOTSUPP`/`EBADF`（该文件系统不支持时无法更强），
+  其他错误同样阻止继续。失败会清理临时文件，不留下半截 journal，也不伪装成功。
+- **发送前持久化失败阻断发送**：`_emit(phase="send")` 的持久化异常不再被吞掉；异常标记
+  `journal_persist_failed=True`、`request_attempted=False`、`send_observed="not_attempted"`
+  后上抛，传输层零调用，CLI 退出 7。替换前失败时磁盘 journal 保持上一版 `prepared`；替换后
+  目录 fsync 失败时磁盘可能已是 `in_flight`——这是保守方向（两者都阻止自动重发），诊断按
+  `_journal_disk_status()` 实测值报告，不谎称 prepared。已发出的调用不会因记录失败被改写成
+  “未发送”。`raw` / `attempt_failed` 阶段的记录失败仍
+  只吞掉——远程结果已发生，不能因本地记录失败掩盖。不保存 API Key、`Authorization` 或任何凭据。
+
+### 7.2 首次 PARTIAL 绑定登记区
+
+`--partial-event` 的同一 `task_id` 唯一性由用户级登记区保证，与 `--out` 解耦：
+`$COPILOT_PARTIAL_SCOPE`（测试/隔离验证显式覆盖）或
+`$XDG_STATE_HOME/copilot-sol/partial-events`（默认 `~/.local/state/...`）；每任务一个
+JSON（`copilot-partial-bindings/v1`），旁边 `.locks/<sha256(task_id)>.lock` 只增不删。
+锁在“查重 → 预留 → 发送 → 终态提交”整段持有；同任务并发调用拿不到锁即退出 9，不产生
+第二条绑定，也不发送请求。
+
+- 首次登记冻结 `original_event_sha256`；后续事件身份不同直接判冲突（退出码 2）。
+- 成功终态（`ok` / `invalid_identity`）后任何重复绑定（含 `--force`）退出 2。
+- 未决尝试（journal `in_flight` / `response_lost` / `indeterminate`，或记录无法核对）保持
+  `unresolved`，退出 9；只有 journal 证明发送前失败（`prepared` / `not_sent`）才记为可重试
+  失败，`--force --reason` 在同一事件身份下追加新尝试，旧尝试与旧记录保留。
+- 登记写盘为临时文件 + `os.replace` + fsync；损坏、未知 schema、`task_id` 不符一律失败
+  关闭（退出码 9）。
+- 当前 `--out` 中修复前的历史记录仍会被发现：成功记录阻止再绑定；失败记录缺少本次登记区
+  的 journal 证据，按未决失败关闭（退出码 9），不凭 `--force` 重发。登记区是唯一性的权威，
+  输出目录扫描只作旧记录兼容，不能覆盖终态。
+
+事件记录 `partial_event` 同时写入 `transport_entered`、`response_received`、
+`consult_journal_status` 与派生 `consult_state`；`consult_attempted` 保持原义“已尝试发起”，
+不因传输失败被改写，也不单独证明请求已发出。身份不符等已收到回复的拒绝记 `responded`。
 
 ## 8. verify 的判定
 
@@ -342,7 +406,7 @@ python3 scripts-sync/sync_runtime.py --check
   候选绑定、记录核验与请求指纹重算、`core.fileMode=false` 模式别名与子模块
   一致性（未暂存指针移动、`ignore=all` 隐藏的指针/脏工作区、目录缺失、未初始化、
   子模块内部暂存/未暂存/未跟踪/隐藏改动与嵌套 gitlink）。
-- `test_collaboration_policy.py`：版本 11.11.1、触发矩阵与 250 字符清单窗口、V113 合同编号/摘要/漂移与 C1–C10 逐字对照、
+- `test_collaboration_policy.py`：版本 11.11.6、触发矩阵与 250 字符清单窗口、V113 合同编号/摘要/漂移与 C1–C10 逐字对照、
   两份合同不得混用、自定义 `C1..Cn` 条件文件不被当历史合同校验、显式 `--criteria original`
   仍逐字校验、`--criteria v113` 与 `criteria --contract v113`、默认通用模式不做关键词
   分类、显式类型仍生效、各类型正向/负向校验、架构不强制备选、比较判定只用于历史重放、
@@ -351,6 +415,9 @@ python3 scripts-sync/sync_runtime.py --check
   无关工作、Stop guard 无隐式门禁、CONSULT 记录无 `verdict`/`ruling_valid`。
 - `test_call_journal.py`：拿到原文但未写出记录时保持 `in_flight`、日志不存凭据、未收敛
   journal 阻止自动重发（退出码 9）且不覆盖已有原文、`completed` 但记录缺失同样阻止、
+  严格读取矩阵（截断/非对象/未知 schema/未知 status/目录/符号链接/FIFO/归属不符）、
+  首次初始化持久化与无临时残留、归档复制保留主路径、目录 fsync 失败阻断保存、
+  多实例并发保存后仍为合法 JSON 且无 `.tmp.` 残留；
   `--force --reason` 重试时旧日志留档、解析失败标 `invalid` 且保留原文、`not_sent` 不阻塞。
 - `test_feedback_loop.py`：问题解析（显式问题/材料小节/空）、CLI 与记录 `request_key` 一致、
   显式 `problem_type` 真正进入提示词、父记录校验（REVIEW/兜底/身份无效/缺摘要）、反馈块顺序与

@@ -17,8 +17,39 @@ Copilot 是 GPT-6.3 Astra 驱动的**现场高级技术顾问与独立评审者*
 它不登记任务、不维护状态机、不做计划与进度管理、不执行工程、不做技术决策、不替代用户授权、
 不发外部消息、不启动浏览器、不保存聊天记录。Copilot 不拥有第二套治理系统。
 
-当前基线 **v11.11.1**（三方协作接口 ChatGPT V6.0 / ZCode V11.1.0 + Astra 高级问题解决顾问
+当前基线 **v11.11.6**（三方协作接口 ChatGPT V6.0 / ZCode V11.1.0 + Astra 高级问题解决顾问
 与按需独立评审 + 六项能力 + 按需触发 + 统一三态 + 执行反馈闭环 + 调用日志 + 候选身份加固）。
+v11.11.6 只做持久化与并发安全的最小修复（字段、schema、CLI 契约与模型路由不变）：①journal
+只有 `lstat` 报 `ENOENT` 才算不存在，损坏/截断/不可读/非普通文件/未知 schema 或 status/
+`request_key` 或事件身份不符/`completed` 但记录缺失一律失败关闭（退出 9，`--force` 也不
+放行，不删除、不覆盖该文件），不再被当作“没有记录”而自动重发；②同一 `request_key` 用 per-request `flock`（`.lock` 只增不删、非阻塞）
+串行化“检查 → 发送 → 终态提交”，拿不到锁退出 9、不等待；③journal 落盘改为唯一临时文件 +
+文件 fsync + `os.replace` + 目录 fsync（仅容忍该文件系统不支持的 `EINVAL`/`ENOTSUP`/
+`EOPNOTSUPP`/`EBADF`），失败退出 7；旧 journal 改为**复制**留档，主路径不消失；④发送阶段的
+journal 持久化失败不再被吞掉：标记 `journal_persist_failed` / `request_attempted=false` /
+`send_observed="not_attempted"` 后上抛，传输层零调用；替换前失败磁盘保持 `prepared`，替换后目录 fsync 失败时磁盘可能是
+`in_flight`（保守方向，同样阻止自动重发），诊断如实报告真实状态；已发生的结果不因本地
+记录失败被改写。核心不变量：无法证明请求尚未发送，就绝不能
+自动重发。v11.11.5 修复 v11.11.4 的两项 P1 不一致：①用户可见的 journal 状态标签不再暗示未知的发送
+事实——`in_flight` / `response_lost` 只表示“已进入传输、没有可核对原文、发送结果未知”，
+`not_sent` 明确表示未进入传输；②CLI 文件读取与持久化异常统一遵守退出码契约——非 UTF-8
+输入解码错误为 2，文件不存在/权限不足/输出目录不可写/journal 与记录写入失败为 7，且持久化
+失败不伪造成功记录、不把已进入传输的调用记成未发送、不自动重发。机制、schema、Provider
+与模型路由不变；`send_unknown` 保守语义按用户决定保持。
+v11.11.4 修复 v11.11.2 候选的四项机制缺陷，并加固推理强度取证：首次 PARTIAL 绑定改为
+用户级全局唯一（与 `--out` 无关，文件锁串行化，成功绑定后 `--force` 也不放行，事件身份冻结、
+只有确认未发送的失败可按原身份重试）；状态转换改为正式枚举整串匹配（拒绝多段链、未知状态、
+零宽/Unicode 伪装）；记录区分“已尝试 / 已发送 / 已响应 / 成功”（`transport_entered`、
+`response_received`、`consult_journal_status`、`consult_state`）；进入传输但无法证明请求已
+写出时记 `send_unknown`，不冒充“已发送”；参数与事件校验统一退出码 2；
+每次调用并记 `configured_effort` / `resolved_effort` / `serialized_effort` 与上游回显状态。
+字段、schema、Provider 与模型路由不变。
+v11.11.2 修正「REVIEW / 产品验收的 PARTIAL」的来源歧义：评审自身范围的 PARTIAL 不自动
+改变工程状态，但其中经 ZCode 核实确认的真实工程缺口（含「缺失证据本身就是验收条件」）属于
+首次工程 PARTIAL，必须触发一次 CONSULT。新增 `--partial-event`，把 `task_id`、`event_time`
+（含时区）、`trigger_source`、`finding_id`、`evidence`、`status_transition` 与本次真实调用的
+`request_key`、模型身份、fallback、`consult_result` 写在同一份记录里；带事件时不复用历史
+缓存，禁止事后倒算；同一任务只强制一次。字段、schema、Provider 与模型路由不变。
 v11.11.1 是反馈轮输出优化：由「逐项复述父记录 + 再给完整修订判断」改为「内部核对、对外只报
 决策增量」——`challenges` 只列被新证据推翻、实质修订或置信度显著变化的判断，仍成立的合并一句；
 `root_cause` 只写仍开放问题；`solution` 只给现在要执行的单元，`next_actions` 只写尚未执行的

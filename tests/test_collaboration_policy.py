@@ -108,11 +108,11 @@ def consult_v5_data(**overrides) -> dict:
 
 class VersionTests(unittest.TestCase):
     def test_source_and_skill_versions_match(self):
-        self.assertEqual(CS.__version__, "11.11.1")
-        self.assertIn("Copilot v11.11.1", read("SKILL.md"))
+        self.assertEqual(CS.__version__, "11.11.6")
+        self.assertIn("Copilot v11.11.6", read("SKILL.md"))
 
     def test_project_rules_version_is_current(self):
-        self.assertIn("v11.11.1", read("AGENTS.md"))
+        self.assertIn("v11.11.6", read("AGENTS.md"))
         self.assertNotIn("v11.2.0", read("AGENTS.md"))
 
     def test_interface_baseline_is_v60_and_v111(self):
@@ -344,6 +344,30 @@ class TriggerPolicyTests(unittest.TestCase):
             self.assertIn("强制", text, rel)
             self.assertIn("既往", text, rel)
             self.assertIn("不受普通去重规则拦截", text, rel)
+
+    def test_partial_source_does_not_determine_engineering_status(self):
+        """REVIEW 自身的 PARTIAL 不是工程 PARTIAL，但 REVIEW 发现的真实缺口是。
+
+        v11.11.2 修正 v11.11.1 的歧义：旧句「REVIEW / 产品验收的 PARTIAL 都不构成真实
+        工程 PARTIAL」会让来源为 REVIEW 的真实缺口逃掉首次强制 CONSULT。
+        """
+        skill = read("SKILL.md")
+        self.assertNotIn("REVIEW / 产品验收的 PARTIAL 都不构成真实工程 PARTIAL", skill)
+        for rel in ("SKILL.md", "references/consult.md"):
+            text = re.sub(r"\s+", "", read(rel))
+            self.assertIn("不看来源", text, f"{rel} 未写明问题来源不决定触发")
+            self.assertIn("自身范围", text, f"{rel} 未隔离评审范围状态")
+            self.assertIn("真实工程缺口", text, f"{rel} 未保留缺口→工程 PARTIAL 的路径")
+        review = re.sub(r"\s+", "", read("references/final-review.md"))
+        self.assertIn("评审范围", review)
+        self.assertIn("触发全局规则要求的首次工程", review)
+        self.assertIn("PARTIAL", review)
+
+    def test_partial_event_record_is_documented(self):
+        skill = read("SKILL.md")
+        for token in ("--partial-event", "request_key", "actual_model",
+                      "fallback_used", "consult_result", "event_time"):
+            self.assertIn(token, skill, f"SKILL.md 缺少事件记录字段 {token}")
 
     def test_repeat_consult_needs_new_evidence(self):
         for rel in ("SKILL.md", "references/consult.md"):

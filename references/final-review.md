@@ -190,6 +190,12 @@ python3 scripts/copilot_sol.py preflight --materials review.md \
 REVIEW**。是否重新取得裁定，按任务是否仍要求最终裁定、问题是否实质影响受审范围、是否有新的
 审查价值判断（§6），不为取得 PASS 循环评审。
 
+评审 `PARTIAL` 是**评审范围**的状态，不自动把正式工程任务置为 `PARTIAL`；但其中 `defect`，
+或 `evidence_gap` 里「缺失证据本身就是当前任务强制验收条件」的那部分，所指的真实工程缺口
+一经 ZCode 核实确认，就属于工程 `PARTIAL`，并触发全局规则要求的首次工程 `PARTIAL`
+CONSULT。仅为补齐评审材料而要求补充原件、且不属于任务强制验收条件的 `evidence_gap`
+不在此列。问题来源是 REVIEW 不构成豁免，也不能以等待下一轮 REVIEW 代替。
+
 ### PASS
 
 必须**同时**满足：
