@@ -7488,3 +7488,48 @@ CONSULT/REVIEW 两个入口的 `--force` 失败关闭各有专测。
 
 **未执行**：官方运行时替换、`sync_runtime --apply`、任何 Git 交付动作、Provider/模型路由/
 凭据修改。原 V11.11.5 候选与历史记录保持原样。
+
+## v11.12.0 现场（2026-12-14，认知效率与轮次收敛）
+
+**候选**：工作区 `main@031e8d3` 上的未提交改动，共 12 个跟踪文件（`SKILL.md`、`AGENTS.md`、
+`scripts/{sol_call,copilot_sol}.py`、`references/{consult,final-review,runtime}.md`、
+`docs/{DECISIONS,STATUS}.md`、`manifests/source-baseline.sha256`、
+`tests/{test_feedback_loop,test_collaboration_policy}.py`）。未 commit、未 push、未同步用户运行时。
+
+**改动**（schema、`request_key`、Journal、Provider、模型路由、CLI 标志不变）：
+
+- CONSULT 最小上下文启动：首次真实 PARTIAL 立即发起，不为咨询重建材料包，REVIEW 材料准入
+  不适用于 CONSULT；首次输出集中覆盖目标矛盾、规则冲突、假设、根因、风险、必修/非阻塞、
+  证据缺口、方案与调查请求。
+- 调查请求复用 `next_actions`，约定 `调查[P0|P1|P2]｜问题｜所需证据｜会改变的决策｜完成信号`
+  （最多 3 项）；`prior_excerpt` 对 `next_actions` 去重并把调查项确定性前置，单项超限时保留
+  尾部（完成信号）；提示词与反馈块加入编号身份（父 `request_key` + 局部编号）、
+  `ADOPTED` 不等于已解决、摘要不是完整待办清单等约定。
+- 追加调用五问与允许/禁止触发清单；额外调用理由写入 `--question`（记录已有 `question_text`）。
+- FINAL REVIEW 明确只审最终稳定候选、Finding 集中修复、仅关键判断失效或重大新风险才复核；
+  不为形式 PASS 扩大范围。
+- 版本统一为 11.12.0；新增 8 项定向测试（调查项前置、尾部保留、去重与顺序、关闭回执不前置、
+  长字段下 3 项可定位、跨代部分解决仍可定位、提示词约定、反馈块语义）。
+
+**真实调用（模型身份经上游回显核验，均无兜底）**：
+
+- CONSULT #1（最小上下文设计咨询）：`requested=actual=gpt-6.3-astra`、`fallback=false`、
+  `latency=112681ms`、`reply_sha256=5fd928db…bf6a`，记录
+  `.copilot-sol/20261214T125302Z-consult-411a3111.json`；结论倾向不新增字段（方案 A）。
+- CONSULT #2（增量反馈）：`latency=86437ms`、`reply_sha256=5592fe0b…7f9f`、
+  `request_key=bdf48067…5a6e`，记录 `.copilot-sol/20261214T130317Z-consult-ebcd7fd2.json`；
+  结论维持 A，要求收紧编号身份/核销语义并补齐跨轮恢复与 C20 消费证据。
+- 上述记录在 Git 忽略的 `.copilot-sol/`，不构成正式知识或交付。
+
+**验证**：`python3 -B -m unittest discover -s tests -p 'test_*.py'` → 549 tests OK；
+`python3 -m compileall -q scripts` OK；`sync_runtime --baseline` / `--verify-baseline` 通过
+（13 个受管文件，版本 11.12.0）。`--check` 会显示与旧运行时的差异，因无授权未执行 `--apply`。
+
+**效率证据**：两次真实调用耗时 112.681s / 86.437s（记录 `latency_ms`）；调用次数 2 次
+CONSULT + 1 次按任务要求的 FINAL REVIEW（以调用记录为准）。CONSULT 前材料准备时间无历史
+基线，T1/T2/T6 等对比指标标 `NOT_VERIFIED`，不以 token 数代替。
+
+**未执行**：`COMMIT` / `PUSH` / PR / `MERGE` / `RELEASE` / `DEPLOY`、官方运行时替换、
+`sync_runtime --apply`、Provider/模型路由/凭据修改。首轮独立 REVIEW 为 `partial`（F1–F3
+证据缺口、F4 计数笔误），已复用现有记录、Journal 与测试生成补证包并新增 1 项跨代确定性测试，
+随后对更新后的最终候选提交一次性针对性复核；两轮结果、集中修复与剩余风险见交付报告。

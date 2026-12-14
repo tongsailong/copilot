@@ -131,6 +131,12 @@ class PromptConsistencyTests(unittest.TestCase):
         self.assertIn("falsifier", prompt)
         self.assertIn("evidence_gaps", prompt)
 
+    def test_prompt_convention_for_investigation_requests(self):
+        """11.12.0：调查请求复用 next_actions，必须把约定写进提示词。"""
+        prompt = self._prompt(question="还缺什么证据？")
+        for marker in ("调查[P0|P1|P2]", "最多 3 项", "决策影响"):
+            self.assertIn(marker, prompt)
+
 
 class PriorConsultTests(unittest.TestCase):
     def test_accepts_valid_consult(self):
@@ -262,6 +268,106 @@ class FeedbackBlockTests(unittest.TestCase):
         self.assertLessEqual(
             stats["execution_chars"] + stats["prior_chars"] +
             stats["instructions_chars"], stats["chars"])
+
+    def test_investigation_items_are_prioritized_in_prior_excerpt(self):
+        """11.12.0：未解决调查请求不能被普通长建议挤出父摘要预算。"""
+        prior = {"request_key": "rk", "reply_sha256": "rs",
+                 "assessment": "结论",
+                 "next_actions": ["普通建议" + "甲" * 200,
+                                  "调查[P0]｜缺日志｜拿到失败原文｜决定是否重设计｜有原文"],
+                 "evidence_gaps": ["缺口"]}
+        excerpt, _stats = SC.prior_excerpt(prior)
+        text = "\n".join(excerpt)
+        investigation = text.index("调查[P0]")
+        normal = text.index("普通建议")
+        self.assertLess(investigation, normal)
+        self.assertIn("有原文", text)
+
+    def test_investigation_item_keeps_completion_signal_tail(self):
+        """超长调查项截断时必须保留尾部（完成信号），而不是只留开头。"""
+        item = ("调查[P0]｜" + "问题" * 120 + "｜" + "证据" * 80 +
+                "｜决定是否返工｜完成信号-日志可复现")
+        self.assertGreater(len(item), SC.PRIOR_ITEM_CHAR_LIMIT)
+        clipped = SC._clip_prior_item(item, SC.PRIOR_ITEM_CHAR_LIMIT,
+                                      keep_tail=True)
+        self.assertIn("完成信号-日志可复现", clipped)
+        self.assertIn(SC.PRIOR_TRUNCATION_MARK, clipped)
+        plain = SC._clip_prior_item(item, SC.PRIOR_ITEM_CHAR_LIMIT)
+        self.assertNotIn("完成信号-日志可复现", plain)
+
+    def test_non_investigation_order_and_dedupe(self):
+        prior = {"request_key": "rk", "reply_sha256": "rs",
+                 "assessment": "结论",
+                 "next_actions": ["第二步", "第一步", "第二步"],
+                 "evidence_gaps": ["缺口"]}
+        excerpt, _stats = SC.prior_excerpt(prior)
+        text = "\n".join(excerpt)
+        self.assertEqual(text.count("第二步"), 1)
+        self.assertLess(text.index("第二步"), text.index("第一步"))
+
+    def test_feedback_block_requires_investigation_disposition(self):
+        """反馈轮必须处理父摘要里的调查请求，并说明证据适用性。"""
+        block = SC.feedback_block({"request_key": "rk", "reply_sha256": "rs"},
+                                  "反馈")
+        for marker in ("ADOPTED", "MODIFIED", "REJECTED", "证据适用性",
+                       "父记录 request_key", "ADOPTED 不等于已解决",
+                       "不是完整待办清单"):
+            self.assertIn(marker, block)
+
+    def test_closed_receipt_is_not_prioritized_as_investigation(self):
+        """已解决回执用「P0｜父调查…」形式，不得再次被当作待办调查前置。"""
+        prior = {"request_key": "rk", "reply_sha256": "rs",
+                 "assessment": "结论",
+                 "next_actions": [
+                     "P0｜父调查[1/P0] ADOPTED、已解决",
+                     "调查[2/P0]｜仍缺证据｜拿到日志｜决定是否返工｜有日志",
+                 ],
+                 "evidence_gaps": ["缺口"]}
+        excerpt, _stats = SC.prior_excerpt(prior)
+        text = "\n".join(excerpt)
+        self.assertLess(text.index("调查[2/P0]"), text.index("P0｜父调查"))
+
+    def test_three_investigations_survive_long_fields(self):
+        """长 assessment/recommendation/solution 下，3 个调查项仍须全部可定位。"""
+        prior = {
+            "request_key": "rk", "reply_sha256": "rs",
+            "assessment": "结" * 900,
+            "recommendation": "推" * 900,
+            "next_actions": [
+                f"调查[{i}/P0]｜问题{i}｜证据{i}｜决策{i}｜完成{i}" for i in (1, 2, 3)
+            ] + ["普通行动" + "甲" * 200],
+            "root_cause": "根" * 900,
+            "solution": ["方" * 900],
+            "evidence_gaps": ["缺口"],
+        }
+        excerpt, stats = SC.prior_excerpt(prior)
+        text = "\n".join(excerpt)
+        for i in (1, 2, 3):
+            self.assertIn(f"调查[{i}/P0]", text)
+        self.assertIn("next_actions", stats["fields_included"])
+        self.assertLess(text.index("调查[1/P0]"), text.index("普通行动"))
+
+    def test_partial_investigation_survives_second_summary(self):
+        """跨代：第一代摘要 → 第二代部分解决回执 → 第二代摘要仍可定位未决项。"""
+        first = {"request_key": "rk1", "reply_sha256": "rs1",
+                 "assessment": "结论1",
+                 "next_actions": ["调查[1/P0]｜A｜证据A｜决策A｜完成A",
+                                  "调查[2/P0]｜B｜证据B｜决策B｜完成B"],
+                 "evidence_gaps": ["缺口1"]}
+        first_excerpt, _ = SC.prior_excerpt(first)
+        self.assertIn("调查[2/P0]", "\n".join(first_excerpt))
+        second = {"request_key": "rk2", "reply_sha256": "rs2",
+                  "assessment": "结论2",
+                  "next_actions": [
+                      "P0｜父调查[1/P0] ADOPTED、已解决",
+                      "调查[2/P0]｜B 部分解决，仍需日志｜日志原文｜决定是否返工｜完成信号-日志",
+                  ],
+                  "evidence_gaps": ["缺口2"]}
+        second_excerpt, _stats = SC.prior_excerpt(second)
+        text = "\n".join(second_excerpt)
+        self.assertIn("调查[2/P0]", text)
+        self.assertIn("完成信号-日志", text)
+        self.assertLess(text.index("调查[2/P0]"), text.index("P0｜父调查[1/P0]"))
 
 
 class FeedbackRequestTests(unittest.TestCase):

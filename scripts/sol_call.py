@@ -1564,7 +1564,10 @@ CONSULT_INSTRUCTIONS = """你是 Copilot 的高级问题解决顾问（CONSULT�
      选它、替代路线代价、边界与失效条件。
   4. CHALLENGE：挑战未证实的前提、不必要的复杂度、回归面与测试缺口；只在有价值时提出。
   5. CONTINUOUS：指出在什么新证据/新失败/根因变化下应再次咨询；同一问题无新证据
-     不要求重复咨询。
+     不要求重复咨询。只有 ZCode 现场核实才能判断的缺口，写成 `next_actions` 中的
+     调查条目：`调查[P0|P1|P2]｜问题｜所需证据｜会改变的决策｜完成信号`，最多 3 项，
+     按决策影响排序；现有证据已经足够时不要提出调查请求，普通下一步保持自由格式。
+     调查请求不构成工程命令，也不产生任何授权。
   6. EVIDENCE：区分 EXECUTED / REPORTED / INFERENCE / ASSUMPTION / NOT_VERIFIED；
      你不是独立验证者，不得把执行报告当成物理验证。
 - CONSULT 是建议，不是审批，不产生授权；ZCode 核实后自主决定采纳、修改或拒绝。
@@ -2167,6 +2170,11 @@ PRIOR_FIELD_CHAR_LIMIT = 900
 PRIOR_ITEM_CHAR_LIMIT = 240
 PRIOR_TRUNCATION_MARK = "…（已截断；完整父记录按 request_key 在本地追溯）"
 FEEDBACK_CHAR_LIMIT = 60_000
+# V11.12.0：调查请求沿用 next_actions，不新增回复字段。约定形如
+# `调查[P0]｜问题｜所需证据｜会改变的决策｜完成信号`；前缀后必须紧跟括号，
+# 避免把「调查后修复」这类普通行动误判成调查请求。中英文前缀都识别。
+INVESTIGATION_ITEM_PATTERN = re.compile(
+    r"^(?:调查|investigat(?:e|ion))\s*[\[【(（]", re.IGNORECASE)
 
 
 def extract_prior_consult(record: object) -> dict:
@@ -2229,18 +2237,52 @@ def _feedback_value(value: object) -> str:
     return _text(value)
 
 
-def _prior_field_text(value: object) -> str:
-    """父字段的可读文本；列表逐项限长，避免单条长建议占满预算。"""
+def is_investigation_item(text: object) -> bool:
+    """是否是 next_actions 里的调查请求条目（只影响父摘要顺序与截断）。"""
+    return bool(INVESTIGATION_ITEM_PATTERN.match(_text(text)))
+
+
+def _clip_prior_item(text: str, limit: int, *, keep_tail: bool = False) -> str:
+    """单项限长；调查项保留尾部，避免「完成信号」先被截掉。"""
+    if len(text) <= limit:
+        return text
+    keep = max(limit - len(PRIOR_TRUNCATION_MARK), 1)
+    if keep_tail and keep >= 40:
+        head = max(keep - keep // 3, 1)
+        tail = keep - head
+        return text[:head] + PRIOR_TRUNCATION_MARK + text[-tail:]
+    return text[:keep] + PRIOR_TRUNCATION_MARK
+
+
+def _prior_field_text(value: object, key: str = "") -> str:
+    """父字段的可读文本；列表逐项限长，避免单条长建议占满预算。
+
+    `next_actions` 先按调查请求排序并去重：这些条目决定下一轮是否还需要咨询，
+    不能因为普通长建议排在前面而被挤出预算。其他字段保持原顺序与原截断口径。
+    """
     if isinstance(value, list):
         items: list[str] = []
+        seen: set[str] = set()
         for item in value:
             text = _text(item)
             if not text:
                 continue
-            if len(text) > PRIOR_ITEM_CHAR_LIMIT:
-                text = text[:PRIOR_ITEM_CHAR_LIMIT] + PRIOR_TRUNCATION_MARK
-            items.append(f"- {text}")
-        return "\n".join(items)
+            if key == "next_actions":
+                if text in seen:
+                    continue
+                seen.add(text)
+            items.append(text)
+        if key == "next_actions":
+            items = ([text for text in items if is_investigation_item(text)]
+                     + [text for text in items
+                        if not is_investigation_item(text)])
+        rendered: list[str] = []
+        for text in items:
+            clipped = _clip_prior_item(
+                text, PRIOR_ITEM_CHAR_LIMIT,
+                keep_tail=is_investigation_item(text))
+            rendered.append(f"- {clipped}")
+        return "\n".join(rendered)
     return _feedback_value(value)
 
 
@@ -2266,7 +2308,7 @@ def prior_excerpt(prior: dict | None) -> tuple[list[str], dict]:
     for key in PRIOR_FIELD_ORDER:
         if key not in prior:
             continue
-        text = _prior_field_text(prior[key])
+        text = _prior_field_text(prior[key], key)
         if not text:
             continue
         if len(text) > PRIOR_FIELD_CHAR_LIMIT:
@@ -2357,6 +2399,14 @@ def feedback_block(prior: dict | None = None, feedback: str = "") -> str:
                  "的验证；父记录中尚未执行的动作（含仍开放的验收与边界验证）仍要列入。",
                  "- `risks` / `evidence_gaps` 只保留影响当前决策或验收的不确定性；已关闭"
                  "或与父记录相同的项不再列出；`discoveries` 只写本轮真正新增的发现。",
+                 "- 调查请求处置：用「父记录 request_key + 该记录内局部编号」识别调查项，"
+                 "优先级不参与身份；在 `next_actions` 说明 ADOPTED / MODIFIED / REJECTED、"
+                 "实际证据与是否解决（ADOPTED 不等于已解决）；未解决或部分解决的继续保留，"
+                 "已解决的不再重提。",
+                 "- 证据适用性：每项新证据写明对应的文件版本 / 测试环境 / 运行条件；"
+                 "失效证据标注失效原因。曾经存在不等于现在仍然有效，不得默认沿用。",
+                 "- 父摘要可能截断普通行动：它是有限预算下的展示，不是完整待办清单；需要时"
+                 "按 request_key 读取完整父记录，不把摘要里没出现当作已完成。",
                  "- 只对仍开放、影响当前决策的判断写 falsifier；新证据与旧判断冲突时以"
                  "新证据为准并说明依据。",
                  "- 反馈不足时写进 `evidence_gaps`，不要补全故事；篇幅与增量规模匹配，"
@@ -2447,7 +2497,10 @@ def build_prompt(materials: str, *, mode: str = "CONSULT",
         "依据与明确的下一步；复杂问题额外给出决定性依据、优先验证项，以及什么结果会推翻"
         "本轮判断（falsifier）。有推荐方案时用 `solution` 给出可执行单元"
         "（优先级/动作/机制/边界/验收信号/失败处理）；材料未问但影响目标的问题写进"
-        "`discoveries`。你的输出是认知输入，由 ZCode 决定是否采纳以及如何实现。",
+        "`discoveries`。如果存在只有现场核实才能判断的缺口，用 `next_actions` 写"
+        "`调查[P0|P1|P2]｜问题｜所需证据｜会改变的决策｜完成信号`（最多 3 项，按决策影响"
+        "排序）；现有证据已足够时不要制造调查请求。你的输出是认知输入，由 ZCode 决定是否"
+        "采纳以及如何实现。",
         "",
         consult_output_contract(resolved_type, needs_comparison=compare),
         "",

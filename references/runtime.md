@@ -181,7 +181,7 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
                      "question_sha256": "<sha256>", "criteria_sha256": "<sha256>"},
   "request_key": "<完整请求指纹>",
   "reply_source": "upstream_text",
-  "copilot_version": "11.11.6",
+  "copilot_version": "11.12.0",
   "model_identity": {"requested_model": "gpt-6.3-astra",
                      "actual_model": "gpt-6.3-astra",
                      "fallback_used": false, "identity_valid": true,
@@ -217,7 +217,10 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
 `assessment → recommendation → next_actions → root_cause → solution → risks → evidence_gaps`
 优先纳入，单字段 900 字符、单项 240 字符、总量 4,000 字符封顶，截断与跳过都写入上述计量并
 在提示词里显式标注「完整父记录按 request_key 在本地追溯」；父记录版本另以「适用性」行提示
-它可能早于当前候选，不得直接复用结论。记录只留引用与摘要，不复制父记录或反馈原文。
+它可能早于当前候选，不得直接复用结论。11.12.0 起 `next_actions` 去重后把
+`调查[...]` 条目确定性排到前部，超限截断时保留条目尾部（完成信号），避免未解决调查请求被
+普通长建议挤出预算；该排序只影响父摘要呈现，不改变记录原文或请求指纹。记录只留引用与摘要，
+不复制父记录或反馈原文。
 `copilot_version` 标明产出该记录的制品版本，历史记录与当前制品因此可区分。
 
 11.5.0 起解析按**回复实际 schema** 分派，记录字段随之为对应形态：
@@ -406,7 +409,7 @@ python3 scripts-sync/sync_runtime.py --check
   候选绑定、记录核验与请求指纹重算、`core.fileMode=false` 模式别名与子模块
   一致性（未暂存指针移动、`ignore=all` 隐藏的指针/脏工作区、目录缺失、未初始化、
   子模块内部暂存/未暂存/未跟踪/隐藏改动与嵌套 gitlink）。
-- `test_collaboration_policy.py`：版本 11.11.6、触发矩阵与 250 字符清单窗口、V113 合同编号/摘要/漂移与 C1–C10 逐字对照、
+- `test_collaboration_policy.py`：版本 11.12.0、触发矩阵与 250 字符清单窗口、V113 合同编号/摘要/漂移与 C1–C10 逐字对照、
   两份合同不得混用、自定义 `C1..Cn` 条件文件不被当历史合同校验、显式 `--criteria original`
   仍逐字校验、`--criteria v113` 与 `criteria --contract v113`、默认通用模式不做关键词
   分类、显式类型仍生效、各类型正向/负向校验、架构不强制备选、比较判定只用于历史重放、
