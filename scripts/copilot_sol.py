@@ -36,7 +36,7 @@ except ImportError:  # pragma: no cover - 本技能只在 POSIX 运行
 import candidate_identity as CI
 import sol_call as SC
 
-__version__ = "11.12.0"
+__version__ = "11.13.0"
 
 DEFAULT_OUT = ".copilot-sol"
 TIMEOUT_DEFAULT = SC.DEFAULT_TIMEOUT
@@ -1443,6 +1443,21 @@ def render_markdown(record: dict) -> str:
         lines += _bullets(record.get("residual_risks") or [])
         lines += ["", "## 审查范围", ""]
         lines += _bullets(record.get("scope") or [])
+        visual = record.get("visual_review") or {}
+        if visual:
+            lines += ["", "## 视觉评审", ""]
+            lines.append(
+                f"- 需要真实图片：{visual.get('required')}；"
+                f"带图：{visual.get('image_count', 0)} 张；"
+                f"满足：{visual.get('satisfied')}；"
+                f"场景说明齐全：{visual.get('labels_complete')}")
+            if visual.get("signals"):
+                lines.append(f"- 判定信号：{'、'.join(visual['signals'])}")
+            downgrade = visual.get("downgrade") or {}
+            if downgrade:
+                lines.append(f"- 文字降级理由：{downgrade.get('reason') or ''}")
+            lines.append("- 模型是否理解画面：未验证（工具只证明带图请求被上游接受；"
+                         "需对照原图独立核实回复中的画面特征）")
         if record.get("ruling_valid"):
             lines += ["", f"> {AUTHORIZATION_BOUNDARY}", ""]
         else:
@@ -1717,6 +1732,9 @@ def _common_call_args(parser: argparse.ArgumentParser) -> None:
                         help="与 --image 顺序一一对应的说明")
     parser.add_argument("--image-auto", action="store_true",
                         help="从材料中的真实图片路径自动附加（最多 6 张）")
+    parser.add_argument("--visual", action="store_true",
+                        help="显式声明本次是视觉判断：没有真实图片就拒绝发送"
+                             "（CONSULT / REVIEW 同一口径）")
     parser.add_argument("--allow-text-visual", action="store_true",
                         help="允许对视觉问题做纯文字咨询（必须配 --reason；"
                              "该记录 visual_review.satisfied=false）")
@@ -1739,6 +1757,62 @@ def _load_images(args: argparse.Namespace, paths: list[str] | None = None,
     except OSError as exc:
         print(f"sol-error: cognition_image_unreadable: {exc}", file=sys.stderr)
         raise SystemExit(2)
+
+
+def admit_visual(args: argparse.Namespace, *, materials: str, question: str,
+                 context: str, bases: list[str]) -> tuple[list[dict], dict, str] | None:
+    """CONSULT / REVIEW 共用的视觉准入。
+
+    顺序固定：判定是否视觉问题 → 按需自动发现图片 → 读取像素 → 校验每张图的
+    场景说明 → 落盘 `visual_review` 事实。视觉问题缺图时拒绝发送；显式降级
+    必须带理由，记录 `satisfied=false`，不把文字结论记成视觉评审。
+    返回 (images, visual, images_sha)；拒绝时返回 None（错误已打印）。
+    """
+    intent = SC.visual_intent(question, context)
+    if getattr(args, "visual", False):
+        intent["required"] = True
+        intent["images_required"] = True
+        intent["signals"] = list(intent.get("signals") or []) + ["explicit:visual"]
+    image_paths = list(args.image)
+    image_notes = list(args.image_note)
+    if not image_paths and (args.image_auto or intent["required"]):
+        auto_paths, auto_skipped, auto_notes = SC.auto_image_paths(
+            materials, bases)
+        image_paths = auto_paths
+        image_notes = auto_notes
+        intent["auto_image"] = {"enabled": True,
+                                "attached": len(auto_paths),
+                                "skipped": auto_skipped[:10]}
+    downgrade_reason = ""
+    if not image_paths and intent["required"]:
+        reason = str(args.reason or "").strip()
+        if not (args.allow_text_visual and reason):
+            print(
+                "sol-error: cognition_visual_images_required: 本次属于视觉判断"
+                f"（模式 {args.command}，信号：{'、'.join(intent['signals'])}），"
+                "但没有任何图片：文字材料不能代替像素证据。用 --image 指定关键"
+                "截图，或用 --image-auto 自动附加材料中已存在的图片路径；确需文字"
+                "咨询时显式加 --allow-text-visual --reason \"...\"，该记录不会被"
+                "记为视觉评审。",
+                file=sys.stderr)
+            return None
+        downgrade_reason = reason
+        intent["images_required"] = False
+    images = _load_images(args, image_paths, image_notes)
+    if images:
+        missing = [str(index) for index, item in enumerate(images, start=1)
+                   if not str(item.get("label") or "").strip()]
+        if missing:
+            print(
+                "sol-error: cognition_image_scene_required: 每张图片都必须有场景"
+                f"说明；第 {'、'.join(missing)} 张缺少 --image-note。请写清页面与"
+                "状态（例如「首页-正常状态」「隐私同意页-滚动到底」）；没有说明，"
+                "模型无法区分页面、版本与运行状态。",
+                file=sys.stderr)
+            return None
+    visual = SC.visual_review_facts(intent, images,
+                                    downgrade_reason=downgrade_reason)
+    return images, visual, SC.images_digest(images)
 
 
 def cmd_consult(args: argparse.Namespace) -> int:
@@ -1769,34 +1843,12 @@ def cmd_consult(args: argparse.Namespace) -> int:
         return 2
     # 视觉准入先于取图：视觉判断没有像素证据时拒绝调用，而不是让纯文字结果
     # 冒充视觉评审。显式降级必须给理由，并记录 satisfied=false。
-    intent = SC.visual_intent(question, context)
-    image_paths = list(args.image)
-    image_notes = list(args.image_note)
-    if not image_paths and (args.image_auto or intent["required"]):
-        bases = [str((candidate or {}).get("workspace") or ""), os.getcwd()]
-        auto_paths, auto_skipped = SC.auto_image_paths(materials, bases)
-        image_paths = auto_paths
-        intent["auto_image"] = {"enabled": True,
-                                "attached": len(auto_paths),
-                                "skipped": auto_skipped[:10]}
-    downgrade_reason = ""
-    if not image_paths and intent["required"]:
-        reason = str(args.reason or "").strip()
-        if not (args.allow_text_visual and reason):
-            print(
-                "sol-error: cognition_visual_images_required: 本次咨询属于视觉判断"
-                f"（信号：{'、'.join(intent['signals'])}），但没有任何图片："
-                "文字材料不能代替像素证据。用 --image 指定关键截图，或用 "
-                "--image-auto 自动附加材料中已存在的图片路径；确需文字咨询时显式加 "
-                "--allow-text-visual --reason \"...\"，该记录不会被记为视觉评审。",
-                file=sys.stderr)
-            return 2
-        downgrade_reason = reason
-        intent["images_required"] = False
-    images = _load_images(args, image_paths, image_notes)
-    visual = SC.visual_review_facts(intent, images,
-                                    downgrade_reason=downgrade_reason)
-    images_sha = SC.images_digest(images)
+    bases = [str((candidate or {}).get("workspace") or ""), os.getcwd()]
+    admission = admit_visual(args, materials=materials, question=question,
+                             context=context, bases=bases)
+    if admission is None:
+        return 2
+    images, visual, images_sha = admission
     materials_sha = hashlib.sha256(materials.encode("utf-8")).hexdigest()
     candidate_sha = str((candidate or {}).get("candidate_sha256") or "")
     problem_type = str(getattr(args, "problem_type", "") or "")
@@ -2205,9 +2257,15 @@ def cmd_review(args: argparse.Namespace) -> int:
     if contract_mode:
         SC.validate_contract_criteria(criteria)
     model = SC.resolve_model(args.model)
-    images = _load_images(args)
-    images_sha = SC.images_digest(images)
     context = "\n\n".join(args.context)
+    # 与 CONSULT 同一准入口径：REVIEW 的视觉判断同样必须有真实图片；缺少图片
+    # 只能显式降级并留证，不能因为调用成功就当成视觉评审通过。
+    admission = admit_visual(args, materials=materials, question="",
+                             context=context,
+                             bases=[workspace, os.getcwd()])
+    if admission is None:
+        return 2
+    images, visual, images_sha = admission
     materials_sha = hashlib.sha256(materials.encode("utf-8")).hexdigest()
     candidate_sha = str(candidate.get("candidate_sha256") or "")
     request_key = SC.request_identity(
@@ -2227,7 +2285,8 @@ def cmd_review(args: argparse.Namespace) -> int:
             contract_mode=contract_mode, model=model, images=images,
             context=context, materials_sha=materials_sha,
             candidate_sha=candidate_sha, images_sha=images_sha,
-            out_dir=out_dir, request_key=request_key, workspace=workspace)
+            out_dir=out_dir, request_key=request_key, workspace=workspace,
+            visual=visual)
     finally:
         release_journal_lock(journal_lock)
 
@@ -2235,7 +2294,8 @@ def _review_locked(args: argparse.Namespace, *, materials: str,
                    candidate: dict, criteria: list[dict], contract_mode: bool,
                    model: str, images: list[dict], context: str,
                    materials_sha: str, candidate_sha: str, images_sha: str,
-                   out_dir: str, request_key: str, workspace: str) -> int:
+                   out_dir: str, request_key: str, workspace: str,
+                   visual: dict | None = None) -> int:
     """review 后半段：在 journal 锁内完成检查、发送、终态提交与漂移复核。"""
     prior_call = unresolved_call(out_dir, request_key)
     if prior_call is not None and (prior_call.get("broken") or not args.force):
@@ -2291,7 +2351,8 @@ def _review_locked(args: argparse.Namespace, *, materials: str,
         try:
             path = write_failure(out_dir, mode="REVIEW", exc=exc,
                                  materials=materials, candidate=candidate,
-                                 model=model, request_key=request_key)
+                                 model=model, request_key=request_key,
+                                 extra={"visual_review": visual or {}})
         except CliFsError as io_exc:
             note = _safe_finish(
                 journal, journal_failure_status(journal, exc),
@@ -2384,6 +2445,7 @@ def _review_locked(args: argparse.Namespace, *, materials: str,
         "attempts": journal.state.get("attempts", 0),
         "raw_saved": bool(journal.state.get("raw")),
     }
+    record["visual_review"] = visual or {}
     try:
         paths = write_record(out_dir, record, name=args.name)
     except CliFsError as io_exc:
@@ -2587,15 +2649,26 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         problems.append(f"{exc.code}: {exc.detail}")
         model = ""
     images: list[dict] = []
+    images_sha = ""
+    context = "\n\n".join(args.context)
+    # 与 review 同一准入与自动发现口径，否则带图/自动发现的评审请求指纹
+    # 会在 preflight 与实际发送之间不一致。
+    admission = None
     try:
-        images = _load_images(args)
+        admission = admit_visual(
+            args, materials=materials, question="", context=context,
+            bases=[str((candidate or {}).get("workspace") or ""), os.getcwd()])
     except SystemExit as exc:
         problems.append(f"images: 无法读取图片材料（{exc.code}）")
-    images_sha = SC.images_digest(images)
+    if admission is None:
+        if not problems:
+            problems.append("visual: 视觉准入未通过（见 stderr 错误码）")
+    else:
+        images, visual, images_sha = admission
+        facts["visual_review"] = visual
     facts["images_sha256"] = images_sha
     materials_sha = (hashlib.sha256(materials.encode("utf-8")).hexdigest()
                      if materials else "")
-    context = "\n\n".join(args.context)
     candidate_sha = str((candidate or {}).get("candidate_sha256") or "")
     facts["materials_sha256"] = materials_sha
     facts["materials_chars"] = len(materials)
@@ -2795,6 +2868,12 @@ def build_parser() -> argparse.ArgumentParser:
     preflight.add_argument("--image", action="append", default=[],
                            help="图片材料（与 review 同一口径，参与请求指纹）")
     preflight.add_argument("--image-note", action="append", default=[])
+    preflight.add_argument("--image-auto", action="store_true",
+                           help="与 review 一致：从材料中的真实图片路径自动附加")
+    preflight.add_argument("--visual", action="store_true",
+                           help="与 review 一致：显式声明视觉判断")
+    preflight.add_argument("--allow-text-visual", action="store_true")
+    preflight.add_argument("--reason", default="")
     preflight.add_argument("--json", action="store_true")
     preflight.set_defaults(func=cmd_preflight)
 

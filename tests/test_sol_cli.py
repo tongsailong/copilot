@@ -1,6 +1,7 @@
 """CLI 契约：失败不产生裁定、记录核验、无 Dot 依赖、证据命令。"""
 from __future__ import annotations
 
+import argparse
 import contextlib
 import hashlib
 import io
@@ -194,6 +195,46 @@ class VisualGuardTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 2)
             self.assertIn(b"cognition_visual_images_required", proc.stderr)
 
+    def test_allow_flag_without_reason_still_rejected(self):
+        """降级必须同时给标志与理由：只给 `--allow-text-visual` 不足以合法降级。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            materials = self._materials(tmp)
+            proc = run_cli(["consult", "--materials", materials,
+                            "--question", "评审这个界面的布局是否合格",
+                            "--allow-text-visual",
+                            "--out", os.path.join(tmp, "out")])
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn(b"cognition_visual_images_required", proc.stderr)
+
+    def test_rejected_consult_never_reaches_send(self):
+        """拒绝路径必须在发送前止步：发送入口一次都不能被调用。"""
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import copilot_sol as CLImod
+            import sol_call as SC
+        finally:
+            sys.path.pop(0)
+        calls: list[tuple] = []
+
+        def _boom(*args, **kwargs):
+            calls.append((args, kwargs))
+            raise AssertionError("拒绝路径不应调用发送入口")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            materials = self._materials(tmp)
+            original = SC.run_consult
+            SC.run_consult = _boom
+            try:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    code = CLImod.main(
+                        ["consult", "--materials", materials,
+                         "--question", "评审这个界面的布局是否合格", "--visual",
+                         "--out", os.path.join(tmp, "out")])
+            finally:
+                SC.run_consult = original
+            self.assertEqual(code, 2)
+            self.assertEqual(calls, [])
+
     def test_text_downgrade_is_recorded_as_unsatisfied(self):
         """显式降级必须留证：记录 visual_review.satisfied=false 与理由。"""
         with tempfile.TemporaryDirectory() as tmp:
@@ -216,6 +257,45 @@ class VisualGuardTests(unittest.TestCase):
             self.assertTrue(visual["required"])
             self.assertFalse(visual["satisfied"])
             self.assertEqual(visual["downgrade"]["reason"], "只有文字材料")
+
+    def _admit(self, **overrides):
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import copilot_sol as CLImod
+        finally:
+            sys.path.pop(0)
+        args = argparse.Namespace(
+            command="consult", image=[], image_note=[], image_auto=False,
+            visual=False, allow_text_visual=False, reason="")
+        for key, value in overrides.items():
+            setattr(args, key, value)
+        return CLImod.admit_visual(args, materials="材料", question="",
+                                   context="", bases=[])
+
+    def test_explicit_visual_without_images_rejected_for_review(self):
+        """REVIEW 与 CONSULT 同一准入：声明视觉判断却没有图片必须拒绝。"""
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertIsNone(self._admit(command="review", visual=True))
+        self.assertIn("cognition_visual_images_required", err.getvalue())
+
+    def test_visual_image_requires_scene_note(self):
+        """视觉判断的每张图都要有场景说明；缺失直接拒绝，不静默附空白图。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "a.png")
+            with open(path, "wb") as fh:
+                fh.write(PNG_1X1)
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertIsNone(self._admit(visual=True, image=[path]))
+            self.assertIn("cognition_image_scene_required", err.getvalue())
+            admitted = self._admit(visual=True, image=[path],
+                                   image_note=["首页-正常状态"])
+            self.assertIsNotNone(admitted)
+            images, visual, _sha = admitted
+            self.assertEqual(len(images), 1)
+            self.assertTrue(visual["required"])
+            self.assertTrue(visual["satisfied"])
+            self.assertTrue(visual["labels_complete"])
+            self.assertFalse(visual["understanding"]["verified"])
 
 
 class ConsultRenderTests(unittest.TestCase):
@@ -893,14 +973,98 @@ class RequestKeyParityTests(unittest.TestCase):
                              "--candidate", cand, "--json"])
             with_image = run_cli(["preflight", "--materials", materials,
                                   "--candidate", cand,
-                                  "--image", image, "--json"])
+                                  "--image", image, "--image-note", "首页",
+                                  "--json"])
             self.assertEqual(plain.returncode, 0, plain.stderr)
             self.assertEqual(with_image.returncode, 0, with_image.stderr)
             base = json.loads(plain.stdout.decode("utf-8"))
             loaded = json.loads(with_image.stdout.decode("utf-8"))
-            expected_images_sha = SC.images_digest(SC.load_images([image]))
+            expected_images_sha = SC.images_digest(
+                SC.load_images([image], labels=["首页"]))
         self.assertNotEqual(base["request_key"], loaded["request_key"])
         self.assertEqual(loaded["images_sha256"], expected_images_sha)
+
+    def test_review_visual_without_images_rejected_before_send(self):
+        """REVIEW 缺图的拒绝同样发生在发送前：发送入口调用次数为零。"""
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import copilot_sol as CLImod
+            import sol_call as SC
+        finally:
+            sys.path.pop(0)
+        calls: list[tuple] = []
+
+        def _boom(*args, **kwargs):
+            calls.append((args, kwargs))
+            raise AssertionError("拒绝路径不应调用发送入口")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _root, cand, materials, _cr = self._setup(tmp)
+            out = os.path.join(tmp, "out")
+            original = SC.run_review
+            SC.run_review = _boom
+            try:
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    code = CLImod.main(
+                        ["review", "--materials", materials, "--candidate", cand,
+                         "--visual", "--out", out])
+            finally:
+                SC.run_review = original
+            self.assertEqual(code, 2)
+            self.assertIn("cognition_visual_images_required", err.getvalue())
+            self.assertEqual(calls, [])
+            self.assertFalse(os.path.isdir(out) and os.listdir(out))
+
+    def test_review_visual_image_needs_scene_note(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _root, cand, materials, _cr = self._setup(tmp)
+            image = os.path.join(tmp, "shot.png")
+            with open(image, "wb") as fh:
+                fh.write(PNG_1X1)
+            proc = run_cli(["review", "--materials", materials,
+                            "--candidate", cand, "--visual",
+                            "--image", image, "--out", os.path.join(tmp, "out")])
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn(b"cognition_image_scene_required", proc.stderr)
+
+    def test_review_record_carries_visual_facts(self):
+        """REVIEW 成功记录必须带同构 visual_review，且不宣称模型已理解画面。"""
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import copilot_sol as CLImod
+            import sol_call as SC
+        finally:
+            sys.path.pop(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            _root, cand, materials, _cr = self._setup(tmp)
+            with open(cand, encoding="utf-8") as fh:
+                sha = json.load(fh)["candidate_sha256"]
+            image = os.path.join(tmp, "shot.png")
+            with open(image, "wb") as fh:
+                fh.write(PNG_1X1)
+            out = os.path.join(tmp, "out")
+            record = _review_record(sha, [])
+            original = SC.run_review
+            SC.run_review = lambda *a, **k: dict(record)
+            try:
+                code = CLImod.main(
+                    ["review", "--materials", materials, "--candidate", cand,
+                     "--visual", "--image", image,
+                     "--image-note", "首页-正常状态", "--out", out])
+            finally:
+                SC.run_review = original
+            self.assertEqual(code, 0)
+            files = [name for name in os.listdir(out) if name.endswith(".json")]
+            with open(os.path.join(out, files[0]), encoding="utf-8") as fh:
+                written = json.load(fh)
+            visual = written["visual_review"]
+            self.assertTrue(visual["required"])
+            self.assertTrue(visual["satisfied"])
+            self.assertTrue(visual["labels_complete"])
+            self.assertEqual(visual["image_count"], 1)
+            self.assertEqual(visual["scene_descriptions"][0]["label"],
+                             "首页-正常状态")
+            self.assertFalse(visual["understanding"]["verified"])
 
 
 class VerifyTests(unittest.TestCase):

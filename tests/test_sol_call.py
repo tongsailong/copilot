@@ -212,6 +212,79 @@ class PayloadTests(unittest.TestCase):
                 SC.load_images([path])
             self.assertEqual(ctx.exception.code, "cognition_image_too_large")
 
+    def test_image_manifest_enters_model_input(self):
+        """场景说明必须进入模型输入，而不是只写进本地审计记录。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "home.png")
+            with open(path, "wb") as fh:
+                fh.write(PNG_1X1)
+            images = SC.load_images([path], labels=["首页-正常状态"])
+            payload = SC.build_payload("材料正文", images=images)
+            user = payload["input"][0]
+            self.assertEqual(user["role"], "user")
+            text = user["content"][0]["text"]
+            self.assertEqual(user["content"][0]["type"], "input_text")
+            self.assertIn("材料正文", text)
+            self.assertIn("图片清单", text)
+            self.assertIn("图1", text)
+            self.assertIn("home.png", text)
+            self.assertIn("首页-正常状态", text)
+            self.assertIn(images[0]["sha256"][:16], text)
+            self.assertEqual(user["content"][1]["type"], "input_image")
+
+    def test_auto_image_labels_come_from_material_lines(self):
+        """自动发现的图片也要有场景说明：取材料中该路径所在行的说明。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "shots"))
+            for name in ("home.png", "stats.png"):
+                with open(os.path.join(tmp, "shots", name), "wb") as fh:
+                    fh.write(PNG_1X1)
+            materials = ("## 截图\n"
+                         "- 首页-正常状态：shots/home.png\n"
+                         "- 统计页-2.0 字体：`shots/stats.png`\n")
+            paths, skipped, labels = SC.auto_image_paths(materials, [tmp])
+            self.assertEqual([os.path.basename(item) for item in paths],
+                             ["home.png", "stats.png"])
+            self.assertEqual(skipped, [])
+            self.assertIn("首页-正常状态", labels[0])
+            self.assertIn("统计页-2.0 字体", labels[1])
+
+    def test_visual_facts_track_scene_labels_and_understanding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "a.png")
+            with open(path, "wb") as fh:
+                fh.write(PNG_1X1)
+            intent = SC.visual_intent("评审这个界面是否合格？", "")
+            bare = SC.load_images([path])
+            facts = SC.visual_review_facts(intent, bare)
+            self.assertTrue(facts["satisfied"])
+            self.assertFalse(facts["labels_complete"])
+            self.assertFalse(facts["understanding"]["verified"])
+            labelled = SC.load_images([path], labels=["首页"])
+            facts = SC.visual_review_facts(intent, labelled)
+            self.assertTrue(facts["labels_complete"])
+            self.assertEqual(facts["scene_descriptions"][0]["label"], "首页")
+            # 带图成功也不自动等于模型理解了像素。
+            self.assertFalse(facts["understanding"]["verified"])
+
+    def test_understanding_flag_is_not_driven_by_model_claim(self):
+        """模型自称「已看清像素」也不能把 understanding_verified 翻成 true。"""
+        text = json.dumps(
+            {**CONSULT_OK, "assessment": "我已逐像素确认，画面上确实有 0 步。"},
+            ensure_ascii=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "a.png")
+            with open(path, "wb") as fh:
+                fh.write(PNG_1X1)
+            images = SC.load_images([path], labels=["首页"])
+            result = SC.run_consult("材料", question="画面哪里有问题？",
+                                    api_key="test", images=images,
+                                    transport=transport_for(text))
+            self.assertTrue(result["image_delivery"]["payload_attached"]["verified"])
+            understanding = result["visual_understanding"]
+            self.assertTrue(understanding["model_reply_present"])
+            self.assertFalse(understanding["understanding_verified"])
+
     def test_materials_limits(self):
         with self.assertRaises(SC.CognitionUsageError):
             SC.validate_materials("   ")

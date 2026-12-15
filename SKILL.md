@@ -1,6 +1,6 @@
 ---
 name: copilot
-description: "Copilot v11.12.0。GPT-6.3 Astra 高级问题解决顾问/按需评审：主动发现、根因分析、可执行方案、挑战假设、持续咨询、证据分析、执行反馈修订；CONSULT 按需，首次真实工程 PARTIAL 强制一次（来源不限，既往结论不能替代），用户明确要求或实质性不确定性、重大方案分歧可咨询；REVIEW 非门禁；建议与评审不构成审批。普通开发、Bug 修复、UI、常规重构、性能优化、测试失败修复不因任务规模、复杂度或关键词触发。"
+description: "Copilot v11.13.0。GPT-6.3 Astra 高级问题解决顾问/按需评审：主动发现、根因分析、可执行方案、挑战假设、持续咨询、证据分析、执行反馈修订；CONSULT 按需，首次真实工程 PARTIAL 强制一次（来源不限，既往结论不能替代），用户明确要求或实质性不确定性、重大方案分歧可咨询；REVIEW 非门禁；建议与评审不构成审批。普通开发、Bug 修复、UI、常规重构、性能优化、测试失败修复不因任务规模、复杂度或关键词触发。"
 when_to_use: >
   ①用户或 ChatGPT 明确要求「问 Copilot」「找 Copilot 咨询」「让 Copilot 挑战这个方案」
   「让 Copilot 终审」→ 加载；
@@ -14,7 +14,7 @@ when_to_use: >
   阶段 → 不加载，由 ZCode 自主处理；只是提及 Copilot/SOL 或复述历史也不加载。
 ---
 
-# copilot：Astra 高级问题解决顾问与按需独立评审（v11.12.0）
+# copilot：Astra 高级问题解决顾问与按需独立评审（v11.13.0）
 
 **GPT 负责想清楚，ZCode 负责做好，Copilot 负责让两者形成高效闭环。**
 
@@ -173,6 +173,22 @@ python3 scripts/copilot_sol.py consult --materials now.md --question "上一轮�
 记录原因后继续**不受影响的其他授权内工作**。视觉问题（界面/画面判断）必须带真实图片；
 纯文字咨询需显式 `--allow-text-visual --reason`，且不算视觉评审。
 
+**视觉证据（CONSULT 与 FINAL REVIEW 同一口径）**：
+
+- 图片随请求进入模型输入：`input_text` 里先给「图片清单」（图号、文件名、场景说明、格式/
+  尺寸、sha256 前缀），随后按同一顺序附 `input_image` 块。场景说明**不是本地审计字段**，
+  它真实进入 GPT 输入；没有场景说明的图不得发送。
+- 每张图都必须带 `--image-note`（`cognition_image_scene_required`）。`--image-auto` 自动发现
+  材料中的图片路径，并以该路径所在行文字作为场景说明（`cognition_image_scene_missing` 时仍
+  报错，不静默补空）。
+- `--visual` 显式声明本次是视觉判断：没有真实图片就拒绝发送（`cognition_visual_images_required`）；
+  确实只能纯文字时用 `--allow-text-visual --reason` 明确降级，记录里
+  `visual_review.satisfied=false`，**不算视觉评审**。
+- 区分「已采集」「已随请求发送」「上游接受并返回回复」「模型确实理解画面」四件事：前三者
+  都不自动证明第四件。记录中 `visual_understanding.understanding_verified` **恒为 false**；
+  要证明视觉理解，必须让模型指出可由原图核实的具体特征（可见文本、按钮、页面状态、布局位置），
+  再由 ZCode 对照原图独立核对。
+
 ### 3.5 首次工程 PARTIAL 事件记录
 
 首次工程 `PARTIAL` 的强制咨询必须与该事件显式绑定，不靠时间接近推断。发起时用
@@ -246,6 +262,12 @@ python3 scripts/copilot_sol.py consult --materials now.md --question "上一轮�
 `candidate_sha256`。条件可带 `owner=tool|executor`：工具核销的身份/候选绑定与调用方声明的
 执行者条件不由模型重判。
 
+**视觉评审与 CONSULT 同一准入**：REVIEW 涉及界面/画面判断时同样要真实图片（`--image --image-note`、
+`--image-auto` 或显式 `--visual`），准入、场景说明与降级规则见 §3.4「视觉证据」；缺图、缺场景
+说明或降级为纯文字时，评审记录 `visual_review.satisfied=false`，不得据此给出视觉层面的 PASS，
+也不得把「上游接受图片并返回回复」写成模型已理解画面。
+
+
 **只审最终稳定候选。** 不审中间候选，不为每次修改重发 REVIEW。REVIEW 发现问题时，ZCode
 一次性整理全部适用 Finding、集中修复并自行完成针对性验证；非阻塞建议按价值采纳/拒绝/延期。
 不因普通修复自动发起第二次 REVIEW；只有原 REVIEW 的关键判断因新证据失效，或出现重大安全、
@@ -307,6 +329,16 @@ python3 scripts/copilot_sol.py consult --materials site.md --question "两个方
 # 执行反馈：把真实结果与上一轮判断关联，请求修订
 python3 scripts/copilot_sol.py consult --materials now.md --question "上一轮判断还成立吗？" \
     --prior-consult .copilot-sol/consult-*.json --feedback exec-result.md --out .copilot-sol
+
+# 视觉判断：每张图必须有场景说明；--visual 声明没有图就拒绝发送
+python3 scripts/copilot_sol.py consult --materials site.md --question "这个页面有什么可见问题？" \
+    --image shots/home.png --image-note "首页-正常状态" --visual --out .copilot-sol
+python3 scripts/copilot_sol.py review --materials review.md \
+    --candidate .copilot-sol/candidate.json --criteria criteria.json \
+    --image-auto --out .copilot-sol
+# 确实只能纯文字：显式降级并记录原因（不算视觉评审）
+python3 scripts/copilot_sol.py consult --materials site.md --question "..." \
+    --visual --allow-text-visual --reason "现场无可用截图" --out .copilot-sol
 
 # 最终裁定（可选；先跑 preflight；必须带候选与完成条件）
 python3 scripts/copilot_sol.py preflight --materials review.md \
