@@ -17,9 +17,18 @@ Copilot 是 GPT-6.3 Astra 驱动的**现场高级技术顾问与独立评审者*
 它不登记任务、不维护状态机、不做计划与进度管理、不执行工程、不做技术决策、不替代用户授权、
 不发外部消息、不启动浏览器、不保存聊天记录。Copilot 不拥有第二套治理系统。
 
-当前基线 **v11.12.0**（三方协作接口 ChatGPT V6.0 / ZCode V11.1.0 + Astra 高级问题解决顾问
+当前基线 **v11.13.0**（三方协作接口 ChatGPT V6.0 / ZCode V11.1.0 + Astra 高级问题解决顾问
 与按需独立评审 + 六项能力 + 按需触发 + 统一三态 + 执行反馈闭环 + 调用日志 + 候选身份加固
-+ 认知效率与轮次收敛）。v11.12.0 只做认知效率与轮次收敛的最小改动（字段、schema、CLI 标志、
++ 认知效率与轮次收敛 + 现场视觉证据直达）。v11.13.0 只补现场视觉感知的最小缺口（模型、
+Provider、推理强度、零工具、schema 与既有请求身份不变）：①图片清单（图号、文件名、场景
+说明、格式/尺寸、SHA-256 前缀）与实际 `input_image` 块一起进入模型输入，场景说明不再只
+存在于本地审计记录；②CONSULT 与 FINAL REVIEW 共用同一视觉准入：`--visual` 显式声明、
+`--image-auto` 按材料路径自动发现、视觉问题缺图必须 `--allow-text-visual --reason` 降级，
+两种模式记录同构 `visual_review`（required / satisfied / labels_complete / scene_descriptions
+/ understanding）；③视觉判断要求每张图有场景说明（`cognition_image_scene_required`），自动
+发现的图片取材料中该路径所在行的说明；④记录新增 `visual_understanding`：带图请求被上游
+接受、收到回复都不等于模型理解了像素，`understanding_verified` 恒为 false，需调用方对照原图
+独立核实。v11.12.0 做认知效率与轮次收敛的最小改动（字段、schema、CLI 标志、
 Provider 与模型路由不变）：①CONSULT 以最小上下文启动，首次真实 PARTIAL 立即发起，不为咨询
 重建材料包，首次输出尽量一次覆盖目标矛盾、规则冲突、假设、根因、风险、必修与非阻塞建议、
 决定性证据缺口、优先方案与定向调查；②调查请求复用 `next_actions`

@@ -160,6 +160,21 @@ python3 scripts/copilot_sol.py preflight --materials review.md \
 发现只有**实质变化**（触及已审行为、依赖、配置、安全、强制条件）才需要增量复审；纯注释、
 日志、无关测试名不触发重新评审。
 
+### 2.2 视觉评审与 CONSULT 同一准入
+
+REVIEW 涉及界面/画面判断时与 CONSULT 走同一套准入（`admit_visual`），不另立规则：
+
+- 每张图都必须带场景说明（`--image-note`，`cognition_image_scene_required`）；`--image-auto`
+  从材料中的真实图片路径自动发现，并以该路径所在行文字作为场景说明。
+- `--visual` 显式声明视觉评审：没有真实图片就拒绝发送（`cognition_visual_images_required`）；
+  确实只能纯文字时用 `--allow-text-visual --reason` 降级。
+- 图片清单（图号、文件名、场景说明、格式/尺寸、sha256 前缀）与 `input_image` 块一起进入模型
+  输入，`verify_payload_images` 在发送前逐块核对数量/顺序/SHA-256。
+- 记录写入 `visual_review`（`required` / `image_count` / `satisfied` / `labels_complete` /
+  `scene_descriptions` / `signals` / `downgrade_reason`）；降级或缺图时 `satisfied=false`，
+  评审不得在视觉层面给出 PASS。`visual_understanding.understanding_verified` 恒为 false，
+  带图请求成功不证明模型理解了像素。
+
 ## 3. 候选回显绑定
 
 请求里写明：回复 JSON 必须包含 `candidate_sha256` 字段并**逐字**回显请求中的值。
@@ -282,6 +297,7 @@ verdict == pass 且 有 blocking/major 的 defect/evidence_gap → partial（pas
 | `criteria_requested` | 发送时请求的条件清单（含 `owner` / `check` / `evidence`），`verify` 用它重放 |
 | `history` | 问题生命周期 `[{"id","status","basis"}]`，缺失视为空 |
 | `candidate_drift` | 调用窗口内候选变化（含 `reason`），有值即 `ruling_valid=false` |
+| `visual_review` | 视觉准入事实：`required` / `image_count` / `satisfied` / `labels_complete` / `scene_descriptions` / `understanding`（`verified` 恒 false） |
 
 11.5.0 起的新记录另存历史 V5.4 字段别名：`must_fix`（= `next_actions`）、
 `not_verified`（= `unverified`）、`recommendations`、`review_scope`（= `scope`）；

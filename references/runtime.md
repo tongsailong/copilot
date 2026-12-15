@@ -370,6 +370,12 @@ python3 scripts/copilot_sol.py doctor
 视觉判断问题（视觉对象 + 判断动作同时出现在 `--question`/`--context`）没有图片时拒绝发送
 （`cognition_visual_images_required`，退出码 2）；`--image-auto` 只附加材料中真实存在的图片，
 显式降级必须 `--allow-text-visual --reason` 并在记录里写 `visual_review.satisfied=false`。
+`--visual` 对 CONSULT 与 REVIEW 同一口径；每张附带图片都必须有场景说明
+（`--image-note`，`cognition_image_scene_required`），`--image-auto` 以材料中该路径所在行
+文字作为场景说明。图片存在时 `_payload_input` 在 `input_text` 末尾追加「图片清单」（图号、
+文件名、场景说明、格式/尺寸、sha256 前缀），再按同一顺序附 `input_image` 块——场景说明因此
+真正进入模型输入，不只是本地审计字段。成功记录写 `visual_understanding`
+（`understanding_verified` 恒 false），不把上游接受图片当作模型已理解像素。
 图片最多 6 张、单张 8 MB、合计 24 MB，仅 PNG / JPEG / WebP。除魔术字节与尺寸外，每张图还要通过 Pillow 解码校验（读遍整份文件，
 捕获截断/结构损坏，`cognition_image_integrity_failed`）；Pillow 缺失时失败关闭，不放行
 未校验的像素。

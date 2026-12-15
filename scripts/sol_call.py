@@ -1024,15 +1024,32 @@ def visual_intent(question: str, context: str = "") -> dict:
             "image_count": 0, "satisfied": False, "downgrade": {}}
 
 
+def _match_line_context(materials: str, start: int, end: int,
+                        *, limit: int = 160) -> str:
+    """取图片路径所在行作为场景线索；去掉路径本身，保留调用方写下的页面/状态说明。"""
+    begin = materials.rfind("\n", 0, start) + 1
+    finish = materials.find("\n", end)
+    if finish < 0:
+        finish = len(materials)
+    line = " ".join(materials[begin:finish].split()).strip()
+    raw = materials[start:end]
+    label = line.replace(raw, "").strip(" `*#>:-—,，;；")
+    if not label:
+        label = os.path.basename(raw)
+    return label[:limit]
+
+
 def auto_image_paths(materials: str, bases: list[str],
-                     *, limit: int = 6) -> tuple[list[str], list[str]]:
-    """从材料解析真实存在的图片路径（出现顺序，最多 limit 张）。
+                     *, limit: int = 6) -> tuple[list[str], list[str], list[str]]:
+    """从材料解析真实存在的图片路径（出现顺序，最多 limit 张）与场景线索。
 
     只接受真实存在的 PNG/JPEG/WebP；相对路径按给定基准目录依次解析。未命中
-    的写法记入 skipped，供调用记录说明为什么没有自动附加。
+    的写法记入 skipped，供调用记录说明为什么没有自动附加。第三项 labels 与
+    paths 一一对应，取自材料中该路径所在行的说明文字：自动发现的图片同样要有
+    场景说明，否则模型无法区分页面与状态。
     """
     seen: set[str] = set()
-    found: list[str] = []
+    found: list[tuple[str, str]] = []
     skipped: list[str] = []
     for match in _IMAGE_PATH_RE.finditer(materials or ""):
         raw = match.group(0).strip().strip("`\"'<>()[]{}*")
@@ -1054,8 +1071,11 @@ def auto_image_paths(materials: str, bases: list[str],
         if len(found) >= limit:
             skipped.append(raw)
             continue
-        found.append(resolved)
-    return found, skipped
+        found.append((resolved, _match_line_context(
+            materials or "", match.start(), match.end())))
+    return ([path for path, _ in found],
+            skipped,
+            [label for _, label in found])
 
 
 def visual_review_facts(intent: dict, images: list[dict] | None,
@@ -1069,7 +1089,20 @@ def visual_review_facts(intent: dict, images: list[dict] | None,
     facts["schema"] = "copilot-visual-review/v1"
     facts["image_count"] = len(images or [])
     facts["images"] = image_public_metadata(images)
+    facts["images_attached"] = bool(images)
     facts["images_sha256"] = images_digest(images) if images else ""
+    scene = [str(item.get("label") or "").strip() for item in images or []]
+    facts["labels_complete"] = bool(images) and all(scene)
+    facts["scene_descriptions"] = [
+        {"index": index, "name": item.get("name") or "",
+         "label": str(item.get("label") or "")}
+        for index, item in enumerate(images or [], start=1)]
+    # 工具只能证明“像素已附着并收到回复”；不能据此宣称模型理解了画面。
+    facts["understanding"] = {
+        "verified": False,
+        "basis": ("带图请求成功不等于模型解析了像素；需调用方对照原图独立核实"
+                  "回复中的具体画面特征。"),
+    }
     if facts.get("required") and images:
         facts["satisfied"] = True
     else:
@@ -1079,11 +1112,47 @@ def visual_review_facts(intent: dict, images: list[dict] | None,
     return facts
 
 
+IMAGE_MANIFEST_NOTE = (
+    "引用图片时使用图号（图1、图2…）。看不清、被裁切或压缩导致无法判断时写"
+    "「无法判断」，不要根据文件名或材料推断画面。")
+
+
+def image_manifest_lines(images: list[dict] | None) -> list[str]:
+    """把图片清单渲染成**进入模型输入的文本**，与 input_image 块严格同序。
+
+    记录里的 `label` 只是审计元数据，模型看不到元数据；只有这段文本进入请求。
+    场景说明、顺序、尺寸与像素摘要必须在同一份输入里说清，否则模型只能看到按
+    顺序排列的图片块，却不知道每张图代表哪个页面、版本或运行状态。
+    """
+    public = image_public_metadata(images)
+    if not public:
+        return []
+    lines = ["", "## 图片清单（与随后的 input_image 内容块按顺序一一对应）", ""]
+    for index, item in enumerate(public, start=1):
+        note = str(item.get("label") or "").strip() or "（调用方未提供场景说明）"
+        width, height = item.get("width"), item.get("height")
+        dims = f"{width}×{height}" if width and height else "尺寸未知"
+        lines.append(
+            f"- 图{index}｜文件：{item.get('name') or '(unknown)'}｜"
+            f"场景：{note}｜格式：{item.get('mime') or ''} {dims}｜"
+            f"sha256：{str(item.get('sha256') or '')[:16]}…")
+    lines += ["", IMAGE_MANIFEST_NOTE]
+    return lines
+
+
 def _payload_input(materials: str, images: list[dict] | None) -> object:
-    """文本时保持字符串；有图片时用 Responses API 的 content 块数组。"""
+    """文本时保持字符串；有图片时用 Responses API 的 content 块数组。
+
+    图片清单与图片块一起进入同一份用户输入：清单是模型可读的场景说明，不是
+    只存在于本地审计记录里的元数据。
+    """
     if not images:
         return materials
-    content = [{"type": "input_text", "text": materials}]
+    manifest = image_manifest_lines(images)
+    text = str(materials).rstrip()
+    if manifest:
+        text = text + "\n" + "\n".join(manifest)
+    content = [{"type": "input_text", "text": text}]
     for item in images:
         content.append({"type": "input_image",
                         "image_url": item["data_url"]})
@@ -4198,6 +4267,15 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
         "images_sha256": images_digest(images),
         "input_type": "content_blocks" if public_images else "text",
         "image_delivery": final_delivery,
+        # 视觉理解是独立事实：带图请求被接受、收到回复都不能证明模型真的看了像素。
+        # 这里只记录工具能证明的上限；是否理解需调用方对照原图独立核实。
+        "visual_understanding": ({
+            "schema": "copilot-visual-understanding/v1",
+            "model_reply_present": bool(raw_text),
+            "understanding_verified": False,
+            "basis": ("上游接受带图请求并返回回复；模型是否基于像素作答需调用方"
+                      "对照原图独立核实，本字段不冒充已验证。"),
+        } if public_images else {}),
         "request_sha256": body_sha,
         "reply_text": raw_text,
         "reply_sha256": raw_sha,

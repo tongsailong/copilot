@@ -155,6 +155,18 @@ python3 scripts/copilot_sol.py consult --materials m.md \
 没有图片、又没有显式降级时，命令以 `cognition_visual_images_required`（退出码 2）拒绝调用，
 不产生任何记录。`--reason` 单独出现不生效，必须与 `--allow-text-visual` 同时给。
 
+`--visual` 可显式声明本次是视觉判断，即使问题文本没被自动识别也按视觉口径要求图片。每张
+附带的图片都必须有场景说明（`--image-note`，`cognition_image_scene_required`）；`--image-auto`
+自动发现的图片以材料中该路径所在行文字作为场景说明。
+
+**场景说明真正进入模型输入**：图片存在时 `input_text` 末尾追加「图片清单」（图号、文件名、
+场景说明、格式/尺寸、sha256 前缀），随后按同一顺序附 `input_image` 块。清单不是本地审计字段，
+模型能看到它并据此区分页面与状态；提示词同时要求看不清时写「无法判断」，不得按文件名推断。
+
+**成功调用不等于视觉理解**：记录里 `visual_understanding` 只说明「上游接受带图请求并返回回复」，
+`understanding_verified` 恒为 false。要证明模型真读了像素，必须让模型指出可由原图核实的具体
+特征（可见文本、按钮、页面状态、布局位置），再由调用方对照原图独立核对。
+
 ### 执行反馈增量（可选，11.11.0）
 
 判断需要被真实执行结果检验。ZCode 执行后可以用同一条 CONSULT 路径把结果回传，不需要另建
