@@ -1949,8 +1949,17 @@ class CommandTests(unittest.TestCase):
                                  f"{name} 仍依赖已退役模块：{forbidden}")
 
     def test_distributed_files_are_only_sol_layer(self):
-        expected = {"sol_call.py", "candidate_identity.py", "copilot_sol.py",
-                    "copilot_stop_guard.py", "lib_common.py"}
+        expected = {
+            "sol_call.py", "candidate_identity.py", "copilot_sol.py",
+            "copilot_stop_guard.py", "lib_common.py", "copilot_common.py",
+            "copilot_policy.py", "copilot_provenance.py", "copilot_inputs.py",
+            "copilot_visual.py", "copilot_outputs.py", "copilot_prompts.py",
+            "copilot_payload.py", "copilot_request.py",
+            "copilot_review_context.py", "copilot_verification.py",
+            "copilot_cli_common.py", "copilot_journal.py",
+            "copilot_partial.py", "copilot_render.py",
+            "copilot_preflight.py", "copilot_records.py",
+        }
         actual = {name for name in os.listdir(SCRIPTS) if name.endswith(".py")}
         self.assertEqual(actual, expected)
 
@@ -2706,10 +2715,15 @@ class PartialBindingUniquenessTests(unittest.TestCase):
             loaded = self._reserve(tmp, event,
                                    self.CLI.JOURNAL_COMPLETED)
             record = os.path.join(tmp, "record.json")
+            record_data = self._original(
+                "任务：修复 F2。根因尚未完全定位。",
+                question="根因为何？", api_key="test",
+                transport=_consult_transport(self.SC))
+            record_data["partial_event"] = {
+                "event_sha256": loaded["event_sha256"],
+                "consult_result": "ok"}
             with open(record, "w", encoding="utf-8") as fh:
-                json.dump({"ok": True, "partial_event": {
-                    "event_sha256": loaded["event_sha256"],
-                    "consult_result": "ok"}}, fh)
+                json.dump(record_data, fh)
             journal = os.path.join(tmp, "journal.json")
             with open(journal, "w", encoding="utf-8") as fh:
                 json.dump({"schema": self.CLI.CALL_JOURNAL_SCHEMA,
@@ -3128,6 +3142,9 @@ class ExitCodeConsistencyTests(unittest.TestCase):
         with open(CLI, encoding="utf-8") as fh:
             source = fh.read()
         self.assertIsNone(re.search(r'SystemExit\(\s*[f]?["\']', source))
+        with open(os.path.join(SCRIPTS, "copilot_cli_common.py"),
+                  encoding="utf-8") as fh:
+            source += fh.read()
         self.assertIn("class CliUsageError", source)
 
 
@@ -3524,9 +3541,17 @@ class JournalFailCloseTests(unittest.TestCase):
                     self.assertEqual(fh.read(), before)
                 # 锁释放后同请求正常进入复用判定（不重复发送）。
                 original_reuse = CLI.find_reusable
+                valid_record = original_run(
+                    "任务：排查根因。根因待定位。\n", question="根因为何？",
+                    api_key="test", transport=_consult_transport(SC))
+                # 复用路径与正式消费共用同一核验：伪造/无效记录不能返回 0。
                 CLI.find_reusable = lambda *a, **k: {
                     "path": record_path, "record": {"mode": "CONSULT"}}
                 try:
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        self.assertEqual(self._run(CLI, materials, out), 9)
+                    CLI.find_reusable = lambda *a, **k: {
+                        "path": record_path, "record": valid_record}
                     with contextlib.redirect_stderr(io.StringIO()):
                         self.assertEqual(self._run(CLI, materials, out), 0)
                 finally:

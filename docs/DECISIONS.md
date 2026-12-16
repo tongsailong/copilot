@@ -10,6 +10,62 @@
 已确认 = 当前执行依据；建议 = 尚未采纳，需要用户授权；待决 = 需要业务或授权决定。
 本文件不把建议或规划写成既成事实。
 
+## v13.0.0 新增决策（2026-12-16，核心架构重构与认知效率优化）
+
+1. **按职责拆分并保留唯一入口。** `sol_call.py` 仍是唯一网络与凭据访问入口及兼容 facade，
+   纯逻辑拆为 `copilot_policy`（模型注册/三级路由/回退/历史版本）、`copilot_inputs`（输入与
+   条件）、`copilot_visual`、`copilot_outputs`（输出契约/解析/重放）、`copilot_prompts`、
+   `copilot_request`、`copilot_review_context`（目标/反馈/评审增量投影）、
+   `copilot_verification`（统一核验/消费裁决/来源核验）、`copilot_provenance` 及公共模块；
+   `copilot_sol.py` 保留 CLI 编排，日志/partial/渲染/preflight/记录 I/O 拆到独立模块。
+   不引入框架、依赖或新治理流程。
+2. **统一请求文本与指纹。** `context`/`question` 首尾空白在 CLI 与 `run_sol` 统一按
+   `normalize_request_text` 规范化（不改写内部内容），指纹、提示词与记录同用规范文本；
+   V13.0.0+ 记录要求存储文本与请求摘要严格逐字一致，历史记录保留 strip 兼容。
+3. **统一记录核验与消费。** `verify_record` 产出结构/重放/绑定/路由/消费事实，
+   `decide_record_use(record, purpose)` 按正式输出、缓存复用、父记录继承、partial 与 verify
+   统一裁决；缓存复用按模式分别为 `consult_cache`/`review_cache`，与正式输出、
+   `extract_prior_consult`/`extract_prior_review`、preflight、CLI verify、journal 对账与
+   partial 恢复均走同一路径。CONSULT 拒绝时保留完整记录核验问题（含
+   `candidate-changed`/`materials-changed`/`candidate-drift`）并合并自身有效性问题与理由，
+   不丢失现场漂移诊断。父 CONSULT/REVIEW 继承前必须完成完整原文重放与身份/路由/绑定核验。
+   成功结果核验与合法失败证据核验分流：成功链要求唯一且终止的成功行，失败证据由
+   `failure_route_problems`/`failure_evidence_problems` 按零成功失败链、失败决定与理由、
+   终态拒收后成功响应行、错误字段、派生回退字段与现场漂移单独核验，仅 `failure_audit`/
+   `verify_failure_record` 审计证据完整性；失败记录对全部正式输出、缓存、父继承、partial 与
+   `verify` 消费用途仍拒绝，`verify` CLI 审计失败证据仍输出 `valid=false` 并退出 9。
+4. **回退派生字段闭合校验。** V12.1.0+（及缺失版本但带新形态字段的记录）校验
+   `fallback_tier`/`fallback_model`/`attempts_count`/`model_attempt_order`/
+   `configured_fallback_models`/`requested_effort`（V13+）/尝试行字段类型与顺序、成功行唯一性、
+   唯一成功必须为最后一行与 effort 闭合；失败行的 `fallback_decision` 是否允许及理由由共享
+   派生函数 `fallback_decision_outcome`（错误类/错误码/上游限流码）重新计算并逐行核对，
+   越权允许、拒绝理由不符或成功行非终止都拒绝。零成功链不在成功策略中虚构成功索引，交由
+   失败证据策略核验。历史记录按版本兼容。
+5. **提示词与上下文效率。** 提示词移除写死的模型身份，身份/回退由工具记录上游回显决定；
+   删除与输出契约重复的 JSON 模板和重复段落；CONSULT 最新执行反馈先于长材料发送，强调最新事实、
+   关键证据、被证伪假设与未解决缺口；输出契约与既有测试语义保留。
+6. **运行时来源覆盖完整模块。** `runtime_provenance` 记录 22 个分发脚本的逐文件 SHA、
+   `runtime_modules_sha256`、manifest schema 与入口脚本哈希（旧字段语义保留），核对已加载
+   项目模块来源目录一致（`runtime_module_origins_ok`，不记录绝对路径，仅覆盖已加载且模块名
+   属于分发脚本的模块，不宣称磁盘未加载模块或全部模块已加载），调用开始快照、
+   结束复核稳定性；V13.0.0+ 记录要求清单恰含全部 22 个分发脚本、schema/入口/来源字段齐全、
+   入口 `runtime_script` 必须属于 `runtime_modules` 清单且入口 SHA 与清单一致，`snapshot`
+   稳定性复核同样拒绝清单外入口或摘要不符，失败/中断记录保留调用时来源证据，历史记录按
+   版本兼容。
+7. **r2 定向复审修复轮。** 命名合同 REVIEW 的 `criteria_mode` 由 CLI 显式传入
+   `_review_locked` 并落盘 `criteria_contract`，v113 与自定义条件均有隔离成功返回与 journal
+   终态回归；失败证据核验与正式消费分流、运行时入口归属/摘要与复核 fail-closed 均按上述
+   第 3、4、6 条落地并覆盖回归测试。
+8. **PARTIAL CONSULT 失败复盘与输出契约消歧。** 首次 PARTIAL CONSULT 把 `root_cause`
+   返回为数组被严格解析拒绝，根因是旧输出契约未显式区分标量文本字段与字符串数组字段，
+   且 ROOT CAUSE 指令“多个原因并存时排序”未要求合并到同一字符串；解析器严格拒绝本身正确。
+   最小修复为：输出契约新增“字段类型”硬性要求（`assessment`/`root_cause`/`recommendation`
+   必须是单个字符串，其余八个字段必须是字符串数组），ROOT CAUSE 指令明确多个原因写入同一
+   `root_cause` 字符串、不得拆数组，解析器保持严格校验并增强 `cognition_consult_field_invalid`
+   诊断；正式运行时补证咨询进一步指出可选字段标题仍笼统允许空数组覆盖标量字段，遂补充明确
+   “无内容时可省略；仅字符串数组字段可给空数组，标量字段提供时必须是单个字符串”，解析器仍
+   拒绝空数组；历史解析口径与失败记录保持不变，不放宽可信性要求。
+
 ## v12.1.0 新增决策（2026-12-16，默认模型切换与有序三级故障回退）
 
 1. **正式调用统一有序三级模型路由。** 所有 CONSULT / CHALLENGE / REVIEW 及其他正式 GPT 调用

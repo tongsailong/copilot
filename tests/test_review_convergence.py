@@ -187,6 +187,10 @@ class ReviewContextTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "cognition_prior_review_invalid")
         with self.assertRaises(SC.CognitionUsageError):
             SC.extract_prior_review({"mode": "CONSULT"})
+        no_reply = dict(record)
+        no_reply.pop("reply_text", None)
+        with self.assertRaises(SC.CognitionUsageError):
+            SC.extract_prior_review(no_reply)
 
     def test_dispositions_validate_references_and_evidence(self):
         record = _make_record(findings=[{
