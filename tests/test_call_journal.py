@@ -42,7 +42,8 @@ def consult_request_key(materials: str, question: str) -> str:
         materials_sha256=hashlib.sha256(materials.encode("utf-8")).hexdigest(),
         candidate_sha256="", model=SC.resolve_model(""),
         images_sha256=SC.images_digest([]), context="", question=question,
-        criteria=None, problem_type="")
+        criteria=None, problem_type="",
+        reasoning_effort=SC.effort_for_model(SC.resolve_model("")))
 
 
 def seed_journal(out_dir: str, request_key: str, status: str,

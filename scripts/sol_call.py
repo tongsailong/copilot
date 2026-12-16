@@ -75,7 +75,16 @@ BASE_URL = "http://127.0.0.1:8317/v1"
 # 地址覆盖只认本机 CPA；旧名保留兼容，新名优先。
 BASE_URL_ENVS = ("COPILOT_SOL_BASE_URL", "COPILOT_COGNITION_BASE_URL")
 ENDPOINT = "/responses"
-REASONING_EFFORT = "high"
+# V11.18.0：主模型 Astra 统一 medium，授权备用模型 sol 保持 high；两者都显式携带
+# reasoning.mode=standard，不依赖上游默认值。推理强度按模型固定，主/备用不共享参数。
+REASONING_EFFORT = "medium"
+FALLBACK_REASONING_EFFORT = "high"
+LEGACY_REASONING_EFFORT = "high"
+MODEL_REASONING_EFFORTS = {
+    DEFAULT_MODEL: REASONING_EFFORT,
+    FALLBACK_MODEL: FALLBACK_REASONING_EFFORT,
+}
+EFFORT_CHANGE_VERSION = (11, 18, 0)
 REASONING_MODE = "standard"
 CALL_MODES = ("CONSULT", "REVIEW")
 COGNITIVE_MODES = ("CONSULT",)
@@ -769,41 +778,58 @@ def validate_materials(materials: object, mode: str = "CONSULT") -> str:
     return materials
 
 
-def validate_effort(effort: str) -> str:
-    """统一 high：拒绝缺失、xhigh/max 与任何静默降级。"""
+def effort_for_model(model: str = "") -> str:
+    """模型固定的推理强度：Astra 为 medium，授权备用 sol 保持 high。"""
+    name = str(model or DEFAULT_MODEL).strip() or DEFAULT_MODEL
+    if name not in MODEL_REASONING_EFFORTS:
+        raise CognitionUsageError(
+            "cognition_model_unsupported",
+            f"模型 {name!r} 不在支持列表（{', '.join(SUPPORTED_MODELS)}）；"
+            "未发送请求。")
+    return MODEL_REASONING_EFFORTS[name]
+
+
+def validate_effort(effort: str, *, model: str = "") -> str:
+    """按模型钉死推理强度：拒绝缺失、升档 high/xhigh/max 与降档 low。"""
+    name = str(model or DEFAULT_MODEL).strip() or DEFAULT_MODEL
+    expected = effort_for_model(name)
     value = str(effort or "").strip().lower()
     if not value:
         raise CognitionUsageError(
             "cognition_effort_missing",
-            "未指定推理强度；Copilot 调用统一使用 high，不允许缺失时回退到 medium。")
-    if value == "high":
+            f"未指定推理强度；模型 {name} 固定使用 {expected}，"
+            "不允许缺失时依赖上游默认值。")
+    if value == expected:
         return value
     raise CognitionUsageError(
         "cognition_effort_not_pinned",
-        f"推理强度 {effort!r} 被拒绝：统一 high，"
-        "不允许降级到 low/medium，也不使用 xhigh/max。")
+        f"推理强度 {effort!r} 被拒绝：模型 {name} 固定 {expected}，"
+        "不允许自动升档到 high/xhigh/max、降档到 low 或依赖默认值。")
 
 
 def assert_reasoning_pinned(payload: dict, *, stage: str = "请求体") -> None:
-    """出站请求必须显式携带 `effort=high`：不依赖模型默认值，也不允许中途丢失。
+    """出站请求必须显式携带该模型钉死的 effort：不依赖默认值，也不允许中途丢失。
 
     这是「实际调用构造 → Provider 适配 → 最终出站请求」三层里的硬校验：
     `build_payload` 在构造后调用一次，`_attempt` 在交给传输层之前再调用一次，
-    任何适配/改写导致 `reasoning` 缺失或被改成 low/medium 都会在此失败关闭。
+    任何适配/改写导致 `reasoning` 缺失或被改成其它档位都会在此失败关闭。
     `reasoning.mode` 若出现只能是 standard；本工具不把 effort 与 mode 混为一谈。
     """
+    payload_model = (str(payload.get("model") or "").strip()
+                     if isinstance(payload, dict) else "") or DEFAULT_MODEL
+    expected = effort_for_model(payload_model)
     reasoning = payload.get("reasoning") if isinstance(payload, dict) else None
     if not isinstance(reasoning, dict):
         raise CognitionUsageError(
             "cognition_reasoning_missing",
             f"{stage} 缺少 reasoning 对象：正式 Copilot 调用必须显式携带 "
-            f"effort={REASONING_EFFORT}，不依赖模型默认值。")
+            f"effort={expected}，不依赖模型默认值。")
     effort = str(reasoning.get("effort") or "").strip().lower()
-    if effort != REASONING_EFFORT:
+    if effort != expected:
         raise CognitionUsageError(
             "cognition_reasoning_effort_lost",
-            f"{stage} 的 reasoning.effort={effort!r}：必须是 "
-            f"{REASONING_EFFORT!r}，不允许依赖默认值、静默降级或经适配层丢失。")
+            f"{stage} 的 reasoning.effort={effort!r}：模型 {payload_model} 必须是 "
+            f"{expected!r}，不允许依赖默认值、自动升档/降档或经适配层丢失。")
     if "mode" in reasoning and \
             str(reasoning.get("mode") or "").strip().lower() != REASONING_MODE:
         raise CognitionUsageError(
@@ -818,8 +844,9 @@ def reasoning_evidence(*, request_sha256: str,
                        echo_matched: bool = False) -> dict:
     """推理强度的证据分层：**请求参数已验证 ≠ 上游实际算力已独立验证**。
 
-    - `level="request"`：出站请求显式携带 `effort=high`，并由 `request_sha256`
-      绑定到实际发送的 body。这只能证明「请求指定了 high」。
+    - `level="request"`：出站请求显式携带模型钉死的 effort（主模型 medium /
+      授权备用 high），并由 `request_sha256` 绑定到实际发送的 body。这只能证明
+      「请求指定了该档位」。
     - `level="request+echo"`：上游回复额外回显了 `reasoning.effort/mode` 且与请求
       一致。回显只证明服务端接受并记录了该参数，仍不构成对实际推理算力的独立验证。
 
@@ -1737,6 +1764,9 @@ CONSULT_INSTRUCTIONS = """你是 Copilot 的高级问题解决顾问（CONSULT�
      调查请求不构成工程命令，也不产生任何授权。
   6. EVIDENCE：区分 EXECUTED / REPORTED / INFERENCE / ASSUMPTION / NOT_VERIFIED；
      你不是独立验证者，不得把执行报告当成物理验证。
+- 输出与问题规模匹配：先给核心判断与关键依据，只列会影响下一步/验收的内容，不复述材料原文，
+  不重复仍成立的历史判断；复杂问题仍保留充分推理，不设机械字数上限。有父咨询/执行反馈时
+  只报决策增量（仍成立/被推翻/修订/下一步）。
 - CONSULT 是建议，不是审批，不产生授权；ZCode 核实后自主决定采纳、修改或拒绝。
 
 JSON 结构（字段名与 CONSULT_RESPONSE 一致；核心九项必须出现，不适用的数组用空数组；
@@ -1778,7 +1808,11 @@ REVIEW_INSTRUCTIONS = """你是 Copilot 的独立评审者（FINAL REVIEW），�
   owner=executor 的条件以调用方声明的状态与依据为准。
 - 严格区分 MUST_FIX（必须修复，只用于阻止裁定的缺陷/证据缺口）与 RECOMMENDATIONS
   （不阻塞的建议）；非阻塞建议不得单独阻止 pass，也不得把评审范围外的建议升级为
-  强制完成条件。
+  强制完成条件。同一轮一次性给出全部适用 MUST_FIX，不逐轮挤牙膏；非阻塞建议简短列出，
+  不反复复述材料原文。
+- **定向复审按范围收敛**：材料给出上一轮未解决项、实际修复差异或明确复审范围时，只核销
+  未解决项、检查修复差异及其关联风险与必要新增证据；范围外问题仅在重大安全或数据完整性
+  风险时提出，不借复审扩大审查范围，不重新展开已解决且无新证据的问题。
 - 必须逐字复制材料“候选身份”中的 candidate_sha256；不一致的审查无效。
 - 不要声称自己的模型身份、调用参数或 fallback 状态：MODEL_IDENTITY 由调用工具按上游
   回显记录，不来自你的自述。
@@ -1875,16 +1909,18 @@ def primary_model_identity() -> str:
 
 
 def build_payload(materials: str, *, mode: str = "CONSULT",
-                  model: str = "", effort: str = REASONING_EFFORT,
+                  model: str = "", effort: str | None = None,
                   max_output_tokens: int | None = DEFAULT_MAX_OUTPUT_TOKENS,
                   instructions: str = "",
                   images: list[dict] | None = None) -> dict:
-    """构建 Responses API 请求体；工具字段一律不存在、推理强度固定 high。"""
+    """构建 Responses API 请求体；工具字段一律不存在，推理强度按模型钉死。"""
     resolved_mode = normalize_mode(mode)
     validate_materials(materials, resolved_mode)
-    resolved_effort = validate_effort(effort)
     checked_images = validate_images(images)
     resolved_model = resolve_model(model)
+    target_effort = (effort if effort is not None
+                     else effort_for_model(resolved_model))
+    resolved_effort = validate_effort(target_effort, model=resolved_model)
     payload = {
         "model": resolved_model,
         "input": _payload_input(materials, checked_images),
@@ -1898,7 +1934,7 @@ def build_payload(materials: str, *, mode: str = "CONSULT",
     text = instructions or MODE_INSTRUCTIONS[resolved_mode]
     if text.strip():
         payload["instructions"] = text
-    # 构造层校验：出站 body 必须显式 high；不留给传输层或上游默认值兜底。
+    # 构造层校验：出站 body 必须显式携带该模型钉死的 effort；不留给上游默认值兜底。
     assert_reasoning_pinned(payload, stage="构造的请求体")
     assert_zero_tool(payload)
     assert_responses_api_compat(payload)
@@ -2263,7 +2299,9 @@ REQUEST_INPUT_FIELDS = ("mode", "materials_sha256", "candidate_sha256", "model",
                         "images_sha256", "context_sha256", "question_sha256",
                         "criteria_sha256")
 # 可选指纹字段：存在才参与重算（历史记录没有它们，必须仍能算出原 request_key）。
-OPTIONAL_INPUT_FIELDS = ("problem_type", "feedback_sha256")
+# reasoning_effort 自 V11.18.0 起进入请求身份：历史 high 请求（无该字段）与新的
+# medium 请求即使其它输入相同，指纹也不同，绝不复用旧记录。
+OPTIONAL_INPUT_FIELDS = ("problem_type", "feedback_sha256", "reasoning_effort")
 
 
 def request_input_facts(*, mode: str, materials_sha256: str,
@@ -2271,7 +2309,8 @@ def request_input_facts(*, mode: str, materials_sha256: str,
                         images_sha256: str = "", context: str = "",
                         question: str = "", criteria: list[dict] | None = None,
                         problem_type: str = "",
-                        feedback_sha256: str = "") -> dict:
+                        feedback_sha256: str = "",
+                        reasoning_effort: str = "") -> dict:
     """把一次请求的全部输入折成可持久化的字段（不含原文，只留摘要）。
 
     背景与问题是材料之外的判断条件：同一份材料换了问题就是另一个请求。
@@ -2297,6 +2336,9 @@ def request_input_facts(*, mode: str, materials_sha256: str,
     feedback_sha = str(feedback_sha256 or "").strip().lower()
     if feedback_sha:
         facts["feedback_sha256"] = feedback_sha
+    effort_value = str(reasoning_effort or "").strip().lower()
+    if effort_value:
+        facts["reasoning_effort"] = effort_value
     return facts
 
 
@@ -2318,7 +2360,7 @@ def request_key_from_inputs(inputs: dict) -> str:
 
 
 def request_identity(**kwargs) -> str:
-    """一次请求的完整有效指纹：材料、候选、模型、图片、背景、问题、条件。"""
+    """一次请求的完整有效指纹：材料、候选、模型、推理强度、图片、背景、问题、条件。"""
     return request_key_from_inputs(request_input_facts(**kwargs))
 
 
@@ -4069,6 +4111,9 @@ def _attempt_facts(exc: object, model: str) -> dict:
         "response_id": str(getattr(exc, "response_id", "") or ""),
         "reply_source": str(getattr(exc, "reply_source", "") or ""),
     }
+    latency_ms = getattr(exc, "latency_ms", None)
+    if isinstance(latency_ms, int) and latency_ms >= 0:
+        facts["latency_ms"] = latency_ms
     reasoning_config = getattr(exc, "reasoning_config", None)
     if isinstance(reasoning_config, dict):
         facts["reasoning_config"] = reasoning_config
@@ -4121,7 +4166,7 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
                 "不得以文字请求冒充视觉评审。")
     delivery = image_delivery(images, payload)
     resolved_effort = str(payload["reasoning"]["effort"])
-    # 适配层之后的最后一道校验：交给传输层的 body 必须仍然显式 high。
+    # 适配层之后的最后一道校验：交给传输层的 body 必须仍显式携带模型钉死的 effort。
     assert_reasoning_pinned(payload, stage="交给传输层的最终请求体")
     base = (base_url or resolve_base_url()).rstrip("/")
     if not _is_local_cpa_url(base):
@@ -4143,7 +4188,7 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
     reasoning_config = {
         "schema": "copilot-reasoning-config/v1",
         # 与 validate_effort 同口径归一（大小写/空白不构成另一个档位），
-        # 但仍逐值比对：任何不是 high 的取值都会在下面失败关闭。
+        # 但仍逐值比对：任何偏离模型钉死档位的取值都会在下面失败关闭。
         "configured_effort": str(effort or "").strip().lower(),
         "resolved_effort": resolved_effort,
         "serialized_effort": serialized_effort,
@@ -4206,6 +4251,10 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
                 else ("mismatch" if getattr(exc, "reasoning_echo_present", False)
                       else ("not_received" if not getattr(
                           exc, "response_received", False) else "missing"))))
+        try:
+            exc.latency_ms = int((time.monotonic() - started) * 1000)
+        except Exception:  # noqa: BLE001 - 诊断字段不掩盖原始异常
+            pass
         _emit(phase="attempt_failed", model=model,
               request_attempted=transport_entered,
               send_observed=exc.send_observed,
@@ -4322,6 +4371,10 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
         exc.reasoning_echo_present = echo_present
         exc.reasoning_echo_matched = reasoning_verified
         exc.reasoning_config = dict(reasoning_config)
+        try:
+            exc.latency_ms = elapsed_ms
+        except Exception:  # noqa: BLE001 - 诊断字段不掩盖原始异常
+            pass
         if not getattr(exc, "image_delivery", None):
             exc.image_delivery = image_delivery(
                 images, payload, failure={"code": str(exc.code)})
@@ -4337,7 +4390,7 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
             f"请求模型 {model!r}，上游回显 "
             f"{_safe_detail(model_resolved, 200)!r}；该回复不得被消费。"))
     # 回显缺失不拒绝消费：如实落 `reasoning_evidence.level="request"`，只证明
-    # “请求携带 high”，从不冒充上游实际算力已验证。回显存在但不一致才拒绝。
+    # “请求携带钉死档位”，从不冒充上游实际算力已验证。回显存在但不一致才拒绝。
     if echo_present and echoed_effort != resolved_effort:
         _reject(CognitionReasoningError(
             "cognition_reasoning_effort_mismatch",
@@ -4440,7 +4493,7 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
 def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
             candidate: dict | None = None,
             criteria: list[dict] | None = None, context: str = "",
-            model: str = "", effort: str = REASONING_EFFORT,
+            model: str = "", effort: str | None = None,
             max_output_tokens: int | None = DEFAULT_MAX_OUTPUT_TOKENS,
             timeout: float = DEFAULT_TIMEOUT, transport=None,
             api_key: str | None = None, base_url: str | None = None,
@@ -4512,12 +4565,17 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
                           feedback=feedback_text)
     attempts: list[dict] = []
     fallback = fallback_model(requested)
+    primary_effort = validate_effort(
+        effort if effort is not None else effort_for_model(requested),
+        model=requested)
+    call_started = time.monotonic()
     try:
         result = _attempt(requested, prompt, mode=resolved_mode,
                           images=images, timeout=timeout, transport=transport,
                           api_key=api_key, base_url=base_url,
                           instructions=instructions,
-                          max_output_tokens=max_output_tokens, effort=effort,
+                          max_output_tokens=max_output_tokens,
+                          effort=primary_effort,
                           expected_criteria=expected_criteria,
                           problem_type=resolved_problem_type,
                           needs_comparison=needs_comparison,
@@ -4536,7 +4594,8 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
                               images=images, timeout=timeout,
                               transport=transport, api_key=api_key,
                               base_url=base_url, instructions=instructions,
-                              max_output_tokens=max_output_tokens, effort=effort,
+                              max_output_tokens=max_output_tokens,
+                              effort=effort_for_model(fallback),
                               expected_criteria=expected_criteria,
                               problem_type=resolved_problem_type,
                               needs_comparison=needs_comparison,
@@ -4572,6 +4631,7 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
     result["ok"] = True
     result["attempts"] = attempts
     result["attempts_count"] = len(attempts)
+    result["total_latency_ms"] = int((time.monotonic() - call_started) * 1000)
     result["schema_version"] = SCHEMA_VERSION
     result["prompt_sha256"] = prompt_digest(prompt)
     if resolved_mode == "CONSULT":
@@ -4678,7 +4738,8 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
         # 只有显式指定类型才进入指纹：auto 由问题文本确定，已隐含在问题摘要里；
         # 历史记录没有该字段，指纹仍需按原八项重算。执行反馈同理：只有提供时才
         # 进入指纹，历史记录与普通 CONSULT 保持原指纹。
-        problem_type=problem_type, feedback_sha256=feedback_sha)
+        problem_type=problem_type, feedback_sha256=feedback_sha,
+        reasoning_effort=effort_for_model(requested))
     result["request_key"] = request_key_from_inputs(result["request_inputs"])
     result.update(runtime_provenance())
     return result
@@ -4709,6 +4770,28 @@ def _version_tuple(value: str) -> tuple[int, ...]:
 # 默认模型升级而被判成非主模型；版本缺失时口径未知，两种已登记主模型都接受。
 # 只做读取兼容，不产生新的有效裁定，也不放宽身份/兜底检查。
 PRIMARY_MODEL_HISTORY = (((11, 8, 0), DEFAULT_MODEL),)
+
+
+def record_expected_effort(record: dict, model: str) -> str:
+    """按记录版本与模型判定应有的推理强度；历史记录保持 high 不改写。
+
+    V11.18.0 起主模型 Astra 为 medium、授权备用 sol 保持 high；更早记录（以及
+    没有版本且请求指纹未含 reasoning_effort 的旧记录）主/备均为 high。
+    未知/未授权模型返回空串，由模型身份与主模型检查报错。
+    """
+    parsed = _version_tuple(record.get("copilot_version"))
+    if parsed and parsed < EFFORT_CHANGE_VERSION:
+        return LEGACY_REASONING_EFFORT
+    inputs = record.get("request_inputs")
+    new_style = (parsed >= EFFORT_CHANGE_VERSION) if parsed else (
+        isinstance(inputs, dict)
+        and bool(str(inputs.get("reasoning_effort") or "").strip()))
+    if not new_style:
+        return LEGACY_REASONING_EFFORT
+    try:
+        return effort_for_model(model)
+    except CognitionUsageError:
+        return ""
 
 
 def primary_model_for_version(value: object) -> str:
@@ -4878,7 +4961,10 @@ def record_problem(record: dict, *, candidate: dict | None = None,
     #    request_sha256，上游未回显——只能声称“请求参数已验证”；
     # ② 有上游回显：effort/mode 必须与固定参数一致。
     # 旧记录既无 evidence 也无回显时仍按原口径拒绝，历史有效性不变。
-    if str(record.get("reasoning_effort") or "") != REASONING_EFFORT:
+    effort_model = actual or requested
+    expected_effort = (record_expected_effort(record, effort_model)
+                       if effort_model else LEGACY_REASONING_EFFORT)
+    if expected_effort and str(record.get("reasoning_effort") or "") != expected_effort:
         problems.append("reasoning-effort-mismatch")
     reason_echo = record.get("reasoning_resolved")
     echo_effort = (_text(reason_echo.get("effort")).lower()
@@ -4890,15 +4976,30 @@ def record_problem(record: dict, *, candidate: dict | None = None,
         # 不得把回显（或 reasoning tokens）升级成“上游实际算力已独立验证”。
         if evidence.get("actual_effort_independently_verified") is not False:
             problems.append("reasoning-independent-claim-invalid")
-        if str(evidence.get("requested_effort") or "") != REASONING_EFFORT:
+        if expected_effort and str(evidence.get("requested_effort") or "") != expected_effort:
             problems.append("reasoning-evidence-effort-mismatch")
         request_sha = str(evidence.get("request_sha256") or "")
         if not request_sha:
             problems.append("reasoning-evidence-unbound")
         elif request_sha != str(record.get("request_sha256") or ""):
             problems.append("reasoning-evidence-not-bound-to-request")
+    # 新记录的请求身份必须带 reasoning_effort（历史记录没有该字段，原指纹不变）；
+    # 带该字段时必须与该版本/请求模型应有的档位一致，避免伪造或错配。
+    stored_inputs = record.get("request_inputs")
+    if isinstance(stored_inputs, dict):
+        input_effort = str(stored_inputs.get("reasoning_effort") or "").strip().lower()
+        input_model = str(stored_inputs.get("model") or requested or "").strip()
+        if input_effort:
+            try:
+                input_expected = record_expected_effort(record, input_model)
+            except CognitionUsageError:
+                input_expected = ""
+            if input_expected and input_effort != input_expected:
+                problems.append("request-input-reasoning-effort-mismatch")
+        elif record_version >= EFFORT_CHANGE_VERSION:
+            problems.append("request-input-reasoning-effort-missing")
     if echo_effort:
-        if echo_effort != REASONING_EFFORT:
+        if expected_effort and echo_effort != expected_effort:
             problems.append("reasoning-echo-effort-mismatch")
         if _text(reason_echo.get("mode")).lower() != REASONING_MODE:
             problems.append("reasoning-echo-mode-mismatch")

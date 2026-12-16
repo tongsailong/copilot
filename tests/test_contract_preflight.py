@@ -538,7 +538,7 @@ class PreflightSelfSufficiencyTests(unittest.TestCase):
 
         def transport(url, key, body, timeout):
             return {"id": "resp_test", "model": body.get("model"),
-                    "reasoning": {"effort": "high", "mode": "standard"},
+                    "reasoning": {"effort": (body.get("reasoning") or {}).get("effort", "medium"), "mode": "standard"},
                     "status": "completed",
                     "output": [{"type": "message", "status": "completed",
                                 "content": [{"type": "output_text",
@@ -692,7 +692,7 @@ class ReuseTests(unittest.TestCase):
 
         def transport(url, key, body, timeout):
             return {"id": "resp_test", "model": body.get("model"),
-                    "reasoning": {"effort": "high", "mode": "standard"},
+                    "reasoning": {"effort": (body.get("reasoning") or {}).get("effort", "medium"), "mode": "standard"},
                     "status": "completed",
                     "output": [{"type": "message", "status": "completed",
                                 "content": [{"type": "output_text",
@@ -760,10 +760,10 @@ class ReuseTests(unittest.TestCase):
             def transport(url, key, body, timeout):
                 if body.get("model") == SC.DEFAULT_MODEL:
                     return {"id": "r1", "model": "gpt-other",
-                            "reasoning": {"effort": "high", "mode": "standard"},
+                            "reasoning": {"effort": (body.get("reasoning") or {}).get("effort", "medium"), "mode": "standard"},
                             "status": "completed", "output": [], "_http_status": 200}
                 return {"id": "r2", "model": SC.FALLBACK_MODEL,
-                        "reasoning": {"effort": "high", "mode": "standard"},
+                        "reasoning": {"effort": (body.get("reasoning") or {}).get("effort", "medium"), "mode": "standard"},
                         "status": "completed",
                         "output": [{"type": "message", "status": "completed",
                                     "content": [{"type": "output_text",
@@ -790,12 +790,12 @@ class ReuseTests(unittest.TestCase):
             self.assertEqual(hit["record"]["actual_model"], SC.FALLBACK_MODEL)
 
     def test_reasoning_config_cannot_be_reused_when_downgraded(self):
-        # effort 不进指纹，命中前必须仍通过当前记录校验：异常档位 / 自报独立验证都不复用。
+        # 命中前必须仍通过当前记录校验：异常档位 / 自报独立验证都不复用。
         with tempfile.TemporaryDirectory() as tmp:
             candidate = make_repo(tmp)
             record = self._record(candidate, REVIEW_MATERIALS)
             for name, mutate in (
-                ("effort", lambda rec: rec.update(reasoning_effort="medium")),
+                ("effort", lambda rec: rec.update(reasoning_effort="high")),
                 ("independent", lambda rec: rec["reasoning_evidence"].update(
                     actual_effort_independently_verified=True)),
             ):
@@ -811,6 +811,46 @@ class ReuseTests(unittest.TestCase):
                     model="gpt-6.2-sol", request_key=broken["request_key"],
                     images_sha=str(broken.get("images_sha256") or "")),
                     f"{name}: 异常推理记录不得复用")
+
+
+    def test_historical_high_record_not_reused_by_new_medium_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = make_repo(tmp)
+            current = self._record(candidate, REVIEW_MATERIALS)
+            self.assertEqual(current["request_inputs"]["reasoning_effort"],
+                             "medium")
+            self.assertEqual(SC.record_problem(current), [])
+            legacy = copy.deepcopy(current)
+            legacy["copilot_version"] = "11.17.3"
+            legacy["reasoning_effort"] = "high"
+            if isinstance(legacy.get("reasoning_resolved"), dict):
+                legacy["reasoning_resolved"] = {
+                    "effort": "high", "mode": "standard"}
+            legacy["reasoning_evidence"]["requested_effort"] = "high"
+            if isinstance(legacy["reasoning_evidence"].get("upstream_echo"),
+                          dict):
+                legacy["reasoning_evidence"]["upstream_echo"]["effort"] = "high"
+            config = legacy.get("reasoning_config")
+            if isinstance(config, dict):
+                config["configured_effort"] = "high"
+                config["resolved_effort"] = "high"
+                config["serialized_effort"] = "high"
+            legacy["request_inputs"].pop("reasoning_effort", None)
+            legacy["request_key"] = SC.request_key_from_inputs(
+                legacy["request_inputs"])
+            self.assertEqual(SC.record_problem(legacy), [])
+            self.assertNotEqual(legacy["request_key"], current["request_key"])
+            out = os.path.join(tmp, "out-history")
+            os.makedirs(out)
+            CS.write_record(out, legacy)
+            hit = CS.find_reusable(
+                out, mode="REVIEW",
+                materials_sha=current["materials_sha256"],
+                candidate_sha=candidate["candidate_sha256"],
+                model=current["requested_model"],
+                request_key=current["request_key"],
+                images_sha=str(current.get("images_sha256") or ""))
+            self.assertIsNone(hit)
 
 
 if __name__ == "__main__":

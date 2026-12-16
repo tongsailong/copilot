@@ -17,7 +17,7 @@ Copilot 是 GPT-6.3 Astra 驱动的**现场高级技术顾问与独立评审者*
 它不登记任务、不维护状态机、不做计划与进度管理、不执行工程、不做技术决策、不替代用户授权、
 不发外部消息、不启动浏览器、不保存聊天记录。Copilot 不拥有第二套治理系统。
 
-当前基线 **v11.15.0**（三方协作接口 ChatGPT V6.0 / ZCode V11.1.0 + Astra 高级问题解决顾问
+当前基线 **v11.18.0**（v11.18.0：推理强度与效率收敛——主模型 `gpt-6.3-astra` 正式调用统一 `reasoning.effort=medium`，授权备用 `gpt-6.2-sol` 保持 `high`，均显式 `mode=standard`；请求指纹纳入 `reasoning_effort`，V11.18.0 前的历史 `high` 记录按原版本继续可验证、不被 medium 请求复用；REVIEW/定向复审与 CONSULT 输出提示词补充一次性给全、只报决策增量与范围收敛；失败尝试/total latency 与 journal 推理强度字段补齐；Provider、模型路由、超时、重试次数与兜底策略、轨道边界不变。v11.17.3：评审修复——CONSULT 并非门禁表述限定为不阻断其他授权内工程工作且不免除已触发义务；final-review PASS 后重开补候选实质变化（全局 §4.4）；候选绑定说明统一为缺 candidate_sha256 或条件清单不合法/重复拒绝发送，空清单不能 PASS。v11.17.2：评审修复——CONSULT 表述改为不阻断其他授权内工程工作、不免除已触发任务义务；`--problem-type` 帮助说明默认 `auto` 视为 `general` 且不按文本分类。v11.17.1：三轮评审修复——仓库活动去重摘要明确接受身份/响应/绑定有效且含授权备用成功接管的 CONSULT 父记录，首次 PARTIAL 示例改为工程缺口独立核实依据；协议、引擎、字段、模型路由不变。v11.17.0：评审修复——REVIEW 缺口判定与全局直接 BLOCKED 分流、REVIEW 开头去除强制 CONSULT 自动升级暗示、仓库去重摘要引用全局强制例外，并保持授权备用/无效结果核验。v11.16.0：对齐用户级全局 AGENTS.md V15.1.0——触发与状态以全局为唯一权威，CONSULT 改为五类独立强制触发且不设认知收益门槛，REVIEW 仅最终稳定候选并沿用授权备用/无效结果核验。以下为承接基线说明：三方协作接口 ChatGPT V6.0 / ZCode V11.1.0 + Astra 高级问题解决顾问
 与按需独立评审 + O9–O12 视觉证据与使用效能度量整改（四层视觉边界与图号/可观察特征输出规则、
 `runtime_source`/`runtime_script_sha256` 实际执行脚本来源、`tools/task_metrics.py --copilot-usage`
 只读分层统计与 CPA 端点对账、Finding disposition 可选结构化价值证据链）+ 认知调用治理与工程可靠性 O1–O8：①授权主模型与授权备用模型均为正式认知
@@ -26,7 +26,7 @@ Copilot 是 GPT-6.3 Astra 驱动的**现场高级技术顾问与独立评审者*
 重调主模型；历史记录按版本/字段兼容旧口径。②preflight 离线自足性：候选/材料 SHA、证据
 路径与 SHA、真实测试执行记录、明确且可改变决策的评审问题、候选差分/事件时间线、上一轮
 Finding 处置/新增证据/决策变化与同候选 PASS 重复评审阻断。③PASS 后默认停止，Minor/
-Improvement 仅记录可选，仅用户明确要求或重大新风险重开。④调用记录与失败记录排他创建
+Improvement 仅记录可选，仅用户明确要求、重大新风险或候选实质变化（全局 §4.4）重开。④调用记录与失败记录排他创建
 （`O_EXCL`），自动命名冲突递增后缀、显式同名拒绝覆盖。⑤REVIEW 调用前 journal 冻结候选
 `candidate_freeze`，返回后复核，漂移保持 `ruling_valid=false`。⑥首次 PARTIAL 事件拒绝
 未来/倒填时间，区分 `engineering`/`evidence_gap`（后者不得绑定），可追溯 session/来源消息，
@@ -112,8 +112,7 @@ CONSULT 不再被既往结论替代；语义去重与机器请求指纹分离；
 preflight 缺省条件、journal 路径与三态历史词的文档漂移。上述各版均不改 Provider、模型路由、
 依赖、Schema 或脚本契约：`gpt-6.3-astra`
 是当前主认知模型，`gpt-6.2-sol` 只在可明确归因的模型级/传输级故障时作为内部单次兜底，不再是
-独立协作角色。Provider、Responses API、`reasoning.effort=high`、
-`mode=standard`、零工具单轮和全部按需触发策略保持不变。新记录使用中性 `MODEL_IDENTITY`，
+独立协作角色。Provider、Responses API、`reasoning.effort` 按模型钉死（V11.18.0 起主模型 `gpt-6.3-astra` 为 `medium`，授权备用 `gpt-6.2-sol` 保持 `high`；V11.18.0 前历史 `high` 记录按原版本复核）、`mode=standard`、零工具单轮和全部按需触发策略保持不变。新记录使用中性 `MODEL_IDENTITY`，
 历史 `SOL_IDENTITY`、`copilot-sol-*` schema、`sol_call.py` / `copilot_sol.py`、`COPILOT_SOL_*`
 环境变量与 `.copilot-sol/` 目录名是**保留的底层兼容接口**，不改名、不迁移；历史调用记录与旧
 Schema 按原文继续可读、可复验（主模型检查按记录的
@@ -216,7 +215,8 @@ v10.3.0 及更早的 Dot 协作/治理层已整体退役：
 - **历史记录按版本判定主模型**：`copilot_version >= 11.8.0` 的记录以 `gpt-6.3-astra` 为主模型，
   更早记录以 `gpt-6.2-sol` 为主模型；版本缺失时两种已登记主模型都接受。该兼容只影响读取与
   复验，不放宽身份、兜底或有效裁定检查。
-- **固定参数**：本机 CPA `http://127.0.0.1:8317/v1`、`/responses`、`reasoning.effort="high"`、
+- **固定参数**：本机 CPA `http://127.0.0.1:8317/v1`、`/responses`、`reasoning.effort` 按模型钉死
+  （主模型 `gpt-6.3-astra`=`medium`，授权备用 `gpt-6.2-sol`=`high`；历史 `high` 记录按版本复核）、
   `reasoning.mode="standard"`、零工具（无 `tools`/`functions`，`tool_choice="none"`）、
   单轮、最多两次尝试（默认一次 + 至多一次兜底）。
 - **身份核验**：上游回显 `model` / `reasoning.effort` / `reasoning.mode` 与请求不一致即拒绝消费。
@@ -266,18 +266,17 @@ v10.3.0 及更早的 Dot 协作/治理层已整体退役：
 
 - **CONSULT 不是审批**：发起后继续干活，不等待、不阻塞、不因等待模型停工。
 - **CHALLENGE 不是新阶段**：它只是 CONSULT 的提问方式，复用同一次调用，不构成审批或门禁。
-- **FINAL REVIEW 不是默认门禁**：普通任务不强制发起，CONSULT 也不自动触发；仅用户或 ChatGPT
-  明确要求独立审查，或存在架构、安全/权限/隐私、数据迁移、支付/广告链路、重大稳定性兼容性
-  等实质风险时按需发起。是否强制由任务明确要求，不自行设立审批门禁。
+- **FINAL REVIEW 不是默认门禁**：普通任务不强制发起，CONSULT 也不自动触发；仅用户明确要求
+  （含 ChatGPT 在用户明确委托及授权范围内转达）独立审查，或存在架构、安全/权限/隐私、数据迁移、
+  支付/广告链路、重大稳定性兼容性等实质风险时由 ZCode 按审查价值发起；ChatGPT 自主建议不构成
+  用户要求。是否强制由任务明确要求，不自行设立审批门禁。
 - **不重复付费**：记录键 = 模式 + `materials_sha256` + `candidate_sha256` + 模型 + 图片集 +
-  `--context` + `--question` + 条件清单指纹 + `feedback_sha256`（`request_key`）；命中即复用。
-  任一项实质变化才重问；`--force` 需说明变化点。
-- **执行反馈是同一 CONSULT 的增量输入**：`--prior-consult` 只接受身份有效、未兜底且有
-  `request_key`/`reply_sha256` 的 CONSULT 记录，压缩为最小摘要；`--feedback` 只写真实执行
-  结果与变化点。反馈先于旧判断发送，旧结论标注为「判断，不是新证据」，回复须逐项说明仍成立/
-  被推翻、修订判断与 falsifier。不建会话状态，不复制父记录原文。
+  `--context` + `--question` + 条件清单指纹 + `feedback_sha256`（`request_key`）；命中按协议复用缓存。
+  首次真实 PARTIAL 或新用户明确要求按全局 §4.3 独立记录触发事实（新用户要求是新的义务事实，不伪造技术新证据），
+  同一已履行事件不重复；未决传输、绑定唯一性与外发授权仍按协议检查。按需追加仅在证据、根因或阻塞实质变化时重问；`--force` 需说明变化点。
+- **执行反馈是同一 CONSULT 的增量输入**：`--prior-consult` 只接受身份、响应及绑定校验有效（含授权备用模型成功接管且 `fallback_used=true`）且有 `request_key`/`reply_sha256` 的 CONSULT 记录，压缩为最小摘要；`--feedback` 只写真实执行结果与变化点。反馈先于旧判断发送，旧结论标注为「判断，不是新证据」，回复须逐项说明仍成立/被推翻、修订判断与 falsifier。不建会话状态，不复制父记录原文。
 - **发起 REVIEW 前必须有最终工程验证**：测试/构建/运行证据先完成，再发起裁定；REVIEW 不能替代验证。
-- **候选绑定**：REVIEW 缺 `candidate_sha256` 或条件清单直接拒绝发送；回复必须逐字回显候选摘要。
+- **候选绑定**：REVIEW 缺 `candidate_sha256` 直接拒绝发送；条件清单不合法或重复拒绝发送（条件清单可为空，但空清单不能 PASS）；回复必须逐字回显候选摘要。
 - **裁定硬化**：`pass` 在条件为空、条件漏项/重复/清单外/无依据、任一模型/调用方条件非 `met`、
   或存在 `blocking`/`major` 的 `defect`/`evidence_gap` 时单向降级为 `partial`；
   `process`/`improvement`/`limitation`、`minor`/`info` 与 `recommendations` 不阻止 PASS。

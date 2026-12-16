@@ -9,6 +9,41 @@
 > 仍没有 `--model` 开关。历史段落里的旧名只作事实与审计记录，不代表当前角色、模型、命令或
 > 默认配置。
 
+## v11.18.0 现场（2026-12-16，Astra medium 统一与复盘效率收敛）
+
+- 版本升到 `11.18.0`（源码仓库 `main` 工作区，未 COMMIT/PUSH/PR/MERGE/TAG/RELEASE/DEPLOY）。
+- 推理强度：主模型 `gpt-6.3-astra` 全部正式调用统一 `reasoning.effort=medium`；授权备用
+  `gpt-6.2-sol` 保持 `high`；均显式 `mode=standard`，构造/传输前按模型校验，上游回显
+  存在但不一致即拒绝消费。V11.18.0 前的历史 `high` 记录保留原文、`verify` 按版本继续通过，
+  `reasoning_effort` 进入新请求指纹，旧 high 记录不会被 medium 请求复用。
+- 效率与观测：REVIEW 一次给全、定向复审范围收敛与 CONSULT 输出/增量反馈提示词收敛；
+  记录新增失败尝试 `latency_ms`、调用 `total_latency_ms`、journal `reasoning_effort`、
+  失败 `reasoning_config`/`request_sha256`。无新 Provider、模型路由、数据库或治理层。
+- **真实 CONSULT（已验证候选 Medium 路径）**：记录
+  `.copilot-sol/evidence-v11.18/consult-v11.18-recap.json`；`requested_model=actual_model=gpt-6.3-astra`、
+  `fallback_used=false`、`identity_valid=true`/`response_valid=true`；
+  `reasoning_config` 三值均为 `medium`（`configured=resolved=serialized=medium`，`anomalies=[]`），
+  `reasoning_evidence.level="request+echo"`、上游回显 `effort=medium/mode=standard` 一致，
+  `actual_effort_independently_verified=false`；`total_latency_ms=130365`（CPA 130290ms），
+  usage 5149/4710/115，reply 4710 字符内；请求指纹含 `reasoning_effort=medium`。
+- **CONSULT 意见处置**：采纳其口径纠正与审计要求——V15.1.0 Turn2 模型响应累计约 4807s、工具
+  执行累计约 3713s，二者区间未去重，8520s 仅为列示累计时长（与 8624.6s 墙钟之比约 98.8%），
+  **不得表述为墙钟覆盖率或可避免时间**；真实区间并集覆盖率与剩余时间归属标 NOT VERIFIED
+  （按列示近似数相减约 104.6s，非早先约 111s）。九项启发式工具分类累计 8282.9s，不能与工具
+  执行合计相加。Bash 阻塞合计 2327s 实为 38.8min（非 27min）。Turn2 的 9 次逻辑正式调用含
+  10 次物理尝试（review4 超时 + sol fallback），加 Turn1 4 次为 13 次 Astra；CPA 当天另一条
+  07:50 Astra 不在该会话时间窗，不计入本任务。未采纳新增调度器/数据库/自动截断或自动跳过等
+  复杂化；已在 `references/runtime.md` 补充请求级与尝试级 effort 分层说明，并补视觉 medium
+  出站断言与历史真实 high 记录 `verify`（`valid=true`）验证。
+- **工程验证**：`python3 -m compileall -q scripts` 通过；全量 `615 tests OK`；
+  `sync_runtime --baseline` / `--verify-baseline` 通过（13 个受管文件）。
+- **官方运行时同步**：先备份到 `~/.zcode/backups/copilot-runtime-v11.17.3-20261216-pre-v11.18.0`，
+  再 `sync_runtime.py --apply --allow-dirty` 写入 7 个变化文件；复查缺失 0、不同 0，运行时版本
+  11.18.0；13 个受管文件与源码逐字节 SHA-256 一致，81 个非受管文件/目录（`.audit`、`docs`、
+  `hm.txt`、`scripts/.copilot-tasks/.dot/session.json` 等）同步前后一致未被触碰；未运行
+  prune。最终候选独立 REVIEW 的结论记录于任务回报与 `.copilot-sol` 调用记录，不回写本文件以
+  保持已审候选一致。
+
 ## v11.9.1 现场（2026-12-13，独立评审后的规则纠偏）
 
 对齐 ChatGPT 自定义指令 V6.0 / ZCode 全局规范 V11.1.0，按真实 Astra 独立评审（基线候选

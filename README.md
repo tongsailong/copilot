@@ -117,8 +117,10 @@ Action 固定到完整 commit SHA。
 
 - **授权**：commit、push、发布、部署、付费、生产数据与 Provider/安全策略修改都须用户明确授权；
   Copilot 命令本身不构成授权，Copilot 的 PASS 也不构成授权。
-- **不伪造**：模型身份以运行期回显为准（`requested_model == actual_model` 且 `fallback=false`）；
-  解析失败、截断、身份不符一律显式失败，失败记录 `ok=false` 且**不含 verdict**。
+- **不伪造**：模型身份以运行期回显与正式校验为准（主模型要求 `requested_model == actual_model`
+  且 `fallback=false`；授权备用成功接管须请求为主模型、实际为授权备用模型且身份、响应、候选
+  绑定等校验全部通过）；解析失败、截断、身份不符一律显式失败，失败记录 `ok=false` 且**不含
+  verdict**。授权备用成功结果有效并标注实际身份，不冒充 Astra。
 - **不沿用旧结论**：REVIEW 绑定 `candidate_sha256` 并要求模型逐字回显；`verify` 按记录里的候选
   重新采集现场（含 APK 与显式证据文件）并报 `candidate-changed` / `materials-changed`，同时
   重新解析原文核对 `verdict` / `criteria` 确实来自该原文。
@@ -130,9 +132,11 @@ Action 固定到完整 commit SHA。
 - **只提供能力，不做治理**：没有任务台账、没有状态机、没有计划器、没有门禁、没有自动提醒、没有
   浏览器桥。需要任务管理时用 ZCode 自身与用户约定，Copilot 不提供。
 - **Copilot 零工具**：材料是它认知的上限。材料不完整时结论会失真，需补材料重问。
-- **兜底不算裁定**：可归因的模型级/传输级故障允许 `gpt-6.2-sol` 接管一次，结果标记
-  `fallback_used=true`，不能作为最终裁定；正式调用（CONSULT / REVIEW）显式指定兜底模型会在
-  发送前被拒绝（`cognition_model_not_primary`）。`COPILOT_SOL_FALLBACK=off` 可整体关闭兜底。
+- **授权兜底可用且如实标注**：可归因的模型级/传输级故障允许 `gpt-6.2-sol` 单次接管；成功接管
+  且身份、响应、候选绑定等全项校验通过时结果有效，记录 `fallback_used=true`、
+  `actual_model=gpt-6.2-sol` 并标注实际身份，不冒充 Astra、不自动重调主模型；未授权或校验
+  失败才无效。正式调用（CONSULT / REVIEW）显式指定兜底模型会在发送前被拒绝
+  （`cognition_model_not_primary`）。`COPILOT_SOL_FALLBACK=off` 可整体关闭兜底。
 - **平台**：面向 POSIX；Windows 原生环境未验证。
 - **`legacy/`**：v5 历史实现与历史测试，只作追溯，不参与分发与门禁。
 
@@ -179,6 +183,11 @@ python3 -B scripts-sync/sync_runtime.py --check     # 复查：缺失 0、不同
 
 | 版本 | 要点 |
 |---|---|
+| **v11.18.0** | **推理强度统一 medium 与效率收敛**：主模型 `gpt-6.3-astra` 全部正式调用路径统一 `reasoning.effort=medium`，授权备用 `gpt-6.2-sol` 保持 `high`，均显式 `mode=standard`、构造/传输前校验、上游回显一致性核验；请求指纹纳入 `reasoning_effort`，匹配记录按版本区分新旧，V11.18.0 前历史 `high` 记录继续可 `verify` 且不会被 medium 请求复用；REVIEW 一次给全/定向复审范围收敛、CONSULT 输出与增量反馈提示词收敛；记录补充失败尝试与总耗时、journal 推理强度与失败思考配置。Provider、模型路由、超时、重试/兜底策略、证据/候选/视觉/授权边界不变 |
+| **v11.17.3** | **评审修复**：CONSULT 非门禁表述限定为不阻断其他授权内工程工作且不免除已触发义务；final-review PASS 后重开补候选实质变化（全局 §4.4）；候选绑定说明统一为缺 candidate_sha256 或条件清单不合法/重复拒绝发送、空清单不能 PASS；协议、引擎、字段、模型路由不变 |
+| **v11.17.2** | **评审修复**：CONSULT 明确不阻断其他授权内工程工作、不免除已触发任务义务；`--problem-type` 帮助说明默认 `auto` 视为 `general` 且不按文本分类；协议、引擎、字段、模型路由不变 |
+| **v11.17.1** | **评审修复**：仓库活动反馈摘要明确 `--prior-consult` 接受身份、响应及绑定校验有效（含授权备用成功接管）的 CONSULT 记录；首次 PARTIAL 示例改为独立核实的工程缺口与授权内推进依据，区分 task_id/session_id。协议、模型路由、Schema 与脚本契约不变 |
+| **v11.17.0** | **评审一致性修复**：REVIEW 来源的真实工程缺口统一由 ZCode 按全局 §4.1–§4.3 独立判定，仅首次实际进入工程 PARTIAL 才绑定事件，直接 BLOCKED 不虚构 PARTIAL；移除 REVIEW 开头强制 CONSULT 自动升级暗示；仓库去重摘要明确首次 PARTIAL/新用户要求例外。协议、模型路由、Schema 与脚本契约不变 |
 | **v11.11.0** | **GPT 驱动型认知架构重构**：把 Copilot 收敛为「证据输入 → 可判断输出 → 执行结果驱动修订」的认知适配层，而不是流程编排器。①CONSULT 新增无状态增量反馈：`--prior-consult` 只取身份有效、未兜底父记录的最小摘要，`--feedback` 承载 ZCode 真实执行结果；反馈块先于旧判断发送、旧结论标注为「判断，不是新证据」，回复须逐项说明仍成立/被推翻、修订判断、falsifier 与 `evidence_gaps`，反馈摘要进入 `request_key` 与 journal 对账。②修复三处请求一致性缺陷：显式 `--problem-type` 真正进入提示词；CLI 与传输层共用问题解析入口，预登记 `request_key` 与成功记录一致；`owner=executor` 条件不再把模型文本当执行者依据（无调用方依据的 `met` 降为 `unverified`，模型原文只存 `model_evidence`）。③`SKILL.md` 从约 30K 字符瘦身为定位/触发/反馈/证据授权底线/命令入口的调度层，细节留在 `references/`。Provider、模型路由、Schema 名、候选绑定与历史记录重放不变 |
 | **v11.10.0** | **高级问题解决能力与评审循环治理**：针对 13 轮真实 REVIEW 记录的结构性循环。①CONSULT 增加向后兼容的可选 `solution`（P0/P1/P2 可执行方案单元：动作｜机制｜边界｜验收信号｜失败处理）与 `discoveries`（材料范围内未问但影响目标的最多 3 条主动发现），让顾问产出方案而不只是问题清单。②finding 分类 `defect` / `evidence_gap` / `process` / `improvement` / `limitation`：只有前两类能阻止 PASS，流程、优化、限制类建议进 `recommendations`；缺省按 `defect` 保持历史兼容。③条件归属 `owner=model|tool|executor`：`review_identity` 与 `candidate_binding` 由工具核销（模型自报存 `model_status` 不参与裁定），`executor` 条件以调用方状态与依据为准——消除「模型无法在自身调用内证明自身身份」的自指循环。④问题生命周期 `history`（resolved/open/unverifiable/reopened），`reopened` 必须带本轮新证据，已解决问题不得无新证据重提，不再为 PASS 重复整轮评审。⑤REVIEW 允许零 finding，`partial` 必须有可执行 `must_fix`，`blocked` 必须有 defect/evidence_gap 的 blocking 发现。Provider、主/兜底模型、Schema 名、脚本与 CLI、环境变量、历史记录重放全部不变 |
 | **v11.9.1** | **规则纠偏**：对齐 ChatGPT V6.0 / ZCode V11.1.0。①首次真实工程 PARTIAL 以「ZCode 首次确认实际未满足的工程完成条件或实质缺口」为准，既往咨询结论不能替代，进度汇报、未运行的计划内验证、未得出结论与 REVIEW/产品验收 PARTIAL 不构成触发；强制 CONSULT 只豁免普通语义去重与有效缓存，不免除 journal、身份、材料与外发授权检查。②语义重复与机器请求指纹分离：指纹只决定请求身份与缓存匹配，排版/段序/字段名变化不算新证据。③REVIEW 去掉「确认重大风险即应当发起」的隐式门禁：用户明确要求必须执行，其余由 ZCode 按实际风险与审查价值判断；候选变化/修复不自动要求重审。④成本授权与对外传输授权分离，只有任务必需且不超数据边界的材料可发送。⑤修正 v113/自定义条件、`preflight` 缺省条件、journal 文件名与三态历史词的文档漂移。Provider、模型路由、Schema、脚本契约、候选绑定与历史记录不变 |
