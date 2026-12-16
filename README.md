@@ -155,9 +155,10 @@ Action 固定到完整 commit SHA。
 ```text
 copilot/
 ├── SKILL.md                     # Skill 入口与规则（分发）
-├── scripts/                     # 运行时脚本（分发）
-│   ├── sol_call.py              # 唯一 Copilot 远程调用实现：传输、身份、兜底、解析、记录核验（历史文件名）
+├── scripts/                     # 运行时脚本（分发，22 个）
+│   ├── sol_call.py              # 唯一网络与凭据入口 + 兼容 facade（传输、身份、回退编排）
 │   ├── copilot_sol.py           # CLI：consult / review / evidence / verify / doctor
+│   ├── copilot_*.py             # 路由/输入/视觉/输出/提示词/请求/核验/投影/日志/渲染等模块
 │   ├── candidate_identity.py    # copilot-candidate/v1 候选摘要
 │   ├── lib_common.py            # 脱敏与摘要
 │   └── copilot_stop_guard.py    # 全局 Hook 兼容入口（空操作）
@@ -168,7 +169,7 @@ copilot/
 │   ├── runtime.md               # 传输、退出码、记录结构
 │   ├── design-review.md         # 设计审美咨询（可选通道）
 │   └── history.md               # 版本沿革（只读历史）
-├── tests/                       # 当前测试（5 个文件，221 用例）
+├── tests/                       # 当前测试套件
 ├── docs/                        # 决策、状态、路线图、历史专项文档
 ├── manifests/                   # 源码 SHA-256 基线
 ├── scripts-sync/                # 源码 → 运行时同步工具
@@ -193,6 +194,7 @@ python3 -B scripts-sync/sync_runtime.py --check     # 复查：缺失 0、不同
 
 | 版本 | 要点 |
 |---|---|
+| **v13.0.0** | **核心架构重构与认知效率优化**：`sol_call.py` / `copilot_sol.py` 按职责拆分为单一职责模块并保持 `sol_call.py` 唯一网络/凭据入口与兼容 facade；统一请求文本规范化、请求指纹、记录核验与结果消费 API（缓存复用、正式输出、父记录继承、partial、verify 同源）；父 CONSULT/REVIEW 继承补全原文重放核验；回退派生字段与尝试链按版本闭合校验；提示词去身份写死与重复模板、最新执行反馈前置；运行时来源记录覆盖全分发模块清单、入口归属/摘要约束与调用期间稳定性校验；合法失败证据单独审计但永不作为正式结论消费；保留三级模型路由、协作机制、CLI、零工具、候选冻结、防重复调用、中断恢复、视觉与历史兼容 |
 | **v12.1.0** | **默认模型切换与有序三级故障回退**：正式调用路径统一默认主模型 `gpt-6.3-astra-medium`（`reasoning.effort=medium`）→ 第一备用 `gpt-6.3-astra`（`medium`）→ 第二备用 `gpt-6.2-sol`（`high`），复用既有故障分类/超时/重试策略，每级最多一次、成功即停、不循环；CPA 确认 `gpt-6.3-astra-medium` 为 `gpt-6.3-astra` 别名，严格白名单 canonical 回显核验，其他不一致仍拒绝；两级备用为正式授权模型，成功且核实通过的结果有效，不自动重调主模型；业务 PARTIAL/证据不足等有效结果与非回退错误不触发回退，回退不绕过身份/参数/候选绑定；记录新增 `fallback_tier`/`fallback_model`/`requested_effort`/`model_attempt_order`/逐次 efforts 与决策原因，失败记录保留完整尝试路径；请求指纹按初始请求模型与 effort 生成，新旧模型请求不复用；历史记录按版本主模型（>=12.1.0 新默认，11.8–12.0 `gpt-6.3-astra`，<11.8 `gpt-6.2-sol`）与授权链继续验证；V12.0.0 协作机制、触发规则与证据要求不变 |
 | **v12.0.0** | **现场问题解决与持续认知协作**：`consult --prior-review` 最小复用有效 REVIEW（候选关系/findings/根因聚合/退出建议/处置/轮次链，`v2` 有界投影与省略披露、`feedback_binding` 指纹绑定、`verify`，保留类型边界与首次 PARTIAL 强制 CONSULT）；多轮目标锚点/增量/`--goal-replace` 与执行反馈闭环、路线重判、执行与独立判断分工；统一 CONSULT 有效性与展示/复用口径；终端/Markdown 补齐关键认知指导并只对无效结果标诊断；`verify` 从原文完整重放 REVIEW 字段并拒绝缺失/别名冲突；对齐全局规范 V16.0.0；模型路由、推理强度、Provider、零工具、视觉与历史兼容不变 |
 | **v11.19.0** | **评审收敛与根因决策**：REVIEW 可选 `scope`（仅归类，不降低 blocking/major defect/evidence_gap 的阻断效力）、`root_cause_analysis`（同机制重复根因聚合、方案动作与最小验证）、`next_step`（退出建议；`targeted_rereview` 须说明自验不足/焦点/最小证据/停止条件）；默认一次完整 REVIEW + 可选一次定向复审后自验，第三轮起不默认推荐同一复审（仅认知指引，无硬门禁）；`review --prior-review --finding-disposition` 由工具校验并注入上一轮最小增量上下文（旧判断非新证据、旧/新候选区分、轮次链），`review_context_sha256` 进入可选请求指纹、`review_context` 可 `verify`；无参数/旧记录兼容，CONSULT 可复用 REVIEW findings 但不替代强制触发。模型路由、推理强度、Provider、超时/重试/兜底、零工具、视觉与身份/候选校验不变 |

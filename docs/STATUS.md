@@ -9,6 +9,142 @@
 > 仍没有 `--model` 开关。历史段落里的旧名只作事实与审计记录，不代表当前角色、模型、命令或
 > 默认配置。
 
+## v13.0.0 现场（2026-12-16，核心架构重构与认知效率优化）
+
+- **状态**：工程 PASS（本地验收）：r1 完整独立 REVIEW 与 r2 定向独立 REVIEW 均为 `PARTIAL`，
+  r2 的 F2/F7/F8 经核实真实并已修复、补回归及自验；补充完成首次 PARTIAL CONSULT 失败复盘
+  （输出契约标量/数组类型歧义）及最小提示词契约修复、严格解析保持；完成定向/全量回归、编译、
+  基线重建、运行时 13.0.0 同步与正式运行时真实咨询 + verify 补证；未 COMMIT/PUSH/PR/MERGE/
+  RELEASE/DEPLOY，未修改全局规范、其他 Skill、CPA/OAuth、Provider、模型路由/凭据或外部配置。
+- **架构与量化对照**（基线 `4000efb` v12.1.0，重构前后同场景实测，证据
+  `.copilot-sol/v13/evidence/before-after-metrics.json`）：
+  - `scripts/sol_call.py` 8083 → 1256 行，`copilot_sol.py` 3922 → 1620 行；按职责拆为 22 个
+    分发脚本（5 个既有入口/公共模块 + 11 个纯逻辑/协议/核验模块 + 6 个 CLI 支撑模块），
+    总行数 13870 → 14612（含新增统一接口、来源校验、失败证据分流、字段类型契约与测试辅助
+    的无框架拆分）；`sol_call.py` 保留唯一网络与凭据访问入口及兼容 facade。最大单文件 8083 → 1620 行；最大
+    单函数 950（`record_problem`）→ 442（`build_consult_prior_review`），`record_problem` 拆为
+    60 行编排器 + 分段纯校验辅助（总函数数 348 → 380）。
+  - 提示词/模型输入（同一合成场景、指令+材料；字段类型消歧后已重测）：CONSULT 4707 → 4433
+    字符（−5.8%），反馈轮 4798 → 4524（−5.7%），REVIEW 9415 → 7337（−22.1%）；CONSULT/
+    REVIEW 写死 `GPT-6.3 Astra` 身份 1 → 0 处，零工具约束保留；CONSULT 执行反馈由材料后改为
+    材料前。未以行数/Token 降幅作为机械门槛，保留输出契约、证据边界、必填字段与模型中性
+    路由说明。
+- **核心缺陷修复**：
+  1. `context`/`question` 首尾空白：CLI 与 `run_sol` 统一 `normalize_request_text`（仅去外部
+     空白、不改正文），指纹/提示词/记录使用同一规范文本；V13+ 记录要求原文=规范文本=存储
+     输入摘要，历史记录保留 strip 兼容；空白变体复用键稳定，篡改正文被拒绝。
+  2. 父记录继承：`extract_prior_consult`/`extract_prior_review` 必须通过
+     `decide_record_use(..., consult_parent/review_parent)`，包含完整回复原文重放、身份/路由/
+     证明来源核验；缺失或篡改原文/摘要/有效字段的父记录拒绝发送。
+  3. 核验与消费统一：`verify_record` 与 `decide_record_use(purpose)` 统一正式输出、缓存复用、
+     父继承、PARTIAL 与 `verify` 的判断；CLI 复用命中先完整核验，失败关闭不自动重发。
+  3a. r1 REVIEW F1 修复：`decide_record_use` 对 CONSULT 的拒绝不再覆盖外层记录核验问题，
+      `candidate-changed`/`materials-changed`/`candidate-drift` 等现场诊断与理由完整保留；
+      新增回归测试覆盖。r2 F2 修复：成功结果核验要求唯一且终止的成功行，零/多成功链直接
+      返 `route-success-count-invalid` 而不虚构成功索引；合法失败证据由
+      `failure_route_problems`/`failure_evidence_problems`/`verify_failure_record` 单独审计
+      （零成功失败链、失败决定与理由、终态拒收后保留的成功响应行、错误字段、尝试链、派生
+      回退字段与现场漂移），`decide_record_use(..., "failure_audit")` 只审计证据完整性；
+      失败记录对全部正式输出、缓存、父继承、partial 与 `verify` 消费仍拒绝，`verify` CLI
+      审计失败证据仍输出 `valid=false` 并退出 9。r2 F7 修复：CLI 将 `criteria_mode` 显式
+      传入 `_review_locked`，命名合同 v113 成功返回后正确落盘 `criteria_contract`（mode/ids/
+      摘要）与 journal 终态，自定义条件文件不误写命名合同信息，均有隔离回归。
+  4. 回退派生字段闭合：V12.1.0+（及缺失版本但新形态字段）严格校验尝试链顺序/类型/层级模型/
+     计数/成功行 effort 与配置链，唯一成功行必须终止于最后一行；失败行允许/拒绝回退的决定
+     与理由由共享 `fallback_decision_outcome` 重新计算并逐行核对；V13 失败记录保留
+     `configured_fallback_models`/`requested_effort` 并纳入失败证据核验；业务 PARTIAL/证据
+     不足不触发回退，历史按版本兼容。
+  5. 提示词模型中性、去重与反馈前置；输出契约与测试标记保留。
+  6. 运行时来源：`runtime_modules` 覆盖全部 22 个分发脚本并记录逐文件 SHA、聚合摘要、
+     manifest schema、入口脚本哈希与调用开始/结束稳定性；v13 另校验 `runtime_module_origins_ok`
+     （已加载项目模块来自入口所在分发目录）；r2 F8 修复：V13 要求 `runtime_script` 属于
+     `runtime_modules` 清单且 `runtime_script_sha256` 与清单条目一致，清单外入口/摘要不符
+     明确拒绝，调用结束 `runtime_snapshot_matches` 同样要求入口在分发集合与清单内且摘要一致；
+     历史记录按版本兼容。
+  7. 首次 PARTIAL CONSULT 失败复盘与输出契约消歧：确认旧输出契约未显式区分标量文本字段与
+     字符串数组字段，且 ROOT CAUSE 指令“多个原因并存时排序”未要求合并到同一字符串，导致
+     模型将 `root_cause` 返回为数组并被严格解析拒绝；解析器 fail-closed 正确。最小修复：
+     `consult_output_contract` 增加“字段类型”硬性要求（`assessment`/`root_cause`/
+     `recommendation` 必须是单个字符串，多原因合并同一字符串，其余八个字段必须是字符串
+     数组），CONSULT ROOT CAUSE 指令明确不得拆数组，`_normalize_consult_v2` 保持严格类型
+     校验并增强收到类型诊断（仅 `root_cause` 提示合并多个原因）；正式运行时补证咨询指出
+     可选字段标题“可省略或给空数组”仍覆盖两个标量字段，已补充改为“无内容时可省略；仅字符串
+     数组字段可给空数组，标量字段提供时必须是单个字符串”，并加空数组拒绝回归。新增提示词/
+     契约与数组拒绝/字符串接受回归测试。历史解析口径与失败记录保持，黑盒证据
+     `.copilot-sol/v13/evidence/partial-consult-failure-root-cause.md`。
+- **真实架构 CONSULT**：`.copilot-sol/v13/consult/out/architecture-consult-v1.json`（输入材料
+  `.copilot-sol/v13/consult/architecture-materials.md`，request_key `25353c76…`，
+  reply_sha256 `a0556d0d…`，requested=`gpt-6.3-astra-medium`、actual=`gpt-6.3-astra`
+  [CPA 严格白名单别名]、fallback=false、identity/response valid）。结论为“调整后继续”：优先
+  收敛规范请求、记录核验/消费与版本化事实源，再渐进迁移并保留行为反例。采纳并落地统一
+  请求/核验/消费、父重放、路由派生校验、模块所有权与运行时来源；未采纳/暂缓：新增独立历史
+  样本框架与更多物理拆分（以现有历史兼容测试和反例覆盖为准），保留原三级路由与零工具边界。
+  该咨询是前期架构判断，不替代最终稳定候选的独立 REVIEW。
+- **最终独立 REVIEW r1（真实调用）**：`.copilot-sol/v13/review/out/v13-final-review-r1.json`
+  （候选 `6c7ad18a…`，请求 `gpt-6.3-astra-medium`、实际 `gpt-6.3-astra` fallback tier 1、
+  attempts=2、`identity_valid=true`/`response_valid=true`/`ruling_valid=true`，
+  request_key `ebfcd62f…`，verdict=`partial`）。核实结果：F1 major defect（`decide_record_use`
+  CONSULT 分支丢失现场漂移诊断，已按上文修复并加测试）；F2 major evidence_gap（回退唯一成功
+  终止与授权理由闭合证据不足，代码已由共享 `fallback_decision_outcome` 与终止行校验加固并加
+  测试）；F3–F5 为证据缺口（缺具体测试方法/断言、执行详情、共享路径代码摘录、22 脚本网络/凭据
+  访问审计、依赖环与延迟导入说明、关键文档最小 diff）；F6 minor improvement（运行来源检查语义
+  需说明仅覆盖已加载匹配模块，文档已修正）。
+- **定向独立 REVIEW r2（真实调用）**：`.copilot-sol/v13/review/out/v13-targeted-rereview-r2.json`
+  （候选 `cf9358eb…`，请求 `gpt-6.3-astra-medium`、实际 `gpt-6.3-astra`、fallback=false、
+  attempts=1、`identity_valid=true`/`response_valid=true`/`ruling_valid=true`，
+  request_key `39958fdd…`，verdict=`partial`，`next_step.action=self_verify`）。
+  确认真实问题并已修复：F2 major evidence_gap（成功结果核验与合法失败证据边界矛盾——已按上文
+  3a/4 分流并新增隔离 transport 代表性失败记录回归，覆盖主路拒绝、三级全失败、发送前失败、
+  终态拒收后成功响应行与篡改检测）；F7 major evidence_gap（`_review_locked` 命名合同分支
+  `criteria_mode` 未绑定——已显式传参并新增 v113 合同与自定义条件 CLI 隔离持久化回归）；
+  F8 major defect（V13 来源核验跳过清单外入口绑定——已补齐入口归属/摘要约束与 snapshot
+  fail-closed，新增清单外/摘要不符/入口缺失/历史记录回归）。r2 建议自验，未发起第三轮独立
+  REVIEW；最终候选已重冻结于 `.copilot-sol/v13/review/candidate-final.json`。
+- **首次真实工程 PARTIAL 强制 CONSULT 尝试（失败，如实保留）**：r1 确认真实工程缺陷后按
+  `--partial-event` 发起 `.copilot-sol/v13/partial/out/20261216T142857Z-consult-failed-90624c03.json`；
+  真实响应已收到但模型把 `root_cause` 返回为数组，违反 CONSULT v2 字段类型契约
+  （`cognition_consult_field_invalid: root_cause 必须是字符串`），记录 `ok=false`、无有效结果，
+  不作为建议消费。用户级登记区该 task_id 绑定状态为 `failed` 且 `transport_entered=true` /
+  `response_received=true`；按既有协议（仅能证明未发送 `transport_entered=false` 才允许原事件
+  重试）不能凭 `--force` 重发或删除登记/改 task_id 绕过，故该强制义务未获有效结果，保持
+  未履行并如实披露；不宣称成功绑定或伪造咨询结论。复盘确认契约歧义缺陷并按上文第 7 条做
+  最小修复与定向验证，不放宽解析可信性；原事件与失败记录保持不变、未重发。
+- **正式运行时真实咨询补证**：首次使用已同步的正式运行时（`installed_runtime`）发起补证
+  咨询，记录 `.copilot-sol/v13/runtime-consult/out/runtime-evidence-consult.json`（request_key
+  `718f4899…`，候选 `4c5a9afb…`已通过 `verify`，`valid=true`，installed_runtime、
+  identity/response valid），该咨询指出可选字段空值标题仍覆盖标量字段的真实歧义，据此完成
+  上述最小补充修复。最终候选重新同步并冻结后，再次使用正式运行时进行增量补证咨询
+  （`--prior-consult` + 执行反馈），最终记录保存于
+  `.copilot-sol/v13/runtime-consult/out/runtime-evidence-consult-final.json`，完整 `verify` 输出
+  保存于 `.copilot-sol/v13/runtime-consult/verify-final.log`；模型身份、记录有效性与运行来源
+  以最终记录及 verify 结果为准。
+- **验证与同步**：
+  - `python3 -m compileall -q scripts` 通过（exit 0）；全量
+    `python3 -B -m unittest discover -s tests -p 'test_*.py'` 字段类型契约修复并重建 baseline
+    后 **692 tests OK**（`.copilot-sol/v13/full-tests-final-r4.log`，含
+    `tests/test_v13_refactor.py` 26 项与历史/回退/候选/中断/视觉回归）；r2 定向回归
+    40 tests OK（`.copilot-sol/v13/targeted-r2-1.log`）。
+  - 运行时升级前备份：`~/.zcode/backups/copilot-v12.1.0-20261216T141137-before-v13.0.0`；
+    r1 修复前运行时另备份 `~/.zcode/backups/copilot-v13.0.0-pre-r1-fix-20261216T223437`；
+    r2 修复前运行时另备份 `~/.zcode/backups/copilot-v13.0.0-pre-r2-fix-20261216T230806`；
+    字段类型契约修复前运行时另备份 `~/.zcode/backups/copilot-v13.0.0-pre-contract-fix-20261216T232414`；
+    可选字段空值标题修复前另备份 `~/.zcode/backups/copilot-v13.0.0-pre-optional-wording-fix-20261216T233002`。
+    `sync_runtime.py --baseline` 记录 30 个 Git 跟踪分发文件（22 脚本 + SKILL + 7 references），
+    `--verify-baseline` 通过；字段类型与可选字段消歧修复分两批经 `--apply --allow-dirty`
+    写入 3 个变更分发文件（`references/consult.md`、`scripts/copilot_outputs.py`、
+    `scripts/copilot_prompts.py`）；`--check` 缺失 0、不同 0；30 个分发文件源码与运行时
+    逐文件 SHA-256 全等；运行时版本
+    `13.0.0`，4 个未受管文件保留未动，未使用 `--prune`。
+  - 运行来源、请求身份、父继承、回退篡改、失败证据审计、命名合同、字段类型契约、历史兼容、
+    候选冻结、防重复调用、中断恢复与视觉证据定向测试在 `tests/test_v13_refactor.py` 等；
+    重构前后对照 `.copilot-sol/v13/evidence/before-after-metrics.json` 与
+    `model-input-*-*.txt`（已更新字段类型与可选字段空值消歧后的 CONSULT 输入字符数）。
+- **未验证 / 残余限制**：r2 三项发现由 ZCode 修复并自验，未取得第三轮独立 REVIEW PASS（r2
+  明确建议 `self_verify`）；强制首次 PARTIAL CONSULT 因响应字段类型失败且登记区禁止重发而
+  未获有效绑定结果（失败根因已复盘并最小修复输出契约，原失败记录保留）；未进行真实外部
+  故障切换演练（沿用 v12.1.0 故障注入证据与单测）；未在新 GUI 会话验收 Skill 重载；
+  架构 CONSULT 早于最终代码，其证据边界为前期方案判断；未 COMMIT/PUSH。
+
 ## v12.1.0 现场（2026-12-16，默认模型切换与有序三级故障回退）
 
 - **状态**：工程 PASS（本地验证）。源码、文档、测试、baseline 与官方运行时已一致同步到

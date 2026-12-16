@@ -8,10 +8,33 @@
 
 ## 1. 文件与职责
 
+V13.0.0 按职责拆分模块，**`sol_call.py` 仍是唯一网络客户端与凭据访问入口**，并保留历史
+公开符号作为兼容 facade；模块顶层依赖保持无加载期环（公共 → 领域模块 → 传输/CLI）。
+唯一函数级反向依赖是 `copilot_review_context.extract_prior_review` 在调用时延迟导入
+`copilot_verification.decide_record_use`：`copilot_verification` 顶层需要本模块的纯投影/摘要
+函数，延迟导入避免加载期循环，同时让父记录继承在调用时复用统一消费裁决。
+
 | 文件 | 职责 | 依赖 |
 |---|---|---|
-| `scripts/sol_call.py` | 唯一的模型调用实现（保留历史文件名）：构造请求、发送、身份核验、解析、裁定硬化、记录核验 | 仅标准库 + `lib_common` |
-| `scripts/copilot_sol.py` | 唯一命令行入口：`consult` / `review` / `preflight` / `criteria` / `evidence` / `verify` / `doctor` | `sol_call`、`candidate_identity` |
+| `scripts/sol_call.py` | 唯一网络/凭据入口、传输与 attempt 编排、`run_sol` 身份/候选/冻结核验；兼容 facade 重导出既有符号 | 标准库 + `lib_common` + `copilot_*` 模块 |
+| `scripts/copilot_sol.py` | 唯一命令行入口：`consult` / `review` / `preflight` / `criteria` / `evidence` / `verify` / `doctor`；保留各自业务差异（partial、候选冻结、视觉、条件） | 上述模块 + `candidate_identity` |
+| `scripts/copilot_common.py` | 规范文本 `normalize_request_text`、安全摘要/脱敏/通用工具 | 标准库 |
+| `scripts/copilot_policy.py` | 版本化模型注册、三级路由/回退判定/推理强度、错误层次、身份授权与回退派生字段校验 | 标准库 + `lib_common` + `copilot_common` |
+| `scripts/copilot_provenance.py` | 运行来源快照、全分发模块清单与摘要、漂移比较 | 标准库 |
+| `scripts/copilot_inputs.py` | 材料/条件/候选小节、criteria 与合同、请求输入事实 | 标准库 + `lib_common` |
+| `scripts/copilot_visual.py` | 图片校验/视觉准入/manifest 与视觉边界 | 标准库 + `lib_common` |
+| `scripts/copilot_outputs.py` | CONSULT/REVIEW 输出契约、解析、归一化、重放、裁定硬化 | 标准库 |
+| `scripts/copilot_prompts.py` | 模型中性提示词、输出要求与 `build_prompt` | 领域模块 |
+| `scripts/copilot_payload.py` | Responses API/零工具/响应提取与异常输出检查 | 标准库 |
+| `scripts/copilot_request.py` | 请求指纹、目标锚点、反馈绑定与摘要 | 领域模块 |
+| `scripts/copilot_review_context.py` | REVIEW 增量上下文、Finding 处置、CONSULT 关联 REVIEW 投影 | 领域模块 |
+| `scripts/copilot_verification.py` | 统一核验 `verify_record` / 消费裁决 `decide_record_use`、`record_problem`、`extract_prior_consult` | 领域模块 |
+| `scripts/copilot_cli_common.py` | CLI 版本、异常类型、文本/JSON 读取与边界常量 | 标准库 |
+| `scripts/copilot_journal.py` | 调用日志约定、锁、严格读取、归档与中断恢复 | 标准库 + 领域模块 |
+| `scripts/copilot_partial.py` | 首次工程 PARTIAL 事件校验与绑定登记区 | 标准库 + 领域模块 |
+| `scripts/copilot_render.py` | Markdown/终端摘要、复用/父记录查找（统一经 `decide_record_use`） | 领域模块 |
+| `scripts/copilot_preflight.py` | preflight 离线自足性与材料清单 | 领域模块 + `candidate_identity` |
+| `scripts/copilot_records.py` | 记录/失败记录排他写入与来源补齐/markdown 落盘 | 领域模块 |
 | `scripts/candidate_identity.py` | 候选身份摘要（Git 树/状态/文件/APK），确定性、可复算 | 仅标准库 |
 | `scripts/lib_common.py` | 脱敏与摘要工具 | 仅标准库 |
 | `scripts/copilot_stop_guard.py` | 兼容入口：旧版全局 Hook 配置可能仍指向它，行为已退场（只读 stdin 到 EOF、exit 0、无输出）；当前用户级配置不再注册任何 Copilot Hook | 仅标准库 |
@@ -323,12 +346,17 @@ V12.0.0 起 `consult --prior-review` 保存 `consult_prior_review`（`schema=cop
 
 - 键 = `request_key` = 模式 + `materials_sha256` + `candidate_sha256` + 模型 + 图片摘要 +
   `--context` + `--question` + 条件清单指纹（含调用方声明的条件状态；同 id 改状态也算另一个
-  请求）+ `feedback_sha256`（仅 CONSULT 带执行反馈时）。
+  请求）+ `feedback_sha256`（仅 CONSULT 带执行反馈时）。`context`/`question` 在 CLI 与
+  `run_sol` 统一用 `normalize_request_text` 去掉首尾空白（不改内部内容）后参与指纹、提示词
+  与记录存储；V13.0.0+ 记录要求原文与请求摘要逐字一致。
 - 记录保存 `request_inputs`（指纹摘要；显式 `--problem-type` 时多一项 `problem_type`），
-  `request_key` 必须能由它重算出来；复用判定与 `verify`
-  走同一条校验路径（`record_problem`），不会出现「复用放行、复核拒绝」两套口径。
-- 命中且记录有效（`ok=true`、授权模型身份与响应有效（含授权 fallback 成功）、
-  `ruling_valid` 未被判无效、请求指纹自洽）时直接复用并打印记录路径。
+  `request_key` 必须能由它重算出来；缓存复用按模式分别使用 `consult_cache` / `review_cache`，
+  与正式输出（`consult_output`/`review_output`）、父记录继承（`consult_parent`/`review_parent`）、
+  partial 及 `verify` 全部经 `verify_record` / `decide_record_use` 同一裁决，不出现
+  「复用放行、复核拒绝」两套口径。父 CONSULT/REVIEW 继承前必须完整重放原文并核验身份/路由/
+  绑定，缺原文或原文被篡改的父记录拒绝进入摘要。
+- 命中且 `decide_record_use(record, "consult_cache")` 允许、并在正式输出前再经
+  `consult_output`/`review_output` 裁决允许时直接复用并打印记录路径。
 - `--force` 忽略复用重新调用；材料、候选、现场、问题或条件变化都不会命中，因此无需 `--force`。
 
 ### 7.1 调用日志（journal）
@@ -502,8 +530,11 @@ EVALUATED），`visual_review` 也带 admission 版 `boundaries`；不把上游�
 
 ## 11. 下发到运行时的安全不变量
 
-分发文件恰好 13 个：`SKILL.md` + 5 个 `scripts/*.py` + `references/{consult,final-review,evidence,runtime,design-review,history,conditions}.md`，
-清单是 `manifests/source-baseline.sha256`。
+分发文件恰好 30 个：`SKILL.md` + 22 个 `scripts/*.py`（`sol_call.py`、`copilot_sol.py`、
+`candidate_identity.py`、`lib_common.py`、`copilot_stop_guard.py` 与全部 `copilot_*.py` 领域/CLI
+模块）+ `references/{consult,final-review,evidence,runtime,design-review,history,conditions}.md`，
+清单是 `manifests/source-baseline.sha256`。模块依赖为本地文件；运行时来源证据覆盖全部 22 个
+分发脚本。
 
 - 只下发清单内文件；`--check` 以「缺失 0 / 不同 0」为准，并单独列出运行时多出的未受管文件。
 - `apply_tree` 在写入前后对**每个未受管文件**做字节摘要快照，任何变化立即 `SyncError` 中止
@@ -535,7 +566,7 @@ python3 scripts-sync/sync_runtime.py --check
   候选绑定、记录核验与请求指纹重算、`core.fileMode=false` 模式别名与子模块
   一致性（未暂存指针移动、`ignore=all` 隐藏的指针/脏工作区、目录缺失、未初始化、
   子模块内部暂存/未暂存/未跟踪/隐藏改动与嵌套 gitlink）。
-- `test_collaboration_policy.py`：版本 12.1.0、触发矩阵与 250 字符清单窗口、V113 合同编号/摘要/漂移与 C1–C10 逐字对照、
+- `test_collaboration_policy.py`：版本 13.0.0、触发矩阵与 250 字符清单窗口、V113 合同编号/摘要/漂移与 C1–C10 逐字对照、
   两份合同不得混用、自定义 `C1..Cn` 条件文件不被当历史合同校验、显式 `--criteria original`
   仍逐字校验、`--criteria v113` 与 `criteria --contract v113`、默认通用模式不做关键词
   分类、显式类型仍生效、各类型正向/负向校验、架构不强制备选、比较判定只用于历史重放、
@@ -584,13 +615,40 @@ python3 scripts-sync/sync_runtime.py --check
 设置 `COPILOT_SOL_ALLOW_REAL_NETWORK=1` 才解锁。不得用真实模型请求验证普通单测隔离。
 
 
-## 13. 运行来源与使用效能口径（V11.15.0 / O10–O12）
+## 13. 运行来源与使用效能口径（V11.15.0 / O10–O12，V13.0.0 模块清单扩展）
 
-**O10 运行来源**：成功与失败调用记录都写 `runtime_source`（`installed_runtime` /
-`workspace_source` / `test_fixture` / `unknown`）、`runtime_script_sha256`（实际执行脚本字节
-SHA-256）与脚本 basename `runtime_script`，**不保存绝对路径**。版本号相同但脚本字节不同可由
-SHA-256 区分；`record_problem` 对存在字段的新记录校验格式，历史记录无字段仍兼容、不改写。
-来源只证实际执行文件，不冒充独立验证。
+**O10 / V13 运行来源**：成功与失败调用记录都写 `runtime_source`（`installed_runtime` /
+`workspace_source` / `test_fixture` / `unknown`）、`runtime_script_sha256`（入口脚本字节
+SHA-256）、脚本 basename `runtime_script`，以及 `runtime_manifest_schema="copilot-runtime/v1"`、
+`runtime_modules`（22 个分发脚本名 → SHA-256，仅文件名不保存绝对路径）、
+`runtime_modules_sha256`（清单规范 JSON 的聚合摘要）、`runtime_modules_stable`（调用开始
+快照与结束复核是否一致）与 `runtime_module_origins_ok`（已加载的项目分发模块来自入口脚本所在
+目录）。CLI 调用开始时捕获一次快照并传入 `run_sol`，结束/最终失败也附带同一快照与稳定性结果；
+`write_record` 保留调用时快照而非用写入时刻覆盖。`record_problem` 校验清单形状与聚合摘要、
+`runtime_modules` 必须恰为全部 22 个分发脚本（不再只是 4 个入口/公共模块）、入口脚本哈希与
+稳定性；V13.0.0+ 记录还要求 `runtime_manifest_schema="copilot-runtime/v1"`、合法
+`runtime_source`/`runtime_script_sha256`/basename `runtime_script`、
+`runtime_modules_stable=true` 与 `runtime_module_origins_ok=true`，缺项或不稳定失败关闭；
+V13.0.0+ 另要求 `runtime_script` 属于 `runtime_modules` 清单且 `runtime_script_sha256` 与清单中
+该文件名摘要一致，清单外入口或摘要不符失败关闭。调用结束复核 `runtime_snapshot_matches` 同样
+要求入口在分发脚本集合与清单内且入口/清单摘要一致，不能只凭文件存在判定稳定。历史记录缺字段
+仍兼容、不改写。`runtime_module_origins_ok` 只核对**已加载且模块名属于分发脚本**的 `__file__`
+目录，不等于磁盘上未加载模块的完整性或全部模块已加载；来源只证实际运行的分发模块字节，不冒充
+独立验证。
+
+**统一核验/消费 API**：`verify_record` 一次计算结构/重放/绑定/路由/消费事实；
+`decide_record_use(record, purpose)` 接受 `consult_output`/`consult_cache`/`consult_parent`/
+`consult_partial`/`review_output`/`review_cache`/`review_parent`/`verify` 及失败证据审计
+`failure_audit`，统一返回 `allowed`/`reasons`/`problems`/`facts`；`consult_result_validity`
+为兼容入口。V13.0.0+ 校验请求文本原文与摘要逐字一致，历史记录按版本兼容。回退派生字段
+（`fallback_tier`/`fallback_model`/`attempts_count`/`model_attempt_order`/
+`configured_fallback_models` 与逐次 attempt 字段）在 V12.1+ 及缺版本新形态记录中严格闭合
+校验。成功结果核验要求唯一且终止的成功行（非唯一/非终止直接拒绝，不为失败链虚构成功索引）；
+合法失败证据由 `failure_evidence_problems` / `failure_route_problems` 按失败策略单独核验
+（零或全部失败尝试、失败行回退决定与理由、终态拒收后保留的成功响应行、错误字段、尝试链、
+派生回退字段与现场漂移），`verify_failure_record` / `failure_audit` 只证明失败记录证据完整；
+失败记录对全部正式输出、缓存、父继承、partial 与 `verify` 消费用途仍拒绝，`verify` CLI 审计
+失败证据时仍输出 `valid=false` 并退出 9，不把失败记录变成结论。
 
 **O11 统一分层统计（只读）**：
 

@@ -215,7 +215,13 @@ python3 scripts/copilot_sol.py consult \
 11.5.0 起，新调用按保留的 CONSULT_RESPONSE 九项校验（`copilot-sol-consult/v2`；历史字段与
 V5.4 一致）：
 `assessment` / `root_cause` / `challenges` / `options` / `recommendation` / `risks` /
-`evidence_gaps` / `next_actions` / `user_decision`。11.10.0 起增加两个**向后兼容的可选字段**
+`evidence_gaps` / `next_actions` / `user_decision`。`assessment` / `root_cause` /
+`recommendation` 必须是单个字符串（多个根因合并写入同一字符串，按优先级编号或分号表达），
+`challenges` / `options` / `solution` / `discoveries` / `risks` / `evidence_gaps` /
+`next_actions` / `user_decision` 必须是字符串数组；可选字段无内容时可省略，仅字符串数组字段
+可给空数组，标量字段提供时必须是单个字符串；类型不符（含标量字段给数组）拒绝消费，不放宽
+解析严格性。
+11.10.0 起增加两个**向后兼容的可选字段**
 （不改变 schema 名与必填规则，旧回复仍可解析、旧记录仍可重放）：
 `solution`（按优先级排序的可执行方案单元）与 `discoveries`（主动发现）。默认是**通用咨询**
 （`problem_type=general`）：工具不按关键词给问题分类，也不由关键词推导「要不要比较」；

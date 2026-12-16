@@ -25,10 +25,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(
 import sol_call as SC  # noqa: E402
 
 
-def reply(text: dict) -> dict:
+def reply(text: dict, model: str | None = None,
+          effort: str | None = None) -> dict:
+    model = model or SC.DEFAULT_MODEL
     return {
-        "id": "resp_test", "model": SC.DEFAULT_MODEL,
-        "reasoning": {"effort": "medium", "mode": "standard"},
+        "id": "resp_test", "model": model,
+        "reasoning": {"effort": effort or SC.effort_for_model(model),
+                      "mode": "standard"},
         "status": "completed",
         "output": [{"type": "message", "status": "completed",
                     "content": [{"type": "output_text",
@@ -43,15 +46,8 @@ CONSULT_MIN = {"schema": "copilot-sol-consult/v2",
                "risks": ["旧记录被误复用"],
                "next_actions": ["补回归"]}
 
-PRIOR_RECORD = {
-    "mode": "CONSULT",
-    "requested_model": SC.DEFAULT_MODEL,
-    "actual_model": SC.DEFAULT_MODEL,
-    "fallback_used": False,
-    "identity_valid": True,
-    "request_key": "rk_prior",
-    "reply_sha256": "rs_prior",
-    "copilot_version": "11.11.0",
+PRIOR_REPLY = {
+    "schema": "copilot-sol-consult/v2",
     "assessment": "根因在指纹解析不一致",
     "root_cause": "CLI 与传输层各自解析问题",
     "recommendation": "统一解析入口",
@@ -59,6 +55,34 @@ PRIOR_RECORD = {
     "risks": ["旧记录被误复用"],
     "evidence_gaps": ["未拿到真实反馈"],
 }
+
+# 真实生成的可重放父记录：带请求快照、原始回复与完整路由字段。
+PRIOR_RECORD = SC.run_consult(
+    "## 本次问题\n父咨询\n", question="怎么修？", context="背景",
+    api_key="test", transport=lambda *a: reply(PRIOR_REPLY))
+
+
+def _fallback_record(question: str = "怎么修？") -> dict:
+    def transport(url, key, body, timeout):
+        if body.get("model") == SC.DEFAULT_MODEL:
+            raise SC.CognitionTimeoutError(
+                "cognition_timeout", "timeout",
+                error_class=SC.CLIENT_TIMEOUT)
+        reasoning = body.get("reasoning") or {}
+        return reply(PRIOR_REPLY, model=body.get("model"),
+                     effort=reasoning.get("effort"))
+    return SC.run_consult(
+        "## 本次问题\n父咨询\n", question=question, context="背景",
+        api_key="test", transport=transport)
+
+
+def _v1_record() -> dict:
+    text = {"schema": SC.CONSULT_SCHEMA_V1,
+            "judgment": "v1 结论", "next_steps": ["v1 下一步"]}
+    return SC.run_consult(
+        "## 本次问题\n父咨询\n", question="怎么修？",
+        api_key="test", transport=lambda *a: reply(text))
+
 
 
 class QuestionResolutionTests(unittest.TestCase):
@@ -149,10 +173,11 @@ class PromptConsistencyTests(unittest.TestCase):
 class PriorConsultTests(unittest.TestCase):
     def test_accepts_valid_consult(self):
         prior = SC.extract_prior_consult(dict(PRIOR_RECORD))
-        self.assertEqual(prior["request_key"], "rk_prior")
-        self.assertEqual(prior["reply_sha256"], "rs_prior")
+        self.assertEqual(prior["request_key"], PRIOR_RECORD["request_key"])
+        self.assertEqual(prior["reply_sha256"], PRIOR_RECORD["reply_sha256"])
         self.assertEqual(prior["actual_model"], SC.DEFAULT_MODEL)
         self.assertIn("root_cause", prior)
+        self.assertIn("CLI 与传输层", prior["root_cause"])
 
     def test_rejects_review_record(self):
         record = dict(PRIOR_RECORD, mode="FINAL REVIEW")
@@ -166,29 +191,20 @@ class PriorConsultTests(unittest.TestCase):
             SC.extract_prior_consult(record)
 
     def test_accepts_authorized_fallback_record_with_response_valid(self):
-        record = dict(
-            PRIOR_RECORD,
-            fallback_used=True,
-            actual_model=SC.FALLBACK_MODELS[0],
-            identity_valid=True,
-            response_valid=True,
-            copilot_version="12.1.0",
-            attempts=[{"model": SC.DEFAULT_MODEL, "ok": False},
-                      {"model": SC.FALLBACK_MODELS[0], "ok": True,
-                       "model_resolved": SC.FALLBACK_MODELS[0]}])
+        record = _fallback_record()
+        self.assertTrue(record["fallback_used"])
         prior = SC.extract_prior_consult(record)
         self.assertEqual(prior["actual_model"], SC.FALLBACK_MODELS[0])
-        self.assertEqual(prior["request_key"], "rk_prior")
+        self.assertEqual(prior["request_key"], record["request_key"])
 
     def test_rejects_unauthorized_or_response_invalid_fallback(self):
-        base = dict(
-            PRIOR_RECORD, fallback_used=True,
-            actual_model=SC.FALLBACK_MODEL, identity_valid=True,
-            response_valid=True, copilot_version="11.14.0")
+        base = _fallback_record()
         for overrides in (
             {"actual_model": "gpt-unauthorized"},
             {"response_valid": False},
             {"identity_valid": False},
+            {"fallback_tier": 2},
+            {"model_attempt_order": [SC.DEFAULT_MODEL]},
         ):
             record = dict(base, **overrides)
             with self.subTest(overrides=overrides):
@@ -207,14 +223,21 @@ class PriorConsultTests(unittest.TestCase):
             SC.extract_prior_consult(record)
 
     def test_v1_aliases_are_read_not_rewritten(self):
-        record = dict(PRIOR_RECORD)
-        record.pop("assessment")
-        record["judgment"] = "v1 结论"
-        record.pop("next_actions")
-        record["next_steps"] = ["v1 下一步"]
+        record = _v1_record()
         prior = SC.extract_prior_consult(record)
         self.assertEqual(prior["assessment"], "v1 结论")
         self.assertEqual(prior["next_actions"], ["v1 下一步"])
+
+    def test_rejects_parent_without_reply_text(self):
+        record = dict(PRIOR_RECORD)
+        record.pop("reply_text")
+        with self.assertRaises(SC.CognitionUsageError):
+            SC.extract_prior_consult(record)
+
+    def test_rejects_tampered_parent_judgment(self):
+        record = dict(PRIOR_RECORD, assessment="tampered")
+        with self.assertRaises(SC.CognitionUsageError):
+            SC.extract_prior_consult(record)
 
 
 class FeedbackBlockTests(unittest.TestCase):
@@ -295,7 +318,10 @@ class FeedbackBlockTests(unittest.TestCase):
 
     def test_cross_version_prior_is_labeled(self):
         """父记录版本可能早于候选：必须显式提示适用性，不默认可直接复用。"""
-        prior = SC.extract_prior_consult(dict(PRIOR_RECORD, copilot_version="11.10.0"))
+        prior = {"request_key": PRIOR_RECORD["request_key"],
+                 "reply_sha256": PRIOR_RECORD["reply_sha256"],
+                 "copilot_version": "11.10.0",
+                 "assessment": PRIOR_RECORD["assessment"]}
         block = SC.feedback_block(prior, "")
         self.assertIn("11.10.0", block)
         self.assertIn("不证明适用于当前候选", block)
@@ -433,8 +459,10 @@ class FeedbackRequestTests(unittest.TestCase):
         result, _ = self._run(feedback="执行结果：测试通过", prior_consult=prior)
         feedback = result["feedback"]
         self.assertTrue(feedback["has_execution_feedback"])
-        self.assertEqual(feedback["prior_request_key"], "rk_prior")
-        self.assertEqual(feedback["prior_reply_sha256"], "rs_prior")
+        self.assertEqual(feedback["prior_request_key"],
+                         PRIOR_RECORD["request_key"])
+        self.assertEqual(feedback["prior_reply_sha256"],
+                         PRIOR_RECORD["reply_sha256"])
         self.assertEqual(feedback["prior_model"], SC.DEFAULT_MODEL)
         self.assertEqual(result["request_inputs"]["feedback_sha256"],
                          feedback["sha256"])
@@ -546,7 +574,8 @@ class FeedbackCliTests(unittest.TestCase):
             record = self._records(out)[0]
             self.assertTrue(record["ok"])
             self.assertEqual(record["question_text"], "反馈后判断是否成立？")
-            self.assertEqual(record["feedback"]["prior_request_key"], "rk_prior")
+            self.assertEqual(record["feedback"]["prior_request_key"],
+                             PRIOR_RECORD["request_key"])
             self.assertTrue(record["feedback"]["has_execution_feedback"])
             self.assertEqual(record["request_inputs"]["feedback_sha256"],
                              record["feedback"]["sha256"])
