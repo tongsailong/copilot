@@ -34,8 +34,24 @@ def as_legacy_primary(record: dict) -> dict:
     record["actual_model"] = SC.LEGACY_PRIMARY_MODEL
     inputs = dict(record.get("request_inputs") or {})
     inputs["model"] = SC.LEGACY_PRIMARY_MODEL
+    inputs.pop("reasoning_effort", None)
     record["request_inputs"] = inputs
     record["request_key"] = SC.request_key_from_inputs(inputs)
+    # V11.18.0 前的历史记录主/备均为 high，且请求身份不含 reasoning_effort。
+    record["reasoning_effort"] = "high"
+    if isinstance(record.get("reasoning_resolved"), dict):
+        record["reasoning_resolved"] = {"effort": "high", "mode": "standard"}
+    evidence = record.get("reasoning_evidence")
+    if isinstance(evidence, dict):
+        evidence["requested_effort"] = "high"
+        upstream = evidence.get("upstream_echo")
+        if isinstance(upstream, dict):
+            upstream["effort"] = "high"
+    config = record.get("reasoning_config")
+    if isinstance(config, dict):
+        config["configured_effort"] = "high"
+        config["resolved_effort"] = "high"
+        config["serialized_effort"] = "high"
     identity = record.get("model_identity")
     if isinstance(identity, dict):
         identity = dict(identity)
@@ -115,11 +131,11 @@ def consult_v5_data(**overrides) -> dict:
 
 class VersionTests(unittest.TestCase):
     def test_source_and_skill_versions_match(self):
-        self.assertEqual(CS.__version__, "11.15.0")
-        self.assertIn("Copilot v11.15.0", read("SKILL.md"))
+        self.assertEqual(CS.__version__, "11.18.0")
+        self.assertIn("Copilot v11.18.0", read("SKILL.md"))
 
     def test_project_rules_version_is_current(self):
-        self.assertIn("v11.15.0", read("AGENTS.md"))
+        self.assertIn("v11.18.0", read("AGENTS.md"))
         self.assertNotIn("v11.2.0", read("AGENTS.md"))
 
     def test_pass_stop_and_pass_after_default_stop_rules_documented(self):
@@ -129,6 +145,20 @@ class VersionTests(unittest.TestCase):
             self.assertIn("Minor", text, rel)
             self.assertIn("Improvement", text, rel)
         self.assertIn("preflight", read("SKILL.md"))
+
+    def test_f40_consult_reopen_and_candidate_binding_wording(self):
+        consult = read("references/consult.md")
+        self.assertIn("发起不阻断其他授权内工程工作，也不免除已触发的任务义务", consult)
+        self.assertNotIn("发起与不发起都不影响工程推进", consult)
+        final = read("references/final-review.md")
+        self.assertGreaterEqual(final.count("候选发生实质性变化（全局 §4.4）"), 2)
+        self.assertIn("普通候选修改后", final)
+        agents = read("AGENTS.md")
+        self.assertIn("缺 `candidate_sha256` 直接拒绝发送", agents)
+        self.assertIn("条件清单可为空，但空清单不能 PASS", agents)
+        self.assertNotIn("缺 `candidate_sha256` 或条件清单直接拒绝发送", agents)
+        for rel in ("SKILL.md", "AGENTS.md", "docs/PROJECT-CHARTER.md", "README.md"):
+            self.assertIn("v11.18.0", read(rel), rel)
 
     def test_interface_baseline_is_v60_and_v111(self):
         """三方接口基线是 ChatGPT V6.0 / ZCode V11.1.0，不再停留在 V5.4/V10.8.0。"""
@@ -178,7 +208,7 @@ class OptionalReviewDocTests(unittest.TestCase):
         text = read("SKILL.md")
         self.assertIn("不是普通工程任务的默认完成条件", text)
         self.assertIn("CONSULT 不自动触发 FINAL REVIEW", text)
-        self.assertIn("需要独立审查时发起", text)
+        self.assertIn("按实际独立审查价值决定是否发起", text)
 
     def test_final_review_reference_is_optional(self):
         text = read("references/final-review.md")
@@ -223,7 +253,7 @@ class OptionalReviewDocTests(unittest.TestCase):
     def test_skill_separates_explicit_and_risk_triggers(self):
         """明确要求与按风险酌情发起必须分开表述，不能混成同一份可选清单。"""
         skill = read("SKILL.md")
-        self.assertIn("A. 用户或 ChatGPT 明确要求独立技术评审", skill)
+        self.assertIn("A. 用户明确要求独立技术评审（含 ChatGPT 在用户明确委托及授权范围内转达）", skill)
         self.assertIn("B. ZCode 按风险自行判断是否值得发起", skill)
         self.assertIn("不等同", skill)
         self.assertIn("任务收尾、PARTIAL、规模较大", skill)
@@ -333,13 +363,65 @@ class TriggerPolicyTests(unittest.TestCase):
         for token in ("明确要求", "实质性", "重大方案分歧", "PARTIAL",
                       "普通开发", "Bug 修复", "UI", "常规重构",
                       "性能优化", "测试失败修复", "任务规模", "复杂度", "关键词",
-                      "不构成审批", "既往结论"):
+                      "不构成审批", "既往结论", "五类", "复杂根因", "架构",
+                      "重大技术风险"):
             self.assertIn(token, window, f"触发窗口缺少 {token}")
 
-    def test_consult_requires_substantive_cognitive_gap(self):
+    def test_consult_five_mandatory_triggers_and_on_demand_gap(self):
         skill = read("SKILL.md")
+        for rel in ("SKILL.md", "references/consult.md"):
+            text = read(rel)
+            self.assertNotIn("判断标准只有一条", text, rel)
+            self.assertNotIn("唯一不按认知缺口", text, rel)
+            for token in ("五类独立", "复杂根因", "架构设计/重大技术取舍",
+                          "重大技术风险或实质性技术判断分歧",
+                          "用户明确要求独立技术咨询", "不设认知收益门槛"):
+                self.assertIn(token, text, f"{rel} 缺少五类强制触发语义：{token}")
         self.assertIn("是否存在实质性认知缺口", skill)
         self.assertIn("独立咨询是否可能改变当前决策或行动", skill)
+
+    def test_mandatory_consult_not_blocked_by_negative_triggers(self):
+        """负例、五问与自问理由只约束非强制追加调用，不得拦截五类强制或用户明确要求。"""
+        for rel in ("SKILL.md", "references/consult.md"):
+            text = read(rel)
+            self.assertIn("仅限未命中五类强制、无用户明确要求且无按需价值时", text, rel)
+            self.assertIn("不由负例拦截", text, rel)
+            self.assertIn("不以此门槛拒绝", text, rel)
+            self.assertIn("不要求虚构理由或新证据", text, rel)
+            self.assertIn("同一已履行事件不重复", text, rel)
+            self.assertIn("同一持续风险/证据未变化不重发", text, rel)
+        charter = read("docs/PROJECT-CHARTER.md")
+        self.assertIn("上述免调仅在未命中五类强制项且无用户明确要求时适用", charter)
+        self.assertIn("ChatGPT 自主建议不构成用户要求", charter)
+        final_review = read("references/final-review.md")
+        self.assertIn("未命中用户明确要求或有效转达时", final_review)
+        self.assertIn("命中用户明确要求或有效转达时", final_review)
+
+    def test_chatgpt_autonomous_suggestion_is_not_explicit_user_request(self):
+        """ChatGPT 自主建议不是用户要求；只有明确委托及授权范围内转达才有效。"""
+        skill = read("SKILL.md")
+        self.assertIn("ChatGPT 在用户明确委托及授权范围内转达", skill)
+        self.assertIn("ChatGPT 自主建议不构成用户明确要求", skill)
+        self.assertNotIn("用户或 ChatGPT 明确要求", skill)
+        self.assertNotIn("用户或 ChatGPT 明确要求", read("docs/PROJECT-CHARTER.md"))
+        charter = read("docs/PROJECT-CHARTER.md")
+        self.assertIn("ChatGPT 在用户明确委托及授权范围内转达", charter)
+        self.assertIn("ChatGPT 自主建议不构成用户要求", charter)
+        rules = read("AGENTS.md")
+        self.assertIn("含 ChatGPT 在用户明确委托及授权范围内转达", rules)
+        self.assertIn("ChatGPT 自主建议不构成", rules)
+
+    def test_no_stale_skill_section_pointer_for_forced_consult(self):
+        """SKILL 中不再用旧章节号指向已被替换的强制规则段落；断言不依赖换行排版。"""
+        skill = re.sub(r"\s+", " ", read("SKILL.md"))
+        self.assertNotIn("按 §2 第 3 条", skill)
+        self.assertIn("按全局 §4.1–§4.3 独立判定", skill)
+        self.assertNotIn("确认即属于该触发", skill)
+        review = re.sub(r"\s+", " ", read("references/final-review.md"))
+        self.assertIn("按全局 §4.1–§4.3 独立确认与判定", review)
+        self.assertNotIn("按 §4.1 判断", review)
+        charter = read("docs/PROJECT-CHARTER.md")
+        self.assertNotIn("SKILL.md §1.1", charter)
 
     def test_consult_negative_triggers_are_explicit(self):
         for rel in ("SKILL.md", "references/consult.md"):
@@ -373,10 +455,13 @@ class TriggerPolicyTests(unittest.TestCase):
             self.assertIn("不看来源", text, f"{rel} 未写明问题来源不决定触发")
             self.assertIn("自身范围", text, f"{rel} 未隔离评审范围状态")
             self.assertIn("真实工程缺口", text, f"{rel} 未保留缺口→工程 PARTIAL 的路径")
-        review = re.sub(r"\s+", "", read("references/final-review.md"))
+            self.assertIn("仅首次实际进入工程PARTIAL时绑定", text, f"{rel} 未区分直接 BLOCKED 与真实 PARTIAL")
+            self.assertNotIn("经ZCode确认即属于该触发", text, f"{rel} 仍无条件转换 REVIEW 缺口")
+        review = re.sub(r"[\s`]+", "", read("references/final-review.md"))
         self.assertIn("评审范围", review)
-        self.assertIn("触发全局规则要求的首次工程", review)
-        self.assertIn("PARTIAL", review)
+        self.assertIn("按全局§4.1–§4.3独立确认与判定", review)
+        self.assertIn("直接BLOCKED不虚构PARTIAL", review)
+        self.assertNotIn("就属于工程PARTIAL", review)
 
     def test_partial_event_record_is_documented(self):
         skill = read("SKILL.md")
@@ -421,6 +506,24 @@ class TriggerPolicyTests(unittest.TestCase):
         self.assertIn("CONSULT 与 FINAL REVIEW 独立判断", skill)
         self.assertIn("CONSULT 不自动触发 FINAL REVIEW", skill)
         self.assertIn("CONSULT 不自动升级 REVIEW", read("references/final-review.md"))
+
+
+    def test_review_opening_does_not_auto_upgrade_forced_consult(self):
+        skill = re.sub(r"\s+", " ", read("SKILL.md"))
+        self.assertIn("命中强制 CONSULT 本身不构成 REVIEW 条件", skill)
+        self.assertIn("命中用户明确要求或有效转达时须执行", skill)
+        rules = re.sub(r"\s+", " ", read("AGENTS.md"))
+        self.assertIn("首次真实 PARTIAL 或新用户明确要求", rules)
+        self.assertIn("新用户要求是新的义务事实", rules)
+        self.assertIn("身份、响应及绑定校验有效", rules)
+        self.assertIn("授权备用模型成功接管", rules)
+        self.assertNotIn("只接受身份有效、未兜底且", rules)
+        skill = re.sub(r"\s+", " ", read("SKILL.md"))
+        self.assertIn("task-example-001", skill)
+        self.assertIn("ZCode 独立核验", skill)
+        self.assertNotIn("review-*.json verdict=partial", skill)
+        review = re.sub(r"\s+", " ", read("references/final-review.md"))
+        self.assertNotIn("§4.1 判断", review)
 
     def test_no_code_level_auto_trigger(self):
         """仓库没有自动触发器：兼容 Hook 恒 exit 0，且不导入调用模块。"""
@@ -762,7 +865,7 @@ class ConsultProblemTypeTests(unittest.TestCase):
             }, ensure_ascii=False)
             return {
                 "id": "resp_legacy_ok", "model": body.get("model"),
-                "reasoning": {"effort": "high", "mode": "standard"},
+                "reasoning": {"effort": (body.get("reasoning") or {}).get("effort", "medium"), "mode": "standard"},
                 "status": "completed",
                 "output": [{"type": "message", "status": "completed",
                             "content": [{"type": "output_text", "text": text}]}],
@@ -800,7 +903,7 @@ class ConsultProblemTypeTests(unittest.TestCase):
             }, ensure_ascii=False)
             return {
                 "id": "resp_arch", "model": body.get("model"),
-                "reasoning": {"effort": "high", "mode": "standard"},
+                "reasoning": {"effort": (body.get("reasoning") or {}).get("effort", "medium"), "mode": "standard"},
                 "status": "completed",
                 "output": [{"type": "message", "status": "completed",
                             "content": [{"type": "output_text", "text": text}]}],
@@ -848,7 +951,7 @@ class ConsultProblemTypeTests(unittest.TestCase):
             }, ensure_ascii=False)
             return {
                 "id": "resp_arch", "model": body.get("model"),
-                "reasoning": {"effort": "high", "mode": "standard"},
+                "reasoning": {"effort": (body.get("reasoning") or {}).get("effort", "medium"), "mode": "standard"},
                 "status": "completed",
                 "output": [{"type": "message", "status": "completed",
                             "content": [{"type": "output_text", "text": text}]}],
@@ -887,7 +990,7 @@ class ConsultProblemTypeTests(unittest.TestCase):
                                "next_steps": ["改 A"]}, ensure_ascii=False)
             return {
                 "id": "resp_test", "model": body.get("model"),
-                "reasoning": {"effort": "high", "mode": "standard"},
+                "reasoning": {"effort": (body.get("reasoning") or {}).get("effort", "medium"), "mode": "standard"},
                 "status": "completed",
                 "output": [{"type": "message", "status": "completed",
                             "content": [{"type": "output_text", "text": text}]}],
@@ -983,6 +1086,14 @@ class NoImplicitRulingTests(unittest.TestCase):
                 self.assertNotIn("ruling_valid", stored)
         finally:
             SC.run_consult = original
+
+    def test_f33_consult_and_help_wording(self):
+        self.assertIn("不阻断其他授权内工程工作，也不免除已触发的任务义务",
+                      read("references/consult.md"))
+        self.assertNotIn("不影响任何完成条件", read("references/consult.md"))
+        script = read("scripts/copilot_sol.py")
+        self.assertIn("默认 auto 视为 general，不按问题文本分类", script)
+        self.assertNotIn("默认 auto 按问题文本分类", script)
 
 
 if __name__ == "__main__":

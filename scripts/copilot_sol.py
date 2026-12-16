@@ -36,7 +36,7 @@ except ImportError:  # pragma: no cover - 本技能只在 POSIX 运行
 import candidate_identity as CI
 import sol_call as SC
 
-__version__ = "11.15.0"
+__version__ = "11.18.0"
 
 DEFAULT_OUT = ".copilot-sol"
 TIMEOUT_DEFAULT = SC.DEFAULT_TIMEOUT
@@ -1140,6 +1140,8 @@ class CallJournal:
             "materials_sha256": materials_sha256,
             "candidate_sha256": candidate_sha256,
             "requested_model": requested_model,
+            "reasoning_effort": str(
+                (request_inputs or {}).get("reasoning_effort") or ""),
             "status": JOURNAL_PREPARED,
             "attempts": 0,
             "request_sha256": "",
@@ -1346,6 +1348,16 @@ def write_failure(out_dir: str, *, mode: str, exc: Exception,
         # 失败原文可能来自上游正文、HTTP 响应体或响应信封：来源必须写明，
         # 不能把“解析失败时保存的响应体”当成模型原文。
         record["reply_source"] = str(getattr(exc, "reply_source", "") or "")
+    config = getattr(exc, "reasoning_config", None)
+    if isinstance(config, dict):
+        record["reasoning_config"] = dict(config)
+        record["reasoning_effort"] = str(
+            config.get("resolved_effort") or config.get("serialized_effort") or "")
+        record["reasoning_mode"] = SC.REASONING_MODE
+        if getattr(exc, "request_sha256", ""):
+            record["request_sha256"] = str(exc.request_sha256)
+        elif config.get("request_sha256"):
+            record["request_sha256"] = str(config.get("request_sha256"))
     if getattr(exc, "response_id", ""):
         record["response_id"] = str(exc.response_id)
     # 中性身份块与成功记录同形；失败也如实写出打到哪个模型、是否兜底。
@@ -1491,7 +1503,7 @@ def _reasoning_lines(record: dict) -> list[str]:
             return [f"- 推理强度：{effort}（请求参数已验证；上游回显 "
                     f"effort={echo.get('effort')}/mode={echo.get('mode')} 一致——"
                     "回显只证明服务端接受了该参数，不等于对上游实际算力的独立验证）"]
-        return [f"- 推理强度：{effort}（仅请求参数已验证：出站请求显式携带 high 并绑定"
+        return [f"- 推理强度：{effort}（仅请求参数已验证：出站请求显式携带 {effort} 并绑定"
                 " request_sha256；上游未回显 effort/mode，未做上游验证）"]
     # 历史记录（11.6.0 之前）没有证据分层字段：照原样展示回显，不追加新主张。
     return [f"- 推理强度：{effort}（回显 {record.get('reasoning_resolved')}）"]
@@ -2014,7 +2026,8 @@ def cmd_consult(args: argparse.Namespace) -> int:
         mode="CONSULT", materials_sha256=materials_sha,
         candidate_sha256=candidate_sha, model=model, images_sha256=images_sha,
         context=context, question=question, criteria=None,
-        problem_type=problem_type, feedback_sha256=feedback_sha)
+        problem_type=problem_type, feedback_sha256=feedback_sha,
+        reasoning_effort=SC.effort_for_model(model))
     out_dir = _out_dir(args.out)
     binding_lock = None
     journal_lock = None
@@ -2142,7 +2155,8 @@ def cmd_consult(args: argparse.Namespace) -> int:
                 candidate_sha256=candidate_sha, model=model,
                 images_sha256=images_sha, context=context,
                 question=question, criteria=None,
-                problem_type=problem_type, feedback_sha256=feedback_sha),
+                problem_type=problem_type, feedback_sha256=feedback_sha,
+                reasoning_effort=SC.effort_for_model(model)),
             problem_type=problem_type)
         if partial_event is not None:
             journal.state["partial_event"] = partial_event
@@ -2435,7 +2449,8 @@ def cmd_review(args: argparse.Namespace) -> int:
     request_key = SC.request_identity(
         mode="REVIEW", materials_sha256=materials_sha,
         candidate_sha256=candidate_sha, model=model, images_sha256=images_sha,
-        context=context, question="", criteria=criteria)
+        context=context, question="", criteria=criteria,
+        reasoning_effort=SC.effort_for_model(model))
     out_dir = _out_dir(args.out)
     journal_lock = acquire_journal_lock(journal_path(out_dir, request_key))
     if journal_lock is None:
@@ -2504,7 +2519,8 @@ def _review_locked(args: argparse.Namespace, *, materials: str,
             mode="REVIEW", materials_sha256=materials_sha,
             candidate_sha256=candidate_sha, model=model,
             images_sha256=images_sha, context=context, question="",
-            criteria=criteria))
+            criteria=criteria,
+            reasoning_effort=SC.effort_for_model(model)))
     journal.state["candidate_freeze"] = {
         "schema": "copilot-candidate-freeze/v1",
         "frozen_at": frozen_at,
@@ -3206,7 +3222,8 @@ def cmd_preflight(args: argparse.Namespace) -> int:
             mode="REVIEW", materials_sha256=materials_sha,
             candidate_sha256=candidate_sha, model=model,
             images_sha256=images_sha,
-            context=context, question="", criteria=criteria)
+            context=context, question="", criteria=criteria,
+            reasoning_effort=SC.effort_for_model(model))
         facts["request_key"] = SC.request_key_from_inputs(
             facts["request_inputs"])
     facts["evidence_presence"] = {
@@ -3441,6 +3458,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "primary_model_history": [
             {"since": "11.8.0", "model": SC.DEFAULT_MODEL}],
         "reasoning": {"effort": SC.REASONING_EFFORT,
+                      "model_efforts": dict(SC.MODEL_REASONING_EFFORTS),
                       "mode": SC.REASONING_MODE,
                       "zero_tool": True},
         "contract": {"count": len(SC.ORIGINAL_CONDITION_IDS),
@@ -3478,7 +3496,7 @@ def build_parser() -> argparse.ArgumentParser:
     consult.add_argument(
         "--problem-type", default="auto",
         choices=["auto"] + list(SC.CONSULT_PROBLEM_TYPES),
-        help="问题类型（默认 auto 按问题文本分类）：决定必填输出字段")
+        help="问题类型（默认 auto 视为 general，不按问题文本分类；显式指定时决定必填输出字段）")
     consult.add_argument(
         "--prior-consult", default="",
         help="父 CONSULT 记录 JSON：把上一轮有效判断关联进本次请求（可选）")

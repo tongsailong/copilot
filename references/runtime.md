@@ -32,7 +32,8 @@ Endpoint  : POST /responses（OpenAI Responses API）
 模型      : gpt-6.3-astra（默认，CONSULT / REVIEW 的请求模型）
              gpt-6.2-sol（正式授权的备用模型，仅在已发起主模型调用可归因故障时单次 fallback 接管；
              显式请求它做正式调用会被拒绝；成功接管且核实通过的结果有效，不冒充主模型）
-推理      : reasoning.effort = "high"（出站请求显式携带；构造层、最终序列化层、传输前各校验一次）
+推理      : reasoning.effort 按模型钉死：gpt-6.3-astra = "medium"，gpt-6.2-sol = "high"
+            （出站请求显式携带；构造层、最终序列化层、传输前各校验一次）
             reasoning.mode = "standard"（固定期望值，不可降级；未显式序列化时记录为 null，
             不把默认值冒充为已发送字段）
 工具      : 不发送 tools/functions；tool_choice = "none"
@@ -49,8 +50,8 @@ Endpoint  : POST /responses（OpenAI Responses API）
 （实际发送字节）；三者不一致在发送前以 `cognition_reasoning_serialization_mismatch`
 失败关闭。`echo_state` 另记上游回显结果（`matched` / `mismatch` / `missing`），
 `anomalies` 记录不一致项；回显缺失不拒绝消费，但只按 `reasoning_evidence.level="request"`
-记录。默认参数与兜底尝试同样显式携带 high，不依赖模型目录默认值，也不因省略参数而冒充
-“已证明 High”。
+记录。默认参数与兜底尝试按目标模型显式携带对应 effort（主模型 medium、备用 sol high），
+不依赖模型目录默认值，也不因省略参数而冒充“已证明相应档位”。
 
 硬失败（发送前拒绝）：非本机 CPA 地址、注册表外模型、CONSULT/REVIEW 请求非主模型
 （`cognition_model_not_primary`）、CONSULT 缺判断事项（`cognition_question_missing`）、
@@ -80,18 +81,20 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
 | 检查 | 不符时 |
 |---|---|
 | `model` 等于请求模型 | 身份不符 → 可兜底一次；兜底仍不符则失败 |
-| `reasoning.effort` / `reasoning.mode` 存在时 | 必须分别等于 `high` / `standard`，否则拒绝（`cognition_reasoning_effort_mismatch` / `_mode_mismatch`） |
-| 两字段缺失（上游不回显） | 不拒绝消费，但记录为 `reasoning_evidence.level="request"`：只证明请求携带 high |
+| `reasoning.effort` / `reasoning.mode` 存在时 | 必须分别等于目标模型钉死值（主模型 `medium`、备用 `high`） / `standard`，否则拒绝（`cognition_reasoning_effort_mismatch` / `_mode_mismatch`） |
+| 两字段缺失（上游不回显） | 不拒绝消费，但记录为 `reasoning_evidence.level="request"`：只证明请求携带对应模型档位 |
 | 存在工具调用 / 非预期输出项 | 拒绝（零工具契约） |
 | 文本非空且可解析 | 解析失败不编造裁定 |
 
 **推理强度证据分层**（`reasoning_evidence`）：`level="request"` 表示
-出站 body 显式携带 `effort=high` 并由 `request_sha256` 绑定；`level="request+echo"`
+出站 body 显式携带目标模型钉死值（主模型 `effort=medium`、备用 `effort=high`）并由 `request_sha256` 绑定；`level="request+echo"`
 表示上游还回显了 effort/mode 且一致。回显只证明服务端接受并记录了该参数，**不是对实际
 推理算力的独立验证**；reasoning tokens 也不单独证明档位。因此
 `actual_effort_independently_verified` 恒为 `False`，记录自报 `True` 时
-`record_problem` 判 `reasoning-independent-claim-invalid`。旧记录没有
-`reasoning_evidence` 且无回显时仍按 `reasoning-echo-missing` 失败关闭。
+`record_problem` 判 `reasoning-independent-claim-invalid`。V11.18.0 起新记录按版本要求
+`medium`（备用 `high`）并校验 `request_inputs.reasoning_effort`；V11.18.0 前的历史 `high`
+记录按原版本继续验证，既不改写也不被新请求复用。旧记录没有 `reasoning_evidence` 且无回显
+时仍按 `reasoning-echo-missing` 失败关闭。
 
 `actual_model` 取上游回显的模型名，`requested_model` 取本次请求的模型名。有效模型身份由
 `authorized_model_identity` 判定：未 fallback 时要求 `requested == actual` 且属于授权模型；
@@ -215,7 +218,11 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
 `request_inputs` 只存指纹摘要（不存 `context`/`question` 原文），因此记录里既能重算
 `request_key`，又不把原始材料再抄一遍；CONSULT 记录在**显式指定** `--problem-type`（既非
 `auto` 也非默认 `general`）时额外包含 `problem_type` 一项，带执行反馈时另含
-`feedback_sha256`；默认通用模式与历史记录仍是八项，旧记录的 `request_key` 逐字节可复算。
+`feedback_sha256`；V11.18.0 起还含 `reasoning_effort`（主请求目标档位：Astra `medium`）。
+默认通用模式与历史记录没有该字段，旧记录的 `request_key` 逐字节可复算。发生兜底成功时，
+顶层 `reasoning_effort`/`reasoning_config` 与成功 attempts 条目记录实际接管的 `gpt-6.2-sol`
+（`high`），`request_inputs.reasoning_effort` 仍保留原始主请求 `medium`；两层分别校验，
+不把兜底结果冒充主模型请求。
 11.11.0 起 CLI 与传输层共用 `resolve_consult_question`：材料内「本次问题」小节也进入
 `request_key` 与 journal，预登记身份与成功记录因此一致。小节标题尾部括注（如
 「本次问题（补充说明）」）与不含括注的标题等价，只剥标题、不吞正文。
@@ -369,7 +376,7 @@ V11.14.0 事件追溯扩展：`event_time` 带时区且不得晚于当前实际�
 `response_valid` 字段选择新/旧口径：新口径要求 `fallback_used` 为布尔、授权主/备用模型身份
 核实、`identity_valid` 与 `response_valid` 标记自洽且 response_valid 有原始摘要支撑；历史
 <11.14.0 或无 response_valid 记录继续按旧口径要求 `fallback_used` 严格 false、
-`requested==actual`）、推理强度与回显、原文摘要、裁定存在性、是否主模型、逐字回显是否一致、
+`requested==actual`）、推理强度与回显（按记录版本与模型钉死值）、请求输入 reasoning_effort、原文摘要、裁定存在性、是否主模型、逐字回显是否一致、
 条件问题、`candidate_freeze` 起始/结束核验与漂移，以及**重新解析记录里的原文**核对 `verdict` 与每行 `criteria`
 （id/status/evidence）是否确实由该原文推出：用 `criteria_requested`（原请求清单）重放，
 要求回显出现在原文里（`candidate-echo-not-from-reply`）、条件行覆盖原请求
@@ -457,7 +464,7 @@ python3 scripts-sync/sync_runtime.py --check
 ```
 
 - `test_sol_call.py`：零工具载荷、采样参数、材料上限、终审材料必需小节、CONSULT 判断事项与
-  路线优先级、effort 固定、模型注册表、本机路由、裁定解析与硬化、CONSULT 解析（v2 按类型必填
+  路线优先级、按模型钉死 effort（主模型 medium / 备用 high）、模型注册表、本机路由、裁定解析与硬化、CONSULT 解析（v2 按类型必填
   字段、默认通用模式、v1 回复按旧规则重放、无 `schema` 回复按 v1 兼容）、显式类型与未知类型
   拒绝、兜底判定、
   传输契约（身份/超时/无第三次尝试）、传输失败原文保全（截断与不可解析信封）、

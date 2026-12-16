@@ -43,7 +43,7 @@ def _response(text: str) -> dict:
     return {
         "id": "resp_test",
         "model": SC.DEFAULT_MODEL,
-        "reasoning": {"effort": "high", "mode": "standard"},
+        "reasoning": {"effort": "medium", "mode": "standard"},
         "status": "completed",
         "output": [{"type": "message", "status": "completed",
                     "content": [{"type": "output_text", "text": text}]}],

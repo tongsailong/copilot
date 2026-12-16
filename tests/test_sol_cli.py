@@ -80,7 +80,7 @@ def _stub_transport(text: str, model: str | None = None):
     def _transport(url, key, body, timeout):
         return {
             "id": "resp_test", "model": model or body.get("model"),
-            "reasoning": {"effort": "high", "mode": "standard"},
+            "reasoning": {"effort": (body.get("reasoning") or {}).get("effort", "medium"), "mode": "standard"},
             "status": "completed",
             "output": [{"type": "message", "status": "completed",
                         "content": [{"type": "output_text", "text": text}]}],
@@ -1267,7 +1267,7 @@ class VerifyTests(unittest.TestCase):
         def transport(url, key, body, timeout):
             return {
                 "id": "resp_test", "model": body.get("model"),
-                "reasoning": {"effort": "high", "mode": "standard"},
+                "reasoning": {"effort": (body.get("reasoning") or {}).get("effort", "medium"), "mode": "standard"},
                 "status": "completed",
                 "output": [{"type": "message", "status": "completed",
                             "content": [{"type": "output_text", "text": text}]}],
@@ -1370,7 +1370,7 @@ class VerifyTests(unittest.TestCase):
         def transport(url, key, body, timeout):
             return {
                 "id": "resp_consult", "model": body.get("model"),
-                "reasoning": {"effort": "high", "mode": "standard"},
+                "reasoning": {"effort": (body.get("reasoning") or {}).get("effort", "medium"), "mode": "standard"},
                 "status": "completed",
                 "output": [{"type": "message", "status": "completed",
                             "content": [{"type": "output_text", "text": text}]}],
@@ -1457,7 +1457,7 @@ class VerifyTests(unittest.TestCase):
         def transport(url, key, body, timeout):
             return {
                 "id": "resp_test", "model": body.get("model"),
-                "reasoning": {"effort": "high", "mode": "standard"},
+                "reasoning": {"effort": (body.get("reasoning") or {}).get("effort", "medium"), "mode": "standard"},
                 "status": "completed",
                 "output": [{"type": "message", "status": "completed",
                             "content": [{"type": "output_text", "text": text}]}],
@@ -1539,7 +1539,7 @@ class PairedPassConsumptionTests(unittest.TestCase):
         def transport(url, key, body, timeout):
             return {
                 "id": "resp_test", "model": body.get("model"),
-                "reasoning": {"effort": "high", "mode": "standard"},
+                "reasoning": {"effort": (body.get("reasoning") or {}).get("effort", "medium"), "mode": "standard"},
                 "status": "completed",
                 "output": [{"type": "message", "status": "completed",
                             "content": [{"type": "output_text", "text": text}]}],
@@ -2836,7 +2836,7 @@ class ConsultStageSemanticsTests(unittest.TestCase):
     def _envelope(self, text: str, model: str) -> dict:
         return {
             "id": "resp_probe", "model": model,
-            "reasoning": {"effort": "high", "mode": "standard"},
+            "reasoning": {"effort": "medium", "mode": "standard"},
             "status": "completed",
             "output": [{"type": "message", "status": "completed",
                         "content": [{"type": "output_text", "text": text}]}],
@@ -3267,7 +3267,8 @@ class JournalFailCloseTests(unittest.TestCase):
             materials_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
             candidate_sha256="", model=SC.resolve_model(""),
             images_sha256=SC.images_digest([]), context="", question=question,
-            criteria=None, problem_type="")
+            criteria=None, problem_type="",
+            reasoning_effort=SC.effort_for_model(SC.resolve_model("")))
 
     def _seed(self, CLI, out: str, key: str, payload) -> str:
         path = CLI.journal_path(out, key)
@@ -3877,7 +3878,7 @@ class JournalReconcileTests(unittest.TestCase):
         def transport(url, key, body, timeout):
             return {
                 "id": "resp_ok", "model": body.get("model"),
-                "reasoning": {"effort": "high", "mode": "standard"},
+                "reasoning": {"effort": (body.get("reasoning") or {}).get("effort", "medium"), "mode": "standard"},
                 "status": "completed",
                 "output": [{"type": "message", "status": "completed",
                             "content": [{"type": "output_text", "text": text}]}],

@@ -10,6 +10,24 @@
 已确认 = 当前执行依据；建议 = 尚未采纳，需要用户授权；待决 = 需要业务或授权决定。
 本文件不把建议或规划写成既成事实。
 
+## v11.18.0 新增决策（2026-12-16，Astra medium 统一与复盘效率收敛）
+
+1. **推理强度按模型钉死，不做自动路由。** 主模型 `gpt-6.3-astra` 所有正式调用统一
+   `reasoning.effort=medium`；授权备用 `gpt-6.2-sol` 保持 `high`。两者均显式
+   `reasoning.mode=standard`，构造层与传输前按模型校验，上游回显存在但不一致即拒绝消费；
+   不自动升档到 high/xhigh/max，不依赖上游默认值。Provider、Responses API、模型身份、
+   零工具单轮、备用模型与故障兜底策略不变。
+2. **请求身份与历史记录兼容。** `reasoning_effort` 进入 `request_inputs` 与 `request_key`；
+   V11.18.0 前的记录按 `copilot_version` 仍以 `high` 校验并保留原文，不被新的 medium 请求
+   复用；模型身份、回显与 `actual_effort_independently_verified=False` 的边界不变。
+3. **效率收敛落在提示词与可观测性。** REVIEW 一次给全全部适用 MUST_FIX，定向复审只核销
+   未解决项、检查修复差异与关联风险及必要新增证据，范围外只报重大安全/数据完整性风险；
+   CONSULT 输出与增量反馈只报核心判断/关键依据/决策增量，不设机械字数上限。记录补充失败
+   尝试与总耗时、journal `reasoning_effort` 及失败 `reasoning_config`，便于区分调用耗时、
+   重试/兜底与同一请求的重复处理；不新增常驻服务、独立数据库或治理层。
+4. **不做无证据重构。** V15.1.0 耗时复盘显示约 99% 墙钟在模型/工具串行循环，Copilot 调用
+   约 27%；超时 300 s 制造失败的证据不足，重试/兜底次数与强制 CONSULT/REVIEW 机制不动。
+
 ## v11.12.0 新增决策（2026-12-14，认知效率与轮次收敛）
 
 1. **CONSULT 以最小上下文启动。** 首次真实 PARTIAL 出现时，只要已有原始目标、当前主要问题、

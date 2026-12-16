@@ -227,15 +227,17 @@ Ran 90 tests in 2.34s — OK
 
 | 事实 | 证据 | 能证明什么 | 不能证明什么 |
 |---|---|---|---|
-| 出站请求固定 `effort=high` | `reasoning_evidence.request_sha256` 绑定的请求体；构造层与传输前各校验一次 | 请求确实显式携带 high，不是靠模型默认值 | 上游真的按 high 计算 |
+| 出站请求按模型钉死 `effort`（主模型 `medium`、授权备用 `high`） | `reasoning_evidence.request_sha256` 绑定的请求体；构造层与传输前各校验一次 | 请求确实显式携带对应档位，不是靠模型默认值 | 上游真的按该档位计算 |
 | 上游回显 `effort`/`mode` 一致 | `reasoning_evidence.level="request+echo"`、`upstream_echo` | 服务端接受并记录了该参数 | 上游实际推理算力或内部降级 |
-| reasoning tokens 数量 | 响应 usage | 产生了推理内容 | 档位是 high（token 数不等于档位） |
+| reasoning tokens 数量 | 响应 usage | 产生了推理内容 | 档位是 medium 或 high（token 数不等于档位） |
 
 因此 `reasoning_evidence.level="request"` 只能表述为**「请求参数已验证」**；只有
 `request+echo` 才多一条「上游回显一致」，仍不等于对上游实际算力的独立验证。
 `actual_effort_independently_verified` 恒为 `False`，任何记录或报告自报 `True` 都会失效
 （`reasoning-independent-claim-invalid`）。不得把配置声明、`build_payload` 代码行或
-reasoning tokens 当成「真实调用已按 high 执行」的证据。
+reasoning tokens 当成「真实调用已按目标档位（主模型 medium / 备用 high）执行」的证据。
+V11.18.0 前的历史 `high` 记录仍按原版本核验；不得把旧 high 证据或旧请求指纹用于新的
+medium 调用。
 
 ## 6. 历史越界的证据登记（H1）
 

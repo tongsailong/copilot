@@ -28,7 +28,7 @@ import sol_call as SC  # noqa: E402
 def reply(text: dict) -> dict:
     return {
         "id": "resp_test", "model": SC.DEFAULT_MODEL,
-        "reasoning": {"effort": "high", "mode": "standard"},
+        "reasoning": {"effort": "medium", "mode": "standard"},
         "status": "completed",
         "output": [{"type": "message", "status": "completed",
                     "content": [{"type": "output_text",
@@ -106,7 +106,8 @@ class QuestionResolutionTests(unittest.TestCase):
             materials_sha256=hashlib.sha256(materials.encode()).hexdigest(),
             candidate_sha256="", model=SC.DEFAULT_MODEL,
             images_sha256=SC.images_digest([]), context="", question=question,
-            criteria=None, problem_type="auto")
+            criteria=None, problem_type="auto",
+            reasoning_effort=SC.effort_for_model(SC.DEFAULT_MODEL))
         self.assertEqual(cli_key, result["request_key"])
         # 记录里的问题也是同一来源，不再是空串。
         self.assertEqual(result["question_text"], "缓存键为什么不失效？")
