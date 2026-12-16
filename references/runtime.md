@@ -218,7 +218,12 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
 `request_inputs` 只存指纹摘要（不存 `context`/`question` 原文），因此记录里既能重算
 `request_key`，又不把原始材料再抄一遍；CONSULT 记录在**显式指定** `--problem-type`（既非
 `auto` 也非默认 `general`）时额外包含 `problem_type` 一项，带执行反馈时另含
-`feedback_sha256`；V11.18.0 起还含 `reasoning_effort`（主请求目标档位：Astra `medium`）。
+`feedback_sha256`；V11.18.0 起还含 `reasoning_effort`（主请求目标档位：Astra `medium`）；
+V11.19.0 起带 `--prior-review` 的 REVIEW 还含 `review_context_sha256`（不带时该字段省略，
+旧记录指纹不变），记录另存压缩的 `review_context`（`schema=copilot-review-context/v1`,
+`round`, `prior`, `current_candidate_sha256`, `candidate_relation`, `dispositions`,
+`unresolved_prior_findings`, `missing_dispositions`, `history_chain`, `sha256`），`verify`
+校验其摘要、候选匹配与请求指纹绑定。
 默认通用模式与历史记录没有该字段，旧记录的 `request_key` 逐字节可复算。发生兜底成功时，
 顶层 `reasoning_effort`/`reasoning_config` 与成功 attempts 条目记录实际接管的 `gpt-6.2-sol`
 （`high`），`request_inputs.reasoning_effort` 仍保留原始主请求 `medium`；两层分别校验，

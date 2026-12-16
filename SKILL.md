@@ -1,11 +1,11 @@
 ---
 name: copilot
-description: "Copilot v11.18.0。GPT-6.3 Astra 高级问题解决顾问/按需独立评审：CONSULT 五类强制（首次真实工程 PARTIAL、复杂根因、架构/重大技术取舍、重大技术风险/实质性重大方案分歧、用户明确要求），不设认知收益门槛，既往结论不能替代；建议与评审不构成审批。普通开发、Bug 修复、UI、常规重构、性能优化、测试失败修复不因任务规模、复杂度或关键词触发。"
+description: "Copilot v11.19.0。GPT-6.3 Astra 高级问题解决顾问/按需独立评审：CONSULT 五类强制（首次真实工程 PARTIAL、复杂根因、架构/重大技术取舍、重大技术风险/实质性重大方案分歧、用户明确要求），不设认知收益门槛，既往结论不能替代；建议与评审不构成审批。REVIEW 区分范围/阻断、聚合重复根因、工具注入上轮增量上下文并给出退出建议；普通开发、Bug 修复、UI、常规重构、性能优化、测试失败修复不因任务规模、复杂度或关键词触发。"
 when_to_use: >
   ①用户明确要求「问 Copilot」「找 Copilot 咨询」「让 Copilot 挑战方案」「让 Copilot 终审」，或 ChatGPT 在用户明确委托及授权范围内转达该要求 → 加载并执行；②五类强制 CONSULT（首次真实工程 PARTIAL、复杂根因、架构设计/重大技术取舍、重大技术风险或实质性技术判断分歧、用户明确要求独立技术咨询）任一满足时发起；③用户明确要求独立评审（含 ChatGPT 在明确委托及授权范围内转达）须执行，其余由 ZCode 按审查价值按需发起；④未命中强制项、无明确要求且无按需价值时，普通开发、根因明确的 Bug 修复、常规 UI/布局/交互、常规重构、明确路径的性能优化、根因明确的测试失败修复不加载；不因规模/复杂度/关键词/阶段触发，仅提及或复述历史也不加载；ChatGPT 自主建议不构成用户明确要求。触发与免调以全局 AGENTS.md 为准。
 ---
 
-# copilot：Astra 高级问题解决顾问与按需独立评审（v11.18.0）
+# copilot：Astra 高级问题解决顾问与按需独立评审（v11.19.0）
 
 **GPT 负责想清楚，ZCode 负责做好，Copilot 负责让两者形成高效闭环。**
 
@@ -283,10 +283,27 @@ REVIEW 的 PASS / PARTIAL / BLOCKED 只是独立评审意见，也是评审范�
 定向复审只针对上一轮未解决项、实际修复差异、关联风险与必要新增证据；范围外问题仅在重大
 安全或数据完整性风险时提出，不重新展开已解决且无新证据的问题。
 
+**V11.19.0 评审收敛与根因决策**：首轮主动覆盖关键不变量、代表性失败路径与最小验证，同机制
+缺陷成组；finding 可标 `scope`（`in_scope|adjacent_risk|out_of_scope`），但它只是归类，不是
+阻断开关——当前改动回归、原目标直接依赖破坏与有证据的重大安全/隐私/数据风险仍阻断，范围外
+/可选不自动 MUST_FIX；系统性/重复缺陷用可选 `root_cause_analysis` 聚合共同根因、证据、适用
+限制与方案动作（局部修复/改设计/收窄边界/拆分）；可选 `next_step` 给退出建议
+（`stop|self_verify|targeted_rereview|rethink_approach|split_followup|user_decision`），
+建议 `targeted_rereview` 时须说明自验为何不足、下轮焦点、最小证据与停止条件。默认一次完整
+独立 REVIEW + 可选一次定向复审，其后 ZCode 自判/自验；连续两轮不收敛评估根因/范围/上下文/
+方案，第三轮起不默认推荐同一复审（重大新风险、候选实质变化、用户明确要求除外）。这是认知
+指引，不是硬门禁；PARTIAL 不自动导出再 REVIEW，真实 verdict 保留，PASS 不是交付门禁。
+`review --prior-review <record> --finding-disposition <json>` 由工具抽取上一轮最小增量上下文
+（旧候选身份/verdict/未解决 findings/处置/轮次链）注入提示词并纳入可选请求指纹
+`review_context_sha256`；旧判断不是新证据，旧候选结论不当作当前候选事实。无此参数时行为与
+旧版本一致。CONSULT 可复用 REVIEW findings/演进与执行反馈识别共同根因，但不替代首次 PARTIAL
+强制 CONSULT，也不输出第二个裁定。
+
 裁定九项（schema `copilot-sol-final-review/v2`）：`status`（`pass` / `partial` / `blocked`）；
 `review_scope`；`history`（resolved/open/unverifiable/reopened，reopened 须带新证据）；
 `candidate`；`criteria`；`findings`（`kind`=`defect|evidence_gap|process|improvement|limitation`，
-`severity`=`blocking|major|minor|info`）；`must_fix`；`recommendations`；`not_verified`；
+`severity`=`blocking|major|minor|info`，可选 `scope`）；可选 `root_cause_analysis` 与
+`next_step`；`must_fix`；`recommendations`；`not_verified`；
 `residual_risks`；`MODEL_IDENTITY`。只有 `defect` / `evidence_gap` 的 blocking/major 会把 PASS
 降为 PARTIAL 或支持 BLOCKED；`process` / `improvement` / `limitation`、minor/info 与
 `recommendations` 不阻止 PASS。PARTIAL 必须有可执行 `must_fix`。工具单向硬化（只降不升）：
@@ -376,7 +393,9 @@ python3 scripts/copilot_sol.py preflight --materials review.md \
     --candidate .copilot-sol/candidate.json --criteria criteria.json \
     [--prior-review .copilot-sol/review-*.json] [--finding-disposition disp.json]
 python3 scripts/copilot_sol.py review --materials review.md \
-    --candidate .copilot-sol/candidate.json --criteria criteria.json --out .copilot-sol
+    --candidate .copilot-sol/candidate.json --criteria criteria.json \
+    [--prior-review .copilot-sol/review-*.json] [--finding-disposition disp.json] \
+    --out .copilot-sol
 
 # 条件 / 记录核验 / 配置自检（均不联网）
 python3 scripts/copilot_sol.py criteria [--contract v113] [--file criteria.json --json]
@@ -400,7 +419,10 @@ python3 scripts/copilot_sol.py doctor
 成功与失败记录均带 `runtime_source`（`installed_runtime` / `workspace_source` /
 `test_fixture`）与 `runtime_script_sha256`（实际执行脚本字节 SHA-256，不保存绝对路径）；
 同一版本不同脚本可区分，历史记录无这两个字段仍兼容复核。
-`request_inputs` 存请求摘要而不抄材料正文，可选含 `problem_type`、`feedback_sha256` 与 `reasoning_effort`（V11.18.0 起纳入请求指纹，避免历史 high 请求被 medium 调用错误复用）；
+`request_inputs` 存请求摘要而不抄材料正文，可选含 `problem_type`、`feedback_sha256`、
+`reasoning_effort`（V11.18.0 起纳入请求指纹，避免历史 high 请求被 medium 调用错误复用）与
+`review_context_sha256`（V11.19.0，带 `--prior-review` 时纳入请求指纹；不带时旧指纹不变）；
+REVIEW 记录可选保存 `review_context` 压缩上下文与摘要，`verify` 会核验摘要与候选绑定；
 带反馈的 CONSULT 记录另有 `feedback`（父记录 `request_key`/`reply_sha256`、反馈摘要、
 文件引用），不复制原文。历史记录逐字保留，`verify` 按实际 schema 重放。
 

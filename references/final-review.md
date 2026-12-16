@@ -176,6 +176,13 @@ V11.14.0 起 preflight 额外做**离线自足性检查**（均可本地发现�
   与证据；`open`/`reopened` 必须有新增证据；存在未解决 Finding 时材料需说明本次新增证据与
   希望改变的判断/决策。材料字节与上一轮完全相同应复用旧记录、阻断重复付费；同一候选已有
   有效 PASS 时默认阻断，只有 `--force --reason "..."` 说明用户明确要求或重大新风险时才重开。
+  **V11.19.0 起 `review` 也接受同一对参数**：工具校验 prior 记录有效性、处置字段与引用，
+  构建压缩的 `copilot-review-context/v1`（上一轮身份/verdict/findings/must_fix/根因/next_step/
+  剩余风险、调用方处置、旧新候选关系、轮次与最多 4 条演进链）并注入提示词；旧判断标注为
+  “不是新证据”，旧候选结论不当作当前候选事实；上下文摘要进入可选请求指纹
+  `review_context_sha256`，记录保存 `review_context` 并由 `verify` 核验摘要与候选。不传参数
+  时请求身份与旧版本一致；缺处置只标注，不伪造验证；`--finding-disposition` 不能脱离
+  `--prior-review` 使用。
   **O12 可选价值证据链**：对重大 Finding/重要决策/实际工程变化，可在 disposition 条目中复用
   可选字段 `evidence`（原始证据）、`decision`（`ADOPTED`/`MODIFIED`/`REJECTED`）、`reason`、`change_evidence`、
   `verification_status`（`passed`/`failed`/`not_verified`/`not_run`）、`verification_evidence`、
@@ -198,6 +205,23 @@ V11.14.0 起 preflight 额外做**离线自足性检查**（均可本地发现�
 日志、无关测试名不触发重新评审。定向复审材料聚焦上一轮未解决项、实际修复差异、关联风险
 与必要新增证据；范围外问题仅在重大安全或数据完整性风险时提出，不重新展开已解决且无新
 证据的问题。
+
+**V11.19.0 范围/根因/退出协议（最小可选字段，旧回复兼容）**：
+- `scope`（finding 可选）：`in_scope|adjacent_risk|out_of_scope`，只用于归类；阻断仍按
+  block/major 的 `defect`/`evidence_gap`，out_of_scope 不会降低当前改动回归、原目标直接依赖
+  破坏或有证据重大安全/隐私/数据风险的阻断效力；范围外/可选不自动 MUST_FIX。
+- `root_cause_analysis`（顶层可选数组）：同机制重复或局部修复引出邻接边界时聚合共同根因：
+  `cause`、`related_findings`（必须引用本次 findings）、`evidence` 必填，可选适用限制、系统
+  局限、局部修补收益成本、`recommended_action`（局部修复/改设计/收窄边界/定义边界/拆分）、
+  理由与最小验证。引用不存在或缺少依据拒绝消费（`cognition_root_cause_invalid`）。
+- `next_step`（顶层可选对象）：`action` 取 `stop|self_verify|targeted_rereview|rethink_approach|
+  split_followup|user_decision`，`reason` 必填；`targeted_rereview` 必须说明
+  `why_self_verify_insufficient`、`rereview_focus`、`minimal_evidence`、`stop_condition`
+  （`cognition_next_step_invalid`）。PARTIAL 不自动导出再 REVIEW；真实 verdict 保持不变。
+- 循环指引（仅认知指引，无硬门禁/阻断器）：默认一次完整独立 REVIEW + 可选一次定向复审，其后
+  ZCode 自判/自验；连续两轮不收敛先评估共同根因、范围扩张、上下文、材料有效性、修复方案与
+  自验收准备，第三轮起不默认推荐同一复审；重大新风险、候选实质变化或用户明确要求可继续并
+  说明价值与停止条件。工具只传递轮次/演进链，不拦截调用、不自动调度或重试。
 
 ### 2.2 视觉评审与 CONSULT 同一准入
 
