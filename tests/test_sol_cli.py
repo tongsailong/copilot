@@ -106,7 +106,8 @@ def _consult_transport(SC, reply_obj: dict | None = None, *,
 
     def _fallback_transport(url, key, body, timeout):
         # 首轮返回错误的模型身份，触发可归因的模型级兜底；第二轮才是授权备用。
-        model = SC.FALLBACK_MODEL
+        model = ("gpt-other" if body.get("model") == SC.DEFAULT_MODEL
+                 else SC.FALLBACK_MODELS[0])
         return _stub_transport(reply, model=model)(url, key, body, timeout)
 
     return _fallback_transport
@@ -1912,7 +1913,14 @@ class CommandTests(unittest.TestCase):
         self.assertIn(proc.returncode, (0, 2))
         data = json.loads(proc.stdout)
         self.assertEqual(data["schema"], "copilot-sol-doctor/v1")
-        self.assertEqual(data["default_model"], "gpt-6.3-astra")
+        self.assertEqual(data["default_model"], "gpt-6.3-astra-medium")
+        self.assertEqual(data["default_effort"], "medium")
+        self.assertEqual(data["fallback_models"],
+                         ["gpt-6.3-astra", "gpt-6.2-sol"])
+        self.assertEqual(data["fallback_efforts"], ["medium", "high"])
+        self.assertEqual(data["max_model_attempts"], 3)
+        self.assertEqual(data["model_aliases"],
+                         {"gpt-6.3-astra-medium": "gpt-6.3-astra"})
         self.assertIn("credentials_present", data)
 
     def test_evidence_command(self):
@@ -2344,6 +2352,45 @@ class FailureRecordTests(unittest.TestCase):
         self.assertEqual(record["reply_sha256"], exc.reply_sha256)
         self.assertEqual(record["actual_model"], "gpt-6.2-sol")
         self.assertNotIn("verdict", record)
+
+    def test_failure_record_three_tier_attempt_order_and_tier(self):
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import copilot_sol as CS
+            import sol_call as SC
+        finally:
+            sys.path.pop(0)
+        exc = SC.CognitionTimeoutError("cognition_timeout", "全部失败")
+        exc.attempts = [
+            {"attempt_index": 1, "fallback_tier": 0,
+             "model": SC.DEFAULT_MODEL, "ok": False,
+             "reasoning_effort": "medium"},
+            {"attempt_index": 2, "fallback_tier": 1,
+             "model": SC.ASTRA_MODEL, "ok": False,
+             "reasoning_effort": "medium"},
+            {"attempt_index": 3, "fallback_tier": 2,
+             "model": SC.LEGACY_PRIMARY_MODEL, "ok": False,
+             "reasoning_effort": "high"},
+        ]
+        exc.model_resolved = ""
+        exc.fallback_tier = 2
+        with tempfile.TemporaryDirectory() as tmp:
+            path = CS.write_failure(tmp, mode="CONSULT", exc=exc,
+                                    materials="材料", candidate=None,
+                                    model=SC.DEFAULT_MODEL)
+            with open(path, encoding="utf-8") as fh:
+                record = json.load(fh)
+        self.assertFalse(record["ok"])
+        self.assertTrue(record["fallback_used"])
+        self.assertEqual(record["fallback_tier"], 2)
+        self.assertEqual(record["fallback_model"], SC.LEGACY_PRIMARY_MODEL)
+        self.assertEqual(record["attempts_count"], 3)
+        self.assertEqual(record["model_attempt_order"],
+                         [SC.DEFAULT_MODEL, SC.ASTRA_MODEL,
+                          SC.LEGACY_PRIMARY_MODEL])
+        self.assertTrue(all(item["ok"] is False for item in record["attempts"]))
+        self.assertNotIn("verdict", record)
+        self.assertNotIn("ruling_valid", record)
 
 
 class CriteriaOwnershipLoadingTests(unittest.TestCase):

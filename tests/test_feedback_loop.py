@@ -169,15 +169,15 @@ class PriorConsultTests(unittest.TestCase):
         record = dict(
             PRIOR_RECORD,
             fallback_used=True,
-            actual_model=SC.FALLBACK_MODEL,
+            actual_model=SC.FALLBACK_MODELS[0],
             identity_valid=True,
             response_valid=True,
-            copilot_version="11.14.0",
+            copilot_version="12.1.0",
             attempts=[{"model": SC.DEFAULT_MODEL, "ok": False},
-                      {"model": SC.FALLBACK_MODEL, "ok": True,
-                       "model_resolved": SC.FALLBACK_MODEL}])
+                      {"model": SC.FALLBACK_MODELS[0], "ok": True,
+                       "model_resolved": SC.FALLBACK_MODELS[0]}])
         prior = SC.extract_prior_consult(record)
-        self.assertEqual(prior["actual_model"], SC.FALLBACK_MODEL)
+        self.assertEqual(prior["actual_model"], SC.FALLBACK_MODELS[0])
         self.assertEqual(prior["request_key"], "rk_prior")
 
     def test_rejects_unauthorized_or_response_invalid_fallback(self):

@@ -29,16 +29,24 @@
 Provider  : codex（固定）
 Base URL  : http://127.0.0.1:8317/v1（本机 CPA；非该地址直接拒绝）
 Endpoint  : POST /responses（OpenAI Responses API）
-模型      : gpt-6.3-astra（默认，CONSULT / REVIEW 的请求模型）
-             gpt-6.2-sol（正式授权的备用模型，仅在已发起主模型调用可归因故障时单次 fallback 接管；
-             显式请求它做正式调用会被拒绝；成功接管且核实通过的结果有效，不冒充主模型）
-推理      : reasoning.effort 按模型钉死：gpt-6.3-astra = "medium"，gpt-6.2-sol = "high"
+模型      : 有序三级正式模型路由（V12.1.0，所有 CONSULT / CHALLENGE / REVIEW 正式路径统一）：
+             0 默认主模型：gpt-6.3-astra-medium
+             1 第一备用  ：gpt-6.3-astra
+             2 第二备用  ：gpt-6.2-sol
+             备用均为正式授权模型，仅当前一级发生可归因故障时按序接管（每级最多一次，
+             成功即停）；显式请求任一备用模型做正式调用会在发送前被拒绝；
+             成功接管且核实通过的结果有效，不冒充主模型。
+             CPA 已确认 gpt-6.3-astra-medium 是 gpt-6.3-astra 的别名（payload override 固定
+             effort=medium），上游回显允许本名或 canonical gpt-6.3-astra；
+             严格白名单 MODEL_ALIASES 之外的回显仍判身份不符。
+推理      : reasoning.effort 按模型钉死：gpt-6.3-astra-medium = "medium"，
+             gpt-6.3-astra = "medium"，gpt-6.2-sol = "high"
             （出站请求显式携带；构造层、最终序列化层、传输前各校验一次）
             reasoning.mode = "standard"（固定期望值，不可降级；未显式序列化时记录为 null，
             不把默认值冒充为已发送字段）
 工具      : 不发送 tools/functions；tool_choice = "none"
 采样参数  : 禁止 temperature / top_p / logprobs / 惩罚项等
-请求数    : 1 次（+ 至多 1 次可归因故障的兜底接管）
+请求数    : 1 次（+ 至多 2 级备用各 1 次，共最多 3 次尝试；仅可归因故障触发）
 超时      : 默认 300 s（socket 读超时，不是总时长上限）
 输出上限  : 默认 24000 tokens
 凭据      : CUSTOM_127_API_KEY 环境变量，或 ~/.zcode/v2/provider_config.json；
@@ -50,7 +58,7 @@ Endpoint  : POST /responses（OpenAI Responses API）
 （实际发送字节）；三者不一致在发送前以 `cognition_reasoning_serialization_mismatch`
 失败关闭。`echo_state` 另记上游回显结果（`matched` / `mismatch` / `missing`），
 `anomalies` 记录不一致项；回显缺失不拒绝消费，但只按 `reasoning_evidence.level="request"`
-记录。默认参数与兜底尝试按目标模型显式携带对应 effort（主模型 medium、备用 sol high），
+记录。默认参数与回退尝试按目标模型显式携带对应 effort（两级 Astra 均 medium、sol high），
 不依赖模型目录默认值，也不因省略参数而冒充“已证明相应档位”。
 
 硬失败（发送前拒绝）：非本机 CPA 地址、注册表外模型、CONSULT/REVIEW 请求非主模型
@@ -80,26 +88,30 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
 
 | 检查 | 不符时 |
 |---|---|
-| `model` 等于请求模型 | 身份不符 → 可兜底一次；兜底仍不符则失败 |
-| `reasoning.effort` / `reasoning.mode` 存在时 | 必须分别等于目标模型钉死值（主模型 `medium`、备用 `high`） / `standard`，否则拒绝（`cognition_reasoning_effort_mismatch` / `_mode_mismatch`） |
+| `model` 等于请求模型或其严格白名单 canonical 别名（仅 `gpt-6.3-astra-medium` → `gpt-6.3-astra`） | 身份不符 → 按有序回退链尝试下一级；全部不符则失败 |
+| `reasoning.effort` / `reasoning.mode` 存在时 | 必须分别等于目标模型钉死值（`gpt-6.3-astra-medium`/`gpt-6.3-astra` 为 `medium`，`gpt-6.2-sol` 为 `high`） / `standard`，否则拒绝（`cognition_reasoning_effort_mismatch` / `_mode_mismatch`） |
 | 两字段缺失（上游不回显） | 不拒绝消费，但记录为 `reasoning_evidence.level="request"`：只证明请求携带对应模型档位 |
 | 存在工具调用 / 非预期输出项 | 拒绝（零工具契约） |
 | 文本非空且可解析 | 解析失败不编造裁定 |
 
 **推理强度证据分层**（`reasoning_evidence`）：`level="request"` 表示
-出站 body 显式携带目标模型钉死值（主模型 `effort=medium`、备用 `effort=high`）并由 `request_sha256` 绑定；`level="request+echo"`
+出站 body 显式携带目标模型钉死值（`gpt-6.3-astra-medium`/`gpt-6.3-astra` 为 `effort=medium`，`gpt-6.2-sol` 为 `effort=high`）并由 `request_sha256` 绑定；`level="request+echo"`
 表示上游还回显了 effort/mode 且一致。回显只证明服务端接受并记录了该参数，**不是对实际
 推理算力的独立验证**；reasoning tokens 也不单独证明档位。因此
 `actual_effort_independently_verified` 恒为 `False`，记录自报 `True` 时
 `record_problem` 判 `reasoning-independent-claim-invalid`。V11.18.0 起新记录按版本要求
-`medium`（备用 `high`）并校验 `request_inputs.reasoning_effort`；V11.18.0 前的历史 `high`
+`medium`（`gpt-6.2-sol` 备用 `high`）并校验 `request_inputs.reasoning_effort`；V11.18.0 前的历史 `high`
 记录按原版本继续验证，既不改写也不被新请求复用。旧记录没有 `reasoning_evidence` 且无回显
 时仍按 `reasoning-echo-missing` 失败关闭。
 
-`actual_model` 取上游回显的模型名，`requested_model` 取本次请求的模型名。有效模型身份由
-`authorized_model_identity` 判定：未 fallback 时要求 `requested == actual` 且属于授权模型；
-授权 fallback 时要求 `requested=gpt-6.3-astra`、`actual=gpt-6.2-sol` 且 attempts 可证主模型
-失败与备用模型成功回显一致。`fallback_used=true` 不自动判身份无效。V11.14.0 另以
+`actual_model` 取上游回显的模型名，`requested_model` 取本次初始请求的模型名。有效模型身份由
+`authorized_model_identity(..., record_version=...)` 判定：未 fallback 时要求 `actual` 属于
+`allowed_response_models(requested)`（本名或严格白名单 canonical 别名）且属于授权模型；
+授权 fallback 时要求请求的是该版本允许回退的主模型、`actual` 属于对应级授权链（V12.1.0+
+`gpt-6.3-astra-medium` 允许 `gpt-6.3-astra` 与 `gpt-6.2-sol`；11.8–12.0 `gpt-6.3-astra` 只允许
+`gpt-6.2-sol`），attempts 必须恰有一个成功行且回显一致、存在主模型失败行、尝试序列恰好是
+`[requested] + chain[:success+1]`；V12.1.0+ fallback 记录缺 attempts 报 `fallback-attempt-missing`。
+`fallback_used=true` 不自动判身份无效。V11.14.0 另以
 `response_valid` 标记上游成功、原始回复非空、`reply_sha256` 与原文一致且身份有效。
 
 `reply_sha256` 按**收到的原始字节**计算（先不 strip）；`reply_normalized_sha256` 是 strip 后
@@ -119,22 +131,32 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
 两种非 `upstream_text` 形态都带 `request_attempted=true` 与 `send_observed`，不会因为解析失败
 把「发没发出去」也丢掉。
 
-## 4. 兜底策略
+## 4. 回退策略
 
-- 只在 `fallback_model(requested)` 非空（即请求的是默认模型）且失败可归因时才允许。
-- 允许的失败类：上游过载 / 流超时 / 5xx / 客户端超时 / 网络错误 / 响应不完整 /
+- 有序三级路由：`gpt-6.3-astra-medium`（`medium`）→ `gpt-6.3-astra`（`medium`）→
+  `gpt-6.2-sol`（`high`）。只在 `fallback_models(requested)` 非空（即请求的是默认主模型）且
+  当前一级失败可归因时才允许调用下一级；每级最多一次，任一级成功且通过全部有效性校验后立即
+  停止，不循环、不再尝试后续备用。
+- 允许的失败类（沿用既有分类）：上游过载 / 流超时 / 5xx / 客户端超时 / 网络错误 / 响应不完整 /
   模型身份不符；429 仅当上游码为 `model_cooldown`（模型级限流）。
 - 不允许：认证失败、凭据冷却、请求构造类 4xx、账户额度/支付问题、无法归因的 429、
-  解析/质量问题。
-- 兜底最多 1 次，使用**同一材料、同一问题、同一强度、零工具**；不再换第三个模型，
-  不换 Provider，不写默认模型。
-- 授权备用模型 fallback 成功接管且身份/响应/候选绑定核实通过时，记录
-  `fallback_used=true`、`actual_model=gpt-6.2-sol`、`identity_valid=true`、
-  `response_valid=true`、`ruling_valid=true`，是有效结果：CONSULT 退出 0、REVIEW 可有效裁定，
-  可用于 context / feedback / prior-consult 与 ZCode 采纳/修改/拒绝；不得因 fallback 默认
-  重调主模型，也不冒充 Astra（报告保留 requested/actual/fallback 并注明授权备用模型接管）。
-  真正无效仅限身份无法核实/未授权、关联错误、响应损坏/不完整、候选不一致、必要 REVIEW 条件
-  不满足或上游失败无有效响应。`COPILOT_SOL_FALLBACK=off` 可整体关闭兜底。
+  解析/质量问题；业务判断 PARTIAL、评审不通过、证据不足等正常有效结果不是故障，不触发回退。
+  `fallback_decision(exc)` 对每一级失败独立判定，不允许的回退会终止并保留该失败。
+- 回退尝试使用**同一材料、同一问题、零工具**，每级按目标模型钉死值携带 effort
+  （`gpt-6.3-astra-medium`/`gpt-6.3-astra`=`medium`，`gpt-6.2-sol`=`high`）；不换 Provider、
+  不改写默认模型配置，不绕过身份/参数/候选绑定/候选冻结等安全约束。
+- 两级备用模型成功接管且身份/响应/候选绑定核实通过时，记录 `fallback_used=true`、
+  `fallback_tier`（1=第一备用、2=第二备用）、`fallback_model`、`actual_model`、
+  `requested_effort`、`model_attempt_order` 与逐次 `attempts`（含 `attempt_index`、
+  `fallback_tier`、`model`、`reasoning_effort`、`fallback_reason`、`fallback_decision`），
+  `identity_valid=true`、`response_valid=true`、`ruling_valid=true`，是有效结果：CONSULT 退出 0、
+  REVIEW 可有效裁定，可用于 context / feedback / prior-consult 与 ZCode 采纳/修改/拒绝；
+  不得因 fallback 默认重调主模型，也不冒充主模型。
+- 全部失败时按最后/最外层失败记录 `ok=false`、`attempts`、`attempts_count`、
+  `model_attempt_order`、`fallback_tier`、`fallback_model` 与各次原因，无 `verdict`、无虚假成功。
+  真正无效仅限未授权/越序/缺尝试证据的回退、身份无法核实、关联错误、响应损坏/不完整、
+  候选不一致、必要 REVIEW 条件不满足或上游失败无有效响应。
+  `COPILOT_SOL_FALLBACK=off` 可整体关闭回退。
 
 ## 5. 退出码
 
@@ -162,10 +184,15 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
   "schema_version": "copilot-sol/v1",
   "mode": "REVIEW",
   "ok": true,
-  "requested_model": "gpt-6.3-astra",
+  "requested_model": "gpt-6.3-astra-medium",
   "actual_model": "gpt-6.3-astra",
+  "requested_effort": "medium",
   "fallback_used": false,
+  "fallback_model": "",
+  "fallback_tier": 0,
   "fallback_reason": "",
+  "model_attempt_order": ["gpt-6.3-astra-medium"],
+  "configured_fallback_models": ["gpt-6.3-astra", "gpt-6.2-sol"],
   "identity_valid": true,
   "binding_problems": [],
   "ruling_valid": true,
@@ -188,21 +215,25 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
   "materials_sha256": "<sha256>",
   "prompt_sha256": "<sha256>",
   "request_inputs": {"mode": "REVIEW", "materials_sha256": "<sha256>",
-                     "candidate_sha256": "<sha256>", "model": "gpt-6.3-astra",
+                     "candidate_sha256": "<sha256>", "model": "gpt-6.3-astra-medium",
                      "images_sha256": "<sha256>", "context_sha256": "<sha256>",
                      "question_sha256": "<sha256>", "criteria_sha256": "<sha256>"},
   "request_key": "<完整请求指纹>",
   "reply_source": "upstream_text",
-  "copilot_version": "11.12.0",
-  "model_identity": {"requested_model": "gpt-6.3-astra",
+  "copilot_version": "12.1.0",
+  "model_identity": {"requested_model": "gpt-6.3-astra-medium",
                      "actual_model": "gpt-6.3-astra",
                      "fallback_used": false, "identity_valid": true,
                      "response_valid": true,
                      "reply_sha256": "<sha256>"},
-  "attempts": [{"model": "gpt-6.3-astra", "ok": true, "latency_ms": 12345,
+  "attempts": [{"attempt_index": 1, "fallback_tier": 0,
+                "model": "gpt-6.3-astra-medium", "model_alias": "gpt-6.3-astra",
+                "ok": true, "latency_ms": 12345,
                 "request_attempted": true, "send_observed": "response_received",
                 "model_resolved": "gpt-6.3-astra", "reply_sha256": "<sha256>",
-                "reply_chars": 1234, "reply_source": "upstream_text"}],
+                "reply_chars": 1234, "reply_source": "upstream_text",
+                "reasoning_effort": "medium", "fallback_reason": "",
+                "fallback_decision": {"allow": false, "reason": ""}}],
   "attempts_count": 1,
   "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
   "response_id": "...",
@@ -227,7 +258,10 @@ V11.19.0 起带 `--prior-review` 的 REVIEW 还含 `review_context_sha256`（不
 默认通用模式与历史记录没有该字段，旧记录的 `request_key` 逐字节可复算。发生兜底成功时，
 顶层 `reasoning_effort`/`reasoning_config` 与成功 attempts 条目记录实际接管的 `gpt-6.2-sol`
 （`high`），`request_inputs.reasoning_effort` 仍保留原始主请求 `medium`；两层分别校验，
-不把兜底结果冒充主模型请求。
+不把回退结果冒充主模型请求。回退成功时顶层另记 `fallback_tier`/`fallback_model`/
+`model_attempt_order`（如 `["gpt-6.3-astra-medium","gpt-6.3-astra"]` 或
+`["gpt-6.3-astra-medium","gpt-6.3-astra","gpt-6.2-sol"]`），失败时也保留完整尝试列表、
+`attempts_count` 与 `model_attempt_order`。
 11.11.0 起 CLI 与传输层共用 `resolve_consult_question`：材料内「本次问题」小节也进入
 `request_key` 与 journal，预登记身份与成功记录因此一致。小节标题尾部括注（如
 「本次问题（补充说明）」）与不含括注的标题等价，只剥标题、不吞正文。
@@ -278,8 +312,10 @@ V12.0.0 起 `consult --prior-review` 保存 `consult_prior_review`（`schema=cop
 `verify` 重放时按原文实际 schema 判断字段集，不会把 v1 原文当缺项。自 v11.8.0 起记录同时带中性
 `model_identity` 块；报告层的 `MODEL_IDENTITY` 是对 `requested_model` / `actual_model` /
 `fallback_used` / `reply_sha256` 四字段的组合展示。历史记录的 `SOL_IDENTITY` 按旧名继续读取，
-不因字段名变化被判无效；主模型检查按记录的 `copilot_version` 选择当时主模型，版本缺失时
-`gpt-6.3-astra` 与 `gpt-6.2-sol` 都接受。
+不因字段名变化被判无效；主模型检查按记录的 `copilot_version` 选择当时主模型
+（>=12.1.0 为 `gpt-6.3-astra-medium`，11.8–12.0 为 `gpt-6.3-astra`，更早为 `gpt-6.2-sol`；
+版本缺失时三种已登记模型按兼容规则接受），授权回退链同样按版本判定，旧记录不改写并按原
+版本继续可验证。
 
 同名 `.md` 是给人看的摘要：模式、模型与身份、候选、裁定、条件表、发现、原始回复。
 
@@ -433,7 +469,9 @@ REVIEW 记录还要过请求指纹关：缺 `request_inputs` 报 `request-finger
 python3 scripts/copilot_sol.py doctor
 ```
 
-输出 `copilot-sol-doctor/v1`：provider、默认/可选/兜底模型、reasoning、base_url、
+输出 `copilot-sol-doctor/v1`：provider、默认/可选/两级备用模型（`models`/`default_model`/
+`default_effort`/`fallback_models`/`fallback_efforts`/`max_model_attempts`/`model_aliases`/
+`primary_model_history`）、reasoning、base_url、
 `credentials_present`（布尔，不输出凭据本身）、provider 配置文件是否存在、`ok`。
 它不联网、不读取凭据内容、不回显任何密钥。
 
@@ -490,14 +528,14 @@ python3 scripts-sync/sync_runtime.py --check
 ```
 
 - `test_sol_call.py`：零工具载荷、采样参数、材料上限、终审材料必需小节、CONSULT 判断事项与
-  路线优先级、按模型钉死 effort（主模型 medium / 备用 high）、模型注册表、本机路由、裁定解析与硬化、CONSULT 解析（v2 按类型必填
+  路线优先级、按模型钉死 effort（`gpt-6.3-astra-medium`/`gpt-6.3-astra` medium、`gpt-6.2-sol` high）、模型注册表与严格别名白名单、三级回退链与失败记录字段、本机路由、裁定解析与硬化、CONSULT 解析（v2 按类型必填
   字段、默认通用模式、v1 回复按旧规则重放、无 `schema` 回复按 v1 兼容）、显式类型与未知类型
   拒绝、兜底判定、
-  传输契约（身份/超时/无第三次尝试）、传输失败原文保全（截断与不可解析信封）、
+  传输契约（身份/超时/三级尝试与成功即停/全失败不循环）、传输失败原文保全（截断与不可解析信封）、
   候选绑定、记录核验与请求指纹重算、`core.fileMode=false` 模式别名与子模块
   一致性（未暂存指针移动、`ignore=all` 隐藏的指针/脏工作区、目录缺失、未初始化、
   子模块内部暂存/未暂存/未跟踪/隐藏改动与嵌套 gitlink）。
-- `test_collaboration_policy.py`：版本 11.12.0、触发矩阵与 250 字符清单窗口、V113 合同编号/摘要/漂移与 C1–C10 逐字对照、
+- `test_collaboration_policy.py`：版本 12.1.0、触发矩阵与 250 字符清单窗口、V113 合同编号/摘要/漂移与 C1–C10 逐字对照、
   两份合同不得混用、自定义 `C1..Cn` 条件文件不被当历史合同校验、显式 `--criteria original`
   仍逐字校验、`--criteria v113` 与 `criteria --contract v113`、默认通用模式不做关键词
   分类、显式类型仍生效、各类型正向/负向校验、架构不强制备选、比较判定只用于历史重放、
@@ -523,7 +561,7 @@ python3 scripts-sync/sync_runtime.py --check
   子模块内部状态（脏工作区、暂存删除、未跟踪/忽略产物、隐藏标志、稀疏检出、
   嵌套 gitlink 与深度上限）、符号链接目标串绑定、CRLF 过滤器与 `core.fileMode=false`
   不误判。
-- `test_sol_cli.py`：失败不产生裁定、失败记录保留兜底与原文、缺候选被拒、未知模型被拒、
+- `test_sol_cli.py`：失败不产生裁定、失败记录保留回退路径与原文、缺候选被拒、未知模型被拒、
   CONSULT 身份无效退出 9、CONSULT 优先级渲染、verify 三态（含 `record:no-candidate`）、
   旧候选发送前被拒、视觉问题无图拒绝与文字降级留证、授权 fallback CONSULT 有效退出 0，未授权 fallback 退出 9、调用期间候选漂移
   判无效、图片完整性、doctor、evidence、无 Dot 依赖、分发集合恰为 Copilot 分发层。

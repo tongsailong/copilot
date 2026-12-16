@@ -822,6 +822,16 @@ class ReuseTests(unittest.TestCase):
             self.assertEqual(SC.record_problem(current), [])
             legacy = copy.deepcopy(current)
             legacy["copilot_version"] = "11.17.3"
+            # V12.1.0 前主模型是 gpt-6.3-astra（非新别名）。
+            legacy["requested_model"] = SC.ASTRA_MODEL
+            legacy["actual_model"] = SC.ASTRA_MODEL
+            legacy["request_inputs"]["model"] = SC.ASTRA_MODEL
+            legacy["model_identity"]["requested_model"] = SC.ASTRA_MODEL
+            legacy["model_identity"]["actual_model"] = SC.ASTRA_MODEL
+            for item in legacy.get("attempts") or []:
+                if isinstance(item, dict):
+                    item["model"] = SC.ASTRA_MODEL
+                    item["model_resolved"] = SC.ASTRA_MODEL
             legacy["reasoning_effort"] = "high"
             if isinstance(legacy.get("reasoning_resolved"), dict):
                 legacy["reasoning_resolved"] = {

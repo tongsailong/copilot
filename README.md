@@ -27,7 +27,7 @@ CONSULT——不需要用户批准，咨询不是审批；收到建议后自行�
 | **用户** | **产品方向**、目标、优先级、重大取舍、**全部操作授权**、最终业务接受 | Copilot 的 PASS 不产生任何授权 |
 | **ChatGPT（用户侧）** | 在用户确定的产品方向内，负责产品与市场研究、目标/业务规则/完成条件定义、方案与风险判断、传达用户已授予的授权，并按 PRODUCT ACCEPTANCE 七项做产品验收 | Copilot 不重新定义目标、不改写条件；不自行改变产品方向；不冒充工程执行者 |
 | **ZCode 主代理** | **唯一工程执行者与技术决策主体**：自主整体规划、连续执行、调查、方案、实现、构建、测试、修复、验证、交付；首次确认真实工程 PARTIAL 时按全局规则强制发起一次 Copilot CONSULT（既往结论不能替代） | 不擅自改变产品目标或授权范围；普通任务自主验证并整理工作回报 |
-| **Copilot（`gpt-6.3-astra`）** | 按需 CONSULT（含 CHALLENGE）建议与可选 FINAL REVIEW 独立评审 | 零工具、单轮；不执行、不接管技术决策、不治理；未发起即无裁定 |
+| **Copilot（默认 `gpt-6.3-astra-medium`，两级授权备用）** | 按需 CONSULT（含 CHALLENGE）建议与可选 FINAL REVIEW 独立评审 | 零工具、单轮；不执行、不接管技术决策、不治理；未发起即无裁定 |
 
 三条不可混淆的边界：
 
@@ -66,10 +66,16 @@ python3 ~/.zcode/skills/copilot/scripts/copilot_sol.py verify \
 ## 运行环境
 
 - **Python 3.10+**（开发与验证环境 3.12；CI 矩阵 **3.10 / 3.12**）。**仅用标准库**，无第三方依赖。
-- **Copilot 通道（可选）**：本机 OpenAI 兼容端点 `http://127.0.0.1:8317/v1`（Responses API），
-  主认知模型 `gpt-6.3-astra`，`gpt-6.2-sol` 仅作唯一单次兜底目标（不可显式指定，也不是独立协作角色）；
-  凭据来自 `CUSTOM_127_API_KEY` 或 `~/.zcode/v2/provider_config.json`。非本机地址一律拒绝。
-  没有该环境时 `doctor` 会如实报告，`consult` / `review` 明确失败而不会伪造结论。
+- **Copilot 通道（可选）**：本机 OpenAI 兼容端点 `http://127.0.0.1:8317/v1`（Responses API）。
+  V12.1.0 起所有正式调用路径统一为有序三级模型路由：默认主模型 `gpt-6.3-astra-medium`
+  （`reasoning.effort=medium`），第一备用 `gpt-6.3-astra`（`medium`），第二备用 `gpt-6.2-sol`
+  （`high`）。仅当前一级发生可明确归因的模型级/传输级故障时才调用下一级，每级最多一次；
+  两级备用都是正式授权来源（不可作为正式调用的显式请求模型），成功接管且核实通过的结果有效。
+  CPA 已确认 `gpt-6.3-astra-medium` 是 `gpt-6.3-astra` 的别名，上游可能回显 canonical 名；
+  只接受严格白名单别名。`gpt-6.3-astra-medium` 与 `gpt-6.3-astra` 共用同一上游模型与故障域，
+  `gpt-6.2-sol` 是不同上游模型但仍共用本机 CPA/OAuth 账号池。凭据来自 `CUSTOM_127_API_KEY`
+  或 `~/.zcode/v2/provider_config.json`。非本机地址一律拒绝。没有该环境时 `doctor` 会如实报告，
+  `consult` / `review` 明确失败而不会伪造结论。
 
 ## 安装与同步
 
@@ -117,10 +123,11 @@ Action 固定到完整 commit SHA。
 
 - **授权**：commit、push、发布、部署、付费、生产数据与 Provider/安全策略修改都须用户明确授权；
   Copilot 命令本身不构成授权，Copilot 的 PASS 也不构成授权。
-- **不伪造**：模型身份以运行期回显与正式校验为准（主模型要求 `requested_model == actual_model`
-  且 `fallback=false`；授权备用成功接管须请求为主模型、实际为授权备用模型且身份、响应、候选
-  绑定等校验全部通过）；解析失败、截断、身份不符一律显式失败，失败记录 `ok=false` 且**不含
-  verdict**。授权备用成功结果有效并标注实际身份，不冒充 Astra。
+- **不伪造**：模型身份以运行期回显与正式校验为准（主模型直接成功要求未 fallback 且回显为请求
+  模型或其严格白名单 canonical 别名；授权备用成功接管须请求为主模型、实际为对应级授权备用
+  模型、尝试序列齐全且身份、响应、候选绑定等校验全部通过）；解析失败、截断、身份不符一律
+  显式失败，失败记录 `ok=false` 且**不含 verdict**。授权备用成功结果有效并标注实际身份与
+  回退层级，不冒充主模型。
 - **不沿用旧结论**：REVIEW 绑定 `candidate_sha256` 并要求模型逐字回显；`verify` 按记录里的候选
   重新采集现场（含 APK 与显式证据文件）并报 `candidate-changed` / `materials-changed`，同时
   重新解析原文核对 `verdict` / `criteria` 确实来自该原文。
@@ -132,11 +139,14 @@ Action 固定到完整 commit SHA。
 - **只提供能力，不做治理**：没有任务台账、没有状态机、没有计划器、没有门禁、没有自动提醒、没有
   浏览器桥。需要任务管理时用 ZCode 自身与用户约定，Copilot 不提供。
 - **Copilot 零工具**：材料是它认知的上限。材料不完整时结论会失真，需补材料重问。
-- **授权兜底可用且如实标注**：可归因的模型级/传输级故障允许 `gpt-6.2-sol` 单次接管；成功接管
-  且身份、响应、候选绑定等全项校验通过时结果有效，记录 `fallback_used=true`、
-  `actual_model=gpt-6.2-sol` 并标注实际身份，不冒充 Astra、不自动重调主模型；未授权或校验
-  失败才无效。正式调用（CONSULT / REVIEW）显式指定兜底模型会在发送前被拒绝
-  （`cognition_model_not_primary`）。`COPILOT_SOL_FALLBACK=off` 可整体关闭兜底。
+- **授权兜底可用且如实标注**：可归因的模型级/传输级故障按
+  `gpt-6.3-astra-medium` → `gpt-6.3-astra` → `gpt-6.2-sol` 有序回退，每级最多一次，成功即停。
+  成功接管且身份、响应、候选绑定等全项校验通过时结果有效，记录 `fallback_used=true`、
+  `fallback_tier`、`fallback_model`、`actual_model`、`model_attempt_order` 与逐次 attempts；
+  不冒充主模型、不自动重调主模型；未授权、越序、缺尝试证据或校验失败才无效。业务判断
+  PARTIAL、评审不通过、证据不足等正常有效回复不触发回退。正式调用（CONSULT / REVIEW）显式
+  指定备用模型会在发送前被拒绝（`cognition_model_not_primary`）。
+  `COPILOT_SOL_FALLBACK=off` 可整体关闭兜底。
 - **平台**：面向 POSIX；Windows 原生环境未验证。
 - **`legacy/`**：v5 历史实现与历史测试，只作追溯，不参与分发与门禁。
 
@@ -183,6 +193,7 @@ python3 -B scripts-sync/sync_runtime.py --check     # 复查：缺失 0、不同
 
 | 版本 | 要点 |
 |---|---|
+| **v12.1.0** | **默认模型切换与有序三级故障回退**：正式调用路径统一默认主模型 `gpt-6.3-astra-medium`（`reasoning.effort=medium`）→ 第一备用 `gpt-6.3-astra`（`medium`）→ 第二备用 `gpt-6.2-sol`（`high`），复用既有故障分类/超时/重试策略，每级最多一次、成功即停、不循环；CPA 确认 `gpt-6.3-astra-medium` 为 `gpt-6.3-astra` 别名，严格白名单 canonical 回显核验，其他不一致仍拒绝；两级备用为正式授权模型，成功且核实通过的结果有效，不自动重调主模型；业务 PARTIAL/证据不足等有效结果与非回退错误不触发回退，回退不绕过身份/参数/候选绑定；记录新增 `fallback_tier`/`fallback_model`/`requested_effort`/`model_attempt_order`/逐次 efforts 与决策原因，失败记录保留完整尝试路径；请求指纹按初始请求模型与 effort 生成，新旧模型请求不复用；历史记录按版本主模型（>=12.1.0 新默认，11.8–12.0 `gpt-6.3-astra`，<11.8 `gpt-6.2-sol`）与授权链继续验证；V12.0.0 协作机制、触发规则与证据要求不变 |
 | **v12.0.0** | **现场问题解决与持续认知协作**：`consult --prior-review` 最小复用有效 REVIEW（候选关系/findings/根因聚合/退出建议/处置/轮次链，`v2` 有界投影与省略披露、`feedback_binding` 指纹绑定、`verify`，保留类型边界与首次 PARTIAL 强制 CONSULT）；多轮目标锚点/增量/`--goal-replace` 与执行反馈闭环、路线重判、执行与独立判断分工；统一 CONSULT 有效性与展示/复用口径；终端/Markdown 补齐关键认知指导并只对无效结果标诊断；`verify` 从原文完整重放 REVIEW 字段并拒绝缺失/别名冲突；对齐全局规范 V16.0.0；模型路由、推理强度、Provider、零工具、视觉与历史兼容不变 |
 | **v11.19.0** | **评审收敛与根因决策**：REVIEW 可选 `scope`（仅归类，不降低 blocking/major defect/evidence_gap 的阻断效力）、`root_cause_analysis`（同机制重复根因聚合、方案动作与最小验证）、`next_step`（退出建议；`targeted_rereview` 须说明自验不足/焦点/最小证据/停止条件）；默认一次完整 REVIEW + 可选一次定向复审后自验，第三轮起不默认推荐同一复审（仅认知指引，无硬门禁）；`review --prior-review --finding-disposition` 由工具校验并注入上一轮最小增量上下文（旧判断非新证据、旧/新候选区分、轮次链），`review_context_sha256` 进入可选请求指纹、`review_context` 可 `verify`；无参数/旧记录兼容，CONSULT 可复用 REVIEW findings 但不替代强制触发。模型路由、推理强度、Provider、超时/重试/兜底、零工具、视觉与身份/候选校验不变 |
 | **v11.18.0** | **推理强度统一 medium 与效率收敛**：主模型 `gpt-6.3-astra` 全部正式调用路径统一 `reasoning.effort=medium`，授权备用 `gpt-6.2-sol` 保持 `high`，均显式 `mode=standard`、构造/传输前校验、上游回显一致性核验；请求指纹纳入 `reasoning_effort`，匹配记录按版本区分新旧，V11.18.0 前历史 `high` 记录继续可 `verify` 且不会被 medium 请求复用；REVIEW 一次给全/定向复审范围收敛、CONSULT 输出与增量反馈提示词收敛；记录补充失败尝试与总耗时、journal 推理强度与失败思考配置。Provider、模型路由、超时、重试/兜底策略、证据/候选/视觉/授权边界不变 |
