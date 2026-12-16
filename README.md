@@ -183,6 +183,7 @@ python3 -B scripts-sync/sync_runtime.py --check     # 复查：缺失 0、不同
 
 | 版本 | 要点 |
 |---|---|
+| **v12.0.0** | **现场问题解决与持续认知协作**：`consult --prior-review` 最小复用有效 REVIEW（候选关系/findings/根因聚合/退出建议/处置/轮次链，`v2` 有界投影与省略披露、`feedback_binding` 指纹绑定、`verify`，保留类型边界与首次 PARTIAL 强制 CONSULT）；多轮目标锚点/增量/`--goal-replace` 与执行反馈闭环、路线重判、执行与独立判断分工；统一 CONSULT 有效性与展示/复用口径；终端/Markdown 补齐关键认知指导并只对无效结果标诊断；`verify` 从原文完整重放 REVIEW 字段并拒绝缺失/别名冲突；对齐全局规范 V16.0.0；模型路由、推理强度、Provider、零工具、视觉与历史兼容不变 |
 | **v11.19.0** | **评审收敛与根因决策**：REVIEW 可选 `scope`（仅归类，不降低 blocking/major defect/evidence_gap 的阻断效力）、`root_cause_analysis`（同机制重复根因聚合、方案动作与最小验证）、`next_step`（退出建议；`targeted_rereview` 须说明自验不足/焦点/最小证据/停止条件）；默认一次完整 REVIEW + 可选一次定向复审后自验，第三轮起不默认推荐同一复审（仅认知指引，无硬门禁）；`review --prior-review --finding-disposition` 由工具校验并注入上一轮最小增量上下文（旧判断非新证据、旧/新候选区分、轮次链），`review_context_sha256` 进入可选请求指纹、`review_context` 可 `verify`；无参数/旧记录兼容，CONSULT 可复用 REVIEW findings 但不替代强制触发。模型路由、推理强度、Provider、超时/重试/兜底、零工具、视觉与身份/候选校验不变 |
 | **v11.18.0** | **推理强度统一 medium 与效率收敛**：主模型 `gpt-6.3-astra` 全部正式调用路径统一 `reasoning.effort=medium`，授权备用 `gpt-6.2-sol` 保持 `high`，均显式 `mode=standard`、构造/传输前校验、上游回显一致性核验；请求指纹纳入 `reasoning_effort`，匹配记录按版本区分新旧，V11.18.0 前历史 `high` 记录继续可 `verify` 且不会被 medium 请求复用；REVIEW 一次给全/定向复审范围收敛、CONSULT 输出与增量反馈提示词收敛；记录补充失败尝试与总耗时、journal 推理强度与失败思考配置。Provider、模型路由、超时、重试/兜底策略、证据/候选/视觉/授权边界不变 |
 | **v11.17.3** | **评审修复**：CONSULT 非门禁表述限定为不阻断其他授权内工程工作且不免除已触发义务；final-review PASS 后重开补候选实质变化（全局 §4.4）；候选绑定说明统一为缺 candidate_sha256 或条件清单不合法/重复拒绝发送、空清单不能 PASS；协议、引擎、字段、模型路由不变 |

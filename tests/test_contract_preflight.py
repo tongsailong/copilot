@@ -531,7 +531,7 @@ class PreflightSelfSufficiencyTests(unittest.TestCase):
             "must_fix": ([] if verdict == "pass" else ["补充直接证据"]),
             "unverified": [],
             "residual_risks": [],
-            "next_actions": [],
+            "next_actions": ([] if verdict == "pass" else ["补充直接证据"]),
             "materials_reviewed": ["材料"],
         }
         text = json.dumps(reply, ensure_ascii=False)

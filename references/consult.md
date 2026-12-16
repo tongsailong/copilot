@@ -288,6 +288,52 @@ V5.4 一致）：
   `unverified` 等）只在重放旧记录时出现。记录里的 `problem_type` / `needs_comparison` 与
   原文摘要绑定，`verify` 会从原请求重算；实现细节见 `references/runtime.md`。
 
+## 4.1 V12.0.0：目标连续性、执行反馈与 REVIEW→CONSULT 复用
+
+- **多轮目标连续性**：`--prior-consult` 摘要除既有字段外，也保留 `user_decision` /
+  `discoveries` / `challenges`，并从父记录保存的 `context_text` / `question_text` 提取有来源的
+  `goal_context` / `question_excerpt`。`goal_context` 在摘要预算中优先保留；普通 `--context`
+  只作为本轮增量（不覆盖稳定锚点），只有显式 `--goal-replace` 才替代锚点；记录保存
+  `goal_context_source`（`inherited_from_prior`/`current_context`/`explicit_replace`）、
+  `goal_increment`、`goal_context_history` 与来源引用，并进入 `feedback_binding` 摘要绑定。
+  锚点只代表父轮/调用方声明，不天然等于当前有效授权或验收条件：本轮明确撤销、收紧约束或重定
+  目标等最新决定优先；旧锚点与本轮冲突且未消解时，不得继续依赖争议授权，应停止相关动作并请求
+  最小核实，缺失信息写入 `evidence_gaps`。未明确归类的本轮增量作为有来源待核实信息保留到下一轮
+  （`goal_increment_pending`），不与旧锚点同时宣称有效；`--goal-replace` 显式替代时旧锚点进入
+  `goal_context_history` 并清空待续增量历史。`feedback_binding` 直接纳入父 `request_key`/
+  `reply_sha256`、目标来源引用、目标历史与增量/替代历史摘要，`verify` 检查引用存在性、来源与历史
+  语义；错误类型的反馈/投影/来源对象返回结构问题而非异常。不递归拼接完整历史，不建立会话状态
+  或第二任务库。
+- **反馈闭环**：执行反馈按「已执行什么、调整/拒绝了什么及理由、实际结果、原预期是否成立、
+  新增证据、原问题是否真正解决、剩余验收缺口、需要的新判断」提交；反馈块先于旧判断发送，
+  旧判断标为判断不是新证据。`ADOPTED` 不等于已解决；命令成功不等于目标达成；测试通过不等于
+  产品目标达成；GPT 建议不等于现场事实。父记录中已完成项不再要求重做，已失败路线无新证据不
+  重复推荐；局部问题解决后回到原始目标核对剩余验收缺口。无新结果、同一问题同一证据不重复
+  咨询；不设机械调用次数上限。
+- **无效路线识别**：同类表面缺陷反复出现、局部修复引出邻接缺陷、多轮无实质进展、复杂度持续
+  增长、局部测试通过但目标未达、新证据否定设计假设、系统性边界缺陷或路线被证伪时，应基于
+  证据重判继续/局部修复/定向调查/改设计/换路线/删复杂度/收窄边界/拆分/停止或用户决定；不以
+  固定失败次数为门槛，不为绕开困难降低原验收条件。
+- **REVIEW→CONSULT 最小复用**：`consult --prior-review <有效 REVIEW 记录>` 通过
+  `build_consult_prior_review` 构建 `copilot-consult-prior-review/v2` 有界投影，复用既有
+  `extract_prior_review` / `record_problem` 校验，不重写全部材料。投影保留来源身份/verdict/
+  候选与材料摘要、候选关系（same/new/unknown）、review_scope、findings（含 kind/severity/
+  scope/evidence/impact/suggestion/release_conditions）、history、root_cause_analysis、
+  next_step、must_fix、recommendations、not_verified、residual_risks、review_context 中已有
+  处置与轮次链，并带稳定 `sha256`。投影同时保存逐字段 `projection` 计量
+  （`copilot-consult-prior-review-projection/v1`：original/kept/omitted/truncated、
+  critical_omitted_ids/omitted_sample_ids、来源定位）与整体 complete/has_omissions/
+  has_truncations、关键未决项与未记录处置项；关键未决 findings/已 reopened 轮次/未解决根因优先保留，
+  通用列表省略明确披露且不被误标为关键项。提示词明确声明：它是旧判断、不是本轮新证据、不是父
+  CONSULT、不替代本轮独立判断、不豁免首次真实工程 PARTIAL 的强制 CONSULT；当前材料与它冲突
+  以当前材料为准。投影保存进记录 `consult_prior_review`，其来源定位与摘要、目标锚点/增量与
+  反馈块共同进入 `feedback_binding` 摘要及请求指纹；`verify` 校验投影字段/完整性/来源定位、
+  当前候选、目标绑定与指纹。`extract_prior_review` 的 `summary`/`next_step` 保留原始与保留长度，
+  `build_consult_prior_review` 对二者单独计量并影响整体完整性；处置归一化在首次裁剪时记录
+  `truncated_fields`/`original_lengths`，投影合并该元数据但只在正文外披露，不覆盖首次原始长度。
+  旧 v1 投影只读兼容，新调用要求 v2。REVIEW 记录仍被 `--prior-consult` 拒绝；REVIEW 也不接受
+  `consult_prior_review`，不新增第三调用模式。
+
 ## 5. 退化情形
 
 | 现象 | 处理 |

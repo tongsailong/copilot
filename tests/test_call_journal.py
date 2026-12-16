@@ -169,27 +169,31 @@ class UnresolvedCallGuardTests(unittest.TestCase):
 
     def test_force_retry_archives_prior_journal(self):
         """显式 --force --reason 可以重试，但旧 journal 必须原样留档。"""
-        record = {
-            "mode": "CONSULT", "schema": SC.CONSULT_SCHEMA,
-            "requested_model": "gpt-6.2-sol", "actual_model": "gpt-6.2-sol",
-            "fallback_used": False, "attempts_count": 1, "latency_ms": 1,
-            "materials_sha256": "m" * 64, "reply_text": "{}",
-            "reply_sha256": hashlib.sha256(b"{}").hexdigest(),
-            "problem_type": "general", "judgment": "先修 A",
-            "next_steps": ["修 A"], "identity_valid": True,
-        }
+        original = SC.run_consult
+        reply = json.dumps({
+            "schema": "copilot-sol-consult/v2",
+            "assessment": "先修 A", "next_actions": ["修 A"],
+        }, ensure_ascii=False)
+
+        def transport(url, key, body, timeout):
+            return {
+                "id": "resp_2", "model": body.get("model"),
+                "reasoning": {
+                    "effort": (body.get("reasoning") or {}).get("effort", "medium"),
+                    "mode": "standard"},
+                "status": "completed",
+                "output": [{"type": "message", "status": "completed",
+                            "content": [{"type": "output_text", "text": reply}]}],
+                "usage": {"input_tokens": 1, "output_tokens": 1,
+                          "total_tokens": 2},
+                "_http_status": 200,
+            }
 
         def fake(materials, **kwargs):
-            hook = kwargs.get("journal_hook")
-            if hook:
-                hook({"phase": "send", "model": "gpt-6.2-sol",
-                      "request_sha256": "s" * 64, "mode": "CONSULT"})
-                hook({"phase": "raw", "reply_text": "{}",
-                      "reply_sha256": hashlib.sha256(b"{}").hexdigest(),
-                      "response_id": "resp_2",
-                      "model_resolved": "gpt-6.2-sol", "http_status": 200,
-                      "reply_source": "upstream_text"})
-            return dict(record)
+            kwargs = dict(kwargs)
+            kwargs["transport"] = transport
+            kwargs["api_key"] = "test"
+            return original(materials, **kwargs)
 
         SC.run_consult = fake
         with tempfile.TemporaryDirectory() as tmp:

@@ -36,7 +36,7 @@ except ImportError:  # pragma: no cover - 本技能只在 POSIX 运行
 import candidate_identity as CI
 import sol_call as SC
 
-__version__ = "11.19.0"
+__version__ = "12.0.0"
 
 DEFAULT_OUT = ".copilot-sol"
 TIMEOUT_DEFAULT = SC.DEFAULT_TIMEOUT
@@ -1492,6 +1492,16 @@ def _invalid_reasons(record: dict) -> list[str]:
     return reasons or ["未通过有效性校验"]
 
 
+def _consult_result_valid(record: dict) -> bool:
+    """CONSULT 结果是否可作为建议消费：与正式记录/传输层使用同一判定。"""
+    return bool(SC.consult_result_validity(record).get("valid"))
+
+
+def _consult_invalid_reasons(record: dict) -> list[str]:
+    status = SC.consult_result_validity(record)
+    return list(status.get("reasons") or ["未通过有效性校验"])
+
+
 def _reasoning_lines(record: dict) -> list[str]:
     """推理强度证据分层：请求参数已验证 ≠ 上游实际算力已独立验证。"""
     effort = record.get("reasoning_effort")
@@ -1509,6 +1519,75 @@ def _reasoning_lines(record: dict) -> list[str]:
     return [f"- 推理强度：{effort}（回显 {record.get('reasoning_resolved')}）"]
 
 
+def _next_step_lines(next_step: object) -> list[str]:
+    """把 REVIEW 的可选 next_step 渲染为确定性条目；缺失返回空列表。"""
+    if not isinstance(next_step, dict) or not next_step:
+        return []
+    labels = (
+        ("action", "action"),
+        ("reason", "reason"),
+        ("why_self_verify_insufficient", "自验为何不足"),
+        ("rereview_focus", "下轮焦点"),
+        ("minimal_evidence", "最小必要证据"),
+        ("stop_condition", "停止条件"),
+    )
+    lines: list[str] = []
+    seen: set[str] = set()
+    for key, label in labels:
+        value = next_step.get(key)
+        if value in (None, ""):
+            continue
+        seen.add(key)
+        lines.append(f"- {label}：{value}")
+    for key, value in next_step.items():
+        if key in seen or value in (None, ""):
+            continue
+        if isinstance(value, (list, tuple)):
+            value = "；".join(str(item) for item in value)
+        lines.append(f"- {key}：{value}")
+    return lines
+
+
+def _root_cause_blocks(items: object) -> list[list[str]]:
+    """把可选 root_cause_analysis 渲染成按项分组的条目；缺失返回空列表。"""
+    if not isinstance(items, list):
+        return []
+    labels = (
+        ("cause", "共同根因"),
+        ("related_findings", "关联 Findings"),
+        ("evidence", "依据"),
+        ("applicability_limits", "适用限制"),
+        ("systemic_limitations", "系统性局限"),
+        ("local_fix_tradeoff", "局部修复取舍"),
+        ("recommended_action", "建议动作"),
+        ("rationale", "理由"),
+        ("verification", "验证"),
+    )
+    blocks: list[list[str]] = []
+    for item in items:
+        if not isinstance(item, dict) or not item:
+            continue
+        rows: list[str] = []
+        seen: set[str] = set()
+        for key, label in labels:
+            value = item.get(key)
+            if value in (None, "", []):
+                continue
+            seen.add(key)
+            if isinstance(value, (list, tuple)):
+                value = "、".join(str(entry) for entry in value)
+            rows.append(f"- {label}：{value}")
+        for key, value in item.items():
+            if key in seen or value in (None, "", []):
+                continue
+            if isinstance(value, (list, tuple)):
+                value = "、".join(str(entry) for entry in value)
+            rows.append(f"- {key}：{value}")
+        if rows:
+            blocks.append(rows)
+    return blocks
+
+
 def render_markdown(record: dict) -> str:
     mode = str(record.get("mode") or "CONSULT")
     verdict = str(record.get("verdict") or "").upper()
@@ -1522,7 +1601,11 @@ def render_markdown(record: dict) -> str:
             if reasons:
                 title += "（" + "、".join(reasons) + "）"
     else:
-        title = "# CONSULT（建议，不是审批）"
+        if _consult_result_valid(record):
+            title = "# CONSULT（建议，不是审批）"
+        else:
+            title = ("# CONSULT（无效结果，不作为建议："
+                     + "、".join(_consult_invalid_reasons(record)) + "）")
     identity_lines = [
         f"- 结束时间：{record.get('completed_at') or ''}",
         "## MODEL_IDENTITY",
@@ -1534,9 +1617,18 @@ def render_markdown(record: dict) -> str:
         identity_lines.append(f"- 身份有效：{record.get('identity_valid')}")
     if "response_valid" in record:
         identity_lines.append(f"- 响应有效：{record.get('response_valid')}")
-    if record.get("fallback_used"):
+    consult_status = SC.consult_result_validity(record) \
+        if mode != "REVIEW" else {}
+    if mode == "REVIEW":
+        if record.get("fallback_used"):
+            identity_lines.append("- 结果来源：fallback_used=True（需按裁定有效性"
+                                  "与授权备用核验判断，不单独构成成功接管声明）")
+    elif consult_status.get("authorized_fallback_success"):
         identity_lines.append("- 结果来源：授权备用模型（fallback）成功接管，"
                               "不等同于主模型回复")
+    elif record.get("fallback_used"):
+        identity_lines.append("- 结果来源：fallback_used=True，但未通过授权备用/"
+                              "有效性核验，不作为成功接管依据")
     lines = [title, "", *identity_lines,
              *_reasoning_lines(record),
              f"- 零工具：{record.get('zero_tool')}",
@@ -1560,7 +1652,14 @@ def render_markdown(record: dict) -> str:
                       f"原始摘要：{record.get('summary') or ''}", ""]
         if record.get("verdict_adjusted"):
             lines += ["确定性收窄：" + ", ".join(record["verdict_adjusted"]), ""]
-        lines += ["## 完成条件", ""]
+        next_step = record.get("next_step")
+        if isinstance(next_step, dict) and next_step:
+            heading = "## 退出建议（next_step）"
+            if not record.get("ruling_valid"):
+                heading += "（无效记录原始内容，不作为建议）"
+            lines += ["", heading, ""]
+            lines += _next_step_lines(next_step)
+        lines += ["", "## 完成条件", ""]
         criteria = record.get("criteria") or []
         if criteria:
             lines += ["| ID | 归属 | 状态 | 模型自报 | 依据 |", "|---|---|---|---|---|"]
@@ -1587,8 +1686,10 @@ def render_markdown(record: dict) -> str:
                 where = item.get("file") or ""
                 if item.get("line"):
                     where += f":{item['line']}"
+                scope = item.get("scope")
+                scope_text = f"/{scope}" if scope else ""
                 lines.append(f"- [{item.get('severity')}] {item.get('id')} "
-                             f"({item.get('kind') or 'defect'}) "
+                             f"({item.get('kind') or 'defect'}{scope_text}) "
                              f"{where} {item.get('summary') or ''}".rstrip())
                 if item.get("evidence"):
                     lines.append(f"  - 依据：{item['evidence']}")
@@ -1600,6 +1701,17 @@ def render_markdown(record: dict) -> str:
                     lines.append(f"  - 解除条件：{condition}")
         else:
             lines.append("（无）")
+        root_causes = _root_cause_blocks(record.get("root_cause_analysis"))
+        if root_causes:
+            heading = "## 根因分析（root_cause_analysis）"
+            if not record.get("ruling_valid"):
+                heading += "（无效记录原始内容，不作为结论）"
+            lines += ["", heading, ""]
+            for index, rows in enumerate(root_causes, start=1):
+                if index > 1:
+                    lines.append("")
+                lines.append(f"### 根因 {index}")
+                lines += rows
         lines += ["", "## MUST_FIX / 下一步 / 待决事项", ""]
         lines += _bullets(record.get("must_fix") or record.get("next_actions")
                           or [])
@@ -1635,16 +1747,21 @@ def render_markdown(record: dict) -> str:
                           "Copilot PASS 提示不适用，且不产生任何操作授权；任何操作仍须由"
                           "用户单独授权。", ""]
     else:
+        consult_valid = _consult_result_valid(record)
+        bad = "" if consult_valid else "（无效记录原始内容，不作为建议）"
+        if not consult_valid:
+            lines += ["", "> 本记录无效：以下原始内容仅供诊断，不作为建议，"
+                          "也不进入后续复用或决策依据。", ""]
         if "assessment" in record:
             # V5.4 CONSULT_RESPONSE 形态（11.5.0 起）。
-            lines += ["", f"**独立判断**：{record.get('assessment') or ''}", "",
-                      f"**根因**：{record.get('root_cause') or ''}", "",
-                      f"**推荐方案**：{record.get('recommendation') or ''}", ""]
+            lines += ["", f"**独立判断**{bad}：{record.get('assessment') or ''}", "",
+                      f"**根因**{bad}：{record.get('root_cause') or ''}", "",
+                      f"**推荐方案**{bad}：{record.get('recommendation') or ''}", ""]
             if record.get("quality_hints"):
                 lines.append(
-                    f"- 质量提示：{'、'.join(record['quality_hints'])}（诊断提示，"
-                    "不阻塞消费；消费方须核对 `evidence_gaps` 是否列全缺失证据）")
-            lines += ["## 建议的下一步（next_actions）", ""]
+                    f"- 质量提示{bad}：{'、'.join(record['quality_hints'])}（诊断提示，"
+                    "不阻塞有效记录的消费；无效记录不得据此恢复为有效建议）")
+            lines += [f"## 建议的下一步（next_actions）{bad}", ""]
             lines += _bullets(record.get("next_actions") or [])
             for key, label in (("solution", "可执行方案（按优先级）"),
                                ("discoveries", "主动发现（材料未问但影响目标）"),
@@ -1655,7 +1772,7 @@ def render_markdown(record: dict) -> str:
                                ("user_decision", "需要用户决定的事项")):
                 items = record.get(key) or []
                 if items:
-                    lines += ["", f"## {label}", ""]
+                    lines += ["", f"## {label}{bad}", ""]
                     lines += _bullets(items)
             visual = record.get("visual_review") or {}
             if visual:
@@ -1669,23 +1786,27 @@ def render_markdown(record: dict) -> str:
                 downgrade = visual.get("downgrade") or {}
                 if downgrade:
                     lines.append(f"- 文字降级理由：{downgrade.get('reason') or ''}")
-            lines += ["", "> 结论是认知输入，不是工程决策；由 ZCode 核实并决定是否采纳。"
-                          "技术取舍由 ZCode 自主决定，确需用户授权的事项须单独取得授权。", ""]
+            if consult_valid:
+                lines += ["", "> 结论是认知输入，不是工程决策；由 ZCode 核实并决定是否采纳。"
+                              "技术取舍由 ZCode 自主决定，确需用户授权的事项须单独取得授权。", ""]
+            else:
+                lines += ["", "> 本记录无效：以上内容仅为原始诊断，不作为建议，"
+                              "不进入后续复用或决策依据。", ""]
             lines += ["", "## 原始回复", "", "```text", record.get("reply_text") or "",
                       "```", ""]
             return "\n".join(lines)
-        lines += ["", f"**判断**：{record.get('judgment') or ''}", "",
-                  f"**问题本质**：{record.get('essence') or ''}", "",
-                  f"**根因**：{record.get('root_cause') or ''}", "",
-                  f"**根因依据**：{record.get('root_cause_evidence') or ''}", "",
-                  f"**当前做法的问题**：{record.get('approach_problems') or ''}", "",
-                  f"**推荐方向**：{record.get('strategy') or ''}", ""]
+        lines += ["", f"**判断**{bad}：{record.get('judgment') or ''}", "",
+                  f"**问题本质**{bad}：{record.get('essence') or ''}", "",
+                  f"**根因**{bad}：{record.get('root_cause') or ''}", "",
+                  f"**根因依据**{bad}：{record.get('root_cause_evidence') or ''}", "",
+                  f"**当前做法的问题**{bad}：{record.get('approach_problems') or ''}", "",
+                  f"**推荐方向**{bad}：{record.get('strategy') or ''}", ""]
         priority = [str(item) for item in record.get("priority") or [] if item]
         if priority:
-            lines += ["**优先级**", ""]
+            lines += [f"**优先级**{bad}", ""]
             lines += _bullets(priority)
             lines.append("")
-        lines += ["## 建议的下一步", ""]
+        lines += [f"## 建议的下一步{bad}", ""]
         lines += _bullets(record.get("next_steps") or [])
         visual = record.get("visual_review") or {}
         if visual:
@@ -1710,7 +1831,7 @@ def render_markdown(record: dict) -> str:
                            ("unverified", "未验证")):
             items = record.get(key) or []
             if items:
-                lines += ["", f"## {label}", ""]
+                lines += ["", f"## {label}{bad}", ""]
                 lines += _bullets(items)
         lines += ["", "> 结论是认知输入，不是工程决策；由 ZCode 核实并决定是否采纳。"
                       "技术取舍由 ZCode 自主决定，确需用户授权的事项须单独取得授权。", ""]
@@ -1831,49 +1952,102 @@ def print_summary(record: dict, paths: tuple[str, str]) -> None:
             # 无效裁定的摘要只是原始回复的一部分，不能以未限定的 summary 呈现。
             label = "summary" if valid else "original_summary（无效，不作为结论）"
             print(f"{label}: {record['summary']}")
+        # 退出建议优先于 Findings 展示，避免换方案/自验/定向复审/停止建议被列表淹没。
+        next_step = record.get("next_step")
+        if isinstance(next_step, dict) and next_step:
+            label = "next_step" if valid else "original_next_step（无效，不作为建议）"
+            print(f"{label}:")
+            for row in _next_step_lines(next_step):
+                print(f"  {row}")
+        root_causes = _root_cause_blocks(record.get("root_cause_analysis"))
+        if root_causes:
+            label = ("root_cause_analysis" if valid
+                     else "original_root_cause_analysis（无效，不作为结论）")
+            print(f"{label}:")
+            for index, rows in enumerate(root_causes, start=1):
+                print(f"  [{index}]")
+                for row in rows:
+                    print(f"    {row}")
+        must_fix = record.get("must_fix") or record.get("next_actions") or []
+        if must_fix:
+            label = "must_fix" if valid else "original_must_fix（无效，不作为建议）"
+            print(f"{label}:")
+            for item in must_fix:
+                print(f"  - {item}")
         findings = record.get("findings") or []
         if findings:
-            print("findings: " + ", ".join(
-                f"{item.get('id')}/{item.get('severity')}" for item in findings))
-        if record.get("next_actions"):
-            print("next_actions:")
-            for item in record["next_actions"]:
-                print(f"  - {item}")
+            label = "findings" if valid else "original_findings（无效，不作为有效发现）"
+            print(label + ": " + ", ".join(
+                f"{item.get('id')}/{item.get('severity')}"
+                + (f"/{item.get('kind')}" if item.get("kind") else "")
+                + (f"/{item.get('scope')}" if item.get("scope") else "")
+                for item in findings))
+        for key, label in (("recommendations", "recommendations"),
+                           ("not_verified", "not_verified"),
+                           ("residual_risks", "residual_risks")):
+            values = record.get(key) or []
+            if values:
+                prefix = label if valid else f"original_{label}（无效，仅原始内容）"
+                print(f"{prefix}:")
+                for item in values:
+                    print(f"  - {item}")
         if valid:
             print(AUTHORIZATION_BOUNDARY)
         else:
             print("无有效裁定：原始回复与摘要不作为结论，Copilot PASS 提示不适用，"
                   "且不产生任何操作授权；任何操作仍须由用户单独授权。")
     else:
+        consult_valid = _consult_result_valid(record)
+        if not consult_valid:
+            print("result_valid=False reason="
+                  + "、".join(_consult_invalid_reasons(record))
+                  + "；以下为无效记录原始内容，不作为建议")
+        bad = "" if consult_valid else "（无效，不作为建议）"
         if record.get("problem_type"):
             print(f"problem_type={record.get('problem_type')}")
         v2 = "assessment" in record
         if v2:
-            print(f"assessment: {record.get('assessment') or ''}")
+            print(f"assessment{bad}: {record.get('assessment') or ''}")
             if record.get("root_cause"):
-                print(f"root_cause: {record['root_cause']}")
+                print(f"root_cause{bad}: {record['root_cause']}")
             if record.get("recommendation"):
-                print(f"recommendation: {record['recommendation']}")
+                print(f"recommendation{bad}: {record['recommendation']}")
             if record.get("quality_hints"):
-                print("quality_hints: " + ", ".join(record["quality_hints"])
-                      + "（诊断提示，不阻塞消费；由 ZCode 核对缺口是否列全）")
+                print("quality_hints" + bad + ": "
+                      + ", ".join(record["quality_hints"])
+                      + "（诊断提示；无效记录不得据此恢复为有效建议）")
+            # 关键执行指导必须在终端可见：否则 ZCode 只消费 assessment 会遗漏
+            # solution / evidence_gaps / user_decision 等可直接推进工程的字段。
+            for key in ("solution", "next_actions", "evidence_gaps",
+                        "user_decision", "discoveries", "challenges", "risks",
+                        "options"):
+                values = record.get(key) or []
+                if values:
+                    print(f"{key}{bad}:")
+                    for item in values:
+                        print(f"  - {item}")
         else:
-            print(f"judgment: {record.get('judgment') or ''}")
+            print(f"judgment{bad}: {record.get('judgment') or ''}")
             if record.get("essence"):
-                print(f"essence: {record['essence']}")
+                print(f"essence{bad}: {record['essence']}")
             if record.get("root_cause"):
-                print(f"root_cause: {record['root_cause']}")
+                print(f"root_cause{bad}: {record['root_cause']}")
         visual = record.get("visual_review") or {}
         if visual.get("required"):
             print(f"visual_review: satisfied={visual.get('satisfied')} "
                   f"images={visual.get('image_count', 0)}")
-        if record.get("fallback_used"):
+        consult_status = SC.consult_result_validity(record)
+        if consult_status.get("authorized_fallback_success"):
             print("fallback: 本次 CONSULT 由授权备用模型成功接管"
                   f"（actual={record.get('actual_model')}）；"
                   "字段如实保留，未被冒充为主模型。")
+        elif record.get("fallback_used"):
+            print("fallback: fallback_used=True，但未通过授权备用/有效性核验"
+                  "（actual="
+                  f"{record.get('actual_model')}），不得视为授权备用成功接管。")
         steps_key = "next_actions" if v2 else "next_steps"
-        if record.get(steps_key):
-            print(f"{steps_key}:")
+        if not v2 and record.get(steps_key):
+            print(f"{steps_key}{bad}:")
             for item in record[steps_key]:
                 print(f"  - {item}")
     print(f"record: {paths[0]}")
@@ -1999,10 +2173,28 @@ def cmd_consult(args: argparse.Namespace) -> int:
     if getattr(args, "prior_consult", ""):
         prior_consult = SC.extract_prior_consult(
             read_json(args.prior_consult, "--prior-consult"))
+    prior_review_context = None
+    if getattr(args, "prior_review", ""):
+        prior_review_context = SC.build_consult_prior_review(
+            read_json(args.prior_review, "--prior-review"),
+            current_candidate_sha=str(
+                (candidate or {}).get("candidate_sha256") or ""))
     feedback_text = ""
     if getattr(args, "feedback", ""):
         feedback_text = read_text(args.feedback, "--feedback").strip()
-    feedback_sha = SC.feedback_digest(prior_consult, feedback_text)
+    goal_replace = str(getattr(args, "goal_replace", "") or "").strip()
+    goal_context = SC.resolve_goal_context(
+        context, prior_consult, goal_replace)
+    feedback_binding = None
+    if (prior_consult is not None or feedback_text
+            or prior_review_context is not None or goal_replace):
+        feedback_binding = SC.build_feedback_binding(
+            prior_consult, feedback_text, prior_review_context,
+            context, goal_context)
+    feedback_binding_sha = str(
+        (feedback_binding or {}).get("sha256") or "")
+    feedback_sha = SC.feedback_digest(
+        prior_consult, feedback_text, prior_review_context)
     # 首次工程 PARTIAL 事件必须与本次真实调用的 request_key 绑定；带事件时
     # 不复用历史缓存，避免把事件之前（或无关的）调用倒算成本次咨询。
     partial_event = load_partial_event(getattr(args, "partial_event", ""))
@@ -2027,7 +2219,8 @@ def cmd_consult(args: argparse.Namespace) -> int:
         candidate_sha256=candidate_sha, model=model, images_sha256=images_sha,
         context=context, question=question, criteria=None,
         problem_type=problem_type, feedback_sha256=feedback_sha,
-        reasoning_effort=SC.effort_for_model(model))
+        reasoning_effort=SC.effort_for_model(model),
+        feedback_binding_sha256=feedback_binding_sha)
     out_dir = _out_dir(args.out)
     binding_lock = None
     journal_lock = None
@@ -2156,7 +2349,8 @@ def cmd_consult(args: argparse.Namespace) -> int:
                 images_sha256=images_sha, context=context,
                 question=question, criteria=None,
                 problem_type=problem_type, feedback_sha256=feedback_sha,
-                reasoning_effort=SC.effort_for_model(model)),
+                reasoning_effort=SC.effort_for_model(model),
+                feedback_binding_sha256=feedback_binding_sha),
             problem_type=problem_type)
         if partial_event is not None:
             journal.state["partial_event"] = partial_event
@@ -2188,6 +2382,8 @@ def cmd_consult(args: argparse.Namespace) -> int:
                 timeout=args.timeout, images=images,
                 problem_type=problem_type,
                 prior_consult=prior_consult, feedback=feedback_text,
+                consult_prior_review=prior_review_context,
+                goal_replace=goal_replace,
                 journal_hook=journal.hook)
         except SC.CognitionError as exc:
             attempts = getattr(exc, "attempts", []) or []
@@ -2297,20 +2493,21 @@ def cmd_consult(args: argparse.Namespace) -> int:
                 partial_event, request_key=request_key,
                 actual_model=str(record.get("actual_model") or ""),
                 fallback_used=bool(record.get("fallback_used")),
-                result=("ok" if record.get("identity_valid")
-                        and record.get("response_valid") is not False
+                result=("ok" if SC.consult_result_validity(record).get("valid")
                         else "invalid_identity"),
                 transport_entered=bool(record.get("request_attempted", True)),
                 response_received=True,
                 journal_status=JOURNAL_COMPLETED,
                 binding={**binding_fact, "state": (
-                    "ok" if record.get("identity_valid")
-                    and record.get("response_valid") is not False
+                    "ok" if SC.consult_result_validity(record).get("valid")
                     else "invalid_identity")})
-        if prior_consult is not None or feedback_text:
+        if (prior_consult is not None or feedback_text
+                or prior_review_context is not None or goal_replace):
             # 记录只留引用与摘要，不复制父记录或反馈原文；原文已随本次请求发送。
             record.setdefault("feedback", {}).update({
                 "prior_record": str(getattr(args, "prior_consult", "") or ""),
+                "prior_review_record": str(
+                    getattr(args, "prior_review", "") or ""),
                 "feedback_file": str(getattr(args, "feedback", "") or ""),
                 "feedback_text_sha256": (
                     hashlib.sha256(feedback_text.encode("utf-8")).hexdigest()
@@ -2338,11 +2535,9 @@ def cmd_consult(args: argparse.Namespace) -> int:
             try:
                 update_binding_attempt(
                     task_id, int(binding_entry["attempt"]),
-                    state=("ok" if record.get("identity_valid")
-                           and record.get("response_valid") is not False
+                    state=("ok" if SC.consult_result_validity(record).get("valid")
                            else "invalid_identity"),
-                    consult_result=("ok" if record.get("identity_valid")
-                                    and record.get("response_valid") is not False
+                    consult_result=("ok" if SC.consult_result_validity(record).get("valid")
                                     else "invalid_identity"),
                     record_path=paths[0], error="",
                     transport_entered=True, response_received=True)
@@ -2374,14 +2569,17 @@ def cmd_consult(args: argparse.Namespace) -> int:
         print(json.dumps(record, ensure_ascii=False, indent=1))
     else:
         print_summary(record, paths)
-    if not record.get("identity_valid") or record.get("response_valid") is False:
-        # 真正无效（授权模型身份/关联失败、响应不可核对）才拒绝消费；授权备用模型
-        # 的合法 fallback 结果不再被误判为无效。
+    consult_status = SC.consult_result_validity(record)
+    if not consult_status.get("valid"):
+        # 真正无效或无法确认（身份/响应/授权备用/绑定/记录一致性）才拒绝消费；
+        # 授权备用模型的合法 fallback 结果仍正常消费并透明标注。
         print("身份或响应无效（identity_valid="
               f"{record.get('identity_valid')}，response_valid="
               f"{record.get('response_valid')}，fallback_used="
-              f"{record.get('fallback_used')}）：不是可用的 Copilot CONSULT 结论，"
-              "不得作为 Copilot 建议使用。", file=sys.stderr)
+              f"{record.get('fallback_used')}；reason="
+              + "、".join(consult_status.get("reasons") or [])
+              + "）：不是可用的 Copilot CONSULT 结论，不得作为 Copilot 建议使用。",
+              file=sys.stderr)
         return 9
     return 0
 
@@ -3557,10 +3755,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="问题类型（默认 auto 视为 general，不按问题文本分类；显式指定时决定必填输出字段）")
     consult.add_argument(
         "--prior-consult", default="",
-        help="父 CONSULT 记录 JSON：把上一轮有效判断关联进本次请求（可选）")
+        help="父 CONSULT 记录 JSON：把上一轮有效判断关联进本次请求（可选；"
+             "不接受 REVIEW 记录）")
+    consult.add_argument(
+        "--prior-review", default="",
+        help="上一轮有效 FINAL REVIEW 记录 JSON：抽取最小参考材料注入本次"
+             "CONSULT（findings/根因聚合/下一步/处置；旧判断不是新证据，"
+             "不替代本轮独立判断）")
     consult.add_argument(
         "--feedback", default="",
         help="ZCode 执行反馈文件：真实执行结果/变化点/新证据（可选，CONSULT）")
+    consult.add_argument(
+        "--goal-replace", default="",
+        help="显式替代当前有效目标/约束锚点（仅 CONSULT）：保留旧锚点为来源"
+             "历史，不靠自由文本关键词推断；普通 --context 在父记录存在时只作"
+             "本轮增量，不覆盖稳定锚点")
     consult.add_argument(
         "--partial-event", default="",
         help="首次工程 PARTIAL 事件 JSON：把 event_time/finding_id/evidence 与"

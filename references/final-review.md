@@ -412,6 +412,25 @@ UNKNOWN、自动重发 0 次。
 finding 被降级的 `pass` 如果没有 `next_actions`，整条回复被拒绝消费，而不是变成「无下一步的
 partial」。
 
+## 5.1 V12.0.0：结果消费、重放完整性与向 CONSULT 的参考复用
+
+- 终端摘要与 Markdown 完整呈现关键退出信息：有效裁定与 `next_step`（action/reason 及
+  targeted_rereview 的自验不足/焦点/最小证据/停止条件）、根因聚合 `root_cause_analysis`、
+  阻断性 `must_fix`、带 `scope` 的 findings、非阻断建议、未验证与剩余风险；`next_step` 不再
+  被 findings 列表淹没。原始回复仍完整保留，摘要不扩写成全文。
+- 无效裁定（`ruling_valid=false`）仍保留原始内容供诊断，但标题/字段明确标注「无效，不作为
+  结论/建议」，不得进入后续建议消费或作为 CONSULT 参考复用。
+- `verify` 除既有 criteria/history/root_cause_analysis/next_step/scope 重放外，对记录中存在
+  的 `summary`/`scope`/`findings`/`must_fix`/`recommendations`/`not_verified`/
+  `residual_risks`/`materials_reviewed` 与原文重放结果逐项对账，防止改写记录字段后仍通过核验；
+  必填字段被删除、别名互相冲突、结果字段非从原文派生均拒绝；历史记录缺失的字段不做要求。
+- 有效 REVIEW 记录可通过 `consult --prior-review` 作为 CONSULT 的最小参考材料复用（见
+  `references/consult.md` §4.1）：投影为 `copilot-consult-prior-review/v2` 有界对象，保留旧候选/
+  范围/根因聚合/退出建议/处置/轮次链，并披露逐字段省略/截断与关键未决项，来源定位绑定；
+  复用只读单向（REVIEW → CONSULT），旧判断不是新证据、不是父 CONSULT，不替代本轮独立判断，
+  不豁免首次真实工程 PARTIAL 强制 CONSULT，也不产生第二个裁定。REVIEW 仍拒绝
+  `--prior-consult` 与 CONSULT 关联投影。
+
 ## 6. 候选变化后的有效性
 
 复用对象是**仍然适用的证据**，不是旧裁定。旧裁定（含旧 PASS）不会自动延伸到新候选；是否

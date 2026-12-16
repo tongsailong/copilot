@@ -9,6 +9,78 @@
 > 仍没有 `--model` 开关。历史段落里的旧名只作事实与审计记录，不代表当前角色、模型、命令或
 > 默认配置。
 
+## v12.0.0 现场（2026-12-16，现场问题解决与持续认知协作重构）
+
+- 最终工程状态（2026-12-16 状态纠正）：**PASS（本地工程验收）**。原任务强制条件由本地实现、
+  654 项测试、编译、历史回放、安装/运行时一致性证据及 r1/r2 缺陷修复证据满足；用户明确要求的
+  真实独立评审义务已由 r1 完整 REVIEW 与 r2 定向 REVIEW 履行，r2 明确建议 `self_verify`。
+  “最终候选未再冻结送审、无新的独立 PASS”是独立事实，不是强制验收缺口，也不把整体工程任务
+  改判 PARTIAL（全局 §4.4、`SKILL.md` §6 明确独立评审义务不等于要求取得 PASS）。
+- 版本升到 `12.0.0`（源码仓库 `main` 工作区，未 COMMIT/PUSH/PR/MERGE/TAG/RELEASE/DEPLOY；
+  未改 CPA/OAuth/Provider/凭据/模型路由）。全局规范 `~/.zcode/AGENTS.md` 由 V15.2.1
+  （17,297 B，sha `ca6754d2…`）升级并安装为 V16.0.0（24,165 B，sha `6ab3a217…`）；
+  旧规则与 v11.19.0 运行时已备份到 `~/.zcode/backups/copilot-v12.0.0-20261216T161929`；
+  官方运行时经 `sync_runtime.py --apply --allow-dirty` 更新到 12.0.0（受管 13 文件缺失 0、
+  不同 0，4 个未受管文件保留）。
+- 真实加载核验：新建真实会话 `sess_20c6581d-3b7f-4b4d-b2f6-fdf69ca250af`（无工具/文件访问），
+  返回 `# ZCode全局工作规范V16.0.0`、`4.3 CONSULT`、`Copilot v12.0.0`。
+- 实现：`consult --prior-review` 只读类型隔离复用（`copilot-consult-prior-review/v2`，digest/
+  候选关系/边界声明/有界投影计量与关键项/省略披露/来源定位/verify）；CONSULT 父记录扩展
+  `goal_context` 锚点优先与 user_decision/discoveries/challenges/question 摘录并持久化继承
+  （普通 `--context` 仅增量，`--goal-replace` 才替代，保存 source/increment/history 与
+  `feedback_binding` 请求绑定）；统一 CONSULT 有效性与展示/复用口径；反馈块/修订要求加入
+  执行结果处置、ADOPTED≠已解决、无效路线/路线重判、ZCode/DeepSeek 与 GPT 分工、用户介入
+  门槛、再反馈条件与停止条件；REVIEW/CONSULT 终端与 Markdown 补齐 next_step/
+  root_cause_analysis/must_fix/scope 及 CONSULT v2 指导字段；无效 CONSULT 只留原始诊断且
+  不作为有效建议/复用；REVIEW 原文回放新增 summary/scope/findings/must_fix/recommendations/
+  not_verified/residual_risks/materials_reviewed 对账，并拒绝必填字段缺失/别名冲突/非原文派生，
+  按版本兼容旧记录缺失的 kind/scope。
+- r1 完整独立 REVIEW（`.copilot-sol/v12/review/out/v12-final-review-r1.json`，候选
+  `c94af053…`，Astra/medium、fallback=false，verdict=partial）核实出 F1–F5 真实缺陷与 F6
+  证据缺口；首次真实工程 PARTIAL 已绑定一次真实 CONSULT
+  （`.copilot-sol/v12/partial/out/v12-partial-consult-r1.json`，Astra/medium、fallback=false，
+  request_key `4b406dcf…`），未重复触发。r1 修复轮补齐严格有效性展示/消费、目标锚点来源、
+  `feedback_binding` 指纹绑定、投影关键项与披露、REVIEW 原文完整重放与 F6 证据。
+- 真实独立定向 REVIEW r2（`.copilot-sol/v12/review-r2/out/20261216T085906Z-review-fc06c0b6.json`，
+  候选 `b2e86822…`、材料 `92ace7b7…`、request_key `16217ded…`、reply_sha256 `84cc2aaf…`、
+  requested=actual=`gpt-6.3-astra`、effort=medium、fallback=false、identity/response/ruling
+  valid、latency 233,919ms，verdict=partial）确认 4 项真实缺陷（F4 原问题已闭合）：
+  F1 现行 CONSULT 可消费性对最小夹具保留宽松路径、删除请求身份/摘要/原文可跳过硬核验；
+  F2 继承锚点被宣称为继续有效授权，与本轮最新决定冲突及仅经增量传递的撤销/限制未可靠保留；
+  F3 `feedback_binding` 未直接绑定父 request_key/reply_sha256/目标来源与替代历史，可同步改写；
+  F5 `summary`/`next_step` 在计量前被截断，处置二次裁剪覆盖首次原始长度，完整性披露失真。
+  `next_step.action=self_verify`，明确不因同一首次 PARTIAL 事件重复强制 CONSULT、不以取得
+  第三轮 PASS 为目标。
+- r2 修复轮（均核实为真实缺陷并修复、补回归）：① `consult_result_validity` 要求现行正式记录
+  齐备 `request_key`/`reply_sha256`/非空字符串 `reply_text` 并统一 `record_problem` 重放，
+  移除最小夹具豁免；测试夹具改为经真实 `run_consult`/传输/解析链生成，覆盖删除身份/摘要/原文、
+  派生改写、未授权与合法授权备用、11.13 历史记录兼容；② 继承锚点明确为历史声明而非当前授权，
+  本轮明确撤销/收紧/重定目标优先，冲突未消解不得依赖争议授权并须最小核实，普通增量带来源
+  携带（`goal_increment_pending`/历史），`--goal-replace` 才替代并保留旧锚点历史；三轮仅首轮
+  完整目标的实际提示断言覆盖撤销/限制/重定目标；③ `feedback_binding` v1 直接纳入父
+  request_key/reply_sha256、目标来源引用、目标历史与增量/替代历史摘要并进入请求指纹/verify，
+  覆盖同步改写、历史删除/插入/重写/来源变化、无父伪造与错误类型健壮性；④ `extract_prior_review`
+  保留 summary/next_step 原始/保留长度并影响完整性，处置归一化首次裁剪记录
+  `truncated_fields`/`original_lengths`，投影排除元数据正文、不覆盖首次原始长度，渲染与真实
+  CONSULT 提示披露受影响字段/条目与截断前长度；长短记录回归与重复构建摘要稳定性通过。
+  `tests/test_v12_collaboration.py` 增至 24 项。
+- 最终本地验证（r2 修复、文档与运行时同步后）：`compileall -q scripts` 通过；全量
+  `Ran 654 tests in 41.256s / OK`（原始日志 `.copilot-sol/v12/evidence/full-tests-r2-final.log`）；
+  历史已完成记录精确回放 49 条检查、48 clean、1 条既有 `.copilot-sol/v1142c-review.json`
+  legacy 身份/fallback 异常保留未改写（V12 五条真实记录均有效；日志
+  `.copilot-sol/v12/evidence/historical-replay-r2-final.log`）。`sync_runtime.py --baseline`
+  （13 个 Git 跟踪文件）/ `--verify-baseline` 通过；`--apply --allow-dirty` 写入 4 个受管变更
+  文件后 `--check` 缺失 0 / 不同 0，4 个既有未受管文件保留；最终源与官方运行时逐字节一致：
+  `scripts/copilot_sol.py` 194,619 B / sha256 `91983843…`、`scripts/sol_call.py` 419,721 B /
+  `d8da0715…`、`SKILL.md` 46,446 B / `7108f9c3…`；全局规则 `/home/ctyun/.zcode/AGENTS.md`
+  V16.0.0 保持 24,165 B / `6ab3a217…`。
+- 独立事实与未验证项：r2 修复后的最终候选未再冻结送审，故无最终独立 PASS（已由 r1/r2 履行
+  独立评审义务，r2 建议自验后停止，不再为追求 PASS 追加第三轮 REVIEW；不构成工程状态缺口）。
+  长期未验证项：真实无人值守跨会话恢复；长期业务提效/用户介入减少；pedometer 真实产品场景
+  （未修改无关项目）；极端长材料/长 findings 真实模型行为；真实 Sol 备用故障切换。详见
+  `.copilot-sol/v12/evidence/acceptance-matrix.md`、`r2-review-fixes.md` 与
+  `behavior-acceptance-addendum.md`（执行证据索引，非独立裁定）。
+
 ## v11.19.0 现场（2026-12-16，评审收敛与根因决策能力）
 
 - 版本升到 `11.19.0`（源码仓库 `main` 工作区，未 COMMIT/PUSH/PR/MERGE/TAG/RELEASE/DEPLOY）。
