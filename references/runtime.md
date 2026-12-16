@@ -233,17 +233,38 @@ V11.19.0 起带 `--prior-review` 的 REVIEW 还含 `review_context_sha256`（不
 「本次问题（补充说明）」）与不含括注的标题等价，只剥标题、不吞正文。
 
 带执行反馈的 CONSULT 记录另存 `feedback` 元数据（`sha256`、父记录 `request_key` /
-`reply_sha256`、反馈文件引用、反馈原文摘要），并给出发送块的组成计量：`chars`（整块）、
-`execution_chars`（ZCode 执行反馈）、`prior_chars`（父摘要）、`instructions_chars`（修订要求）、
+`reply_sha256`、反馈文件引用、反馈原文摘要；V12.0.0 起另有 `has_prior_review` /
+`prior_review_request_key` / `prior_review_sha256` / `prior_review_record`），并给出发送块的
+组成计量：`chars`（整块）、`execution_chars`（ZCode 执行反馈）、`prior_review_chars`
+（关联 REVIEW 投影）、`prior_chars`（父摘要）、`instructions_chars`（修订要求）、
 `prior_fields_included` / `prior_fields_skipped` / `prior_fields_truncated`。父摘要按
-`assessment → recommendation → next_actions → root_cause → solution → risks → evidence_gaps`
-优先纳入，单字段 900 字符、单项 240 字符、总量 4,000 字符封顶，截断与跳过都写入上述计量并
-在提示词里显式标注「完整父记录按 request_key 在本地追溯」；父记录版本另以「适用性」行提示
-它可能早于当前候选，不得直接复用结论。11.12.0 起 `next_actions` 去重后把
+`goal_context → assessment → recommendation → next_actions → root_cause → solution →
+evidence_gaps → user_decision → risks → discoveries → challenges` 优先纳入，单字段 900 字符、
+单项 240 字符、总量 4,000 字符封顶，截断与跳过都写入上述计量并在提示词里显式标注「完整父
+记录按 request_key 在本地追溯」；CONSULT 记录另存 `goal_context`、`goal_context_source`
+（`inherited_from_prior`/`current_context`/`explicit_replace`）、`goal_increment`、
+`goal_context_history`（含 superseded_by）与来源引用；普通 `--context` 仅作为本轮增量，
+显式 `--goal-replace` 才替代锚点并写入替代文本引用，`record_problem`/`verify` 校验来源与增量摘要；
+`feedback_binding`（`copilot-consult-feedback-binding/v1`）绑定父 `request_key`/`reply_sha256`、
+父记录/REVIEW 投影来源与摘要、目标锚点与来源引用、目标历史与增量/替代历史摘要及反馈块，其
+`sha256` 进入 `request_inputs.feedback_binding_sha256` 与请求指纹；`record_problem`/`verify` 核验
+直接父身份、合法历史语义、来源存在性与错误类型。正式可消费的现行 CONSULT 记录必须具备
+`request_key`、`reply_sha256`、非空字符串 `reply_text` 并通过 `record_problem`，没有最小记录豁免。父记录版本另以「适用性」行提示它可能早于当前
+候选，不得直接复用结论。11.12.0 起 `next_actions` 去重后把
 `调查[...]` 条目确定性排到前部，超限截断时保留条目尾部（完成信号），避免未解决调查请求被
 普通长建议挤出预算；该排序只影响父摘要呈现，不改变记录原文或请求指纹。记录只留引用与摘要，
 不复制父记录或反馈原文。
 `copilot_version` 标明产出该记录的制品版本，历史记录与当前制品因此可区分。
+V12.0.0 起 `consult --prior-review` 保存 `consult_prior_review`（`schema=copilot-consult-prior-review/v2`，
+含 `source` / `current_candidate_sha256` / `candidate_relation` / `summary` / `review_scope` /
+`findings` / `history` / `root_cause_analysis` / `next_step` / `must_fix` /
+`recommendations` / `not_verified` / `residual_risks` / `dispositions` / `history_chain` /
+`projection`（逐字段 original/kept/omitted/truncated/critical_omitted_ids/来源定位与整体完整性；
+`summary`/`next_step` 保留原始/保留长度，处置保留首次裁剪 `truncated_fields`/`original_lengths`
+且不在正文渲染元数据） / `unresolved_finding_ids` / `missing_dispositions` / `sha256`），
+投影来源定位/摘要与目标/反馈块
+进入 `feedback_binding` 及 `request_inputs.feedback_binding_sha256`；`verify` 校验投影字段完整性与
+来源定位、摘要、当前候选一致、目标锚点/增量与请求指纹绑定；旧 v1 投影只读兼容，新记录要求 v2。
 
 11.5.0 起解析按**回复实际 schema** 分派，记录字段随之为对应形态：
 

@@ -1,11 +1,11 @@
 ---
 name: copilot
-description: "Copilot v11.19.0。GPT-6.3 Astra 高级问题解决顾问/按需独立评审：CONSULT 五类强制（首次真实工程 PARTIAL、复杂根因、架构/重大技术取舍、重大技术风险/实质性重大方案分歧、用户明确要求），不设认知收益门槛，既往结论不能替代；建议与评审不构成审批。REVIEW 区分范围/阻断、聚合重复根因、工具注入上轮增量上下文并给出退出建议；普通开发、Bug 修复、UI、常规重构、性能优化、测试失败修复不因任务规模、复杂度或关键词触发。"
+description: "Copilot v12.0.0。GPT-6.3 Astra 高级问题解决顾问/按需独立评审：CONSULT 五类强制（首次真实工程 PARTIAL、复杂根因、架构/重大技术取舍、重大技术风险/实质性重大方案分歧、用户明确要求），不设认知收益门槛，既往结论不能替代；建议与评审不构成审批。REVIEW 区分范围/阻断、聚合根因、注入上轮上下文并给退出建议；CONSULT 可最小复用有效 REVIEW；普通开发、Bug 修复、UI、常规重构、性能优化、测试失败修复不因任务规模、复杂度或关键词触发。"
 when_to_use: >
   ①用户明确要求「问 Copilot」「找 Copilot 咨询」「让 Copilot 挑战方案」「让 Copilot 终审」，或 ChatGPT 在用户明确委托及授权范围内转达该要求 → 加载并执行；②五类强制 CONSULT（首次真实工程 PARTIAL、复杂根因、架构设计/重大技术取舍、重大技术风险或实质性技术判断分歧、用户明确要求独立技术咨询）任一满足时发起；③用户明确要求独立评审（含 ChatGPT 在明确委托及授权范围内转达）须执行，其余由 ZCode 按审查价值按需发起；④未命中强制项、无明确要求且无按需价值时，普通开发、根因明确的 Bug 修复、常规 UI/布局/交互、常规重构、明确路径的性能优化、根因明确的测试失败修复不加载；不因规模/复杂度/关键词/阶段触发，仅提及或复述历史也不加载；ChatGPT 自主建议不构成用户明确要求。触发与免调以全局 AGENTS.md 为准。
 ---
 
-# copilot：Astra 高级问题解决顾问与按需独立评审（v11.19.0）
+# copilot：Astra 高级问题解决顾问与按需独立评审（v12.0.0）
 
 **GPT 负责想清楚，ZCode 负责做好，Copilot 负责让两者形成高效闭环。**
 
@@ -80,7 +80,7 @@ QUESTION / CONTEXT / CURRENT_HYPOTHESIS / CONSTRAINTS / EXPECTED_OUTPUT）只是
 QUESTION」小节。都没有则拒绝发送（`cognition_question_missing`，退出码 2）。CLI 与传输层
 对问题解析使用同一入口（材料小节也参与），因此预登记请求指纹与成功记录一致。
 
-### 3.2 执行反馈闭环（本轮新增）
+### 3.2 执行反馈闭环与多轮目标连续性（V12.0.0）
 
 Copilot 的认知是**无状态增量**，不建会话、不存第二份状态机。ZCode 执行后应把真实结果回传，
 让判断可被证伪并修订：
@@ -90,11 +90,36 @@ python3 scripts/copilot_sol.py consult --materials now.md --question "上一轮�
     --prior-consult .copilot-sol/consult-*.json --feedback .copilot-sol/exec-result.md
 ```
 
+- `--goal-replace <文本>`：仅当需要显式替换长期目标锚点时使用；普通 `--context` 只作为本轮增量，
+  不会覆盖父记录继承的目标锚点（缺失来源/增量的绑定同样校验）。
 - `--prior-consult`：上一条有效 CONSULT 记录（授权模型身份与响应有效，**包含授权备用模型
   成功接管且 `fallback_used=true` 的记录**（`identity_valid=true` / `response_valid=true` /
   `ruling_valid=true`），有 `request_key` 与 `reply_sha256`）。工具压缩为最小摘要并绑定本次请求，不复制父记录；父摘要按字段与总量限额
   （单字段 900 / 总量 4,000 字符，截断写入记录），并提示父版本可能早于当前候选、不得直接复用。
+  摘要包含 `assessment`/`root_cause`/`recommendation`/`solution`/`next_actions`/`risks`/
+  `evidence_gaps`/`user_decision`/`discoveries`/`challenges`，并从父记录保存的 `context_text` /
+  `question_text` 提取有来源的目标/问题锚点（`goal_context` 优先保留，避免总量截断先丢约束）；
+  记录保存 `goal_context_source`（`inherited_from_prior`/`current_context`/`explicit_replace`）、
+  `goal_increment`、待续增量与 `goal_context_history`，并进入 `feedback_binding` 摘要绑定；继承锚点
+  仅是历史声明而非自动有效的当前授权，本轮明确撤销/收紧/重定目标等最新决定优先，无法消解的冲突
+  不得继续依赖争议授权并须最小核实；未明确归类的增量作为有来源待核实信息保留到下一轮，只有
+  `--goal-replace` 才替代锚点并把旧锚点转入历史。`feedback_binding` 直接绑定父 `request_key`/
+  `reply_sha256`、目标来源引用及有界增量/替代历史摘要，`verify` 校验存在性、来源与语义。
   REVIEW 记录或无效记录在发送前拒绝（`cognition_prior_consult_invalid`）。
+- `--prior-review`（CONSULT 专用）：把一条**有效 FINAL REVIEW 记录**压成最小参考材料注入本次
+  CONSULT（`copilot-consult-prior-review/v2`：来源身份/verdict/候选与材料摘要/候选关系/
+  summary/review_scope/findings 含 scope/root_cause_analysis/next_step/must_fix/
+  recommendations/未验证/剩余风险/已有处置/轮次链，并带逐字段 `projection` 计量
+  （original/kept/omitted/truncated/critical_omitted_ids/来源定位）与完整性披露；关键未决项优先保留，
+  被省略条目明确不是“不存在/已解决”）。它与 `review` 的 `--prior-review`
+  同名但类型不同：CONSULT 输出仍只有建议、不产生裁定；REVIEW 记录仍是评审而非父 CONSULT。
+  投影保存进记录 `consult_prior_review`，并通过 `feedback_binding`（绑定投影来源定位/摘要、父记录、
+  目标锚点/增量与反馈块）进入请求指纹；`verify` 校验投影字段完整性、来源定位、候选关系、摘要与
+  指纹绑定，旧 v1 投影只读兼容（新调用需 v2）；旧记录无此字段时行为与指纹不变。投影计量从可信
+  归一化原文或未裁剪字段取得：`summary`/`next_step` 超限即使列表完整也标出截断与原始/保留长度；
+  处置正文保留首次裁剪的 `truncated_fields`/`original_lengths` 元数据并在提示词披露受影响条目与
+  截断前长度（元数据不进入处置正文，后续裁剪不覆盖首次原始长度）。边界声明：旧 REVIEW 判断不是新证据、不是父
+  CONSULT、不替代本轮独立判断，不豁免首次真实工程 PARTIAL 强制 CONSULT。
 - `--feedback`：ZCode 的真实执行结果、变化点与新证据。按 EXECUTED / REPORTED / INFERENCE /
   ASSUMPTION / NOT_VERIFIED 标注证据性质，不把执行报告当独立验证。
 - 反馈块先于上一轮判断发送；上一轮结论被明确标注为「判断，不是新证据」。模型内部逐项核对
@@ -104,8 +129,13 @@ python3 scripts/copilot_sol.py consult --materials now.md --question "上一轮�
   验证仍要列入）；只对仍开放的判断写 **falsifier**；证据不足
   写 `evidence_gaps`，不补全故事。不把父记录重新展开成全文。
 - 反馈材料参与请求指纹与 journal 对账（`feedback.sha256`），记录只留引用与摘要，不复制原文。
+- 反馈必须围绕执行闭环：已执行什么、调整/拒绝了什么及理由、实际结果、原预期是否成立、新增
+  证据、原问题是否真正解决、剩余验收缺口、需要的新判断。`ADOPTED` 不等于已解决；命令成功
+  不等于目标达成；测试通过不等于产品目标达成；GPT 建议不等于现场事实。父记录目标/约束被
+  截断或缺失时要求写入 `evidence_gaps`，不得自行假设；局部问题解决后回到原始目标核对剩余
+  验收缺口，不重复已完成项；已失败路线无新证据不重复推荐。
 - 适用节奏：首次判断 → ZCode 执行 → 反馈 → 修订 → 再执行。没有新结果时不重复反馈；
-  同一问题同一证据不重复付费。
+  同一问题同一证据不重复付费。不设机械咨询次数上限，也不为减少调用压制必要咨询。
 
 ### 3.3 调查请求与调用收敛
 
@@ -132,6 +162,13 @@ python3 scripts/copilot_sol.py consult --materials now.md --question "上一轮�
 额外认知收益或新证据；同一已履行事件不重复，同一持续风险/证据未变化不重发；正常复杂任务
 以 1–2 次真实调用为目标（不是硬上限）；为凑次数压制必要咨询同样不允许。
 
+**无效路线与路线重判**：同类表面缺陷反复出现、修复引出邻接缺陷、多轮无实质进展、复杂度持续
+上升、局部测试通过但目标未达、新证据否定设计假设、系统性边界缺陷或路线被证伪时，先核实证据
+并判断是继续/局部修复/定向调查/改设计/换路线/删复杂度/收窄边界/拆分/停止或目标授权冲突/
+用户决定；优先共同根因与整体路径，不堆局部补丁；不以固定失败次数为门槛，不为绕开困难降低
+原验收；局部问题解决后回到原始目标。提示词要求复杂问题给出目标与实际差距、路线选择、按依赖
+排序的下一步（目标/边界/预期结果）、验证完成信号、失败回退与再反馈条件；简单咨询保持简洁。
+
 **非强制额外调用必须留下可核实理由**：把「新问题是什么、相比上一轮新增了什么、为什么历史结论
 不足、希望改变什么决策、为什么不能由 ZCode 自主解决」写入 `--question`（记录保存
 `question_text`）；证据与处置细节写 `--feedback`。不新增 CLI 标志或调用类型。强制义务按全局
@@ -155,6 +192,15 @@ python3 scripts/copilot_sol.py consult --materials now.md --question "上一轮�
 继续干活，不等待、不阻塞；**调用失败也不构成执行门禁**，记录原因后继续
 **不受影响的其他授权内工作**。视觉问题（界面/画面判断）必须带真实图片；纯文字咨询需显式
 `--allow-text-visual --reason`，且不算视觉评审。
+
+**认知结果必须完整消费（V12.0.0）**：终端摘要与 Markdown 均呈现判断、根因、方案、按优先级
+的下一步、证据缺口、需要用户决定事项、主动发现、挑战、风险与选项；REVIEW 优先呈现有效裁定、
+`next_step` 退出建议、阻断性 `must_fix`、根因聚合与带 scope 的 findings，再列非阻断建议。
+无效结果（`ok=false` / `response_valid=false` / `identity_valid=false` / 无效裁定）只保留
+原始记录与诊断标签，不作为有效建议显示、复用或进入后续判断；历史记录按版本兼容。正式可消费
+的现行 CONSULT 记录必须同时具备 `request_key`、`reply_sha256` 与非空字符串 `reply_text` 并通过
+`record_problem` 重放核验，缺任一项不以最小夹具豁免；合法授权备用记录经完整调用链生成同样有效。
+原始回复始终可追溯，不把摘要扩写成全文。
 
 **视觉证据（CONSULT 与 FINAL REVIEW 同一口径）**：
 
@@ -297,7 +343,11 @@ REVIEW 的 PASS / PARTIAL / BLOCKED 只是独立评审意见，也是评审范�
 （旧候选身份/verdict/未解决 findings/处置/轮次链）注入提示词并纳入可选请求指纹
 `review_context_sha256`；旧判断不是新证据，旧候选结论不当作当前候选事实。无此参数时行为与
 旧版本一致。CONSULT 可复用 REVIEW findings/演进与执行反馈识别共同根因，但不替代首次 PARTIAL
-强制 CONSULT，也不输出第二个裁定。
+强制 CONSULT，也不输出第二个裁定。**V12.0.0** 起此衔接有可直接引用的命令入口：
+`consult --prior-review <有效 REVIEW 记录>` 由工具抽取最小参考投影（含候选关系、findings/
+根因聚合/`next_step`/处置/轮次链）并注入提示词，无需重写全文材料；旧判断仍不是本轮新证据，
+类型与证据边界保持不变。REVIEW 终端/Markdown 也完整呈现 `next_step`、`root_cause_analysis`、
+`must_fix` 与非阻断建议；无效裁定不以正常建议展示。
 
 裁定九项（schema `copilot-sol-final-review/v2`）：`status`（`pass` / `partial` / `blocked`）；
 `review_scope`；`history`（resolved/open/unverifiable/reopened，reopened 须带新证据）；
@@ -374,9 +424,11 @@ python3 scripts/copilot_sol.py consult --materials report.md --question "根因�
 python3 scripts/copilot_sol.py consult --materials site.md --question "两个方案怎么选？" \
     --problem-type option_choice --out .copilot-sol
 
-# 执行反馈：把真实结果与上一轮判断关联，请求修订
+# 执行反馈：把真实结果与上一轮判断关联，请求修订（可附有效 REVIEW 参考）
 python3 scripts/copilot_sol.py consult --materials now.md --question "上一轮判断还成立吗？" \
     --prior-consult .copilot-sol/consult-*.json --feedback exec-result.md --out .copilot-sol
+python3 scripts/copilot_sol.py consult --materials now.md --question "REVIEW 后应如何重构路线？" \
+    --prior-review .copilot-sol/review-*.json --out .copilot-sol
 
 # 视觉判断：每张图必须有场景说明；--visual 声明没有图就拒绝发送
 python3 scripts/copilot_sol.py consult --materials site.md --question "这个页面有什么可见问题？" \
@@ -421,10 +473,15 @@ python3 scripts/copilot_sol.py doctor
 同一版本不同脚本可区分，历史记录无这两个字段仍兼容复核。
 `request_inputs` 存请求摘要而不抄材料正文，可选含 `problem_type`、`feedback_sha256`、
 `reasoning_effort`（V11.18.0 起纳入请求指纹，避免历史 high 请求被 medium 调用错误复用）与
-`review_context_sha256`（V11.19.0，带 `--prior-review` 时纳入请求指纹；不带时旧指纹不变）；
-REVIEW 记录可选保存 `review_context` 压缩上下文与摘要，`verify` 会核验摘要与候选绑定；
-带反馈的 CONSULT 记录另有 `feedback`（父记录 `request_key`/`reply_sha256`、反馈摘要、
-文件引用），不复制原文。历史记录逐字保留，`verify` 按实际 schema 重放。
+`review_context_sha256`（V11.19.0，REVIEW 带 `--prior-review` 时纳入请求指纹；不带时旧指纹
+不变）；REVIEW 记录可选保存 `review_context` 压缩上下文与摘要，`verify` 会核验摘要与候选绑定；
+带反馈/关联 REVIEW 的 CONSULT 记录另有 `feedback`（父记录 `request_key`/`reply_sha256`、
+反馈摘要、`has_prior_review`、`prior_review_sha256`、文件引用）、压缩投影
+`consult_prior_review`（`copilot-consult-prior-review/v2`）与 `feedback_binding`
+（`copilot-consult-feedback-binding/v1`），不复制父记录或反馈原文；
+`request_inputs` 还含可选 `feedback_binding_sha256`。`verify` 核验投影字段完整性/来源定位/
+候选关系/摘要、目标锚点来源与增量、反馈绑定与请求指纹；REVIEW 记录还从原文完整重放
+summary/findings/must_fix/root_cause_analysis/next_step 等结果字段防改写（缺失字段/别名冲突拒绝）。历史记录逐字保留，`verify` 按实际 schema 重放。
 
 合同与沿革：`references/conditions.md`（历史 C1–C10、V113、H1）、`references/history.md`
 （只作追溯）、`docs/DECISIONS.md`（长期决策）、`docs/STATUS.md`（当前现场）。

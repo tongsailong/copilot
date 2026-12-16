@@ -1,10 +1,10 @@
-# 项目章程：Copilot × ZCode 协作系统（v11.19.0）
+# 项目章程：Copilot × ZCode 协作系统（v12.0.0）
 
 本文件固定协作职责，不随阶段推进变化；能力与进度见 `ROADMAP.md`、`STATUS.md`。
-现行协作基线是用户要求、ChatGPT 自定义指令 V6.0 与用户级 `AGENTS.md` V15.1.0（接口字段沿用
+现行协作基线是用户要求、ChatGPT 自定义指令 V6.0 与用户级 `AGENTS.md` V16.0.0（接口字段沿用
 V11.1.0 兼容基线）；本仓库不保存其副本、不维护版本映射，只按其中的接口字段适配（见 `SKILL.md` §1）。
 
-## 角色分工（v11.19.0）
+## 角色分工（v12.0.0）
 
 | 角色 | 负责 | 边界 |
 |---|---|---|
@@ -17,7 +17,7 @@ V11.1.0 兼容基线）；本仓库不保存其副本、不维护版本映射，
 
 | 能力 | 用途 | 边界 |
 |---|---|---|
-| **CONSULT** | 任意阶段的一次独立技术咨询：材料复用 ZCode 的工作回报，输出九项 CONSULT_RESPONSE（`assessment` / `root_cause` / `challenges` / `options` / `recommendation` / `risks` / `evidence_gaps` / `next_actions` / `user_decision`）与可选 `solution` / `discoveries`；默认通用模式不按关键词分类、不强制备选；证据不足应写 `evidence_gaps`；篇幅与问题规模匹配 | 零工具、单轮、建议性；不执行工程、不接管技术决策、不写状态、不产生授权；不自动触发 REVIEW |
+| **CONSULT** | 任意阶段的一次独立技术咨询：材料复用 ZCode 的工作回报，输出九项 CONSULT_RESPONSE（`assessment` / `root_cause` / `challenges` / `options` / `recommendation` / `risks` / `evidence_gaps` / `next_actions` / `user_decision`）与可选 `solution` / `discoveries`；V12.0.0 可用 `--prior-review` 最小复用有效 REVIEW（旧判断非新证据、不替代本轮独立判断），并通过 `--prior-consult`/`--feedback` 保持多轮目标连续与执行反馈闭环；默认通用模式不按关键词分类、不强制备选；证据不足应写 `evidence_gaps`；篇幅与问题规模匹配 | 零工具、单轮、建议性；不执行工程、不接管技术决策、不写状态、不产生授权；不自动触发 REVIEW |
 | **CHALLENGE** | 技术挑战：挑战隐含假设、指出证据缺口与边界条件、反向论证、比较更简单的替代 | 是 CONSULT 的工作方式，复用同一次调用与 `challenges` 字段；不新增调用类型、审批阶段或门禁 |
 | **FINAL REVIEW（可选）** | 按需独立评审：用户明确要求（含 ChatGPT 在用户明确委托及授权范围内转达的用户决定）时执行；其余由 ZCode 按实际风险与审查价值按需发起，风险线索不自动构成强制。以五段 REVIEW_REQUEST 绑定最终候选身份与完成条件，输出九项 REVIEW_RESPONSE（`status` / `review_scope` / `candidate` / `findings` / `must_fix` / `recommendations` / `not_verified` / `residual_risks` / `MODEL_IDENTITY`；历史键名 `SOL_IDENTITY` 仍可读，V11.19.0 另有可选 `findings[].scope`、`root_cause_analysis` 与 `next_step`），只出 `PASS`/`PARTIAL`/`BLOCKED` | 不是普通任务默认门禁；未发起即无 Copilot 裁定；不替代测试/构建/真机证据；`PASS` 不产生 COMMIT/PUSH/PR/MERGE/RELEASE/DEPLOY 授权；`MODEL_IDENTITY` 由工具记录，模型自述不作身份证据；范围字段不降低重大缺陷/证据缺口阻断效力，退出建议仅为认知指引 |
 

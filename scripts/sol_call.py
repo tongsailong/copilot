@@ -1771,14 +1771,30 @@ CONSULT_INSTRUCTIONS = """你是 Copilot 的高级问题解决顾问（CONSULT�
      调查请求不构成工程命令，也不产生任何授权。
   6. EVIDENCE：区分 EXECUTED / REPORTED / INFERENCE / ASSUMPTION / NOT_VERIFIED；
      你不是独立验证者，不得把执行报告当成物理验证。
+- 复杂问题必须给出可执行判断链：当前判断与依据；原始目标/强制验收与实际状态的差距；
+  根因/机制/置信度与证据边界；被挑战的隐含假设；路线选择（继续 / 调整 / 更换 / 停止）
+  及理由；推荐方案与取舍；按依赖/优先级排序的下一步（每项写清目标、边界与预期结果）；
+  可观察可验证的完成条件；失败时回退或最小定向调查；何时需要再次反馈/咨询；只有真正
+  必须由用户决定的重大事项才写入 `user_decision`。简单咨询保持简洁、渐进补充，不为
+  套模板扩写。
+- 无效路线识别：同类表面缺陷反复出现、修复引出邻接缺陷、多轮无实质进展、复杂度持续
+  上升、局部测试通过但原目标未达、新证据否定设计假设、系统性边界缺陷或路线已被证伪时，
+  主动判断是继续局部修复、调整方案、更换路线/设计、删除复杂度、收窄边界、拆分还是
+  停止；优先共同根因与整体路径，不堆砌局部补丁，不以固定失败次数为门槛，不为绕开
+  困难降低原验收条件。
+- 职责边界：ZCode/DeepSeek 负责现场读取、执行、构建、测试、日志、截图、反例与材料
+  真实性；你基于材料独立判断方法覆盖、证据充分性、错误假设/遗漏/选择性证据、共同
+  根因与重大风险、修复方向和工程结果与产品目标的差距。决定性结论要有原始证据支撑；
+  需要新证据时提出最小、能改变结论的调查请求，不要求无关全文或重复输出。
 - 输出与问题规模匹配：先给核心判断与关键依据，只列会影响下一步/验收的内容，不复述材料原文，
   不重复仍成立的历史判断；复杂问题仍保留充分推理，不设机械字数上限。有父咨询/执行反馈时
-  只报决策增量（仍成立/被推翻/修订/下一步）。
+  只报决策增量（仍成立/被推翻/修订/下一步），并核对原问题是否真正解决、剩余验收缺口。
 - CONSULT 是建议，不是审批，不产生授权；ZCode 核实后自主决定采纳、修改或拒绝。
-- 与 REVIEW 的衔接：CONSULT 负责问题本质、根因、方案与挑战假设；若材料给出历史
-  REVIEW findings、演进或修复/执行反馈，可复用为背景识别重复根因与方案方向，但旧
-  findings 并非新证据，也不重复输出 REVIEW 裁定。REVIEW 不替代首次真实工程 PARTIAL
-  的强制 CONSULT，本咨询不改变任何强制触发规则。
+- 与 REVIEW 的衔接：CONSULT 负责问题本质、根因、方案与挑战假设；若材料给出关联的
+  REVIEW findings、根因聚合、退出建议、演进或修复/执行反馈，只作为旧判断/背景复用，
+  用于识别共同根因、未解决项与方案方向，但旧 findings 并非本轮新证据，也不重复输出
+  REVIEW 裁定。REVIEW 不替代首次真实工程 PARTIAL 的强制 CONSULT，本咨询不改变任何
+  强制触发规则。
 
 JSON 结构（字段名与 CONSULT_RESPONSE 一致；核心九项必须出现，不适用的数组用空数组；
 `discoveries` 与 `solution` 是本次扩展的可选字段，有内容时必须使用）：
@@ -1793,8 +1809,8 @@ JSON 结构（字段名与 CONSULT_RESPONSE 一致；核心九项必须出现，
   "discoveries": ["材料未问但影响目标的高影响问题：问题｜材料依据｜影响｜建议动作"],
   "risks": ["潜在风险、隐含依赖与可能遗漏"],
   "evidence_gaps": ["尚未验证的事项及缺哪份原始件（NOT_VERIFIED）"],
-  "next_actions": ["建议 ZCode 采取的可执行、可验证的下一步（按优先级）"],
-  "user_decision": ["必须由用户决定的重大事项；没有给空数组"]
+  "next_actions": ["按依赖/优先级排序的可执行下一步；复杂问题每项写清目标、边界、预期结果与完成信号；现场证据不足时用「调查[P0|P1|P2]｜问题｜所需证据｜会改变的决策｜完成信号」"],
+  "user_decision": ["必须由用户决定的重大事项；普通工程失败/缺陷/可由 ZCode 自主决定的事项不要放这里；没有给空数组"]
 }"""
 
 REVIEW_INSTRUCTIONS = """你是 Copilot 的独立评审者（FINAL REVIEW），由 GPT-6.3 Astra 驱动。材料是 ZCode 的
@@ -2351,7 +2367,7 @@ REQUEST_INPUT_FIELDS = ("mode", "materials_sha256", "candidate_sha256", "model",
 # reasoning_effort 自 V11.18.0 起进入请求身份：历史 high 请求（无该字段）与新的
 # medium 请求即使其它输入相同，指纹也不同，绝不复用旧记录。
 OPTIONAL_INPUT_FIELDS = ("problem_type", "feedback_sha256", "reasoning_effort",
-                         "review_context_sha256")
+                         "review_context_sha256", "feedback_binding_sha256")
 
 
 def request_input_facts(*, mode: str, materials_sha256: str,
@@ -2361,7 +2377,8 @@ def request_input_facts(*, mode: str, materials_sha256: str,
                         problem_type: str = "",
                         feedback_sha256: str = "",
                         reasoning_effort: str = "",
-                        review_context_sha256: str = "") -> dict:
+                        review_context_sha256: str = "",
+                        feedback_binding_sha256: str = "") -> dict:
     """把一次请求的全部输入折成可持久化的字段（不含原文，只留摘要）。
 
     背景与问题是材料之外的判断条件：同一份材料换了问题就是另一个请求。
@@ -2393,6 +2410,9 @@ def request_input_facts(*, mode: str, materials_sha256: str,
     context_sha = str(review_context_sha256 or "").strip().lower()
     if context_sha:
         facts["review_context_sha256"] = context_sha
+    binding_sha = str(feedback_binding_sha256 or "").strip().lower()
+    if binding_sha:
+        facts["feedback_binding_sha256"] = binding_sha
     return facts
 
 
@@ -2423,11 +2443,17 @@ def request_identity(**kwargs) -> str:
 # 不引入会话状态、远端线程或第二套任务状态机。父记录里的判断是**判断**，不是
 # 新证据；新证据只能来自 ZCode 提交的执行反馈。
 PRIOR_CONSULT_FIELDS = ("assessment", "root_cause", "recommendation", "solution",
-                        "next_actions", "risks", "evidence_gaps")
+                        "next_actions", "risks", "evidence_gaps",
+                        "user_decision", "discoveries", "challenges")
 # 父摘要按「与本轮待决问题相关」优先纳入；字段与总量都有上限，避免反馈轮把
 # 上一轮的完整长篇建议重新灌回上下文，既抵消 SKILL 精简收益又强化锚定。
-PRIOR_FIELD_ORDER = ("assessment", "recommendation", "next_actions", "root_cause",
-                     "solution", "risks", "evidence_gaps")
+# goal_context 来自父记录保存的 context_text（调用方声明的原始目标/背景），
+# 放在最前：目标连续性优先于旧判断字段，避免总量截断先丢掉约束。
+PRIOR_FIELD_ORDER = ("goal_context", "goal_increment",
+                     "goal_increment_history", "assessment",
+                     "recommendation", "next_actions", "root_cause", "solution",
+                     "evidence_gaps", "user_decision", "risks",
+                     "discoveries", "challenges")
 PRIOR_EXCERPT_CHAR_LIMIT = 4_000
 PRIOR_FIELD_CHAR_LIMIT = 900
 PRIOR_ITEM_CHAR_LIMIT = 240
@@ -2496,6 +2522,31 @@ def extract_prior_consult(record: object) -> dict:
         value = record.get(key)
         if value:
             prior[key] = value
+    goal_context = (_context_text(record.get("goal_context"), 1200)
+                    or _context_text(record.get("context_text"), 1200))
+    if goal_context:
+        prior["goal_context"] = goal_context
+    goal_source = _text(record.get("goal_context_source"))
+    if goal_source:
+        prior["goal_context_source"] = goal_source
+    if isinstance(record.get("goal_context_history"), list) and \
+            record.get("goal_context_history"):
+        prior["goal_context_history"] = _goal_history_copy(
+            record.get("goal_context_history"))
+    # F2：父记录中未显式替代锚点的本轮增量及其带来源历史必须进入下一轮
+    # 父摘要/提示，避免撤销或限制只在某一轮出现后静默丢失。
+    goal_increment = _context_text(record.get("goal_increment"), 1200)
+    if goal_increment:
+        prior["goal_increment"] = goal_increment
+    if isinstance(record.get("goal_increment_history"), list) and \
+            record.get("goal_increment_history"):
+        prior["goal_increment_history"] = _goal_increment_history_copy(
+            record.get("goal_increment_history"))
+    if "goal_increment" in prior or "goal_increment_history" in prior:
+        prior["goal_increment_pending"] = True
+    question_excerpt = _context_text(record.get("question_text"), 600)
+    if question_excerpt:
+        prior["question_excerpt"] = question_excerpt
     if "assessment" not in prior and record.get("judgment"):
         # v1 记录：只做可追溯引用，不把旧字段改写成新 schema。
         prior["assessment"] = record.get("judgment")
@@ -2535,6 +2586,23 @@ def _prior_field_text(value: object, key: str = "") -> str:
     `next_actions` 先按调查请求排序并去重：这些条目决定下一轮是否还需要咨询，
     不能因为普通长建议排在前面而被挤出预算。其他字段保持原顺序与原截断口径。
     """
+    if key == "goal_increment_history" and isinstance(value, list):
+        rendered_rows = []
+        for item in value:
+            if not isinstance(item, dict):
+                continue
+            text = _text(item.get("text"))
+            if not text:
+                continue
+            source_key = _text(item.get("source_request_key"))
+            source_reply = _text(item.get("source_reply_sha256"))
+            source_note = (f"来源 request_key={source_key}"
+                           + (f"；reply_sha256={source_reply}"
+                              if source_reply else "")) if source_key else "来源未知"
+            rendered_rows.append(
+                f"- [{source_note}] "
+                + _clip_prior_item(text, PRIOR_ITEM_CHAR_LIMIT))
+        return "\n".join(rendered_rows)
     if isinstance(value, list):
         items: list[str] = []
         seen: set[str] = set()
@@ -2589,22 +2657,35 @@ def prior_excerpt(prior: dict | None) -> tuple[list[str], dict]:
         if len(text) > PRIOR_FIELD_CHAR_LIMIT:
             text = text[:PRIOR_FIELD_CHAR_LIMIT] + PRIOR_TRUNCATION_MARK
             stats["fields_truncated"].append(key)
-        chunk = f"### 上一轮 {key}\n\n{text}\n"
+        heading = {
+            "goal_context": (
+                "### 上一轮原始目标/背景锚点（父记录的历史声明，不是自动"
+                "有效的当前授权）"),
+            "goal_increment": (
+                "### 上一轮未显式替代锚点的增量（待核实：可能含撤销、限制或"
+                "重定向，以最新明确决定为准）"),
+            "goal_increment_history": (
+                "### 更早未显式替代锚点的待核实增量（带来源）"),
+        }.get(key, f"### 上一轮 {key}")
+        chunk = f"{heading}\n\n{text}\n"
         if stats["fields_included"] and used + len(chunk) > PRIOR_EXCERPT_CHAR_LIMIT:
             stats["fields_skipped"].append(key)
             continue
-        lines += [f"### 上一轮 {key}", "", text, ""]
+        lines += [heading, "", text, ""]
         used += len(chunk)
         stats["fields_included"].append(key)
     stats["chars"] = used
     return lines, stats
 
 
-def feedback_stats(prior: dict | None = None, feedback: str = "") -> dict:
-    """反馈块的组成计量：执行反馈 / 父摘要 / 修订要求各占多少字符。"""
+def feedback_stats(prior: dict | None = None, feedback: str = "",
+                   prior_review: dict | None = None) -> dict:
+    """反馈块的组成计量：执行反馈 / 关联 REVIEW / 父摘要 / 修订要求各占多少字符。"""
     note = str(feedback or "").strip()
     _, pstats = prior_excerpt(prior)
-    block = feedback_block(prior, feedback)
+    rendered_review = (render_consult_prior_review(prior_review)
+                       if prior_review else "")
+    block = feedback_block(prior, feedback, prior_review)
     instructions = 0
     if block:
         marker = "## 本轮修订要求"
@@ -2613,6 +2694,7 @@ def feedback_stats(prior: dict | None = None, feedback: str = "") -> dict:
     return {
         "chars": len(block),
         "execution_chars": len(note),
+        "prior_review_chars": len(rendered_review),
         "prior_chars": pstats["chars"] if prior else 0,
         "instructions_chars": instructions,
         "prior_limit": pstats["limit"],
@@ -2622,12 +2704,13 @@ def feedback_stats(prior: dict | None = None, feedback: str = "") -> dict:
     }
 
 
-def feedback_block(prior: dict | None = None, feedback: str = "") -> str:
-    """组织执行反馈与父记录摘要；没有反馈也没有父记录时返回空串。
+def feedback_block(prior: dict | None = None, feedback: str = "",
+                   prior_review: dict | None = None) -> str:
+    """组织执行反馈、关联 REVIEW 与父记录摘要；全空时返回空串。
 
-    顺序刻意把**当前执行结果**放在上一轮判断之前：先看新证据，再核对旧判断，
-    避免模型只替上一轮推荐辩护。父记录字段保留原值，不改写、不补全；摘要按
-    `prior_excerpt` 限额，完整原文留在本地按 request_key 追溯。
+    顺序刻意把**当前执行结果**与关联 REVIEW 的旧判断放在父 CONSULT 之前：
+    先看新证据，再核对旧判断与旧评审，避免模型只替上一轮推荐辩护。父记录字段
+    保留原值，不改写、不补全；摘要按限额，完整原文留在本地按 request_key 追溯。
     """
     note = str(feedback or "").strip()
     if len(note) > FEEDBACK_CHAR_LIMIT:
@@ -2641,15 +2724,26 @@ def feedback_block(prior: dict | None = None, feedback: str = "") -> str:
                  "以下内容是 ZCode 在现场执行后提交的材料；按 EXECUTED / REPORTED /",
                  "INFERENCE / ASSUMPTION / NOT_VERIFIED 区分证据性质，不要把执行报告",
                  "当成你的独立验证。", "", note, ""]
+    if prior_review:
+        rendered = render_consult_prior_review(prior_review)
+        if rendered:
+            rows += [rendered, ""]
     if prior:
         excerpt, pstats = prior_excerpt(prior)
         rows += ["## 上一轮判断（ZCode 关联的父记录；它是判断，不是新证据）", "",
                  f"- 父记录 request_key: {prior.get('request_key', '')}",
                  f"- 父记录 reply_sha256: {prior.get('reply_sha256', '')}",
                  f"- 产出模型: {prior.get('actual_model', '')}",
-                 f"- 制品版本: {prior.get('copilot_version', '')}",
-                 "- 适用性: 父记录版本可能早于当前候选；它只证明当时的判断，"
-                 "不证明适用于当前候选，也不能直接复用其结论。", ""]
+                 f"- 制品版本: {prior.get('copilot_version', '')}"]
+        if prior.get("question_excerpt"):
+            rows.append(f"- 父记录问题摘要: {prior.get('question_excerpt')}")
+        rows += ["- 适用性: 父记录版本可能早于当前候选；它只证明当时的判断，"
+                 "不证明适用于当前候选，也不能直接复用其结论。"
+                 "父记录里的目标/约束锚点是历史声明，不是自动有效的当前授权；"
+                 "本轮 --context/问题中的最新决定、撤销、限制或重定向优先于旧锚点。"
+                 "若增量与旧锚点存在或可能存在冲突，不得依据争议的历史授权继续"
+                 "受影响动作，应在 assessment/evidence_gaps 说明需核实的最小事实"
+                 "或请调用方显式替代锚点。", ""]
         rows += excerpt
         if pstats["fields_skipped"] or pstats["fields_truncated"]:
             rows += [f"- 摘要限额：字段 {pstats['fields_truncated']} 已截断，"
@@ -2685,14 +2779,292 @@ def feedback_block(prior: dict | None = None, feedback: str = "") -> str:
                  "- 只对仍开放、影响当前决策的判断写 falsifier；新证据与旧判断冲突时以"
                  "新证据为准并说明依据。",
                  "- 反馈不足时写进 `evidence_gaps`，不要补全故事；篇幅与增量规模匹配，"
-                 "不要为「逐项确认」扩写。", ""]
+                 "不要为「逐项确认」扩写。",
+                 "- 执行反馈闭环：逐项核对 ZCode 实际执行了什么、哪些建议被调整或拒绝"
+                 "及理由、实际结果、原预期是否成立、新增证据、原问题是否真正解决、"
+                 "剩余验收缺口与本轮需要的新判断。明确区分 ADOPTED / MODIFIED / "
+                 "REJECTED；ADOPTED 不等于已解决，命令成功不等于目标达成，测试通过"
+                 "不等于产品目标达成，GPT 建议不等于现场事实。",
+                 "- 目标连续性：开始判断前先以本轮材料和父记录锚点核对原始目标、强制"
+                 "验收条件、最新决定与授权边界；局部问题解决后回到原始目标检查剩余"
+                 "验收缺口，不把已完成项重新列为待办；原始目标/约束在材料与父记录中"
+                 "都缺失时写入 evidence_gaps，不得自行假设。父记录锚点只是历史声明，"
+                 "最新明确决定、撤销、限制或重定向优先；冲突无法消解时停止依赖争议"
+                 "授权并写入 evidence_gaps/next_actions 要求最小核实，同时在回复中保留"
+                 "仍影响当前决策的待核实增量及其来源。在回复中保留仍影响当前决策的"
+                 "未完成项、已失败路线与已排除假设（可在 challenges/risks/"
+                 "evidence_gaps/solution/next_actions 中简要注明来源与依据），供下一轮"
+                 "继承；不要把已解决项重新列为待办。",
+                 "- 无效路线识别与路线连续性：父记录中已失败或已排除的路线，没有新证据不得重复推荐；"
+                 "新证据推翻旧判断或设计假设时明确标注「已推翻/需改路线」，停止沿用旧"
+                 "方案。若同类表面缺陷反复出现、修复引出邻接缺陷、多轮无实质进展、"
+                 "复杂度持续上升、局部验证通过但目标未达、或系统性边界缺陷暴露，"
+                 "先判断共同根因并考虑改设计/换路线/收窄边界/拆分/停止，不继续无依据"
+                 "的局部补丁；不以固定失败次数为门槛，也不为绕开困难降低原验收条件。",
+                 "- 证据与分工：ZCode/DeepSeek 负责现场读取、执行、构建、测试、日志、"
+                 "截图、反例与材料真实性；你独立判断方法覆盖、证据充分性、隐含假设、"
+                 "遗漏与选择性证据、共同根因/重大风险、修复方向、工程结果与产品目标"
+                 "的差距。决定性结论必须基于材料中的原始证据；需要新证据时给出最小、"
+                 "可改变结论的调查请求（`调查[P0|P1|P2]｜问题｜所需证据｜会改变的"
+                 "决策｜完成信号`），不要要求无关全文或重复输出。",
+                 "- 用户介入门槛：仅真正需要用户新增授权、改变产品方向/业务规则、重大"
+                 "取舍、仅用户可提供的资源/凭据或真人动作时写入 `user_decision`；普通"
+                 "失败、缺陷、待补证据或可由 ZCode 自主决定的技术事项不要求用户介入。"
+                 "当无需再咨询即可执行时，给出简洁明确的下一步与停止条件，不制造重复"
+                 "咨询。", ""]
     return "\n".join(rows)
 
 
-def feedback_digest(prior: dict | None = None, feedback: str = "") -> str:
+def feedback_digest(prior: dict | None = None, feedback: str = "",
+                    prior_review: dict | None = None) -> str:
     """反馈材料的稳定摘要（请求身份与 journal 对账用同一口径）。"""
-    block = feedback_block(prior, feedback)
+    block = feedback_block(prior, feedback, prior_review)
     return hashlib.sha256(block.encode("utf-8")).hexdigest() if block else ""
+
+
+CONSULT_FEEDBACK_BINDING_SCHEMA = "copilot-consult-feedback-binding/v1"
+GOAL_HISTORY_LIMIT = 5
+GOAL_INCREMENT_HISTORY_LIMIT = 5
+GOAL_CONTEXT_SOURCES = ("current_context", "inherited_from_prior",
+                        "explicit_replace")
+GOAL_HISTORY_SOURCES = (*GOAL_CONTEXT_SOURCES, "prior")
+GOAL_SOURCE_REF_KEYS = ("prior_request_key", "prior_reply_sha256",
+                        "prior_goal_context_sha256")
+GOAL_INCREMENT_HISTORY_KEYS = ("text", "sha256", "source_request_key",
+                               "source_reply_sha256")
+
+
+def _sha256_text(value: object) -> str:
+    text = str(value or "").strip()
+    return hashlib.sha256(text.encode("utf-8")).hexdigest() if text else ""
+
+
+def _sha256_json(value: object) -> str:
+    """规范化 JSON 摘要：用于可从落盘组件确定性重算的绑定关系。"""
+    return hashlib.sha256(
+        _canonical_text(value).encode("utf-8")).hexdigest()
+
+
+def _goal_history_copy(entries: object) -> list[dict]:
+    """规范化有界目标替代历史；文本与摘要必须来自同一份保留内容。"""
+    rows: list[dict] = []
+    for item in entries if isinstance(entries, list) else []:
+        if not isinstance(item, dict):
+            continue
+        row: dict = {}
+        for key in ("source", "superseded_by"):
+            value = item.get(key)
+            if value not in (None, ""):
+                row[key] = str(value).strip()
+        raw_text = item.get("text")
+        if raw_text not in (None, ""):
+            text = _context_text(raw_text, 1200)
+            if text:
+                row["text"] = text
+                row["sha256"] = _sha256_text(text)
+        if row.get("text"):
+            rows.append(row)
+    return rows[-GOAL_HISTORY_LIMIT:]
+
+
+def _goal_source_ref_copy(value: object) -> dict:
+    """规范化目标来源引用；只保留三个可追溯字段，空值表示无来源引用。"""
+    if not isinstance(value, dict):
+        return {}
+    row: dict = {}
+    for key in GOAL_SOURCE_REF_KEYS:
+        text = str(value.get(key) or "").strip()
+        if text:
+            row[key] = text
+    return row
+
+
+def _goal_increment_history_copy(entries: object) -> list[dict]:
+    """规范化未显式替代锚点的待核实增量历史（带每轮来源）。"""
+    rows: list[dict] = []
+    for item in entries if isinstance(entries, list) else []:
+        if not isinstance(item, dict):
+            continue
+        text = _context_text(item.get("text"), 1200)
+        if not text:
+            continue
+        source_key = str(item.get("source_request_key") or "").strip()
+        source_reply = str(item.get("source_reply_sha256") or "").strip()
+        row = {"text": text, "sha256": _sha256_text(text)}
+        if source_key:
+            row["source_request_key"] = source_key
+        if source_reply:
+            row["source_reply_sha256"] = source_reply
+        rows.append(row)
+    # 相同来源+文本只保留最近一次出现；保持时间顺序并保留最近若干轮。
+    deduped: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+    for row in rows:
+        key = (row.get("source_request_key", ""),
+               row.get("source_reply_sha256", ""), row.get("sha256", ""))
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(row)
+    return deduped[-GOAL_INCREMENT_HISTORY_LIMIT:]
+
+
+def resolve_goal_context(context: str = "", prior_consult: dict | None = None,
+                         goal_replace: str = "") -> dict:
+    """分离稳定目标/约束锚点、继承来源与当前增量背景。
+
+    首轮从有来源的 --context 建立锚点；有父记录时默认继承已核验锚点，把非空
+    --context 当作本轮增量而非覆盖；只有显式 --goal-replace 才替代有效锚点，
+    并把旧锚点保留为有来源的历史记录。未显式替代的非空增量持续携带到下一轮
+    （带来源），提示其为待核实增量而非自动有效的新授权。无自由文本关键词
+    推断，不新建任务库。
+    """
+    context_text = str(context or "").strip()
+    replace_text = str(goal_replace or "").strip()
+    prior = prior_consult if isinstance(prior_consult, dict) else None
+    if replace_text:
+        history: list[dict] = []
+        if prior is not None:
+            old_history = _goal_history_copy(prior.get("goal_context_history"))
+            history.extend(old_history)
+            old_anchor = str(prior.get("goal_context") or "").strip()
+            if old_anchor and old_anchor != replace_text:
+                history.append({
+                    "source": str(prior.get("goal_context_source") or "prior"),
+                    "text": old_anchor,
+                    "sha256": _sha256_text(old_anchor),
+                    "superseded_by": "explicit_replace",
+                })
+        # 保持时间顺序：最近被替代的旧锚点在最后；同一内容只保留最近一次。
+        deduped_map: dict[tuple[str, str], dict] = {}
+        for row in history:
+            key = (str(row.get("source") or ""), str(row.get("sha256") or ""))
+            deduped_map.pop(key, None)
+            deduped_map[key] = row
+        history = list(deduped_map.values())[-GOAL_HISTORY_LIMIT:]
+        increment = (context_text
+                     if context_text and context_text != replace_text else "")
+        return {
+            "goal_context": replace_text,
+            "goal_context_source": "explicit_replace",
+            "goal_replace_text": replace_text,
+            "goal_increment": increment,
+            "goal_increment_history": [],
+            "goal_increment_pending": bool(increment),
+            "goal_context_history": history,
+            "goal_context_source_ref": {},
+        }
+    if prior is not None:
+        inherited = str(prior.get("goal_context") or "").strip()
+        if inherited:
+            increment = (context_text
+                         if context_text and context_text != inherited else "")
+            increment_history = _goal_increment_history_copy(
+                prior.get("goal_increment_history"))
+            prior_increment = _context_text(prior.get("goal_increment"), 1200)
+            if prior_increment:
+                increment_history.append({
+                    "text": prior_increment,
+                    "sha256": _sha256_text(prior_increment),
+                    "source_request_key": str(
+                        prior.get("request_key") or ""),
+                    "source_reply_sha256": str(
+                        prior.get("reply_sha256") or ""),
+                })
+                increment_history = _goal_increment_history_copy(
+                    increment_history)
+            return {
+                "goal_context": inherited,
+                "goal_context_source": "inherited_from_prior",
+                "goal_increment": increment,
+                "goal_increment_history": increment_history,
+                "goal_increment_pending": bool(
+                    increment or increment_history),
+                "goal_context_history": _goal_history_copy(
+                    prior.get("goal_context_history")),
+                "goal_context_source_ref": {
+                    "prior_request_key": str(prior.get("request_key") or ""),
+                    "prior_reply_sha256": str(
+                        prior.get("reply_sha256") or ""),
+                    "prior_goal_context_sha256": _sha256_text(inherited),
+                },
+            }
+    if context_text:
+        return {
+            "goal_context": context_text,
+            "goal_context_source": "current_context",
+            "goal_increment": "",
+            "goal_increment_history": [],
+            "goal_increment_pending": False,
+            "goal_context_history": [],
+            "goal_context_source_ref": {},
+        }
+    return {}
+
+
+def build_feedback_binding(prior_consult: dict | None, feedback: str,
+                           prior_review: dict | None, context: str,
+                           goal_context: dict) -> dict:
+    """构建可重算的反馈/目标/投影组件摘要，并纳入请求指纹与记录核验。
+
+    V12 r2：除父摘要整体哈希与投影摘要外，直接绑定本次实际使用的父 CONSULT
+    request_key/reply_sha256、规范化来源引用、目标替代历史与待核实增量历史；
+    生成、预登记、传输与 verify 都从同一规范表示计算，不能靠两个可变副本互证。
+    """
+    fb_text = str(feedback or "").strip()
+    goal = goal_context if isinstance(goal_context, dict) else {}
+    goal_anchor = str(goal.get("goal_context") or "").strip()
+    goal_increment = str(goal.get("goal_increment") or "").strip()
+    prior = prior_consult if isinstance(prior_consult, dict) else None
+    ref_norm = _goal_source_ref_copy(goal.get("goal_context_source_ref"))
+    history_norm = _goal_history_copy(goal.get("goal_context_history"))
+    inc_history_norm = _goal_increment_history_copy(
+        goal.get("goal_increment_history"))
+    prior_goal_context = (_context_text(prior.get("goal_context"), 1200)
+                          if prior is not None else "")
+    prior_goal_increment = (_context_text(prior.get("goal_increment"), 1200)
+                            if prior is not None else "")
+    binding = {
+        "schema": CONSULT_FEEDBACK_BINDING_SCHEMA,
+        "has_execution_feedback": bool(fb_text),
+        "feedback_text_sha256": _sha256_text(fb_text),
+        "has_prior_consult": prior is not None,
+        "prior_consult_sha256": (
+            hashlib.sha256(_canonical_text(prior).encode("utf-8"))
+            .hexdigest() if prior is not None else ""),
+        "prior_request_key": str((prior or {}).get("request_key") or ""),
+        "prior_reply_sha256": str((prior or {}).get("reply_sha256") or ""),
+        "prior_goal_context_sha256": _sha256_text(prior_goal_context),
+        "prior_goal_context_source": (
+            str((prior or {}).get("goal_context_source") or "prior")
+            if prior_goal_context else ""),
+        "prior_goal_increment_sha256": _sha256_text(prior_goal_increment),
+        "has_prior_review": prior_review is not None,
+        "prior_review_sha256": (
+            consult_prior_review_digest(prior_review)
+            if prior_review is not None else ""),
+        "goal_context_source": str(goal.get("goal_context_source") or ""),
+        "goal_context_sha256": _sha256_text(goal_anchor),
+        "goal_increment_sha256": _sha256_text(goal_increment),
+        "goal_increment_pending": bool(
+            goal_increment or inc_history_norm),
+        "goal_context_source_ref_sha256": _sha256_json(ref_norm),
+        "goal_context_history_sha256": _sha256_json(history_norm),
+        "goal_increment_history_sha256": _sha256_json(inc_history_norm),
+        "context_sha256": _sha256_text(context),
+        "feedback_block_sha256": feedback_digest(
+            prior, feedback, prior_review),
+    }
+    binding["sha256"] = hashlib.sha256(
+        _canonical_text(binding).encode("utf-8")).hexdigest()
+    return binding
+
+
+def feedback_binding_digest(binding: dict) -> str:
+    payload = {key: value for key, value in (binding or {}).items()
+               if key != "sha256"}
+    return hashlib.sha256(
+        _canonical_text(payload).encode("utf-8")).hexdigest()
 
 
 def _context_text(value: object, limit: int = 600) -> str:
@@ -2726,6 +3098,51 @@ def _compact_finding(item: dict) -> dict:
     return row
 
 
+def trusted_review_fields(record: dict) -> dict:
+    """仅从已通过核验的原始回复重放 REVIEW 规范结果。
+
+    投影、反馈与来源引用统一读取这份规范结果，而不是再次读取记录里可能被
+    改写或未参与对账的别名/副本。调用方须先确认 record_problem(record) 为空。
+    """
+    if not isinstance(record, dict):
+        raise CognitionUsageError(
+            "cognition_prior_review_invalid", "REVIEW 记录必须是 JSON 对象")
+    text = record.get("reply_text")
+    if not isinstance(text, str) or not text.strip():
+        raise CognitionUsageError(
+            "cognition_prior_review_invalid", "REVIEW 记录缺少可重放的原始回复")
+    requested_rows = [item for item in record.get("criteria_requested") or []
+                      if isinstance(item, dict)] or None
+    try:
+        reparsed = parse_review_output(text, expected_criteria=requested_rows)
+    except CognitionError as exc:
+        raise CognitionUsageError(
+            "cognition_prior_review_invalid",
+            "REVIEW 原始回复无法重放："
+            + str(getattr(exc, "code", "") or exc)) from None
+    v2 = "must_fix" in reparsed
+    clone = lambda value: json.loads(json.dumps(value, ensure_ascii=False))
+    return {
+        "verdict": reparsed["verdict"],
+        "verdict_original": reparsed["verdict_original"],
+        "summary": reparsed["summary"],
+        "scope": list(reparsed["scope"]),
+        "findings": clone(reparsed["findings"]),
+        "history": clone(reparsed.get("history") or []),
+        "must_fix": clone(reparsed.get("must_fix")
+                          if v2 else reparsed["next_actions"]),
+        "not_verified": clone(reparsed.get("not_verified")
+                              if v2 else reparsed["unverified"]),
+        "residual_risks": clone(reparsed["residual_risks"]),
+        "recommendations": clone(
+            (reparsed.get("recommendations") or []) if v2 else []),
+        "root_cause_analysis": clone(
+            reparsed.get("root_cause_analysis") or []),
+        "next_step": clone(reparsed.get("next_step") or {}),
+        "materials_reviewed": clone(reparsed.get("materials_reviewed") or []),
+    }
+
+
 def extract_prior_review(record: dict) -> dict:
     """把上一轮有效 REVIEW 记录压成最小上下文；无效记录拒绝作为上下文。"""
     if not isinstance(record, dict):
@@ -2739,19 +3156,19 @@ def extract_prior_review(record: dict) -> dict:
         raise CognitionUsageError(
             "cognition_prior_review_invalid",
             "上一轮 REVIEW 记录未通过核验：" + ", ".join(problems))
-    verdict = normalize_verdict(record.get("verdict"))
+    trusted = trusted_review_fields(record)
+    verdict = trusted["verdict"]
     if not verdict:
         raise CognitionUsageError("cognition_prior_review_invalid",
                                   "上一轮 REVIEW 记录缺少合法裁定")
-    findings = [_compact_finding(item) for item in record.get("findings") or []
+    findings = [_compact_finding(item) for item in trusted["findings"]
                 if isinstance(item, dict)]
     history = [{"id": str(item.get("id") or "").upper(),
                 "status": str(item.get("status") or "").lower(),
                 "basis": _context_text(item.get("basis"), 300)}
-               for item in record.get("history") or []
-               if isinstance(item, dict)]
+               for item in trusted["history"] if isinstance(item, dict)]
     root_causes = []
-    for item in record.get("root_cause_analysis") or []:
+    for item in trusted["root_cause_analysis"]:
         if not isinstance(item, dict):
             continue
         root_causes.append({
@@ -2762,7 +3179,7 @@ def extract_prior_review(record: dict) -> dict:
                         "rationale", "verification")
             if item.get(key) not in (None, "")
         })
-    next_step = record.get("next_step")
+    next_step = trusted["next_step"]
     if isinstance(next_step, dict):
         next_step = {key: _context_text(value, 300)
                      for key, value in next_step.items()
@@ -2775,21 +3192,23 @@ def extract_prior_review(record: dict) -> dict:
         "candidate_sha256": str(record.get("candidate_sha256") or ""),
         "materials_sha256": str(record.get("materials_sha256") or ""),
         "verdict": verdict,
-        "verdict_original": str(record.get("verdict_original") or verdict),
+        "verdict_original": str(trusted["verdict_original"] or verdict),
         "copilot_version": str(record.get("copilot_version") or ""),
         "actual_model": str(record.get("actual_model") or ""),
         "fallback_used": bool(record.get("fallback_used")),
         "ruling_valid": bool(record.get("ruling_valid")),
-        "summary": _context_text(record.get("summary"), 500),
+        "summary": _context_text(trusted["summary"], 500),
+        "scope": [_context_text(item, 300) for item in trusted["scope"]
+                  if _context_text(item, 300)],
         "findings": findings,
         "must_fix": [_context_text(item, 300)
-                     for item in record.get("must_fix")
-                     or record.get("next_actions") or []][:20],
+                     for item in trusted["must_fix"]][:20],
         "not_verified": [_context_text(item, 300)
-                         for item in record.get("not_verified")
-                         or record.get("unverified") or []][:12],
+                         for item in trusted["not_verified"]][:12],
         "residual_risks": [_context_text(item, 300)
-                           for item in record.get("residual_risks") or []][:12],
+                           for item in trusted["residual_risks"]][:12],
+        "recommendations": [_context_text(item, 300)
+                            for item in trusted["recommendations"]][:20],
         "history": history,
         "root_cause_analysis": root_causes,
         "next_step": next_step,
@@ -2797,7 +3216,6 @@ def extract_prior_review(record: dict) -> dict:
                            if isinstance(record.get("review_context"), dict)
                            else {}),
     }
-
 
 def normalize_review_dispositions(value: object,
                                   prior: dict) -> list[dict]:
@@ -2816,6 +3234,13 @@ def normalize_review_dispositions(value: object,
               for item in prior.get("history") or [] if isinstance(item, dict)}
     rows: list[dict] = []
     seen: set[str] = set()
+
+    def _raw_text(value: object) -> str:
+        if isinstance(value, (list, tuple)):
+            return "；".join(str(v).strip() for v in value
+                             if str(v).strip())
+        return str(value if value is not None else "").strip()
+
     for index, item in enumerate(value, start=1):
         if not isinstance(item, dict):
             raise CognitionUsageError(
@@ -2835,17 +3260,29 @@ def normalize_review_dispositions(value: object,
                 "cognition_finding_disposition_invalid",
                 f"处置引用了上一轮不存在的 Finding {fid}")
         seen.add(fid)
+        truncated_fields: list[str] = []
+        original_lengths: dict[str, int] = {}
+
+        def _clip(key: str, raw: object, limit: int) -> str:
+            raw_text = _raw_text(raw)
+            clipped = _context_text(raw, limit)
+            if len(raw_text) > limit:
+                if key not in truncated_fields:
+                    truncated_fields.append(key)
+                original_lengths[key] = len(raw_text)
+            return clipped
+
         status = _text(item.get("status")).lower()
         if status not in HISTORY_STATUSES:
             raise CognitionUsageError(
                 "cognition_finding_disposition_invalid",
                 f"Finding {fid} 处置状态未知：{status or '(missing)'}")
-        evidence = _context_text(item.get("evidence"), 600)
+        evidence = _clip("evidence", item.get("evidence"), 600)
         if not evidence:
             raise CognitionUsageError(
                 "cognition_finding_disposition_invalid",
                 f"Finding {fid} 处置缺少证据（evidence）")
-        new_evidence = _context_text(item.get("new_evidence"), 600)
+        new_evidence = _clip("new_evidence", item.get("new_evidence"), 600)
         if status in ("open", "reopened") and not new_evidence:
             raise CognitionUsageError(
                 "cognition_finding_disposition_invalid",
@@ -2861,14 +3298,14 @@ def normalize_review_dispositions(value: object,
                 f"Finding {fid} decision 必须是 ADOPTED/MODIFIED/REJECTED")
         if decision:
             row["decision"] = decision
-        reason = _context_text(item.get("reason"), 400)
+        reason = _clip("reason", item.get("reason"), 400)
         if reason:
             row["reason"] = reason
         if decision == "REJECTED" and not reason:
             raise CognitionUsageError(
                 "cognition_finding_disposition_invalid",
                 f"Finding {fid} 拒绝建议必须保留理由")
-        change = _context_text(item.get("change_evidence"), 500)
+        change = _clip("change_evidence", item.get("change_evidence"), 500)
         if change:
             row["change_evidence"] = change
         verify_status = _text(item.get("verification_status")).lower()
@@ -2877,7 +3314,7 @@ def normalize_review_dispositions(value: object,
             raise CognitionUsageError(
                 "cognition_finding_disposition_invalid",
                 f"Finding {fid} verification_status 未知：{verify_status}")
-        verify_evidence = _context_text(item.get("verification_evidence"), 500)
+        verify_evidence = _clip("verification_evidence", item.get("verification_evidence"), 500)
         if verify_status:
             row["verification_status"] = verify_status
         if verify_evidence:
@@ -2900,9 +3337,12 @@ def normalize_review_dispositions(value: object,
                 "cognition_finding_disposition_invalid",
                 f"Finding {fid} problem_resolved=resolved 需要实际验证通过")
         for key in ("decision_change", "changes_judgment"):
-            text = _context_text(item.get(key), 300)
+            text = _clip(key, item.get(key), 300)
             if text:
                 row[key] = text
+        if truncated_fields:
+            row["truncated_fields"] = truncated_fields
+            row["original_lengths"] = original_lengths
         rows.append(row)
     return rows
 
@@ -3119,18 +3559,860 @@ def render_review_context(context: dict) -> str:
     return "\n".join(lines)
 
 
+CONSULT_PRIOR_REVIEW_SCHEMA = "copilot-consult-prior-review/v2"
+LEGACY_CONSULT_PRIOR_REVIEW_SCHEMAS = (
+    "copilot-consult-prior-review/v1",
+)
+CONSULT_PRIOR_REVIEW_PROJECTION_SCHEMA = (
+    "copilot-consult-prior-review-projection/v1")
+
+
+def consult_prior_review_digest(context: dict) -> str:
+    """关联 REVIEW 参考上下文的稳定摘要（不含 sha256 字段本身）。"""
+    payload = {key: value for key, value in (context or {}).items()
+               if key != "sha256"}
+    return hashlib.sha256(
+        _canonical_text(payload).encode("utf-8")).hexdigest()
+
+
+def _review_projection_select(items: object, *, limit: int,
+                              priority, render_item,
+                              id_fn=None, critical_fn=None):
+    """有界选择：先保留关键/未决项，再按稳定原序截断，返回条目与计量。"""
+    rows = list(items) if isinstance(items, list) else []
+    indexed = list(enumerate(rows))
+    ordered = sorted(indexed, key=lambda pair: (priority(pair[1], pair[0]),
+                                                pair[0]))
+    chosen = ordered[:limit]
+    chosen.sort(key=lambda pair: pair[0])
+    rendered = []
+    truncated_count = 0
+    truncated_ids: list[str] = []
+    for index, item in chosen:
+        value, was_truncated = render_item(item)
+        rendered.append(value)
+        if was_truncated:
+            truncated_count += 1
+            if id_fn is not None:
+                label = id_fn(item, index)
+                if label:
+                    truncated_ids.append(label)
+    kept_indices = {index for index, _ in chosen}
+    omitted = [(index, item) for index, item in indexed
+               if index not in kept_indices]
+    critical_omitted: list[str] = []
+    if critical_fn is not None:
+        for index, item in omitted:
+            if critical_fn(item, index):
+                label = id_fn(item, index) if id_fn is not None else str(index)
+                critical_omitted.append(str(label))
+    stat = {
+        "original_count": len(rows),
+        "kept_count": len(rendered),
+        "omitted_count": len(omitted),
+        "truncated_item_count": truncated_count,
+        "complete": not omitted and truncated_count == 0,
+    }
+    if critical_omitted:
+        stat["critical_omitted_ids"] = critical_omitted
+        stat["critical_omitted_count"] = len(critical_omitted)
+    if truncated_ids:
+        stat["truncated_item_ids"] = truncated_ids
+    if omit_sample := [str(id_fn(item, index)) if id_fn is not None else str(index)
+                        for index, item in omitted[:20]]:
+        stat["omitted_sample_ids"] = omit_sample
+    return rendered, stat
+
+
+def build_consult_prior_review(prior_record: dict,
+                               *, current_candidate_sha: str = "") -> dict:
+    """把一条有效 REVIEW 记录压成 CONSULT 可复用的参考材料。
+
+    复用是单向的：REVIEW -> CONSULT 的参考输入。投影只从经过原文重放和版本
+    归一化的规范结果生成，不再读取可能未参与对账的原始别名；有界选择优先保留
+    阻断/重大未决项及其证据与关联，并记录/渲染字段级省略与截断披露。它是旧
+    判断、不是新证据，也不是父 CONSULT，不替代本轮独立判断。
+    """
+    prior = extract_prior_review(prior_record)
+    if (not prior.get("ruling_valid") or not prior.get("request_key")
+            or not prior.get("reply_sha256")):
+        raise CognitionUsageError(
+            "cognition_consult_prior_review_invalid",
+            "参考 REVIEW 记录缺少有效裁定/身份或回复摘要，不能作为 CONSULT "
+            "参考材料，未发送请求。")
+    trusted = trusted_review_fields(prior_record)
+    source_key = prior["request_key"]
+    source_reply = prior["reply_sha256"]
+
+    prior_candidate = str(prior.get("candidate_sha256") or "").strip()
+    current = str(current_candidate_sha or "").strip()
+    relation = _candidate_relation(current, prior_candidate)
+
+    # 规范 findings 与关键未决标识（供各字段优先保留和关联披露）。
+    full_findings = trusted["findings"]
+    full_history = trusted["history"]
+    unresolved_ids: list[str] = []
+    for item in full_findings:
+        if (item.get("kind") in FINDING_KINDS_BLOCKING
+                and item.get("severity") in ("blocking", "major")):
+            fid = str(item.get("id") or "").upper()
+            if fid and fid not in unresolved_ids:
+                unresolved_ids.append(fid)
+    for item in full_history:
+        if str(item.get("status") or "").lower() in (
+                "open", "reopened", "unverifiable"):
+            fid = str(item.get("id") or "").upper()
+            if fid and fid not in unresolved_ids:
+                unresolved_ids.append(fid)
+    critical_finding_ids = {
+        str(item.get("id") or "").upper() for item in full_findings
+        if item.get("kind") in FINDING_KINDS_BLOCKING
+        and item.get("severity") in ("blocking", "major")}
+
+    def _finding_truncated(item: dict) -> bool:
+        if not isinstance(item, dict):
+            return False
+        limits = {"summary": 300, "file": 300, "impact": 300,
+                  "suggestion": 300, "evidence": 500}
+        for key, cap in limits.items():
+            if len(str(item.get(key) or "").strip()) > cap:
+                return True
+        for cond in item.get("release_conditions") or []:
+            if len(str(cond or "").strip()) > 240:
+                return True
+        return False
+
+    def _severity_rank(item: object) -> int:
+        sev = str((item or {}).get("severity") or "").lower() if isinstance(
+            item, dict) else ""
+        order = ("blocking", "major", "minor", "info")
+        return order.index(sev) if sev in order else len(order)
+
+    def _finding_priority(item, index):
+        if not isinstance(item, dict):
+            return (2, 9, index)
+        critical = (item.get("kind") in FINDING_KINDS_BLOCKING
+                    and item.get("severity") in ("blocking", "major"))
+        return (0 if critical else 1, _severity_rank(item), index)
+
+    def _finding_id(item, index):
+        return str((item or {}).get("id") or "").upper() if isinstance(
+            item, dict) else ""
+
+    def _finding_render(item):
+        if not isinstance(item, dict):
+            return "", False
+        return _compact_finding(item), _finding_truncated(item)
+
+    findings, findings_stat = _review_projection_select(
+        full_findings, limit=30, priority=_finding_priority,
+        render_item=_finding_render, id_fn=_finding_id,
+        critical_fn=lambda item, index: isinstance(item, dict) and (
+            (item.get("kind") in FINDING_KINDS_BLOCKING
+             and item.get("severity") in ("blocking", "major"))
+            or str(item.get("id") or "").upper() in unresolved_ids))
+
+    def _history_priority(item, index):
+        status = str((item or {}).get("status") or "").lower() if isinstance(
+            item, dict) else ""
+        return (0 if status in ("open", "reopened", "unverifiable")
+                else 1, index)
+
+    def _history_render(item):
+        if not isinstance(item, dict):
+            return "", False
+        raw_basis = str(item.get("basis") or "").strip()
+        return ({"id": str(item.get("id") or "").upper(),
+                 "status": str(item.get("status") or "").lower(),
+                 "basis": _context_text(item.get("basis"), 300)},
+                len(raw_basis) > 300)
+
+    def _history_id(item, index):
+        return str((item or {}).get("id") or "").upper()
+
+    history, history_stat = _review_projection_select(
+        full_history, limit=30, priority=_history_priority,
+        render_item=_history_render, id_fn=_history_id,
+        critical_fn=lambda item, index: isinstance(item, dict) and (
+            str(item.get("status") or "").lower() in (
+                "open", "reopened", "unverifiable")))
+
+    def _root_priority(item, index):
+        if not isinstance(item, dict):
+            return (1, index)
+        related = {str(ref).upper()
+                   for ref in (item.get("related_findings") or [])}
+        return (0 if related & critical_finding_ids else 1, index)
+
+    def _root_render(item):
+        if not isinstance(item, dict):
+            return {}, False
+        clipped = {}
+        truncated = False
+        for key in ("cause", "related_findings", "evidence",
+                    "applicability_limits", "systemic_limitations",
+                    "local_fix_tradeoff", "recommended_action",
+                    "rationale", "verification"):
+            value = item.get(key)
+            if value in (None, ""):
+                continue
+            limit = 1200 if key in ("cause", "evidence") else 900
+            text = _context_text(value, limit)
+            clipped[key] = text
+            if len(str(value).strip() if not isinstance(value, (list, tuple))
+                   else "；".join(str(x).strip() for x in value)) > limit:
+                truncated = True
+        return clipped, truncated
+
+    def _root_id(item, index):
+        return f"rca:{index + 1}"
+
+    root_causes, root_stat = _review_projection_select(
+        trusted["root_cause_analysis"], limit=10,
+        priority=_root_priority, render_item=_root_render,
+        id_fn=_root_id,
+        critical_fn=lambda item, index: (
+            isinstance(item, dict) and bool(
+                {str(ref).upper()
+                 for ref in (item.get("related_findings") or [])}
+                & critical_finding_ids)))
+
+    # F5：summary 与 next_step 从已核验的原文归一化结果直接进入同一套
+    # "展示值 + 截断计量"流水线，不再先在上游裁掉再声称完整。
+    summary_raw = trusted.get("summary")
+    summary_state: dict = {}
+
+    def _summary_render(item):
+        raw_text = str(item or "").strip()
+        clipped = _context_text(item, 500)
+        summary_state["original_length"] = len(raw_text)
+        summary_state["kept_length"] = len(clipped)
+        return clipped, len(raw_text) > 500
+
+    summary_rows, summary_stat = _review_projection_select(
+        [summary_raw] if str(summary_raw or "").strip() else [],
+        limit=1, priority=lambda item, index: (0, index),
+        render_item=_summary_render,
+        id_fn=lambda item, index: "summary")
+    if summary_state:
+        summary_stat["original_length"] = summary_state.get("original_length", 0)
+        summary_stat["kept_length"] = summary_state.get("kept_length", 0)
+
+    next_step_raw = trusted.get("next_step")
+    next_step_state: dict = {}
+
+    def _next_step_render(item):
+        if not isinstance(item, dict):
+            return {}, False
+        clipped: dict = {}
+        truncated_fields: list[str] = []
+        original_lengths: dict[str, int] = {}
+        for key, value in item.items():
+            if value in (None, ""):
+                continue
+            raw_text = (str(value).strip() if not isinstance(
+                value, (list, tuple)) else _feedback_value(value))
+            if not raw_text:
+                continue
+            limit = 300
+            clipped_key = str(key)
+            clipped[clipped_key] = _context_text(value, limit)
+            if len(raw_text) > limit:
+                truncated_fields.append(clipped_key)
+                original_lengths[clipped_key] = len(raw_text)
+        if truncated_fields:
+            next_step_state["truncated_fields"] = truncated_fields
+            next_step_state["original_lengths"] = original_lengths
+        return clipped, bool(truncated_fields)
+
+    next_step_rows, next_step_stat = _review_projection_select(
+        [next_step_raw] if isinstance(next_step_raw, dict) and next_step_raw
+        else [], limit=1, priority=lambda item, index: (0, index),
+        render_item=_next_step_render,
+        id_fn=lambda item, index: "next_step")
+    if next_step_state.get("truncated_fields"):
+        next_step_stat["truncated_fields"] = list(
+            next_step_state["truncated_fields"])
+    if next_step_state.get("original_lengths"):
+        next_step_stat["original_lengths"] = dict(
+            next_step_state["original_lengths"])
+
+    prior_ctx = prior.get("review_context") or {}
+    dispositions_raw: list[dict] = []
+    for item in prior_ctx.get("dispositions") or []:
+        if not isinstance(item, dict):
+            continue
+        raw_row: dict = {}
+        for key, value in item.items():
+            if value in (None, ""):
+                continue
+            raw_row[key] = value if isinstance(value, str) else value
+        if raw_row:
+            dispositions_raw.append(raw_row)
+
+    def _disp_priority(item, index):
+        fid = str((item or {}).get("id") or "").upper()
+        status = str((item or {}).get("status") or "").lower()
+        return (0 if fid in unresolved_ids or status in (
+            "open", "reopened", "unverifiable") else 1, index)
+
+    disp_truncated_fields: dict[str, list[str]] = {}
+    disp_original_lengths: dict[str, dict[str, int]] = {}
+
+    def _disp_render(item):
+        if not isinstance(item, dict):
+            return {}, False
+        clipped: dict = {}
+        upstream_truncated = item.get("truncated_fields")
+        truncated_fields = ([str(key) for key in upstream_truncated
+                             if str(key)] if isinstance(
+                                 upstream_truncated, list) else [])
+        upstream_lengths = item.get("original_lengths")
+        original_lengths = ({
+            str(key): int(value) for key, value in upstream_lengths.items()
+            if str(key) and isinstance(value, int) and value >= 0}
+            if isinstance(upstream_lengths, dict) else {})
+        for key, value in item.items():
+            if key in ("truncated_fields", "original_lengths"):
+                continue
+            if value in (None, ""):
+                continue
+            if isinstance(value, str):
+                raw_text = value.strip()
+                clipped_value = _context_text(value, 400)
+                clipped[key] = clipped_value
+            elif isinstance(value, (list, tuple)):
+                raw_text = _feedback_value(value)
+                clipped_value = _context_text(raw_text, 400)
+                clipped[key] = clipped_value
+            else:
+                raw_text = str(value)
+                clipped_value = value
+                clipped[key] = value
+            if len(raw_text) > 400:
+                if key not in truncated_fields:
+                    truncated_fields.append(str(key))
+                # 首次裁剪的原长度优先保留，不被后续二次裁剪覆盖。
+                if str(key) not in original_lengths:
+                    original_lengths[str(key)] = len(raw_text)
+        if truncated_fields:
+            label = (str(item.get("id") or "").upper() or "disposition")
+            disp_truncated_fields[label] = truncated_fields
+            if original_lengths:
+                disp_original_lengths[label] = original_lengths
+        return clipped, bool(truncated_fields)
+
+    def _disp_id(item, index):
+        return str((item or {}).get("id") or "").upper()
+
+    dispositions, disp_stat = _review_projection_select(
+        dispositions_raw, limit=20, priority=_disp_priority,
+        render_item=_disp_render, id_fn=_disp_id,
+        critical_fn=lambda item, index: (
+            str((item or {}).get("id") or "").upper() in unresolved_ids or
+            str((item or {}).get("status") or "").lower() in (
+                "open", "reopened", "unverifiable")))
+    if disp_truncated_fields:
+        disp_stat["truncated_fields_by_id"] = {
+            key: value for key, value in disp_truncated_fields.items()}
+    if disp_original_lengths:
+        disp_stat["original_lengths_by_id"] = {
+            key: value for key, value in disp_original_lengths.items()}
+
+    def _text_list_select(values, limit, id_prefix):
+        def _render(value):
+            raw = str(value).strip()
+            return _context_text(value, 300), len(raw) > 300
+        def _id(value, index):
+            return f"{id_prefix}:{index + 1}"
+        return _review_projection_select(
+            values, limit=limit, priority=lambda item, index: (0, index),
+            render_item=_render, id_fn=_id)
+
+    scope_rows, scope_stat = _review_projection_select(
+        trusted["scope"], limit=12, priority=lambda item, index: (0, index),
+        render_item=lambda item: (_context_text(item, 300),
+                                  len(str(item).strip()) > 300),
+        id_fn=lambda item, index: f"scope:{index + 1}")
+    must_fix, must_fix_stat = _text_list_select(
+        trusted["must_fix"], 20, "must_fix")
+    recommendations, rec_stat = _text_list_select(
+        trusted["recommendations"], 12, "recommendations")
+    not_verified, nv_stat = _text_list_select(
+        trusted["not_verified"], 12, "not_verified")
+    residual_risks, rr_stat = _text_list_select(
+        trusted["residual_risks"], 12, "residual_risks")
+
+    chain_raw: list[dict] = []
+    for item in prior_ctx.get("history_chain") or []:
+        if not isinstance(item, dict):
+            continue
+        row = {}
+        for key in ("round", "request_key", "verdict", "candidate_sha256",
+                    "materials_sha256", "finding_ids"):
+            if item.get(key) not in (None, ""):
+                row[key] = item.get(key)
+        if row:
+            chain_raw.append(row)
+
+    def _chain_render(item):
+        if not isinstance(item, dict):
+            return {}, False
+        row = {}
+        truncated = False
+        for key in ("round", "request_key", "verdict", "candidate_sha256",
+                    "materials_sha256", "finding_ids"):
+            value = item.get(key)
+            if value in (None, ""):
+                continue
+            if isinstance(value, list):
+                row[key] = [_context_text(v, 200) for v in value[:50]]
+                if len(value) > 50 or any(len(str(v)) > 200 for v in value):
+                    truncated = True
+            elif isinstance(value, str):
+                row[key] = _context_text(value, 300)
+                if len(value) > 300:
+                    truncated = True
+            else:
+                row[key] = value
+        return row, truncated
+
+    # 轮次链保留最近的若干轮（时间顺序不可丢）；披露省略的较旧轮次。
+    chain_kept = chain_raw[-4:]
+    chain = []
+    chain_truncated = 0
+    for item in chain_kept:
+        row, was_truncated = _chain_render(item)
+        chain.append(row)
+        if was_truncated:
+            chain_truncated += 1
+    chain_stat = {
+        "original_count": len(chain_raw),
+        "kept_count": len(chain),
+        "omitted_count": len(chain_raw) - len(chain),
+        "truncated_item_count": chain_truncated,
+        "complete": len(chain_raw) == len(chain) and chain_truncated == 0,
+    }
+    if chain_raw[:-4]:
+        chain_stat["omitted_sample_ids"] = [
+            f"round:{item.get('round', '?')}" for item in chain_raw[:-4][:20]]
+
+    projection_fields = {
+        "summary": summary_stat,
+        "next_step": next_step_stat,
+        "review_scope": scope_stat,
+        "findings": findings_stat,
+        "history": history_stat,
+        "root_cause_analysis": root_stat,
+        "must_fix": must_fix_stat,
+        "recommendations": rec_stat,
+        "not_verified": nv_stat,
+        "residual_risks": rr_stat,
+        "dispositions": disp_stat,
+        "history_chain": chain_stat,
+    }
+    # “未记录处置”只表示来源记录里确实没有该未决项的处置；被投影上限省略的
+    # 已有处置属于截断披露，不能混同为未处置。
+    disposed_ids = {str(item.get("id") or "").upper()
+                    for item in dispositions_raw if isinstance(item, dict)}
+    missing_dispositions = [fid for fid in unresolved_ids
+                            if fid not in disposed_ids]
+    for stat in projection_fields.values():
+        stat["source_locator"] = (
+            f"request_key={source_key}; reply_sha256={source_reply}")
+    projection = {
+        "schema": CONSULT_PRIOR_REVIEW_PROJECTION_SCHEMA,
+        "source_request_key": source_key,
+        "source_reply_sha256": source_reply,
+        "fields": projection_fields,
+        "complete": all(stat.get("complete") for stat in
+                        projection_fields.values()),
+        "has_omissions": any(stat.get("omitted_count", 0)
+                             for stat in projection_fields.values()),
+        "has_truncations": any(stat.get("truncated_item_count", 0)
+                               for stat in projection_fields.values()),
+        "unresolved_finding_ids": unresolved_ids,
+        "missing_dispositions": missing_dispositions,
+        "note": ("有界投影：先保留阻断/重大未决项及其关联，再按稳定原序截断；"
+                 "未显示项详见字段计数与来源定位，不代表不存在或已解决。"),
+    }
+    payload = {
+        "schema": CONSULT_PRIOR_REVIEW_SCHEMA,
+        "source": {
+            "request_key": source_key,
+            "reply_sha256": source_reply,
+            "copilot_version": prior["copilot_version"],
+            "actual_model": prior["actual_model"],
+            "fallback_used": prior["fallback_used"],
+            "verdict": prior["verdict"],
+            "candidate_sha256": prior["candidate_sha256"],
+            "materials_sha256": prior["materials_sha256"],
+        },
+        "current_candidate_sha256": current,
+        "candidate_relation": relation,
+        "summary": summary_rows[0] if summary_rows else "",
+        "review_scope": scope_rows,
+        "findings": findings,
+        "history": history,
+        "root_cause_analysis": root_causes,
+        "next_step": next_step_rows[0] if next_step_rows else {},
+        "must_fix": must_fix,
+        "recommendations": recommendations,
+        "not_verified": not_verified,
+        "residual_risks": residual_risks,
+        "dispositions": dispositions,
+        "history_chain": chain,
+        "projection": projection,
+    }
+    payload["sha256"] = consult_prior_review_digest(payload)
+    return payload
+
+
+def _candidate_relation(current: str, prior: str) -> str:
+    if not current or not prior:
+        return "unknown"
+    if current == prior:
+        return "same_candidate"
+    return "new_candidate"
+
+
+def validate_consult_prior_review(context: dict,
+                                  current_candidate_sha: str = "",
+                                  *, require_current: bool = True) -> str:
+    """校验工具构建的 CONSULT 关联 REVIEW 上下文；返回其 SHA-256。"""
+    if not isinstance(context, dict):
+        raise CognitionUsageError(
+            "cognition_consult_prior_review_invalid",
+            "consult_prior_review 必须是工具生成的参考对象")
+    schema = context.get("schema")
+    if schema in LEGACY_CONSULT_PRIOR_REVIEW_SCHEMAS:
+        if require_current:
+            raise CognitionUsageError(
+                "cognition_consult_prior_review_invalid",
+                "新请求必须使用当前契约的 copilot-consult-prior-review/v2 投影")
+    elif schema != CONSULT_PRIOR_REVIEW_SCHEMA:
+        raise CognitionUsageError(
+            "cognition_consult_prior_review_invalid",
+            "consult_prior_review 必须是工具生成的 "
+            "copilot-consult-prior-review/v2 对象")
+    required_keys = (
+        "source", "current_candidate_sha256", "candidate_relation",
+        "summary", "review_scope", "findings", "history",
+        "root_cause_analysis", "next_step", "must_fix", "recommendations",
+        "not_verified", "residual_risks", "dispositions", "history_chain",
+        "sha256")
+    for key in required_keys:
+        if key not in context:
+            raise CognitionUsageError(
+                "cognition_consult_prior_review_invalid",
+                f"consult_prior_review 缺少必要字段：{key}")
+    if schema == CONSULT_PRIOR_REVIEW_SCHEMA:
+        projection = context.get("projection")
+        if not isinstance(projection, dict) or projection.get("schema") != \
+                CONSULT_PRIOR_REVIEW_PROJECTION_SCHEMA:
+            raise CognitionUsageError(
+                "cognition_consult_prior_review_invalid",
+                "consult_prior_review 缺少当前契约的投影完整性元数据")
+        fields = projection.get("fields")
+        if not isinstance(fields, dict) or any(
+                name not in fields for name in (
+                    "summary", "next_step", "review_scope", "findings",
+                    "history", "root_cause_analysis", "must_fix",
+                    "recommendations", "not_verified", "residual_risks",
+                    "dispositions", "history_chain")):
+            raise CognitionUsageError(
+                "cognition_consult_prior_review_invalid",
+                "consult_prior_review 的字段级投影计量不完整")
+    source = context.get("source")
+    if not isinstance(source, dict) or not str(
+            source.get("request_key") or "") or not str(
+            source.get("reply_sha256") or ""):
+        raise CognitionUsageError(
+            "cognition_consult_prior_review_invalid",
+            "consult_prior_review 缺少可追溯的来源 request_key/reply_sha256")
+    if schema == CONSULT_PRIOR_REVIEW_SCHEMA:
+        projection = context.get("projection")
+        if (str(projection.get("source_request_key") or "")
+                != str(source.get("request_key") or "")
+                or str(projection.get("source_reply_sha256") or "")
+                != str(source.get("reply_sha256") or "")):
+            raise CognitionUsageError(
+                "cognition_consult_prior_review_invalid",
+                "consult_prior_review 的投影来源定位与 source 不一致")
+    stored = str(context.get("sha256") or "")
+    computed = consult_prior_review_digest(context)
+    if not stored or stored != computed:
+        raise CognitionUsageError(
+            "cognition_consult_prior_review_invalid",
+            "consult_prior_review 摘要缺失或不匹配（被修改或结构不完整）")
+    expected_relation = _candidate_relation(
+        str(context.get("current_candidate_sha256") or "").strip(),
+        str(source.get("candidate_sha256") or "").strip())
+    if str(context.get("candidate_relation") or "") != expected_relation:
+        raise CognitionUsageError(
+            "cognition_consult_prior_review_invalid",
+            "consult_prior_review 的 candidate_relation 与来源/当前候选不一致")
+    expected = str(current_candidate_sha or "").strip()
+    current = str(context.get("current_candidate_sha256") or "").strip()
+    if current != expected:
+        raise CognitionUsageError(
+            "cognition_consult_prior_review_candidate_mismatch",
+            f"consult_prior_review 的当前候选 {current!r} 与请求候选 "
+            f"{expected!r} 不一致")
+    return stored
+
+
+def render_consult_prior_review(context: dict) -> str:
+    """把关联 REVIEW 的参考材料渲染成确定性 Markdown（有界，旧判断声明）。"""
+    if not isinstance(context, dict) or context.get("schema") not in (
+            CONSULT_PRIOR_REVIEW_SCHEMA, *LEGACY_CONSULT_PRIOR_REVIEW_SCHEMAS):
+        return ""
+    source = context.get("source") or {}
+    lines = [
+        "## 关联的上一轮 REVIEW 判断（工具生成的参考材料；旧判断不是本轮新证据）",
+        "",
+        f"- 来源：request_key={source.get('request_key')}；"
+        f"reply_sha256={source.get('reply_sha256')}；"
+        f"version={source.get('copilot_version') or '(未知)'}；"
+        f"model={source.get('actual_model') or '(未知)'}；"
+        f"fallback_used={source.get('fallback_used')}；"
+        f"verdict={source.get('verdict')}。",
+        f"- 来源候选/材料：candidate={source.get('candidate_sha256') or '(缺失)'}；"
+        f"materials={source.get('materials_sha256') or '(缺失)'}。",
+        f"- 候选关系：{context.get('candidate_relation')}；当前候选="
+        f"{context.get('current_candidate_sha256') or '(未提供)'}。",
+        "- 边界声明：这是 REVIEW 的旧判断，只供定位根因、未解决项、既有处置与"
+        "下一步；它不是父 CONSULT，不是本轮新证据，不替代本轮独立判断，也不豁免"
+        "首次真实工程 PARTIAL 的强制 CONSULT。当前材料与它冲突时以当前材料为准。",
+    ]
+    if context.get("summary"):
+        lines.append(f"- REVIEW 摘要：{context.get('summary')}")
+    if context.get("review_scope"):
+        lines.append("- 评审范围：" + "；".join(context.get("review_scope") or []))
+    findings = context.get("findings") or []
+    if findings:
+        lines += ["", "### REVIEW findings（含类型/严重度/范围）"]
+        for item in findings:
+            if not isinstance(item, dict):
+                continue
+            loc = ""
+            if item.get("file"):
+                loc = f" @ {item.get('file')}" + (
+                    f":{item.get('line')}" if item.get("line") else "")
+            lines.append(
+                f"- {item.get('id')} [{item.get('severity')}/{item.get('kind')}"
+                + (f"/{item.get('scope')}" if item.get("scope") else "")
+                + f"]{loc}: {item.get('summary')}")
+            if item.get("evidence"):
+                lines.append(f"  - 依据：{item.get('evidence')}")
+            if item.get("impact"):
+                lines.append(f"  - 影响：{item.get('impact')}")
+            if item.get("suggestion"):
+                lines.append(f"  - 建议：{item.get('suggestion')}")
+            if item.get("release_conditions"):
+                lines.append("  - 解除条件：" + "；".join(
+                    item.get("release_conditions") or []))
+    history = context.get("history") or []
+    if history:
+        lines += ["", "### REVIEW 历史 finding 核销"]
+        for item in history:
+            if isinstance(item, dict):
+                lines.append(
+                    f"- {item.get('id')}: {item.get('status')}"
+                    + (f"；依据：{item.get('basis')}"
+                       if item.get("basis") else ""))
+    root_causes = context.get("root_cause_analysis") or []
+    if root_causes:
+        lines += ["", "### REVIEW 根因聚合（root_cause_analysis）"]
+        for item in root_causes:
+            if not isinstance(item, dict):
+                continue
+            lines.append(
+                "；".join(f"{key}={value}" for key, value in item.items()))
+    next_step = context.get("next_step")
+    if isinstance(next_step, dict) and next_step:
+        lines += ["", "### REVIEW 退出建议（next_step）"]
+        lines.append("；".join(
+            f"{key}={value}" for key, value in next_step.items()))
+    for label, key in (("must_fix", "must_fix"),
+                       ("不阻塞建议", "recommendations"),
+                       ("未验证", "not_verified"),
+                       ("剩余风险", "residual_risks")):
+        values = context.get(key) or []
+        if values:
+            lines.append(f"- {label}：" + "；".join(values))
+    dispositions = context.get("dispositions") or []
+    if dispositions:
+        lines += ["", "### 已记录的 Finding 处置（REPORTED，不是你的验证）"]
+        for item in dispositions:
+            if isinstance(item, dict):
+                lines.append(
+                    f"- {item.get('id')}: "
+                    + "；".join(f"{key}={value}"
+                               for key, value in item.items()
+                               if key != "id"))
+    projection = context.get("projection")
+    if isinstance(projection, dict):
+        missing = projection.get("missing_dispositions") or []
+        if missing:
+            lines.append(
+                "- 未记录处置的未决项：" + ", ".join(str(x) for x in missing)
+                + "（不得推断为已解决；按当前材料与来源记录核实）")
+        fields = projection.get("fields") if isinstance(
+            projection.get("fields"), dict) else {}
+        disclosures = []
+        for name, stat in fields.items():
+            if not isinstance(stat, dict) or not isinstance(stat, dict):
+                continue
+            if stat.get("complete"):
+                continue
+            part = (f"- {name}：原始 {stat.get('original_count', 0)} 项，"
+                    f"保留 {stat.get('kept_count', 0)} 项，"
+                    f"省略 {stat.get('omitted_count', 0)} 项")
+            if stat.get("truncated_item_count"):
+                part += f"，单项截断 {stat.get('truncated_item_count')} 项"
+            if isinstance(stat.get("original_length"), int) and isinstance(
+                    stat.get("kept_length"), int):
+                part += (f"，截断前长度 {stat.get('original_length')}，"
+                         f"保留长度 {stat.get('kept_length')}")
+            if stat.get("critical_omitted_ids"):
+                part += ("；关键未决项被省略："
+                         + ", ".join(str(x) for x in
+                                     stat.get("critical_omitted_ids")))
+            if stat.get("omitted_sample_ids"):
+                part += ("；省略样例："
+                         + ", ".join(str(x) for x in
+                                     stat.get("omitted_sample_ids")[:10]))
+            if stat.get("truncated_item_ids"):
+                part += ("；截断项："
+                         + ", ".join(str(x) for x in
+                                     stat.get("truncated_item_ids")))
+            if stat.get("truncated_fields"):
+                part += ("；受影响字段："
+                         + ", ".join(str(x) for x in
+                                     stat.get("truncated_fields")))
+            if isinstance(stat.get("truncated_fields_by_id"), dict) and \
+                    stat.get("truncated_fields_by_id"):
+                part += ("；受影响项字段："
+                         + "；".join(
+                             f"{item_id}=" + ",".join(str(field) for field in fields)
+                             for item_id, fields in
+                             stat["truncated_fields_by_id"].items()))
+            if isinstance(stat.get("original_lengths_by_id"), dict) and \
+                    stat.get("original_lengths_by_id"):
+                part += ("；截断前长度："
+                         + "；".join(
+                             f"{item_id}=" + ",".join(
+                                 f"{field}:{length}" for field, length
+                                 in lengths.items())
+                             for item_id, lengths in
+                             stat["original_lengths_by_id"].items()))
+            if not stat.get("truncated_fields_by_id") and isinstance(
+                    stat.get("original_lengths"), dict) and \
+                    stat.get("original_lengths"):
+                part += ("；截断前长度："
+                         + ",".join(
+                             f"{field}:{length}" for field, length in
+                             stat["original_lengths"].items()))
+            if stat.get("source_locator"):
+                part += f"；来源定位：{stat.get('source_locator')}"
+            part += "；最小补取：按来源定位核对完整原文后再判断"
+            disclosures.append(part)
+        if disclosures:
+            lines += ["", "### 投影完整性披露（有界投影）", *disclosures,
+                      "", "- 未显示的条目不得视为不存在或已解决；完整来源按 "
+                      "request_key/reply_sha256 在本地追溯或作为最小补证依据。"]
+    chain = context.get("history_chain") or []
+    if chain:
+        lines += ["", "### REVIEW 轮次链（只用于识别重复根因与演进）"]
+        for item in chain:
+            if isinstance(item, dict):
+                lines.append(
+                    f"- 第 {item.get('round')} 轮：verdict={item.get('verdict')}；"
+                    f"request_key={item.get('request_key')}；"
+                    f"findings={', '.join(item.get('finding_ids') or []) or '无'}；"
+                    f"candidate={item.get('candidate_sha256')}")
+    lines.append("")
+    return "\n".join(lines)
+
 def build_prompt(materials: str, *, mode: str = "CONSULT",
                  question: str = "", candidate: dict | None = None,
                  criteria: list[dict] | None = None,
                  context: str = "", problem_type: str = "",
                  needs_comparison: bool | None = None,
                  feedback: str = "",
-                 review_context: dict | None = None) -> str:
+                 review_context: dict | None = None,
+                 goal_context: str = "",
+                 goal_context_source: str = "",
+                 goal_context_history: list | None = None,
+                 goal_increment: str = "",
+                 goal_increment_history: list | None = None,
+                 goal_increment_pending: bool = False) -> str:
     """拼装一次完整上下文：背景 + 候选 + 上一轮评审上下文 + 材料 + 反馈 + 问题。"""
     resolved = normalize_mode(mode)
     lines = [f"# Copilot {resolved} 材料", ""]
     if str(context or "").strip():
         lines += ["## 任务背景（调用方声明）", "", str(context).strip(), ""]
+    if goal_context and goal_context_source in (
+            "explicit_replace", "inherited_from_prior"):
+        if goal_context_source == "explicit_replace":
+            lines += [
+                "## 本轮显式替代后的目标/约束锚点"
+                "（来源：调用方显式替代 --goal-replace）", "",
+                str(goal_context).strip(), ""]
+        else:
+            # F2：父锚点只是历史声明，不能自动等同于当前有效授权；本轮/后续
+            # 增量中的最新决定、撤销、限制或重定向优先，冲突时停止依赖争议
+            # 授权并要求最小核实；未显式替代的增量持续带入下一轮。
+            lines += [
+                "## 父记录声明的目标/约束锚点"
+                "（历史声明，不是自动有效的当前授权；"
+                "来源：从父 CONSULT 记录继承）", "",
+                str(goal_context).strip(), ""]
+            latest_context = str(context or "").strip()
+            context_differs = bool(
+                latest_context and latest_context != str(goal_context).strip())
+            pending_history = [
+                row for row in (goal_increment_history or [])
+                if isinstance(row, dict) and row.get("text")
+            ] if isinstance(goal_increment_history, list) else []
+            pending_note = bool(
+                str(goal_increment or "").strip() or pending_history
+                or goal_increment_pending)
+            if context_differs or pending_note:
+                lines += [
+                    "以上锚点来自历史记录，不是自动仍然有效的当前授权；普通、"
+                    "无冲突的局部增量不自动替代原始目标、剩余验收条件、已失败路线"
+                    "或已排除假设。若本轮任务背景、问题或以下待核实增量包含最新"
+                    "决定、撤销、限制或重定向，以最新明确决定为准；存在或可能"
+                    "存在冲突而无法从材料消解时，停止依赖有争议的历史授权，并在"
+                    "evidence_gaps/next_actions 写明需核实的最小事实或要求调用方"
+                    "用 --goal-replace 显式替代锚点。", ""]
+            else:
+                lines += [
+                    "该锚点是历史声明，不是自动仍然有效的当前授权；如当前材料"
+                    "或问题表明最新决定、撤销、限制或冲突，以最新明确决定为准，"
+                    "冲突未消解时停止依赖争议授权并在 evidence_gaps/next_actions"
+                    "写明需核实的最小事实。", ""]
+            if str(goal_increment or "").strip():
+                lines += [
+                    "- 本轮非空增量（未显式替代锚点；如含撤销/限制/重定向，"
+                    "须按最新决定处理并核实）："
+                    + str(goal_increment).strip(), ""]
+            for row in pending_history:
+                source_key = str(row.get("source_request_key") or "")
+                source_reply = str(row.get("source_reply_sha256") or "")
+                source_note = (f"来源 request_key={source_key}"
+                               + (f"；reply_sha256={source_reply}"
+                                  if source_reply else "")) if source_key else "来源未知"
+                lines += [
+                    f"- 更早未显式替代的待核实增量（{source_note}）："
+                    f"{row.get('text')}", ""]
+        for old in (goal_context_history or []) if isinstance(
+                goal_context_history, list) else []:
+            if isinstance(old, dict) and old.get("text"):
+                lines += [f"- 已被替代的旧锚点（来源历史，不再生效）："
+                          f"{old.get('text')}", ""]
     lines += candidate_lines(candidate)
     if resolved == "REVIEW":
         lines += criteria_lines(criteria)
@@ -4124,14 +5406,22 @@ def normalize_review(data: dict, *, expected_ids: list[str] | None = None,
     # MUST_FIX 与 next_actions 是同一件事：v2 用 V5.4 名字，v1 用旧名字；
     # 记录里两个键都保留，报告与下游都读得到。
     if contract == "v2":
-        scope = (data.get("review_scope") if data.get("review_scope") is not None
-                 else data.get("scope"))
-        next_actions = _string_list(
-            data.get("must_fix") if data.get("must_fix") is not None
-            else data.get("next_actions"), "must_fix")
-        not_verified = (data.get("not_verified")
-                        if data.get("not_verified") is not None
-                        else data.get("unverified"))
+        def _alias_list(primary: str, alias: str, name: str) -> list[str]:
+            has_primary = data.get(primary) is not None
+            has_alias = data.get(alias) is not None
+            primary_rows = (_string_list(data.get(primary), name)
+                            if has_primary else [])
+            alias_rows = (_string_list(data.get(alias), name)
+                          if has_alias else [])
+            if has_primary and has_alias and primary_rows != alias_rows:
+                raise CognitionResponseError(
+                    "cognition_review_alias_conflict",
+                    f"{primary} 与别名 {alias} 同时存在且内容不一致")
+            return primary_rows if has_primary else alias_rows
+
+        scope = _alias_list("review_scope", "scope", "review_scope")
+        next_actions = _alias_list("must_fix", "next_actions", "must_fix")
+        not_verified = _alias_list("not_verified", "unverified", "not_verified")
         recommendations = _string_list(data.get("recommendations"),
                                        "recommendations")
     else:
@@ -5103,7 +6393,9 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
             instructions: str = "", images: list[dict] | None = None,
             problem_type: str = "", journal_hook=None,
             prior_consult: dict | None = None, feedback: str = "",
-            review_context: dict | None = None) -> dict:
+            review_context: dict | None = None,
+            consult_prior_review: dict | None = None,
+            goal_replace: str = "") -> dict:
     """发起一次 Copilot 调用（CONSULT 或 REVIEW）；任何异常都显式失败。
 
     REVIEW 额外要求候选身份、逐项对账的条件清单与**指定主模型**：没有
@@ -5133,6 +6425,8 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
     needs_comparison: bool | None = None
     feedback_sha = ""
     feedback_text = ""
+    goal_context: dict = {}
+    feedback_binding: dict | None = None
     if resolved_mode == "CONSULT":
         # 判断事项要说清楚：没有明确问题就给出“建议”，等于让模型自己挑题目，
         # 结论无从核对。问题可以来自 --question，也可以是材料里的显式小节。
@@ -5146,13 +6440,30 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
         resolved_problem_type = resolve_consult_problem_type(
             problem_type, question, context)
         needs_comparison = _current_needs_comparison(resolved_problem_type)
-        feedback_text = feedback_block(prior_consult, feedback)
-        feedback_sha = feedback_digest(prior_consult, feedback)
-    elif prior_consult or str(feedback or "").strip():
+        prior_review_sha = ""
+        if consult_prior_review is not None:
+            prior_review_sha = validate_consult_prior_review(
+                consult_prior_review,
+                str((candidate or {}).get("candidate_sha256") or ""))
+        feedback_text = feedback_block(
+            prior_consult, feedback, consult_prior_review)
+        feedback_sha = feedback_digest(
+            prior_consult, feedback, consult_prior_review)
+        goal_context = resolve_goal_context(
+            context, prior_consult, goal_replace)
+        if (prior_consult or str(feedback or "").strip()
+                or consult_prior_review is not None
+                or str(goal_replace or "").strip()):
+            feedback_binding = build_feedback_binding(
+                prior_consult, feedback, consult_prior_review, context,
+                goal_context)
+    elif (prior_consult or str(feedback or "").strip()
+          or consult_prior_review is not None
+          or str(goal_replace or "").strip()):
         raise CognitionUsageError(
             "cognition_feedback_not_consult",
-            "执行反馈只用于 CONSULT；FINAL REVIEW 不接受 --feedback/--prior-consult，"
-            "未发送请求。")
+            "执行反馈/父咨询/关联 REVIEW 上下文/目标替代只用于 CONSULT；"
+            "FINAL REVIEW 不接受这些参数，未发送请求。")
     review_context_sha = ""
     expected_criteria: list[str] = []
     if resolved_mode == "REVIEW":
@@ -5175,7 +6486,18 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
                           context=context, problem_type=resolved_problem_type,
                           needs_comparison=needs_comparison,
                           feedback=feedback_text,
-                          review_context=review_context)
+                          review_context=review_context,
+                          goal_context=str(goal_context.get("goal_context") or ""),
+                          goal_context_source=str(
+                              goal_context.get("goal_context_source") or ""),
+                          goal_context_history=goal_context.get(
+                              "goal_context_history"),
+                          goal_increment=str(
+                              goal_context.get("goal_increment") or ""),
+                          goal_increment_history=goal_context.get(
+                              "goal_increment_history"),
+                          goal_increment_pending=bool(
+                              goal_context.get("goal_increment_pending")))
     attempts: list[dict] = []
     fallback = fallback_model(requested)
     primary_effort = validate_effort(
@@ -5257,6 +6579,34 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
         # question/context 摘要交叉核对后重算比较意图，而不是只采信派生布尔值。
         result["question_text"] = question
         result["context_text"] = str(context or "")
+        # V12.0.0：稳定目标/有效约束与当前增量分离；有父记录时默认继承经核验
+        # 锚点，普通 --context 只作本轮增量，只有显式 --goal-replace 才替代并
+        # 把旧锚点保留为有来源历史，避免局部背景静默覆盖原授权边界。
+        if goal_context:
+            goal_anchor = str(goal_context.get("goal_context") or "")
+            result["goal_context"] = goal_anchor
+            result["goal_context_source"] = str(
+                goal_context.get("goal_context_source") or "")
+            result["goal_context_sha256"] = _sha256_text(goal_anchor)
+            increment = str(goal_context.get("goal_increment") or "")
+            if increment:
+                result["goal_increment"] = increment
+                result["goal_increment_sha256"] = _sha256_text(increment)
+            increment_history = _goal_increment_history_copy(
+                goal_context.get("goal_increment_history"))
+            if increment_history:
+                result["goal_increment_history"] = increment_history
+            result["goal_increment_pending"] = bool(
+                increment or increment_history)
+            if goal_context.get("goal_context_history"):
+                result["goal_context_history"] = _goal_history_copy(
+                    goal_context.get("goal_context_history"))
+            if goal_context.get("goal_context_source_ref"):
+                result["goal_context_source_ref"] = _goal_source_ref_copy(
+                    goal_context.get("goal_context_source_ref"))
+            if goal_context.get("goal_replace_text"):
+                result["goal_replace_text"] = str(
+                    goal_context.get("goal_replace_text") or "")
     if resolved_mode == "REVIEW":
         expected = str((candidate or {}).get("candidate_sha256") or "").strip()
         echo = str(result.get("candidate_sha256_echo") or "").strip()
@@ -5331,18 +6681,35 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
         and not binding_problems)
     # 保存输入摘要并据此算请求指纹：事后复核能从记录本身重算，而不是只能采信
     # 记录里写着的 request_key。
-    if resolved_mode == "CONSULT" and (prior_consult or str(feedback or "").strip()):
-        # 反馈关联只留可核对的摘要：父记录身份、反馈摘要与字数。父记录正文与执行
-        # 反馈原文已经进入本次请求，不在这里再复制一份（避免记录膨胀与二次传播）。
+    if resolved_mode == "CONSULT" and (
+            prior_consult or str(feedback or "").strip()
+            or consult_prior_review is not None
+            or str(goal_replace or "").strip()):
+        # 反馈关联只留可核对的摘要与组件绑定：父记录/关联 REVIEW 身份、反馈摘要、
+        # 目标锚点来源。父记录正文与执行反馈原文已经进入本次请求，关联 REVIEW 的
+        # 规范投影单独保存；组件摘要纳入请求身份，事后可从保存部分组成重算核对。
         result["feedback"] = {
             "sha256": feedback_sha,
-            **feedback_stats(prior_consult, feedback),
+            **feedback_stats(prior_consult, feedback, consult_prior_review),
+            "feedback_text_sha256": _sha256_text(feedback),
             "prior_request_key": str((prior_consult or {}).get("request_key") or ""),
             "prior_reply_sha256": str(
                 (prior_consult or {}).get("reply_sha256") or ""),
             "prior_model": str((prior_consult or {}).get("actual_model") or ""),
             "has_execution_feedback": bool(str(feedback or "").strip()),
+            "has_prior_consult": prior_consult is not None,
+            "has_prior_review": consult_prior_review is not None,
+            "prior_review_request_key": str(
+                ((consult_prior_review or {}).get("source") or {})
+                .get("request_key") or ""),
+            "prior_review_sha256": prior_review_sha,
+            "binding_sha256": str(
+                (feedback_binding or {}).get("sha256") or ""),
         }
+        if consult_prior_review is not None:
+            result["consult_prior_review"] = consult_prior_review
+        if feedback_binding is not None:
+            result["feedback_binding"] = feedback_binding
     result["request_inputs"] = request_input_facts(
         mode=resolved_mode,
         materials_sha256=result["materials_sha256"],
@@ -5355,7 +6722,9 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
         # 进入指纹，历史记录与普通 CONSULT 保持原指纹。
         problem_type=problem_type, feedback_sha256=feedback_sha,
         reasoning_effort=effort_for_model(requested),
-        review_context_sha256=review_context_sha)
+        review_context_sha256=review_context_sha,
+        feedback_binding_sha256=str(
+            (feedback_binding or {}).get("sha256") or ""))
     result["request_key"] = request_key_from_inputs(result["request_inputs"])
     result.update(runtime_provenance())
     return result
@@ -5495,6 +6864,145 @@ def _record_is_typed(record: dict) -> bool:
     return isinstance(inputs, dict) and bool(inputs.get("problem_type"))
 
 
+def consult_result_validity(record: object) -> dict:
+    """无副作用的 CONSULT 正式可消费性判定（身份/响应/备用授权/适用绑定）。
+
+    终端、Markdown、复用与首次 PARTIAL 绑定使用同一判定；fallback_used 只是
+    发生事实，只有通过授权主/备用身份与版本契约核验的结果才能声称授权备用
+    成功接管。历史记录按当时契约读取，新记录缺少身份/响应字段按未知无效处理。
+    """
+    result = {
+        "valid": False,
+        "reasons": [],
+        "problems": [],
+        "authorized_fallback_success": False,
+    }
+    if not isinstance(record, dict):
+        result["reasons"] = ["记录不是对象"]
+        result["problems"] = ["record-not-object"]
+        return result
+    problems: list[str] = []
+    reasons: list[str] = []
+    mode = str(record.get("mode") or "").strip().upper()
+    if mode and mode != "CONSULT":
+        problems.append(f"mode-not-consult:{mode}")
+        reasons.append("模式不是 CONSULT")
+    if record.get("ok") is False:
+        problems.append("call-failed")
+        reasons.append("调用失败")
+    version = _version_tuple(record.get("copilot_version"))
+    requested = _text(record.get("requested_model"))
+    actual = _text(record.get("actual_model"))
+    fallback_value = record.get("fallback_used")
+    new_contract = (
+        (version and version >= (11, 14, 0))
+        or ("response_valid" in record and not version))
+    attempts = record.get("attempts") if isinstance(
+        record.get("attempts"), list) else None
+    authorized = False
+    if new_contract:
+        if "identity_valid" not in record:
+            problems.append("identity-validity-missing")
+            reasons.append("身份有效性缺失")
+        elif record.get("identity_valid") is not True:
+            problems.append("identity-invalid")
+            reasons.append("模型身份不符")
+        if "response_valid" not in record:
+            problems.append("response-validity-missing")
+            reasons.append("响应有效性缺失")
+        elif record.get("response_valid") is not True:
+            problems.append("response-invalid")
+            reasons.append("响应无效")
+        authorized, identity_problems = authorized_model_identity(
+            requested, actual, fallback_value, attempts)
+        if not authorized:
+            problems.extend(identity_problems or ["identity-not-authorized"])
+            reasons.append("模型身份或授权备用校验失败")
+        if fallback_value is True and not (
+                requested == DEFAULT_MODEL and actual == FALLBACK_MODEL
+                and authorized
+                and record.get("identity_valid") is True
+                and record.get("response_valid") is True):
+            problems.append("fallback-not-authorized")
+            reasons.append("未授权备用接管")
+        identity_ok = bool(authorized and record.get("identity_valid") is True)
+        response_ok = record.get("response_valid") is True
+    else:
+        # 历史记录（response_valid 引入前）：只接受主模型直接结果，fallback
+        # 必须显式为 false；旧版缺字段时按当时条款读取。
+        fallback_forbidden = fallback_value is not False
+        if fallback_forbidden:
+            problems.append("legacy-fallback-not-allowed")
+            reasons.append("历史契约不允许备用接管")
+        if not requested or not actual or requested != actual:
+            problems.append("model-identity-mismatch")
+            reasons.append("模型身份不符")
+        if "identity_valid" in record and record.get("identity_valid") is not True:
+            problems.append("identity-invalid")
+            reasons.append("模型身份不符")
+        if "response_valid" in record and record.get("response_valid") is not True:
+            problems.append("response-invalid")
+            reasons.append("响应无效")
+        if record.get("fallback_used") is True:
+            if "授权备用" not in "".join(reasons):
+                problems.append("fallback-not-authorized")
+                reasons.append("未授权备用接管")
+        identity_ok = bool(not fallback_forbidden and requested
+                           and requested == actual
+                           and record.get("identity_valid") is not False)
+        response_ok = record.get("response_valid") is not False
+    binding = [str(item) for item in record.get("binding_problems") or []
+               if str(item)]
+    if binding:
+        problems.extend(f"binding:{item}" for item in binding)
+        reasons.append("绑定问题:" + ",".join(binding[:3]))
+    if record.get("candidate_drift"):
+        problems.append("candidate-drift")
+        reasons.append("候选漂移")
+    # F1（V12 定向复审）：正式可消费性只接受完整、可重放的完成记录，不再为
+    # 最小测试对象保留宽松路径。缺少请求身份/回复摘要/原文本身就是无效完成
+    # 记录；无论是否已有身份问题，都统一重放正式记录核验，防止被篡改的派生
+    # 结果或缺失字段在终端/Markdown/复用/首次 PARTIAL 成功状态中被当作有效建议。
+    if not isinstance(record.get("request_key"), str) or not \
+            str(record.get("request_key") or "").strip():
+        if "request-key-missing" not in problems:
+            problems.append("request-key-missing")
+            reasons.append("缺少请求身份 request_key")
+    if not isinstance(record.get("reply_sha256"), str) or not \
+            str(record.get("reply_sha256") or "").strip():
+        if "reply-sha256-missing" not in problems:
+            problems.append("reply-sha256-missing")
+            reasons.append("缺少回复摘要 reply_sha256")
+    reply_text_value = record.get("reply_text")
+    if not isinstance(reply_text_value, str) or not reply_text_value.strip():
+        if "reply-text-missing" not in problems:
+            problems.append("reply-text-missing")
+            reasons.append("缺少原始回复 reply_text")
+    try:
+        record_problems = record_problem(record)
+    except (TypeError, ValueError, KeyError, AttributeError) as exc:
+        record_problems = [f"record-verification-error:{type(exc).__name__}"]
+    if record_problems:
+        for item in record_problems:
+            if item not in problems:
+                problems.append(item)
+        reasons.append("记录核验未通过：" + ",".join(record_problems[:3]))
+    valid = bool(identity_ok and response_ok and not problems)
+    if not valid and not reasons:
+        reasons.append("未通过有效性校验")
+    result.update({
+        "valid": valid,
+        "reasons": reasons,
+        "problems": problems,
+        "authorized_fallback_success": bool(
+            valid and fallback_value is True and authorized
+            and requested == DEFAULT_MODEL and actual == FALLBACK_MODEL
+            and record.get("identity_valid") is True
+            and record.get("response_valid") is True),
+    })
+    return result
+
+
 def record_problem(record: dict, *, candidate: dict | None = None,
                    materials: str | None = None) -> list[str]:
     """检查一条调用记录能否作为有效 Copilot 结果；返回问题列表（空表示有效）。
@@ -5515,6 +7023,9 @@ def record_problem(record: dict, *, candidate: dict | None = None,
     new_validity = ("response_valid" in record
                     and (not record_version
                          or record_version >= (11, 14, 0)))
+    if (mode in CALL_MODES and record_version >= (11, 14, 0)
+            and "response_valid" not in record):
+        problems.append("response-validity-missing")
     requested = str(record.get("requested_model") or "").strip()
     actual = str(record.get("actual_model") or "").strip()
     attempts_value = record.get("attempts")
@@ -5768,18 +7279,113 @@ def record_problem(record: dict, *, candidate: dict | None = None,
                     if optional_key in record and record.get(optional_key) != \
                             reparsed.get(optional_key):
                         problems.append(problem_code)
-                recorded_scope = {
-                    str(item.get("id") or "").upper():
-                    str(item.get("scope") or "")
-                    for item in record.get("findings") or []
-                    if isinstance(item, dict) and item.get("scope")}
-                replayed_scope = {
-                    str(item.get("id") or "").upper():
-                    str(item.get("scope") or "")
-                    for item in reparsed.get("findings") or []
-                    if isinstance(item, dict) and item.get("scope")}
-                if recorded_scope != replayed_scope:
-                    problems.append("finding-scope-not-derived-from-reply")
+                # 记录里的主要结果字段必须来自原文；否则篡改摘要/findings/建议后
+                # 仍能通过核验并进入后续复用（CONSULT 参考、终端消费）。
+                # 现行契约要求字段存在；只有明确早于字段引入版本的旧记录才允许
+                # 对应字段缺省。字段别名不得以未参与对账的副本覆盖已核验字段。
+                recorded_version = _version_tuple(
+                    record.get("copilot_version"))
+                legacy_v1_schema = (
+                    str(record.get("schema") or "")
+                    == "copilot-sol-final-review/v1")
+                trust_version = (recorded_version
+                                 if recorded_version else (12, 0, 0))
+                if "review_scope" in record:
+                    alias_scope = record.get("review_scope")
+                    if not isinstance(alias_scope, list) or alias_scope != \
+                            reparsed.get("scope"):
+                        problems.append("review-scope-alias-conflict")
+
+                def _comparable_findings(items, *, recorded_side):
+                    # 旧版本记录没有当时尚未引入的派生字段（kind 自 v11.10.0、
+                    # scope 自 v11.19.0）；重放会补齐默认值。仅在记录版本明确
+                    # 早于引入版本（或 v1 合同）时对重放侧做兼容投影；新版本
+                    # 记录仍要求逐键一致，避免篡改。
+                    if recorded_side or not isinstance(items, list):
+                        return items
+                    out = []
+                    for item in items:
+                        if not isinstance(item, dict):
+                            out.append(item)
+                            continue
+                        projected = dict(item)
+                        if "kind" in projected and (
+                                legacy_v1_schema or (
+                                    recorded_version
+                                    and recorded_version < (11, 10))):
+                            projected.pop("kind", None)
+                        if "scope" in projected and (
+                                legacy_v1_schema or (
+                                    recorded_version
+                                    and recorded_version < (11, 19))):
+                            projected.pop("scope", None)
+                        out.append(projected)
+                    return out
+
+                reparsed_v2 = "must_fix" in reparsed
+                if reparsed_v2:
+                    required_fields = [
+                        "summary", "scope", "findings", "history", "must_fix",
+                        "next_actions", "not_verified", "unverified",
+                        "recommendations", "residual_risks",
+                        "materials_reviewed"]
+                    if trust_version < (11, 12):
+                        required_fields.remove("history")
+                else:
+                    required_fields = [
+                        "summary", "scope", "findings", "next_actions",
+                        "unverified", "residual_risks", "materials_reviewed"]
+                for field_name in required_fields:
+                    if field_name not in record:
+                        problems.append(
+                            f"review-field-missing:{field_name}")
+                optional_replay_fields = []
+                for optional_name in ("root_cause_analysis", "next_step"):
+                    if optional_name in reparsed and trust_version >= (11, 19):
+                        optional_replay_fields.append(optional_name)
+                for field_name in optional_replay_fields:
+                    if field_name not in record:
+                        problems.append(
+                            f"review-field-missing:{field_name}")
+                replay_fields = list(dict.fromkeys([
+                    "summary", "scope", "findings", "history", "must_fix",
+                    "next_actions", "not_verified", "unverified",
+                    "recommendations", "residual_risks", "materials_reviewed",
+                    "root_cause_analysis", "next_step",
+                    *optional_replay_fields]))
+                for field_name in replay_fields:
+                    if field_name not in record or field_name not in reparsed:
+                        continue
+                    recorded_value = record.get(field_name)
+                    replayed_value = reparsed.get(field_name)
+                    if field_name == "findings":
+                        recorded_value = _comparable_findings(
+                            recorded_value, recorded_side=True)
+                        replayed_value = _comparable_findings(
+                            replayed_value, recorded_side=False)
+                    if recorded_value != replayed_value:
+                        code = {
+                            "summary": "summary-not-derived-from-reply",
+                            "scope": "review-scope-not-derived-from-reply",
+                            "findings": "findings-not-derived-from-reply",
+                            "history": "history-not-derived-from-reply",
+                            "must_fix": "must-fix-not-derived-from-reply",
+                            "next_actions": "must-fix-not-derived-from-reply",
+                            "not_verified": "not-verified-not-derived-from-reply",
+                            "unverified": "not-verified-not-derived-from-reply",
+                            "recommendations":
+                                "recommendations-not-derived-from-reply",
+                            "residual_risks":
+                                "residual-risks-not-derived-from-reply",
+                            "materials_reviewed":
+                                "materials-reviewed-not-derived-from-reply",
+                            "root_cause_analysis":
+                                "root-cause-not-derived-from-reply",
+                            "next_step":
+                                "next-step-not-derived-from-reply",
+                        }[field_name]
+                        if code not in problems:
+                            problems.append(code)
                 replayed_problems = [str(item)
                                      for item in reparsed["criteria_problems"]]
                 if replayed_problems != stored_problems:
@@ -5902,6 +7508,394 @@ def record_problem(record: dict, *, candidate: dict | None = None,
             # 新记录必须带可核对原文；声明了类型（或版本已进入类型化契约）却没有
             # 原文是记录被截断/篡改，不再静默退回存储值；只有真正的旧记录才走兼容分支。
             problems.append("request-text-missing")
+        if isinstance(stored_inputs, dict) and stored_inputs:
+            if request_key_from_inputs(stored_inputs) != str(
+                    record.get("request_key") or ""):
+                problems.append("request-key-not-recomputed")
+            for input_key, input_value in (
+                    ("mode", mode),
+                    ("materials_sha256", record.get("materials_sha256")),
+                    ("candidate_sha256", record.get("candidate_sha256")),
+                    ("model", record.get("requested_model")),
+                    ("images_sha256", record.get("images_sha256"))):
+                got = str(stored_inputs.get(input_key) or "")
+                want = str(input_value or "")
+                if input_key == "mode":
+                    got, want = normalize_mode(got), normalize_mode(want)
+                if got != want:
+                    problems.append(f"request-input-mismatch:{input_key}")
+            if isinstance(question_text, str) and str(
+                    stored_inputs.get("question_sha256") or "") != hashlib.sha256(
+                    question_text.strip().encode("utf-8")).hexdigest():
+                problems.append("request-input-mismatch:question_sha256")
+            if isinstance(context_text, str) and str(
+                    stored_inputs.get("context_sha256") or "") != hashlib.sha256(
+                    context_text.strip().encode("utf-8")).hexdigest():
+                problems.append("request-input-mismatch:context_sha256")
+        elif record.get("request_key"):
+            problems.append("request-fingerprint-missing")
+        prior_review_block = record.get("consult_prior_review")
+        fb_meta = record.get("feedback")
+        fb_meta_invalid = fb_meta is not None and not isinstance(fb_meta, dict)
+        if fb_meta_invalid:
+            problems.append("feedback-meta-invalid")
+        fb_meta_dict = fb_meta if isinstance(fb_meta, dict) else {}
+        if not isinstance(stored_inputs, dict):
+            stored_inputs = {}
+        all_pr_schemas = (CONSULT_PRIOR_REVIEW_SCHEMA,
+                          *LEGACY_CONSULT_PRIOR_REVIEW_SCHEMAS)
+        stored_pr_sha = ""
+        if prior_review_block is not None:
+            if not isinstance(prior_review_block, dict) or \
+                    prior_review_block.get("schema") not in all_pr_schemas:
+                problems.append("consult-prior-review-invalid")
+            else:
+                stored_pr_sha = str(
+                    prior_review_block.get("sha256") or "")
+                if not stored_pr_sha or stored_pr_sha != \
+                        consult_prior_review_digest(prior_review_block):
+                    problems.append("consult-prior-review-digest-mismatch")
+                if str(prior_review_block.get("current_candidate_sha256")
+                       or "") != str(record.get("candidate_sha256") or ""):
+                    problems.append("consult-prior-review-candidate-mismatch")
+                try:
+                    validate_consult_prior_review(
+                        prior_review_block,
+                        str(record.get("candidate_sha256") or ""),
+                        require_current=(
+                            prior_review_block.get("schema")
+                            == CONSULT_PRIOR_REVIEW_SCHEMA))
+                except CognitionUsageError as exc:
+                    if exc.code == "cognition_consult_prior_review_candidate_mismatch":
+                        if "consult-prior-review-candidate-mismatch" not in problems:
+                            problems.append("consult-prior-review-candidate-mismatch")
+                    elif "consult-prior-review-digest-mismatch" not in problems:
+                        problems.append("consult-prior-review-invalid")
+                if not isinstance(fb_meta, dict):
+                    problems.append("consult-prior-review-not-recorded")
+                else:
+                    if str(fb_meta.get("prior_review_sha256") or "") != \
+                            stored_pr_sha:
+                        problems.append("consult-prior-review-not-recorded")
+                    if fb_meta.get("has_prior_review") is not True:
+                        problems.append("consult-prior-review-not-recorded")
+                    if str(fb_meta.get("prior_review_request_key") or "") != \
+                            str((prior_review_block.get("source") or {})
+                                .get("request_key") or ""):
+                        problems.append("consult-prior-review-not-recorded")
+                    if str(stored_inputs.get("feedback_sha256") or "") != \
+                            str(fb_meta.get("sha256") or ""):
+                        problems.append("consult-prior-review-not-fingerprinted")
+        if isinstance(fb_meta, dict) and \
+                fb_meta.get("has_prior_review") is True and \
+                prior_review_block is None:
+            problems.append("consult-prior-review-missing")
+        if isinstance(fb_meta, dict) and prior_review_block is None and \
+                fb_meta.get("has_prior_review") not in (None, False):
+            if "consult-prior-review-missing" not in problems:
+                problems.append("consult-prior-review-missing")
+        if isinstance(fb_meta, dict):
+            if str(stored_inputs.get("feedback_sha256") or "") != \
+                    str(fb_meta.get("sha256") or ""):
+                if "consult-prior-review-not-fingerprinted" not in problems:
+                    problems.append("feedback-not-fingerprinted")
+
+        # F2/F3：目标锚点来源、待核实增量、目标替代历史与可重算反馈组件绑定。
+        # 新契约（带 feedback_binding_sha256/feedback_binding）必须闭合；历史无
+        # 新增字段记录按原版本只做已有来源一致性核对，不追溯要求无法重算字段。
+        binding_block = record.get("feedback_binding")
+        input_binding_sha = str(
+            stored_inputs.get("feedback_binding_sha256") or "")
+        has_binding_contract = bool(
+            "feedback_binding_sha256" in stored_inputs
+            or binding_block is not None)
+        if (isinstance(prior_review_block, dict)
+                and prior_review_block.get("schema")
+                == CONSULT_PRIOR_REVIEW_SCHEMA
+                and not has_binding_contract):
+            problems.append("feedback-binding-missing")
+        if bool(input_binding_sha) != (binding_block is not None):
+            problems.append("feedback-binding-presence-mismatch")
+        context_norm = (context_text.strip()
+                        if isinstance(context_text, str) else "")
+        goal_text = str(record.get("goal_context") or "").strip()
+        goal_source = str(record.get("goal_context_source") or "")
+        goal_inc = str(record.get("goal_increment") or "").strip()
+        goal_ref_raw = record.get("goal_context_source_ref")
+        goal_ref_norm = _goal_source_ref_copy(goal_ref_raw)
+        goal_history_raw = record.get("goal_context_history")
+        goal_history_norm = _goal_history_copy(goal_history_raw)
+        goal_increment_history_raw = record.get("goal_increment_history")
+        goal_increment_history_norm = _goal_increment_history_copy(
+            goal_increment_history_raw)
+        goal_pending_flag = bool(record.get("goal_increment_pending", False))
+        if goal_ref_raw is not None and not isinstance(goal_ref_raw, dict):
+            if "goal-context-source-mismatch" not in problems:
+                problems.append("goal-context-source-mismatch")
+        if goal_history_raw is not None and not isinstance(
+                goal_history_raw, list):
+            problems.append("goal-history-invalid")
+        elif isinstance(goal_history_raw, list):
+            for entry in goal_history_raw:
+                if not isinstance(entry, dict):
+                    problems.append("goal-history-invalid")
+                    break
+                entry_text = str(entry.get("text") or "").strip()
+                if not entry_text:
+                    problems.append("goal-history-invalid")
+                    break
+                if str(entry.get("sha256") or "") != _sha256_text(entry_text):
+                    problems.append("goal-history-digest-mismatch")
+                    break
+                if str(entry.get("source") or "") not in GOAL_HISTORY_SOURCES:
+                    problems.append("goal-history-source-invalid")
+                    break
+                if str(entry.get("superseded_by") or "") != "explicit_replace":
+                    problems.append("goal-history-superseded-invalid")
+                    break
+        if goal_increment_history_raw is not None and not isinstance(
+                goal_increment_history_raw, list):
+            problems.append("goal-increment-history-invalid")
+        elif isinstance(goal_increment_history_raw, list):
+            for entry in goal_increment_history_raw:
+                if not isinstance(entry, dict):
+                    problems.append("goal-increment-history-invalid")
+                    break
+                entry_text = str(entry.get("text") or "").strip()
+                if not entry_text or str(entry.get("sha256") or "") != \
+                        _sha256_text(entry_text):
+                    problems.append("goal-increment-history-invalid")
+                    break
+                if not str(entry.get("source_request_key") or "").strip() or \
+                        not str(entry.get("source_reply_sha256") or "").strip():
+                    problems.append("goal-increment-history-source-invalid")
+                    break
+        expected_pending = bool(goal_inc or goal_increment_history_norm)
+        if ("goal_increment_pending" in record or has_binding_contract) and \
+                goal_pending_flag != expected_pending:
+            problems.append("goal-increment-pending-mismatch")
+        if goal_text:
+            if has_binding_contract:
+                if str(record.get("goal_context_sha256") or "") != \
+                        _sha256_text(goal_text):
+                    problems.append("goal-context-digest-mismatch")
+            if goal_source == "current_context":
+                if not isinstance(context_text, str) or \
+                        goal_text != context_norm:
+                    problems.append("goal-context-source-mismatch")
+                if goal_inc:
+                    problems.append("goal-increment-mismatch")
+                if goal_ref_norm or goal_ref_raw not in (None, {}):
+                    problems.append("goal-context-source-mismatch")
+                if goal_history_norm:
+                    problems.append("goal-history-unexpected")
+                if goal_increment_history_norm:
+                    problems.append("goal-increment-history-unexpected")
+                if has_binding_contract and str(
+                        record.get("goal_increment_sha256") or "") != "":
+                    problems.append("goal-increment-digest-mismatch")
+            elif goal_source == "explicit_replace":
+                if str(record.get("goal_replace_text") or "").strip() != \
+                        goal_text:
+                    problems.append("goal-context-source-mismatch")
+                if goal_ref_norm or goal_ref_raw not in (None, {}):
+                    problems.append("goal-context-source-mismatch")
+                expected_inc = (
+                    context_norm
+                    if context_norm and context_norm != goal_text else "")
+                if goal_inc != expected_inc:
+                    problems.append("goal-increment-mismatch")
+                if goal_increment_history_norm:
+                    problems.append("goal-increment-history-unexpected")
+                if has_binding_contract:
+                    if str(record.get("goal_increment_sha256") or "") != \
+                            _sha256_text(goal_inc):
+                        problems.append("goal-increment-digest-mismatch")
+            elif goal_source == "inherited_from_prior":
+                ref = record.get("goal_context_source_ref")
+                if not isinstance(ref, dict):
+                    problems.append("goal-context-source-mismatch")
+                else:
+                    if any(not str(ref.get(key) or "").strip()
+                           for key in GOAL_SOURCE_REF_KEYS):
+                        problems.append("goal-context-source-mismatch")
+                    extra_ref_keys = set(ref.keys()) - set(GOAL_SOURCE_REF_KEYS)
+                    if extra_ref_keys:
+                        problems.append("goal-context-source-mismatch")
+                    prior_key = str(
+                        fb_meta_dict.get("prior_request_key") or "")
+                    prior_reply = str(
+                        fb_meta_dict.get("prior_reply_sha256") or "")
+                    if not prior_key or not prior_reply:
+                        problems.append("goal-context-source-mismatch")
+                    if str(ref.get("prior_request_key") or "") != prior_key:
+                        problems.append("goal-context-source-mismatch")
+                    if str(ref.get("prior_reply_sha256") or "") != prior_reply:
+                        problems.append("goal-context-source-mismatch")
+                    if str(ref.get("prior_goal_context_sha256") or "") != \
+                            _sha256_text(goal_text):
+                        problems.append("goal-context-source-mismatch")
+                    if has_binding_contract and isinstance(
+                            binding_block, dict):
+                        if str(binding_block.get("prior_request_key") or "") \
+                                != str(ref.get("prior_request_key") or ""):
+                            problems.append("feedback-binding-component-mismatch")
+                        if str(binding_block.get("prior_reply_sha256") or "") \
+                                != str(ref.get("prior_reply_sha256") or ""):
+                            problems.append("feedback-binding-component-mismatch")
+                        if not binding_block.get("has_prior_consult"):
+                            problems.append("goal-context-source-mismatch")
+                expected_inc = (
+                    context_norm
+                    if context_norm and context_norm != goal_text else "")
+                if goal_inc != expected_inc:
+                    problems.append("goal-increment-mismatch")
+                if has_binding_contract:
+                    if str(record.get("goal_increment_sha256") or "") != \
+                            _sha256_text(goal_inc):
+                        problems.append("goal-increment-digest-mismatch")
+            else:
+                problems.append("goal-context-source-mismatch")
+        else:
+            if (goal_source or goal_inc or record.get("goal_context_sha256")
+                    or goal_ref_raw not in (None, {})
+                    or record.get("goal_context_history")
+                    or record.get("goal_increment_history")
+                    or goal_pending_flag):
+                problems.append("goal-context-source-mismatch")
+        if binding_block is not None and isinstance(binding_block, dict) and \
+                binding_block.get("schema") == CONSULT_FEEDBACK_BINDING_SCHEMA:
+            # 目标替代与增量历史语义：不仅核对两处可同步修改的副本，还要求
+            # 来源、存在性与替代标识符合生成规则。
+            prior_anchor_sha = str(
+                binding_block.get("prior_goal_context_sha256") or "")
+            prior_anchor_source = str(
+                binding_block.get("prior_goal_context_source") or "")
+            prior_increment_sha = str(
+                binding_block.get("prior_goal_increment_sha256") or "")
+            prior_key_b = str(
+                binding_block.get("prior_request_key") or "")
+            prior_reply_b = str(
+                binding_block.get("prior_reply_sha256") or "")
+            if goal_source == "inherited_from_prior":
+                if not binding_block.get("has_prior_consult"):
+                    problems.append("goal-context-source-mismatch")
+                if prior_anchor_sha and prior_anchor_sha != \
+                        _sha256_text(goal_text):
+                    problems.append("goal-context-source-mismatch")
+                if prior_increment_sha:
+                    matched = any(
+                        str(entry.get("sha256") or "") == prior_increment_sha
+                        and str(entry.get("source_request_key") or "")
+                        == prior_key_b
+                        and str(entry.get("source_reply_sha256") or "")
+                        == prior_reply_b
+                        for entry in goal_increment_history_norm)
+                    if not matched:
+                        problems.append("goal-increment-history-invalid")
+            elif goal_source == "explicit_replace":
+                if binding_block.get("has_prior_consult"):
+                    if prior_anchor_sha and prior_anchor_sha != \
+                            _sha256_text(goal_text):
+                        matched = any(
+                            str(entry.get("sha256") or "") == prior_anchor_sha
+                            and str(entry.get("source") or "")
+                            == prior_anchor_source
+                            and str(entry.get("superseded_by") or "")
+                            == "explicit_replace"
+                            for entry in goal_history_norm)
+                        if not matched:
+                            problems.append("goal-history-invalid")
+                elif goal_history_norm:
+                    problems.append("goal-history-invalid")
+        if binding_block is not None:
+            if not isinstance(binding_block, dict) or binding_block.get(
+                    "schema") != CONSULT_FEEDBACK_BINDING_SCHEMA:
+                problems.append("feedback-binding-invalid")
+            else:
+                bsha = str(binding_block.get("sha256") or "")
+                if not bsha or bsha != feedback_binding_digest(binding_block):
+                    problems.append("feedback-binding-digest-mismatch")
+                if not input_binding_sha or input_binding_sha != bsha:
+                    problems.append("feedback-binding-not-fingerprinted")
+                if not isinstance(fb_meta, dict):
+                    problems.append("feedback-binding-not-recorded")
+                else:
+                    if str(fb_meta.get("binding_sha256") or "") != bsha:
+                        problems.append("feedback-binding-not-recorded")
+                    if bool(binding_block.get("has_execution_feedback")) != \
+                            bool(fb_meta.get("has_execution_feedback")):
+                        problems.append("feedback-binding-component-mismatch")
+                    if str(binding_block.get("feedback_text_sha256") or "") \
+                            != str(fb_meta.get("feedback_text_sha256") or ""):
+                        problems.append("feedback-binding-component-mismatch")
+                    if bool(binding_block.get("has_prior_consult")) != \
+                            bool(fb_meta.get("has_prior_consult")):
+                        problems.append("feedback-binding-component-mismatch")
+                    if binding_block.get("has_prior_consult"):
+                        if not str(binding_block.get("prior_consult_sha256") or ""):
+                            problems.append("feedback-binding-component-mismatch")
+                        if not str(binding_block.get("prior_request_key") or "") \
+                                or not str(binding_block.get("prior_reply_sha256") or ""):
+                            problems.append("feedback-binding-component-mismatch")
+                        if str(binding_block.get("prior_request_key") or "") \
+                                != str(fb_meta.get("prior_request_key") or ""):
+                            problems.append("feedback-binding-component-mismatch")
+                        if str(binding_block.get("prior_reply_sha256") or "") \
+                                != str(fb_meta.get("prior_reply_sha256") or ""):
+                            problems.append("feedback-binding-component-mismatch")
+                    else:
+                        if str(binding_block.get("prior_consult_sha256") or ""):
+                            problems.append("feedback-binding-component-mismatch")
+                        if str(binding_block.get("prior_request_key") or "") \
+                                or str(binding_block.get("prior_reply_sha256") or ""):
+                            problems.append("feedback-binding-component-mismatch")
+                        if str(fb_meta.get("prior_request_key") or "") or \
+                                str(fb_meta.get("prior_reply_sha256") or ""):
+                            problems.append("feedback-binding-component-mismatch")
+                    if bool(binding_block.get("has_prior_review")) != \
+                            (prior_review_block is not None):
+                        problems.append("feedback-binding-component-mismatch")
+                    if bool(fb_meta.get("has_prior_review")) != \
+                            (prior_review_block is not None):
+                        problems.append("feedback-binding-component-mismatch")
+                    if binding_block.get("has_prior_review"):
+                        if str(binding_block.get("prior_review_sha256") or "") \
+                                != stored_pr_sha:
+                            problems.append("feedback-binding-component-mismatch")
+                    elif str(binding_block.get("prior_review_sha256") or ""):
+                        problems.append("feedback-binding-component-mismatch")
+                    if str(binding_block.get("goal_context_source") or "") \
+                            != goal_source:
+                        problems.append("feedback-binding-component-mismatch")
+                    if str(binding_block.get("goal_context_sha256") or "") \
+                            != _sha256_text(goal_text):
+                        problems.append("feedback-binding-component-mismatch")
+                    if str(binding_block.get("goal_increment_sha256") or "") \
+                            != _sha256_text(goal_inc):
+                        problems.append("feedback-binding-component-mismatch")
+                    if str(binding_block.get("goal_context_source_ref_sha256")
+                           or "") != _sha256_json(goal_ref_norm):
+                        problems.append("feedback-binding-component-mismatch")
+                    if str(binding_block.get("goal_context_history_sha256")
+                           or "") != _sha256_json(goal_history_norm):
+                        problems.append("feedback-binding-component-mismatch")
+                    if str(binding_block.get(
+                            "goal_increment_history_sha256") or "") != \
+                            _sha256_json(goal_increment_history_norm):
+                        problems.append("feedback-binding-component-mismatch")
+                    if bool(binding_block.get("goal_increment_pending")) != \
+                            expected_pending:
+                        problems.append("feedback-binding-component-mismatch")
+                    if str(binding_block.get("context_sha256") or "") != \
+                            _sha256_text(context_text):
+                        problems.append("feedback-binding-component-mismatch")
+                    if str(binding_block.get("feedback_block_sha256") or "") \
+                            != str(fb_meta.get("sha256") or ""):
+                        problems.append("feedback-binding-component-mismatch")
+                    if str(stored_inputs.get("feedback_sha256") or "") != \
+                            str(fb_meta.get("sha256") or ""):
+                        problems.append("feedback-binding-component-mismatch")
         try:
             reparsed_consult = parse_consult_output(
                 reply_text,

@@ -90,6 +90,54 @@ def _stub_transport(text: str, model: str | None = None):
     return _transport
 
 
+CONSULT_V2_MIN = {
+    "schema": "copilot-sol-consult/v2",
+    "assessment": "先修 A",
+    "next_actions": ["做 A"],
+}
+
+
+def _consult_transport(SC, reply_obj: dict | None = None, *,
+                       fallback: bool = False):
+    """返回完整 CONSULT 链路的隔离传输；fallback=True 先模拟主模型身份不符。"""
+    reply = json.dumps(reply_obj or CONSULT_V2_MIN, ensure_ascii=False)
+    if not fallback:
+        return _stub_transport(reply)
+
+    def _fallback_transport(url, key, body, timeout):
+        # 首轮返回错误的模型身份，触发可归因的模型级兜底；第二轮才是授权备用。
+        model = SC.FALLBACK_MODEL
+        return _stub_transport(reply, model=model)(url, key, body, timeout)
+
+    return _fallback_transport
+
+
+def _complete_consult(SC, materials: str = "材料",
+                      question: str = "下一步？", *, reply_obj: dict | None = None,
+                      fallback: bool = False, **kwargs) -> dict:
+    """走真实解析/归一化链路生成完整、可核验的 CONSULT 记录。"""
+    kwargs = dict(kwargs)
+    kwargs.setdefault("api_key", "test")
+    kwargs.setdefault("transport", _consult_transport(
+        SC, reply_obj, fallback=fallback))
+    return SC.run_consult(materials, question=question, **kwargs)
+
+
+def _wrapped_consult(SC, original, *, calls: list | None = None,
+                     reply_obj: dict | None = None,
+                     fallback: bool = False):
+    """包装真实 run_consult（记录调用次数），仅替换传输层，保留 journal 钩子。"""
+    def fake(materials, **kwargs):
+        if calls is not None:
+            calls.append(1)
+        kwargs = dict(kwargs)
+        kwargs["transport"] = _consult_transport(
+            SC, reply_obj, fallback=fallback)
+        kwargs["api_key"] = "test"
+        return original(materials, **kwargs)
+    return fake
+
+
 def run_cli(args: list[str], *, env: dict | None = None) -> subprocess.CompletedProcess:
     return subprocess.run([sys.executable, "-B", CLI] + args,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -320,6 +368,7 @@ class ConsultRenderTests(unittest.TestCase):
         record = {
             "mode": "CONSULT", "requested_model": "gpt-6.2-sol",
             "actual_model": "gpt-6.2-sol", "fallback_used": False,
+            "identity_valid": True, "response_valid": True,
             "attempts_count": 1, "latency_ms": 1,
             "materials_sha256": "m" * 64, "reply_text": "{}",
             "judgment": "先修 A", "essence": "本质是状态错位",
@@ -330,7 +379,17 @@ class ConsultRenderTests(unittest.TestCase):
             "next_steps": ["先修缓存键"],
         }
         original = SC.run_consult
-        SC.run_consult = lambda *args, **kwargs: dict(record)
+        reply = {
+            "schema": "copilot-sol-consult/v1",
+            "judgment": "先修 A", "essence": "本质是状态错位",
+            "root_cause": "缓存未失效", "root_cause_evidence": "日志 12:01 命中旧值",
+            "approach_problems": "重试掩盖了根因",
+            "strategy": "先修缓存键",
+            "alternatives": ["方案甲", "方案乙"], "tradeoffs": ["甲快乙稳"],
+            "risks": ["并发"], "priority": ["先修缓存键", "再补回归"],
+            "next_steps": ["先修缓存键"], "unverified": [],
+        }
+        SC.run_consult = _wrapped_consult(SC, original, reply_obj=reply)
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 materials = os.path.join(tmp, "m.md")
@@ -387,7 +446,8 @@ class PartialEventTests(unittest.TestCase):
         return {
             "mode": "CONSULT", "requested_model": "gpt-6.3-astra",
             "actual_model": "gpt-6.3-astra", "fallback_used": False,
-            "identity_valid": True, "attempts_count": 1, "latency_ms": 1,
+            "identity_valid": True, "response_valid": True,
+            "attempts_count": 1, "latency_ms": 1,
             "materials_sha256": "m" * 64, "reply_text": "{}",
             "judgment": "先修 A", "essence": "本质", "root_cause": "根因",
             "root_cause_evidence": "依据", "approach_problems": "问题",
@@ -415,8 +475,7 @@ class PartialEventTests(unittest.TestCase):
             sys.path.pop(0)
         original = SC.run_consult
         calls = []
-        SC.run_consult = lambda *args, **kwargs: (calls.append(1)
-                                                  or dict(self._record()))
+        SC.run_consult = _wrapped_consult(SC, original, calls=calls)
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 materials = self._materials(tmp)
@@ -589,7 +648,7 @@ class PartialEventTests(unittest.TestCase):
         finally:
             sys.path.pop(0)
         original = SC.run_consult
-        SC.run_consult = lambda *args, **kwargs: dict(self._record())
+        SC.run_consult = _wrapped_consult(SC, original)
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 materials = self._materials(tmp)
@@ -655,7 +714,11 @@ class ConsultFallbackTests(unittest.TestCase):
             "root_cause": "根因", "next_steps": ["做 A"], "risks": ["风险"],
         }
         original = SC.run_consult
-        SC.run_consult = lambda *args, **kwargs: dict(record)
+        SC.run_consult = _wrapped_consult(
+            SC, original,
+            reply_obj={"schema": "copilot-sol-consult/v2",
+                       "assessment": "兜底判断", "next_actions": ["做 A"]},
+            fallback=True)
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 materials = os.path.join(tmp, "m.md")
@@ -2363,7 +2426,8 @@ class PartialBindingUniquenessTests(unittest.TestCase):
         return {
             "mode": "CONSULT", "requested_model": "gpt-6.3-astra",
             "actual_model": "gpt-6.3-astra", "fallback_used": False,
-            "identity_valid": True, "attempts_count": 1, "latency_ms": 1,
+            "identity_valid": True, "response_valid": True,
+            "attempts_count": 1, "latency_ms": 1,
             "request_attempted": True, "response_received": True,
             "materials_sha256": "m" * 64, "reply_text": "{}",
             "judgment": "先修 A", "essence": "本质", "root_cause": "根因",
@@ -2371,6 +2435,16 @@ class PartialBindingUniquenessTests(unittest.TestCase):
             "alternatives": ["甲", "乙"], "tradeoffs": ["取舍"],
             "next_steps": ["做 A"], "risks": ["风险"],
         }
+
+    def _fake(self, calls: list | None = None):
+        def runner(materials, **kwargs):
+            if calls is not None:
+                calls.append(1)
+            kwargs = dict(kwargs)
+            kwargs["transport"] = _consult_transport(self.SC)
+            kwargs["api_key"] = "test"
+            return self._original(materials, **kwargs)
+        return runner
 
     def _run(self, materials: str, out: str, event: str,
              *extra: str) -> int:
@@ -2392,8 +2466,7 @@ class PartialBindingUniquenessTests(unittest.TestCase):
 
     def test_cross_out_duplicate_rejected_without_second_call(self):
         calls = []
-        self.SC.run_consult = lambda *a, **k: (calls.append(1)
-                                               or self._record())
+        self.SC.run_consult = self._fake(calls)
         with tempfile.TemporaryDirectory() as tmp:
             materials = self._materials(tmp)
             event = self._event(tmp)
@@ -2423,8 +2496,7 @@ class PartialBindingUniquenessTests(unittest.TestCase):
             self.assertFalse(entry["transport_entered"])
             os.unlink(entry["journal_path"])
             calls = []
-            self.SC.run_consult = lambda *a, **k: (calls.append(1)
-                                                   or self._record())
+            self.SC.run_consult = self._fake(calls)
             self.assertEqual(self._run(materials, out, event, "--force",
                                       "--reason", "journal 丢失后重试"), 9)
             self.assertEqual(calls, [])
@@ -2443,7 +2515,7 @@ class PartialBindingUniquenessTests(unittest.TestCase):
             # 首次失败后无声重试被拒绝，且不产生第二条记录。
             self.assertEqual(self._run(materials, out, event), 2)
             self.assertEqual(len(self._records(out)), 1)
-            self.SC.run_consult = lambda *a, **k: self._record()
+            self.SC.run_consult = self._fake()
             self.assertEqual(self._run(materials, out, event, "--force",
                                       "--reason", "按原事件重试"), 0)
             records = self._records(out)
@@ -2477,7 +2549,7 @@ class PartialBindingUniquenessTests(unittest.TestCase):
             changed = self._event(tmp, "changed.json",
                                   finding_id="REVIEW-1/OTHER",
                                   evidence="另一条证据")
-            self.SC.run_consult = lambda *a, **k: self._record()
+            self.SC.run_consult = self._fake()
             stderr = io.StringIO()
             with contextlib.redirect_stderr(stderr):
                 rc = self._run(materials, out, changed, "--force",
@@ -2506,7 +2578,7 @@ class PartialBindingUniquenessTests(unittest.TestCase):
             self.assertEqual(self._run(materials, out, event), 3)
             moved = self._event(tmp, "moved.json",
                                 event_time="2026-12-13T21:38:09+08:00")
-            self.SC.run_consult = lambda *a, **k: self._record()
+            self.SC.run_consult = self._fake()
             stderr = io.StringIO()
             with contextlib.redirect_stderr(stderr):
                 rc = self._run(materials, out, moved, "--force",
@@ -2519,8 +2591,7 @@ class PartialBindingUniquenessTests(unittest.TestCase):
 
     def test_concurrent_binding_is_busy_without_calling_model(self):
         calls = []
-        self.SC.run_consult = lambda *a, **k: (calls.append(1)
-                                               or self._record())
+        self.SC.run_consult = self._fake(calls)
         with tempfile.TemporaryDirectory() as tmp:
             materials = self._materials(tmp)
             event = self._event(tmp)
@@ -2548,8 +2619,7 @@ class PartialBindingUniquenessTests(unittest.TestCase):
 
     def test_interrupted_after_send_is_unresolved_even_with_force(self):
         calls = []
-        self.SC.run_consult = lambda *a, **k: (calls.append(1)
-                                               or self._record())
+        self.SC.run_consult = self._fake(calls)
         with tempfile.TemporaryDirectory() as tmp:
             materials = self._materials(tmp)
             event = self._event(tmp)
@@ -2565,8 +2635,7 @@ class PartialBindingUniquenessTests(unittest.TestCase):
 
     def test_crash_before_send_is_retryable_only_by_force(self):
         calls = []
-        self.SC.run_consult = lambda *a, **k: (calls.append(1)
-                                               or self._record())
+        self.SC.run_consult = self._fake(calls)
         with tempfile.TemporaryDirectory() as tmp:
             materials = self._materials(tmp)
             event = self._event(tmp)
@@ -2583,8 +2652,7 @@ class PartialBindingUniquenessTests(unittest.TestCase):
 
     def test_completed_journal_recovers_duplicate_without_new_call(self):
         calls = []
-        self.SC.run_consult = lambda *a, **k: (calls.append(1)
-                                               or self._record())
+        self.SC.run_consult = self._fake(calls)
         with tempfile.TemporaryDirectory() as tmp:
             materials = self._materials(tmp)
             event = self._event(tmp)
@@ -2606,8 +2674,7 @@ class PartialBindingUniquenessTests(unittest.TestCase):
 
     def test_corrupt_registry_fails_closed(self):
         calls = []
-        self.SC.run_consult = lambda *a, **k: (calls.append(1)
-                                               or self._record())
+        self.SC.run_consult = self._fake(calls)
         with tempfile.TemporaryDirectory() as tmp:
             materials = self._materials(tmp)
             event = self._event(tmp)
@@ -2629,8 +2696,7 @@ class PartialBindingUniquenessTests(unittest.TestCase):
 
     def test_legacy_out_record_prevents_rebind_after_upgrade(self):
         calls = []
-        self.SC.run_consult = lambda *a, **k: (calls.append(1)
-                                               or self._record())
+        self.SC.run_consult = self._fake(calls)
         with tempfile.TemporaryDirectory() as tmp:
             materials = self._materials(tmp)
             event = self._event(tmp)
@@ -2643,8 +2709,7 @@ class PartialBindingUniquenessTests(unittest.TestCase):
 
     def test_legacy_failed_record_without_journal_is_unresolved(self):
         calls = []
-        self.SC.run_consult = lambda *a, **k: (calls.append(1)
-                                               or self._record())
+        self.SC.run_consult = self._fake(calls)
         with tempfile.TemporaryDirectory() as tmp:
             materials = self._materials(tmp)
             event = self._event(tmp)
@@ -3127,7 +3192,8 @@ class CliErrorContractTests(unittest.TestCase):
         return {
             "mode": "CONSULT", "requested_model": "gpt-6.3-astra",
             "actual_model": "gpt-6.3-astra", "fallback_used": False,
-            "identity_valid": True, "attempts_count": 1, "latency_ms": 1,
+            "identity_valid": True, "response_valid": True,
+            "attempts_count": 1, "latency_ms": 1,
             "request_attempted": True, "response_received": True,
             "materials_sha256": "m" * 64, "reply_text": "{}",
             "judgment": "先修 A", "essence": "本质", "root_cause": "根因",
