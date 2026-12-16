@@ -161,11 +161,24 @@ python3 scripts/copilot_sol.py consult --materials m.md \
 
 **场景说明真正进入模型输入**：图片存在时 `input_text` 末尾追加「图片清单」（图号、文件名、
 场景说明、格式/尺寸、sha256 前缀），随后按同一顺序附 `input_image` 块。清单不是本地审计字段，
-模型能看到它并据此区分页面与状态；提示词同时要求看不清时写「无法判断」，不得按文件名推断。
+模型能看到它并据此区分页面与状态；提示词要求：引用图片必须写明图号，多图/多页对应到具体
+页面，指出可观察特征/位置/状态，区分观察与推断，看不清或被裁切/压缩无法判断时写「无法判断」
+/ `NOT VERIFIED`，不得按文件名推断画面。
+
+**视觉证据四层边界（O9/V11.15.0）**：记录 `visual_review.boundaries`（准入时）与成功带图
+记录的 `visual_evidence_boundaries` 分开标记：
+
+1. `image_integrity`：文件字节已读取并登记 SHA-256；
+2. `image_delivery`：请求体附着图片且上游接受（不等于模型理解）；
+3. `visual_understanding`：模型具体视觉判断，工具不能证实，恒为 `NOT VERIFIED` /
+   `understanding_verified=false`；
+4. `product_acceptance`：实际产品/业务验收，本工具不评价（`NOT EVALUATED`），模型视觉判断
+   不得直接升级为产品 PASS。
 
 **成功调用不等于视觉理解**：记录里 `visual_understanding` 只说明「上游接受带图请求并返回回复」，
 `understanding_verified` 恒为 false。要证明模型真读了像素，必须让模型指出可由原图核实的具体
-特征（可见文本、按钮、页面状态、布局位置），再由调用方对照原图独立核对。
+特征（可见文本、按钮、页面状态、布局位置），再由调用方对照原图/实际渲染/用户验收独立核对；
+无独立验证证据时保留 `NOT VERIFIED`，不能用图片 SHA、HTTP 200 或 `received_by_model` 代替。
 
 ### 执行反馈增量（可选，11.11.0）
 
@@ -179,11 +192,14 @@ python3 scripts/copilot_sol.py consult \
     --feedback exec-result.md --out .copilot-sol
 ```
 
-- `--prior-consult`：父 CONSULT 记录。只接受 `mode=CONSULT`、身份有效（`requested == actual`
-  且未兜底）且带 `request_key` / `reply_sha256` 的记录；工具压缩为最小摘要（`assessment` /
+- `--prior-consult`：父 CONSULT 记录。接受 `mode=CONSULT`、授权模型身份与响应有效且带
+  `request_key` / `reply_sha256` 的记录；**授权备用模型 fallback 成功接管且核实通过的记录
+  （`fallback_used=true`、`actual_model=gpt-6.2-sol`、`identity_valid=true`、
+  `response_valid=true`）同样有效**，可进入父摘要与执行反馈修订。历史无 `response_valid`
+  的旧记录按旧口径复核；REVIEW 记录或真正无效记录在发送前拒绝
+  （`cognition_prior_consult_invalid`）。工具压缩为最小摘要（`assessment` /
   `root_cause` / `recommendation` / `solution` / `next_actions` / `risks` / `evidence_gaps`），
-  不复制原文。REVIEW 记录、兜底记录或身份无效记录在发送前拒绝
-  （`cognition_prior_consult_invalid`）。
+  不复制原文。
 - **父摘要限额**：按 `assessment → recommendation → next_actions → root_cause → solution →
   risks → evidence_gaps` 优先纳入，单字段 900 字符、单项 240 字符、总量 4,000 字符封顶；
   截断/跳过字段在记录计量与提示词里显式标注，完整父记录仍按 `request_key` 本地追溯。父记录
@@ -263,7 +279,9 @@ V5.4 一致）：
 - **父摘要不是完整待办清单**：普通行动在字段超限时可能被带标记地截断，调查项优先保留；
   需要时按 `request_key` 读取完整父记录。摘要中未出现不等于已完成。
 - **采纳留痕**：ZCode 核实后对每条重要建议记录 `ADOPTED` / `MODIFIED` / `REJECTED` 及理由
-  与验证结果；CONSULT 是建议不是审批，也不自动触发 FINAL REVIEW。
+  与验证结果；GPT 建议不等于工程事实，`ADOPTED` 不等于修复成功，只有实际验证通过才记为已
+  验证，拒绝建议保留理由；普通低风险咨询不需繁琐记录，只对重大发现/重要决策/实际工程变化
+  保留建议→证据→判断→变化证据→验证结果→问题是否解决的关联；CONSULT 是建议不是审批，也不自动触发 FINAL REVIEW。
 - 视觉问题仍必须有真实像素（§3「视觉问题必须有真实像素」），文字材料不得冒充「已看画面」。
 - 历史重放只用于复验，不影响新调用：v11.2.1 记录按严格九项契约；v11.3.0 记录按当时的类型化
   契约（含关键词比较判定）；11.3.1 起的记录按通用契约；11.5.0 起按九项契约（历史 V5.4 字段一致）。
@@ -306,8 +324,11 @@ V5.4 一致）：
   「再问一次」不算理由。
 - 材料或候选变化只影响旧结论能否沿用；是否重问仍看语义上的新问题与审查价值，不因指纹变化
   自动付费。
-- 兜底结果（`fallback_used=true`）不是主模型结论：CLI 以退出码 9 返回、报告标题标明
-  「兜底结果」，不得当作 Copilot 建议采纳。
+- 授权备用模型 fallback 成功接管且身份/响应/绑定核实通过时，结果有效
+  （`identity_valid=true` / `response_valid=true` / `ruling_valid=true`），可正常用于决策，
+  不因 `fallback_used=true` 自动无效或退出 9，也不冒充主模型：记录与报告如实保留
+  `requested_model` / `actual_model` / `fallback_used` 并注明「授权备用模型（fallback）成功
+  接管」。真正无效（身份无法核实/未授权、响应损坏、请求响应关联错误等）仍退出 9。
 - 每次调用在 `.copilot-sol/journal/` 留调用日志（发送前登记、原文先落盘）。上一次同键调用
   未收敛（或 `completed` 却找不到记录）时再次发送被拒绝（退出码 9）并打印已有原文；确认无
   有效结果后用 `--force --reason "..."` 重试，旧日志按内容复制留档。journal 损坏、截断、

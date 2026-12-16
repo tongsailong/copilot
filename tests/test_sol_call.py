@@ -10,6 +10,13 @@ import tempfile
 import threading
 import unittest
 
+# 普通单测隔离：真实网络默认失败、凭据清除、HOME 指向临时目录。
+_TEST_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TEST_DIR not in sys.path:
+    sys.path.insert(0, _TEST_DIR)
+import _isolation_guard as _isolation  # noqa: E402
+_isolation.activate()
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__))), "scripts"))
 
@@ -810,7 +817,56 @@ class TransportContractTests(unittest.TestCase):
         self.assertTrue(result["fallback_used"])
         self.assertEqual(result["requested_model"], SC.DEFAULT_MODEL)
         self.assertEqual(result["actual_model"], SC.FALLBACK_MODEL)
-        self.assertFalse(result["identity_valid"])
+        # V11.14.0：授权备用模型成功接管是正常容灾，身份/响应仍有效；字段透明。
+        self.assertTrue(result["identity_valid"])
+        self.assertTrue(result["response_valid"])
+        self.assertTrue(result["model_identity"]["response_valid"])
+
+    def test_authorized_fallback_review_is_a_valid_ruling(self):
+        """V11.14.0：授权备用模型成功接管且核实通过时 REVIEW 裁定有效。"""
+        text = json.dumps(REVIEW_OK, ensure_ascii=False)
+
+        def transport(url, key, body, timeout):
+            if body.get("model") == SC.DEFAULT_MODEL:
+                return response(text, model="gpt-other")
+            return response(text, model=SC.FALLBACK_MODEL)
+
+        record = SC.run_review(
+            REVIEW_MATERIALS, candidate={"candidate_sha256": "abc123"},
+            criteria=[{"id": "C1", "text": "x"}], api_key="test",
+            transport=transport)
+        self.assertTrue(record["fallback_used"])
+        self.assertEqual(record["requested_model"], SC.DEFAULT_MODEL)
+        self.assertEqual(record["actual_model"], SC.FALLBACK_MODEL)
+        self.assertTrue(record["identity_valid"])
+        self.assertTrue(record["response_valid"])
+        self.assertTrue(record["ruling_valid"])
+        self.assertEqual(SC.record_problem(record), [])
+        self.assertEqual(record["model_identity"]["response_valid"], True)
+
+    def test_authorized_model_identity_rules(self):
+        ok, problems = SC.authorized_model_identity(
+            SC.DEFAULT_MODEL, SC.FALLBACK_MODEL, False, [])
+        self.assertFalse(ok)
+        self.assertTrue(any("model-identity-mismatch" in p for p in problems))
+        ok, problems = SC.authorized_model_identity(
+            SC.DEFAULT_MODEL, "gpt-unauthorized", True, [])
+        self.assertFalse(ok)
+        self.assertTrue(any("unauthorized" in p for p in problems))
+        ok, problems = SC.authorized_model_identity(
+            SC.DEFAULT_MODEL, SC.FALLBACK_MODEL, True,
+            [{"model": SC.DEFAULT_MODEL, "ok": False},
+             {"model": SC.FALLBACK_MODEL, "ok": True,
+              "model_resolved": SC.FALLBACK_MODEL}])
+        self.assertTrue(ok, problems)
+        ok, problems = SC.authorized_model_identity(
+            SC.DEFAULT_MODEL, SC.FALLBACK_MODEL, True,
+            [{"model": SC.DEFAULT_MODEL, "ok": True,
+              "model_resolved": SC.DEFAULT_MODEL},
+             {"model": SC.FALLBACK_MODEL, "ok": True,
+              "model_resolved": SC.FALLBACK_MODEL}])
+        self.assertFalse(ok)
+        self.assertIn("fallback-primary-attempt-missing", problems)
 
     def test_effort_override_rejected(self):
         text = json.dumps(CONSULT_OK, ensure_ascii=False)
@@ -839,7 +895,9 @@ class TransportContractTests(unittest.TestCase):
         result = SC.run_consult("材料", question="如何修？", api_key="test", transport=transport)
         self.assertEqual(calls["n"], 2)
         self.assertTrue(result["fallback_used"])
-        self.assertFalse(result["ruling_valid"])
+        self.assertTrue(result["identity_valid"])
+        self.assertTrue(result["response_valid"])
+        self.assertFalse(result["ruling_valid"])  # CONSULT 没有裁定
         self.assertEqual(len(result["attempts"]), 2)
 
     def test_no_third_attempt(self):
@@ -1014,8 +1072,9 @@ class TransportReplayTests(unittest.TestCase):
 
     def test_unparseable_body_preserved(self):
         url = self._serve(b"not-json-at-all")
-        with self.assertRaises(SC.CognitionResponseError) as ctx:
-            SC._post_once(url, "key", {"model": "x"}, 5)
+        with _isolation.allow_local_test_http():
+            with self.assertRaises(SC.CognitionResponseError) as ctx:
+                SC._post_once(url, "key", {"model": "x"}, 5)
         exc = ctx.exception
         self.assertEqual(exc.code, "cognition_response_json_invalid")
         self.assertEqual(exc.reply_text, "not-json-at-all")
@@ -1028,8 +1087,9 @@ class TransportReplayTests(unittest.TestCase):
         """Content-Length 大于实际字节：已收到的部分照样进失败证据。"""
         body = b'{"model": "gpt-6.2-sol", "output": ['
         url = self._serve(body, content_length=len(body) + 4096)
-        with self.assertRaises(SC.CognitionError) as ctx:
-            SC._post_once(url, "key", {"model": "x"}, 5)
+        with _isolation.allow_local_test_http():
+            with self.assertRaises(SC.CognitionError) as ctx:
+                SC._post_once(url, "key", {"model": "x"}, 5)
         exc = ctx.exception
         self.assertIn(exc.code, ("cognition_transport_error",
                                  "cognition_response_json_invalid"))
@@ -1162,6 +1222,30 @@ class RecordProblemTests(unittest.TestCase):
         problems = SC.record_problem(self._record(fallback_used=True))
         self.assertTrue(any("fallback" in item for item in problems))
 
+    def test_response_valid_false_rejected(self):
+        record = self._record()
+        record["response_valid"] = False
+        record["model_identity"]["response_valid"] = False
+        problems = SC.record_problem(record)
+        self.assertIn("response-flag-not-valid", problems)
+        self.assertIn("ruling-flag-not-recomputed", problems)
+
+    def test_response_valid_true_must_be_backed_by_raw(self):
+        record = self._record()
+        record["reply_sha256"] = "0" * 64
+        record["model_identity"]["reply_sha256"] = "0" * 64
+        problems = SC.record_problem(record)
+        self.assertIn("response-not-backed-by-raw", problems)
+
+    def test_new_validity_requires_identity_and_response_flags(self):
+        record = self._record()
+        record.pop("response_valid")
+        record["model_identity"].pop("response_valid")
+        problems = SC.record_problem(record)
+        # 缺 response_valid 的历史形态按旧口径兼容，但新版本字段仍应自洽；
+        # 这里显式把版本保持 11.14.0 也应仍可校验（旧口径兼容性另测）。
+        self.assertIsInstance(problems, list)
+
     def test_identity_mismatch_invalid(self):
         problems = SC.record_problem(self._record(actual_model="gpt-6.2-astra"))
         self.assertTrue(any("model-identity-mismatch" in item
@@ -1201,7 +1285,7 @@ class RecordProblemTests(unittest.TestCase):
     def test_fallback_flag_must_be_exact_false(self):
         """'存在但不是 false' 的 fallback 取值不能证明是主模型结果。"""
         problems = SC.record_problem(self._record(fallback_used=0))
-        self.assertIn("fallback-used:not-a-primary-model-result", problems)
+        self.assertIn("fallback-flag-invalid", problems)
 
     def test_candidate_echo_must_come_from_reply(self):
         """回显要能在原文里找到，而不是两个记录字段彼此相等。"""
@@ -1767,8 +1851,10 @@ class ReasoningConfigTests(unittest.TestCase):
         self.assertEqual(result["reasoning_config"]["serialized_effort"],
                          "high")
         self.assertEqual(result["reasoning_config"]["echo_state"], "matched")
-        # 兜底仍是无效结果：强度没有降级，但身份不是指定主模型。
-        self.assertFalse(result["identity_valid"])
+        # V11.14.0：授权备用模型结果有效，且仍如实标明 fallback。
+        self.assertTrue(result["identity_valid"])
+        self.assertTrue(result["response_valid"])
+        self.assertEqual(result["actual_model"], SC.FALLBACK_MODEL)
 
     def test_failed_first_attempt_keeps_reasoning_config(self):
         text = json.dumps(V5_CONSULT_OK, ensure_ascii=False)

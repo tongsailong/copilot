@@ -130,6 +130,8 @@ FINDING_KINDS = ("defect", "evidence_gap", "process", "improvement", "limitation
 FINDING_KINDS_BLOCKING = ("defect", "evidence_gap")
 # 历史问题核销状态：reopened 必须给出新证据，否则不得重开。
 HISTORY_STATUSES = ("resolved", "open", "unverifiable", "reopened")
+RUNTIME_SOURCES = ("installed_runtime", "workspace_source", "test_fixture",
+                   "unknown")
 
 
 def normalize_verdict(value: object) -> str:
@@ -137,6 +139,40 @@ def normalize_verdict(value: object) -> str:
     text = str(value or "").strip().lower()
     text = LEGACY_VERDICT_ALIASES.get(text, text)
     return text if text in VERDICTS else ""
+
+
+def runtime_provenance(script_path: str | None = None) -> dict:
+    """O10：记录实际执行脚本的来源类别与脚本字节 SHA-256（不保存绝对路径）。
+
+    版本号只说明记录写入器声明的版本，不能区分“同一版本不同脚本”或安装运行时
+    与仓库源码。这里读取实际执行入口脚本的字节并计算 SHA-256；类别只存脱敏枚举：
+    installed_runtime / workspace_source / test_fixture。历史记录没有这两个字段时
+    保持兼容，不要求回填、不改写原文件。
+    """
+    path = os.path.realpath(script_path or __file__)
+    name = os.path.basename(path) or "sol_call.py"
+    try:
+        with open(path, "rb") as handle:
+            digest = hashlib.sha256(handle.read()).hexdigest()
+    except OSError:
+        digest = ""
+    isolated = (os.environ.get("COPILOT_SOL_TEST_ISOLATION") == "1"
+                or "copilot-test-home-" in path)
+    installed_marker = (os.sep + ".zcode" + os.sep + "skills"
+                        + os.sep + "copilot" + os.sep)
+    installed_root = os.path.realpath(
+        os.path.expanduser("~/.zcode/skills/copilot")) + os.sep
+    if path.startswith(installed_root) or installed_marker in path:
+        source = "installed_runtime"
+    elif isolated:
+        source = "test_fixture"
+    elif digest:
+        source = "workspace_source"
+    else:
+        source = "unknown"
+    return {"runtime_source": source,
+            "runtime_script_sha256": digest,
+            "runtime_script": name}
 
 
 _FENCE = re.compile(r"```[ \t]*[A-Za-z0-9_+.-]*[ \t]*\r?\n?(.*?)```", re.S)
@@ -1078,6 +1114,62 @@ def auto_image_paths(materials: str, bases: list[str],
             [label for _, label in found])
 
 
+VISUAL_BOUNDARIES_SCHEMA = "copilot-visual-boundaries/v1"
+
+
+def visual_evidence_boundaries(images: list[dict] | None, *,
+                               delivery: dict | None = None) -> dict:
+    """O9：把视觉证据的四个层次分开记录，禁止互相冒充。
+
+    1. image_integrity：文件字节读取与 SHA-256 登记；
+    2. image_delivery：实际请求附着与上游接受（不等于模型理解）；
+    3. visual_understanding：模型是否真正据像素判断，工具不能证实，恒 NOT VERIFIED；
+    4. product_acceptance：实际产品/业务验收，由用户/产品验收决定，本工具不评价。
+    """
+    public = image_public_metadata(images)
+    integrity_ok = bool(public) and all(
+        bool(item.get("sha256")) for item in public)
+    received = {}
+    attached = {}
+    if isinstance(delivery, dict):
+        received = delivery.get("received_by_model") or {}
+        attached = delivery.get("payload_attached") or {}
+    if received.get("confirmed"):
+        delivery_status = "upstream_accepted"
+    elif attached.get("verified"):
+        delivery_status = "payload_attached_not_accepted"
+    elif delivery is not None:
+        delivery_status = "not_delivered"
+    else:
+        delivery_status = "not_observed"
+    return {
+        "schema": VISUAL_BOUNDARIES_SCHEMA,
+        "image_integrity": {
+            "status": "verified" if integrity_ok else "not_verified",
+            "basis": ("图片文件已读取并登记数量/顺序/SHA-256"
+                      if integrity_ok else "未登记可核验的图片字节摘要"),
+        },
+        "image_delivery": {
+            "status": delivery_status,
+            "basis": (str(received.get("basis") or "")
+                      if received.get("confirmed")
+                      else ("请求体带图但未确认上游接受" if attached.get("verified")
+                            else "未观察到成功的带图交付")),
+        },
+        "visual_understanding": {
+            "status": "NOT VERIFIED",
+            "verified": False,
+            "basis": ("带图请求被接受、收到回复或图片 SHA 一致，都不证明模型理解了像素；"
+                      "具体视觉结论须由 ZCode 对照原图/实际渲染/用户验收核实。"),
+        },
+        "product_acceptance": {
+            "status": "NOT EVALUATED",
+            "basis": ("视觉判断本身不是产品/业务验收；产品 PASS 由用户或产品验收流程"
+                      "依据实际产品结果决定。"),
+        },
+    }
+
+
 def visual_review_facts(intent: dict, images: list[dict] | None,
                         *, downgrade_reason: str = "") -> dict:
     """把视觉准入结论与真实附加的图片合成落盘事实。
@@ -1109,12 +1201,18 @@ def visual_review_facts(intent: dict, images: list[dict] | None,
         facts["satisfied"] = False
     if downgrade_reason:
         facts["downgrade"] = {"allowed": True, "reason": downgrade_reason}
+    facts["boundaries"] = visual_evidence_boundaries(images)
     return facts
 
 
 IMAGE_MANIFEST_NOTE = (
-    "引用图片时使用图号（图1、图2…）。看不清、被裁切或压缩导致无法判断时写"
-    "「无法判断」，不要根据文件名或材料推断画面。")
+    "视觉输出要求：①引用图片必须写明图号（图1、图2…），多图/多页时对应到具体"
+    "页面；②指出可观察到的具体视觉特征、位置与状态，不要把推断写成观察，推断需"
+    "明确标注；③看不清、被裁切或压缩导致无法判断时写「无法判断」/ NOT VERIFIED，"
+    "不要根据文件名或材料推断画面；④图片 SHA-256、图片清单、HTTP 成功或带图请求"
+    "被接受只属于 IMAGE INTEGRITY / IMAGE DELIVERY，不等于 VISUAL UNDERSTANDING"
+    "（模型已理解像素）或 PRODUCT ACCEPTANCE（实际产品/业务验收）；不得据图片存在"
+    "或本回复把视觉判断升级为产品 PASS。")
 
 
 def image_manifest_lines(images: list[dict] | None) -> list[str]:
@@ -2266,13 +2364,25 @@ def extract_prior_consult(record: object) -> dict:
     requested = _text(record.get("requested_model"))
     actual = _text(record.get("actual_model"))
     fallback = bool(record.get("fallback_used"))
-    identity = record.get("identity_valid")
-    if identity is None:
-        identity = bool(requested and requested == actual and not fallback)
-    if not identity or fallback:
+    if "response_valid" in record:
+        identity, _identity_problems = authorized_model_identity(
+            requested, actual, record.get("fallback_used"),
+            record.get("attempts") if isinstance(record.get("attempts"), list)
+            else None)
+        identity = bool(identity and record.get("identity_valid") is not False)
+        if record.get("response_valid") is not True:
+            identity = False
+    else:
+        # 历史记录（v11.14.0 前）按当时口径读取；历史文件不被改写。
+        identity = record.get("identity_valid")
+        if identity is None:
+            identity = bool(requested and requested == actual and not fallback)
+        if fallback:
+            identity = False
+    if not identity:
         raise CognitionUsageError(
             "cognition_prior_consult_invalid",
-            "父记录身份无效或发生了兜底；不能作为本轮认知起点，未发送请求。")
+            "父记录身份或响应无效；不能作为本轮认知起点，未发送请求。")
     request_key = _text(record.get("request_key"))
     reply_sha = _text(record.get("reply_sha256"))
     if not request_key or not reply_sha:
@@ -3285,7 +3395,8 @@ def _criteria_problems(rows: list[dict], expected_ids: list[str] | None,
 def apply_criteria_ownership(result: dict, requested: list[dict] | None, *,
                              identity_valid: bool | None = None,
                              candidate_echo_ok: bool | None = None,
-                             candidate_drift: bool = False) -> dict:
+                             candidate_drift: bool = False,
+                             fallback_used: bool | None = None) -> dict:
     """按条件归属覆盖模型自报状态，使评审时不可得的条件由有权方裁定。
 
     - `tool`：评审身份/候选绑定只能由工具在调用期核销。身份有效且无漂移记 met，
@@ -3334,10 +3445,17 @@ def apply_criteria_ownership(result: dict, requested: list[dict] | None, *,
             if check == "review_identity":
                 ok = bool(identity_valid) and not candidate_drift
                 new["status"] = "met" if ok else "unverified"
-                new["evidence"] = (
-                    "tool-attested: requested_model==actual_model, fallback=false"
-                    if ok else
-                    "tool-attested: 主模型身份无效、发生兜底或调用期间现场漂移")
+                if not ok:
+                    # 保留旧文案，历史记录重放逐项比对不因新语义漂移。
+                    evidence_text = (
+                        "tool-attested: 主模型身份无效、发生兜底或调用期间现场漂移")
+                elif fallback_used:
+                    evidence_text = (
+                        "tool-attested: authorized fallback model identity verified")
+                else:
+                    evidence_text = (
+                        "tool-attested: requested_model==actual_model, fallback=false")
+                new["evidence"] = evidence_text
             elif check == "candidate_binding":
                 ok = bool(candidate_echo_ok) and not candidate_drift
                 new["status"] = "met" if ok else "not_met"
@@ -3767,6 +3885,26 @@ def _read_response_body(stream) -> tuple[bytes, str]:
 
 
 def _post_once(url: str, key: str, body: dict, timeout: float) -> dict:
+    # 普通单测默认禁止真实网络：测试进程显式设置隔离标记后，任何未被 mock 的
+    # transport 都会在建立连接前失败；真实集成测试必须显式解除，且本地测试
+    # HTTP 服务器（非 CPA 8317 端口）也需单独显式许可。
+    if os.environ.get("COPILOT_SOL_TEST_ISOLATION") == "1":
+        allowed = os.environ.get("COPILOT_SOL_ALLOW_REAL_NETWORK") == "1"
+        if not allowed and os.environ.get("COPILOT_SOL_ALLOW_LOCAL_TEST_HTTP") == "1":
+            parsed = urllib.parse.urlsplit(str(url or ""))
+            try:
+                port = parsed.port
+            except ValueError:
+                port = None
+            allowed = bool(parsed.hostname in ("127.0.0.1", "localhost", "::1")
+                           and port is not None and port != 8317)
+        if not allowed:
+            raise CognitionUpstreamError(
+                "cognition_test_network_blocked",
+                "普通单元测试默认隔离真实网络与 CPA 凭据：未 mock 的发送在"
+                "建立连接前被拒绝；真实集成测试须显式设置 "
+                "COPILOT_SOL_ALLOW_REAL_NETWORK=1。",
+                error_class=NETWORK_ERROR)
     http_client, socket, urllib_error, urllib_request = _network()
     # 与 `_attempt` 计算 request_sha256 的渲染完全一致（sort_keys），
     # 保证摘要绑定的是实际发出的字节。
@@ -4276,6 +4414,9 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
             "basis": ("上游接受带图请求并返回回复；模型是否基于像素作答需调用方"
                       "对照原图独立核实，本字段不冒充已验证。"),
         } if public_images else {}),
+        "visual_evidence_boundaries": (
+            visual_evidence_boundaries(images, delivery=final_delivery)
+            if public_images else {}),
         "request_sha256": body_sha,
         "reply_text": raw_text,
         "reply_sha256": raw_sha,
@@ -4475,17 +4616,25 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
         result["candidate_sha256"] = str(
             candidate.get("candidate_sha256") or "")
     # 身份比较两边都按同一口径裁剪：`_attempt` 已 strip 后接受回显，这里不能因为
-    # 尾随空白的差异把同一次调用判成“身份不符”，也不能反过来放宽。
-    identity_valid = bool(
-        _text(result.get("requested_model"))
-        and _text(result.get("requested_model")) == _text(result.get("actual_model"))
-        and not result.get("fallback_used"))
+    # 尾随空白的差异把同一次调用判成“身份不符”，也不能反过来放宽。V11.14.0 起
+    # 授权备用模型（fallback）也是正式认知来源；身份核实通过即可消费，但仍如实
+    # 保留 requested/actual/fallback_used，绝不冒充主模型。
+    identity_valid, _identity_problems = authorized_model_identity(
+        result.get("requested_model"), result.get("actual_model"),
+        result.get("fallback_used"), attempts)
+    response_valid = bool(
+        result.get("ok") and _text(result.get("reply_text"))
+        and str(result.get("reply_sha256") or "")
+        and identity_valid)
     result["identity_valid"] = identity_valid
+    result["response_valid"] = response_valid
     if resolved_mode == "REVIEW":
         # 候选回显在上面的分支已核对；身份也就绪。工具核销类条件在这里按工具事实
         # 落定，调用方状态类条件以调用方为准，模型自报状态只留痕。
-        apply_criteria_ownership(result, criteria, identity_valid=identity_valid,
-                                 candidate_echo_ok=True, candidate_drift=False)
+        apply_criteria_ownership(
+            result, criteria, identity_valid=identity_valid,
+            candidate_echo_ok=True, candidate_drift=False,
+            fallback_used=bool(result.get("fallback_used")))
     # 中性身份块：新记录统一写 `model_identity`，不再把任何模型的结果称作 SOL 角色；
     # 历史记录里的 `SOL_IDENTITY` 概念按旧名继续可读（见 record_problem）。
     result["model_identity"] = {
@@ -4493,6 +4642,7 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
         "actual_model": _text(result.get("actual_model")),
         "fallback_used": bool(result.get("fallback_used")),
         "identity_valid": identity_valid,
+        "response_valid": response_valid,
         "reply_sha256": str(result.get("reply_sha256") or ""),
     }
     binding_problems = list(result.get("criteria_problems") or [])
@@ -4501,7 +4651,7 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
     result["binding_problems"] = binding_problems
     # 只有 REVIEW 产生“裁定”；CONSULT 是建议，没有裁定有效性可言。
     result["ruling_valid"] = bool(
-        resolved_mode == "REVIEW" and identity_valid
+        resolved_mode == "REVIEW" and identity_valid and response_valid
         and result.get("verdict") in VERDICTS
         and not binding_problems)
     # 保存输入摘要并据此算请求指纹：事后复核能从记录本身重算，而不是只能采信
@@ -4530,6 +4680,7 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
         # 进入指纹，历史记录与普通 CONSULT 保持原指纹。
         problem_type=problem_type, feedback_sha256=feedback_sha)
     result["request_key"] = request_key_from_inputs(result["request_inputs"])
+    result.update(runtime_provenance())
     return result
 
 
@@ -4582,6 +4733,54 @@ def primary_model_problems(record: dict, requested: str) -> list[str]:
     return [] if requested in known_primary else ["model-not-primary"]
 
 
+def authorized_model_identity(requested: str, actual: str,
+                              fallback_used: object,
+                              attempts: list | None = None) -> tuple[bool, list[str]]:
+    """授权主模型/备用模型的身份判定（V11.14.0）。
+
+    fallback 是正常容灾路径，不再把 ``requested != actual`` 直接判成身份无效：
+    只有请求与实际上游回显一致地表示「授权主模型」或「授权主模型经可归因故障
+    由授权备用模型接管」，且尝试序列与该结论一致时，身份才算核实通过。
+    其它模型、未知 fallback 标志或冒充主模型的尝试一律失败关闭。
+    """
+    req = _text(requested)
+    act = _text(actual)
+    problems: list[str] = []
+    if not req or not act:
+        return False, ["model-identity-missing"]
+    if act not in SUPPORTED_MODELS:
+        problems.append(f"model-identity-unauthorized:{act}")
+    if not isinstance(fallback_used, bool):
+        return False, problems + ["fallback-flag-invalid"]
+    if fallback_used:
+        if req != DEFAULT_MODEL or act != FALLBACK_MODEL:
+            problems.append(
+                f"fallback-model-mismatch:{req}->{act}")
+        rows = [item for item in attempts or [] if isinstance(item, dict)]
+        if rows:
+            ok_rows = [item for item in rows if item.get("ok") is True]
+            if not any(
+                    _text(item.get("model")) == act == FALLBACK_MODEL
+                    and _text(item.get("model_resolved")) == act
+                    for item in ok_rows):
+                problems.append("fallback-attempt-not-verified")
+            if not any(_text(item.get("model")) == req
+                       and item.get("ok") is False for item in rows):
+                problems.append("fallback-primary-attempt-missing")
+    else:
+        if req != act:
+            problems.append(f"model-identity-mismatch:{req}!={act}")
+        rows = [item for item in attempts or [] if isinstance(item, dict)]
+        if rows:
+            ok_rows = [item for item in rows if item.get("ok") is True]
+            if ok_rows and not all(
+                    _text(item.get("model")) == req
+                    and _text(item.get("model_resolved")) == act
+                    for item in ok_rows):
+                problems.append("attempt-model-echo-mismatch")
+    return not problems, problems
+
+
 def _record_is_typed(record: dict) -> bool:
     """记录是否属于类型化契约（v11.3.0 起）。
 
@@ -4610,19 +4809,56 @@ def record_problem(record: dict, *, candidate: dict | None = None,
     mode = str(record.get("mode") or "").strip().upper()
     if mode not in CALL_MODES:
         problems.append(f"mode-invalid:{mode or '(missing)'}")
+    # V11.14.0 新记录显式带 response_valid；它也是新旧有效性口径的版本标记。
+    # 历史记录（版本 < 11.14.0 或没有 response_valid）继续按当时的口径复核，
+    # 不改写原文件。
+    record_version = _version_tuple(record.get("copilot_version"))
+    new_validity = ("response_valid" in record
+                    and (not record_version
+                         or record_version >= (11, 14, 0)))
     requested = str(record.get("requested_model") or "").strip()
     actual = str(record.get("actual_model") or "").strip()
-    if not requested or not actual:
-        problems.append("model-identity-missing")
-    elif requested != actual:
-        problems.append(f"model-identity-mismatch:{requested}!={actual}")
-    # fallback 必须是显式布尔 false：'false'、0、null 这类“存在但不是 false”的值
-    # 既不能证明主模型成功，也不能证明没发生兜底。
+    attempts_value = record.get("attempts")
+    attempts_rows = attempts_value if isinstance(attempts_value, list) else None
+    identity_authorized = False
     if "fallback_used" not in record:
         problems.append("fallback-flag-missing")
-    elif record.get("fallback_used") is not False:
-        problems.append("fallback-used:not-a-primary-model-result")
+        fallback_value = None
+    else:
+        fallback_value = record.get("fallback_used")
+        if not isinstance(fallback_value, bool):
+            problems.append("fallback-flag-invalid")
+    if new_validity:
+        if not requested or not actual:
+            problems.append("model-identity-missing")
+        elif isinstance(fallback_value, bool):
+            identity_authorized, identity_problems = authorized_model_identity(
+                requested, actual, fallback_value, attempts_rows)
+            problems.extend(identity_problems)
+    else:
+        if not requested or not actual:
+            problems.append("model-identity-missing")
+        elif requested != actual:
+            problems.append(f"model-identity-mismatch:{requested}!={actual}")
+        # 旧口径：fallback 必须是显式布尔 false。
+        if "fallback_used" in record and record.get("fallback_used") is not False:
+            problems.append("fallback-used:not-a-primary-model-result")
+        identity_authorized = bool(
+            requested and requested == actual
+            and record.get("fallback_used") is False)
     problems.extend(primary_model_problems(record, requested))
+    # O10：运行来源（可选；历史记录没有该字段仍可复核；有该字段则必须合法）。
+    if "runtime_source" in record or "runtime_script_sha256" in record:
+        runtime_source = str(record.get("runtime_source") or "")
+        runtime_sha = str(record.get("runtime_script_sha256") or "")
+        if runtime_source not in RUNTIME_SOURCES:
+            problems.append(f"runtime-source-invalid:{runtime_source or '(missing)'}")
+        if not re.fullmatch(r"[0-9a-f]{64}", runtime_sha):
+            problems.append("runtime-script-sha256-invalid")
+        if "runtime_script" in record:
+            script_name = str(record.get("runtime_script") or "")
+            if not script_name or os.path.basename(script_name) != script_name:
+                problems.append("runtime-script-name-invalid")
     # 新记录带中性 `model_identity`；它可以被核对但不能自说自话。历史记录的
     # `sol_identity` 只按旧名读取，不因字段名变化被判无效。
     identity = record.get("model_identity")
@@ -4631,7 +4867,7 @@ def record_problem(record: dict, *, candidate: dict | None = None,
             problems.append("model-identity-field-invalid")
         else:
             for key in ("requested_model", "actual_model", "fallback_used",
-                        "reply_sha256"):
+                        "identity_valid", "response_valid", "reply_sha256"):
                 if key in identity and identity[key] != record.get(key):
                     problems.append(f"model-identity-field-mismatch:{key}")
     legacy_identity = record.get("sol_identity")
@@ -4731,9 +4967,7 @@ def record_problem(record: dict, *, candidate: dict | None = None,
         # 用记录里的 criteria_requested 重放；重放得到的绑定问题还要和记录逐条
         # 对账，不能直接采信记录里写的 criteria_problems。
         if raw_digest:
-            identity_ok_early = bool(
-                requested and requested == actual
-                and record.get("fallback_used") is False)
+            identity_ok_early = bool(identity_authorized)
             try:
                 reparsed = parse_review_output(
                     reply_text, expected_criteria=requested_rows or None)
@@ -4750,7 +4984,9 @@ def record_problem(record: dict, *, candidate: dict | None = None,
                     identity_valid=identity_ok_early,
                     candidate_echo_ok=(parsed_echo
                                        == str(record.get("candidate_sha256") or "")),
-                    candidate_drift=bool(record.get("candidate_drift")))
+                    candidate_drift=bool(record.get("candidate_drift")),
+                    fallback_used=(bool(record.get("fallback_used"))
+                                   if new_validity else None))
                 if reparsed["verdict"] != verdict:
                     problems.append("verdict-not-derived-from-reply")
                 recorded_rows = [item for item in record.get("criteria") or []
@@ -4808,25 +5044,51 @@ def record_problem(record: dict, *, candidate: dict | None = None,
         # 不能作为当前候选的终态。
         if record.get("candidate_drift"):
             problems.append("candidate-drift-during-call")
+        freeze = record.get("candidate_freeze")
+        if freeze is not None:
+            if not isinstance(freeze, dict):
+                problems.append("candidate-freeze-invalid")
+            else:
+                if str(freeze.get("candidate_sha256") or "") != \
+                        str(record.get("candidate_sha256") or ""):
+                    problems.append("candidate-freeze-sha-mismatch")
+                end_sha = str(freeze.get("end_candidate_sha256") or "")
+                if (freeze.get("start_verified") is not True
+                        or freeze.get("end_verified") is not True
+                        or end_sha != str(record.get("candidate_sha256") or "")
+                        or freeze.get("drift")):
+                    problems.append("candidate-freeze-not-verified")
         # 绑定有效性与 review 时的计算走同一条规则重算：身份、主模型、重放出的
         # 条件问题、裁定词与调用期间漂移全部纳入，避免“记录里写着 valid”与
         # “按当前字段重算无效”两种口径并存。
-        recomputed_identity = bool(
-            requested and requested == actual
-            and record.get("fallback_used") is False)
+        recomputed_identity = bool(identity_authorized)
         recomputed_binding = list(
             replayed_problems if replayed_problems is not None
             else stored_problems)
         recomputed_binding.extend(primary_model_problems(record, requested))
+        freeze_block = record.get("candidate_freeze")
+        freeze_ok = True
+        if isinstance(freeze_block, dict):
+            freeze_ok = bool(
+                freeze_block.get("start_verified") is True
+                and freeze_block.get("end_verified") is True
+                and str(freeze_block.get("candidate_sha256") or "")
+                == str(record.get("candidate_sha256") or "")
+                and str(freeze_block.get("end_candidate_sha256") or "")
+                == str(record.get("candidate_sha256") or "")
+                and not freeze_block.get("drift"))
         recomputed_ruling = bool(
             recomputed_identity
+            and (not new_validity or record.get("response_valid") is True)
+            and freeze_ok
             and verdict in VERDICTS
             and not recomputed_binding
             and not record.get("candidate_drift"))
-        if "identity_valid" not in record:
-            problems.append("identity-flag-missing")
-        elif bool(record.get("identity_valid")) != recomputed_identity:
-            problems.append("identity-flag-not-recomputed")
+        if not new_validity:
+            if "identity_valid" not in record:
+                problems.append("identity-flag-missing")
+            elif bool(record.get("identity_valid")) != recomputed_identity:
+                problems.append("identity-flag-not-recomputed")
         if "ruling_valid" not in record:
             problems.append("ruling-flag-missing")
         elif bool(record.get("ruling_valid")) != recomputed_ruling:
@@ -4915,6 +5177,22 @@ def record_problem(record: dict, *, candidate: dict | None = None,
                     if [str(item) for item in stored] != reparsed_consult[key]:
                         problems.append("consult-not-derived-from-reply")
                         break
+    if new_validity:
+        if "identity_valid" not in record:
+            problems.append("identity-flag-missing")
+        elif not isinstance(record.get("identity_valid"), bool):
+            problems.append("identity-flag-invalid")
+        elif record.get("identity_valid") != identity_authorized:
+            problems.append("identity-flag-not-recomputed")
+        response_flag = record.get("response_valid")
+        if not isinstance(response_flag, bool):
+            problems.append("response-flag-invalid")
+        elif response_flag is not True:
+            problems.append("response-flag-not-valid")
+        if response_flag is True and (
+                not raw_digest
+                or raw_digest != str(record.get("reply_sha256") or "")):
+            problems.append("response-not-backed-by-raw")
     if candidate is not None:
         expected = str(record.get("candidate_sha256") or "")
         current = str(candidate.get("candidate_sha256") or "")

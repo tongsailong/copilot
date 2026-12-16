@@ -11,10 +11,18 @@ import importlib.util
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# 普通单测隔离：真实网络默认失败、凭据清除、HOME 指向临时目录。
+_TEST_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TEST_DIR not in sys.path:
+    sys.path.insert(0, _TEST_DIR)
+import _isolation_guard as _isolation  # noqa: E402
+_isolation.activate()
+
 ROOT = os.path.dirname(HERE)
 SYNC_PATH = os.path.join(ROOT, "scripts-sync", "sync_runtime.py")
 

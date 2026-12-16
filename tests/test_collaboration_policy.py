@@ -10,6 +10,13 @@ import sys
 import tempfile
 import unittest
 
+# 普通单测隔离：真实网络默认失败、凭据清除、HOME 指向临时目录。
+_TEST_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TEST_DIR not in sys.path:
+    sys.path.insert(0, _TEST_DIR)
+import _isolation_guard as _isolation  # noqa: E402
+_isolation.activate()
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "scripts")
 
@@ -108,12 +115,20 @@ def consult_v5_data(**overrides) -> dict:
 
 class VersionTests(unittest.TestCase):
     def test_source_and_skill_versions_match(self):
-        self.assertEqual(CS.__version__, "11.13.0")
-        self.assertIn("Copilot v11.13.0", read("SKILL.md"))
+        self.assertEqual(CS.__version__, "11.15.0")
+        self.assertIn("Copilot v11.15.0", read("SKILL.md"))
 
     def test_project_rules_version_is_current(self):
-        self.assertIn("v11.13.0", read("AGENTS.md"))
+        self.assertIn("v11.15.0", read("AGENTS.md"))
         self.assertNotIn("v11.2.0", read("AGENTS.md"))
+
+    def test_pass_stop_and_pass_after_default_stop_rules_documented(self):
+        for rel in ("SKILL.md", "references/final-review.md"):
+            text = read(rel)
+            self.assertIn("PASS 后默认停止", text, rel)
+            self.assertIn("Minor", text, rel)
+            self.assertIn("Improvement", text, rel)
+        self.assertIn("preflight", read("SKILL.md"))
 
     def test_interface_baseline_is_v60_and_v111(self):
         """三方接口基线是 ChatGPT V6.0 / ZCode V11.1.0，不再停留在 V5.4/V10.8.0。"""

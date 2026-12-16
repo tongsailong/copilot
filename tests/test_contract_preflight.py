@@ -11,6 +11,13 @@ import sys
 import tempfile
 import unittest
 
+# 普通单测隔离：真实网络默认失败、凭据清除、HOME 指向临时目录。
+_TEST_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TEST_DIR not in sys.path:
+    sys.path.insert(0, _TEST_DIR)
+import _isolation_guard as _isolation  # noqa: E402
+_isolation.activate()
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "scripts")
 CLI = os.path.join(SCRIPTS, "copilot_sol.py")
@@ -21,7 +28,8 @@ import copilot_sol as CS  # noqa: E402
 import sol_call as SC  # noqa: E402
 
 REVIEW_MATERIALS = ("## 1. 评审范围\n候选工作区。\n"
-                    "## 2. 关键证据\n测试通过。\n"
+                    "## 评审问题\n本轮是否满足条件并应给出什么结论？\n"
+                    "## 2. 关键证据\n测试通过；Ran 1 test OK。\n"
                     "## 3. 未验证事项\n无\n"
                     "## 4. 剩余风险\n无\n")
 
@@ -321,6 +329,7 @@ class PreflightTests(unittest.TestCase):
             materials = write(
                 os.path.join(tmp, "m.md"),
                 "## REVIEW_SCOPE\nscripts/sol_call.py\n"
+                "## 评审问题\n是否满足接口字段并应给出通过结论？\n"
                 "## EVIDENCE\nRan 385 tests OK\n"
                 "## NOT_VERIFIED\n真实 SOL 调用\n"
                 "## RESIDUAL_RISKS\n无\n")
@@ -394,6 +403,274 @@ class PreflightTests(unittest.TestCase):
             self.assertTrue(facts["evidence_missing"])
 
 
+class PreflightSelfSufficiencyTests(unittest.TestCase):
+    def _candidate_file(self, tmp: str, candidate: dict) -> str:
+        return write(os.path.join(tmp, "c.json"),
+                     json.dumps(candidate, ensure_ascii=False))
+
+    def _preflight(self, tmp: str, candidate: dict, materials_text: str,
+                   *extra: str) -> tuple[int, dict]:
+        materials = write(os.path.join(tmp, "m.md"), materials_text)
+        proc = run_cli(["preflight", "--materials", materials,
+                        "--candidate", self._candidate_file(tmp, candidate),
+                        "--json", *extra])
+        return proc.returncode, json.loads(proc.stdout)
+
+    def test_declared_candidate_sha_mismatch_blocks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = make_repo(tmp)
+            code, facts = self._preflight(
+                tmp, candidate,
+                REVIEW_MATERIALS + "candidate_sha256=" + "0" * 64 + "\n")
+            self.assertEqual(code, 2)
+            self.assertFalse(facts["ready"])
+            self.assertTrue(any("candidate_sha256" in item
+                                and "不一致" in item
+                                for item in facts["problems"]))
+
+    def test_evidence_path_exists_and_sha_are_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = make_repo(tmp)
+            evidence = write(os.path.join(tmp, "raw.log"), "Ran 1 test OK\n")
+            digest = hashlib.sha256(b"Ran 1 test OK\n").hexdigest()
+            code, facts = self._preflight(
+                tmp, candidate,
+                REVIEW_MATERIALS
+                + f"Evidence-Path: {evidence} | sha256={digest}\n")
+            self.assertEqual(code, 0, facts["problems"])
+            self.assertTrue(facts["evidence_paths"][0]["exists"])
+            self.assertEqual(facts["evidence_paths"][0]["actual_sha256"], digest)
+            missing = os.path.join(tmp, "missing.log")
+            code, facts = self._preflight(
+                tmp, candidate,
+                REVIEW_MATERIALS + f"Evidence-Path: {missing}\n")
+            self.assertEqual(code, 2)
+            self.assertTrue(any("原始证据路径不存在" in item
+                                for item in facts["problems"]))
+            code, facts = self._preflight(
+                tmp, candidate,
+                REVIEW_MATERIALS
+                + f"Evidence-Path: {evidence} | sha256={'f' * 64}\n")
+            self.assertEqual(code, 2)
+            self.assertTrue(any("原始证据 SHA-256 不一致" in item
+                                for item in facts["problems"]))
+
+    def test_claim_only_test_result_blocks_until_raw_output_present(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = make_repo(tmp)
+            claimed = ("## 1. 评审范围\n候选。\n"
+                       "## 评审问题\n是否应该给出通过结论？\n"
+                       "## 2. 关键证据\n测试通过。\n"
+                       "## 3. 未验证事项\n无\n"
+                       "## 4. 剩余风险\n无\n")
+            code, facts = self._preflight(tmp, candidate, claimed)
+            self.assertEqual(code, 2)
+            self.assertTrue(facts["test_evidence"]["claim_only"])
+            self.assertTrue(any("没有真实执行记录" in item
+                                for item in facts["problems"]))
+            raw = claimed.replace("测试通过。", "测试通过。\nRan 3 tests OK\n")
+            code, facts = self._preflight(tmp, candidate, raw)
+            self.assertEqual(code, 0, facts["problems"])
+            self.assertTrue(facts["test_evidence"]["raw_execution_marker"])
+
+    def test_review_focus_required_and_must_be_decision_relevant(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = make_repo(tmp)
+            no_focus = ("## 1. 评审范围\n候选。\n"
+                        "## 2. 关键证据\nRan 1 test OK\n"
+                        "## 3. 未验证事项\n无\n"
+                        "## 4. 剩余风险\n无\n")
+            code, facts = self._preflight(tmp, candidate, no_focus)
+            self.assertEqual(code, 2)
+            self.assertIn("review: 缺少明确的评审问题", "\n".join(
+                facts["problems"]))
+            vague = no_focus.replace(
+                "## 1. 评审范围\n",
+                "## 评审问题\n请描述一下。\n## 1. 评审范围\n")
+            code, facts = self._preflight(tmp, candidate, vague)
+            self.assertEqual(code, 2)
+            self.assertTrue(any("未指向可能改变判断" in item
+                                for item in facts["problems"]))
+
+    def test_event_timeline_requires_iso_timezone_and_not_future(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = make_repo(tmp)
+            bad = REVIEW_MATERIALS + "事件时间：2026-12-16 10:00\n"
+            code, facts = self._preflight(tmp, candidate, bad)
+            self.assertEqual(code, 2)
+            self.assertTrue(any("ISO 8601" in item
+                                for item in facts["problems"]))
+            naive = REVIEW_MATERIALS + "event_time: 2026-12-16T10:00:00\n"
+            code, facts = self._preflight(tmp, candidate, naive)
+            self.assertEqual(code, 2)
+            self.assertTrue(any("缺少时区" in item
+                                for item in facts["problems"]))
+            future = REVIEW_MATERIALS + (
+                "event_time: 2099-01-01T00:00:00+00:00\n")
+            code, facts = self._preflight(tmp, candidate, future)
+            self.assertEqual(code, 2)
+            self.assertTrue(any("晚于当前时间" in item
+                                for item in facts["problems"]))
+            good = REVIEW_MATERIALS + (
+                "事件时间：2026-12-16T00:00:00+08:00\n")
+            code, facts = self._preflight(tmp, candidate, good)
+            self.assertEqual(code, 0, facts["problems"])
+            self.assertEqual(len(facts["event_timeline"]), 1)
+
+    def _prior_record(self, candidate: dict, materials: str, *,
+                      verdict: str, findings: list[dict]) -> dict:
+        criteria = [{"id": "C1", "text": "条件一"}]
+        reply = {
+            "schema": SC.REVIEW_SCHEMA,
+            "candidate_sha256": candidate["candidate_sha256"],
+            "verdict": verdict,
+            "summary": "测试",
+            "scope": ["candidate"],
+            "criteria": [{"id": "C1", "status": "met", "evidence": "材料"}],
+            "findings": findings,
+            "must_fix": ([] if verdict == "pass" else ["补充直接证据"]),
+            "unverified": [],
+            "residual_risks": [],
+            "next_actions": [],
+            "materials_reviewed": ["材料"],
+        }
+        text = json.dumps(reply, ensure_ascii=False)
+
+        def transport(url, key, body, timeout):
+            return {"id": "resp_test", "model": body.get("model"),
+                    "reasoning": {"effort": "high", "mode": "standard"},
+                    "status": "completed",
+                    "output": [{"type": "message", "status": "completed",
+                                "content": [{"type": "output_text",
+                                             "text": text}]}],
+                    "usage": {"input_tokens": 1, "output_tokens": 1,
+                              "total_tokens": 2},
+                    "_http_status": 200}
+
+        return SC.run_review(materials, candidate=candidate,
+                             criteria=criteria, api_key="test",
+                             transport=transport)
+
+    def test_prior_findings_require_disposition_new_evidence_and_decision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = make_repo(tmp)
+            other_materials = (
+                "## 1. 评审范围\n候选。\n"
+                "## 评审问题\n是否应该给出通过结论？\n"
+                "## 2. 关键证据\n测试通过；Ran 2 tests OK。\n"
+                "## 3. 未验证事项\n无\n"
+                "## 4. 剩余风险\n无\n")
+            prior = self._prior_record(
+                candidate, other_materials, verdict="partial",
+                findings=[{"id": "F1", "severity": "blocking",
+                           "kind": "evidence_gap", "summary": "缺证据"}])
+            prior_path = write(os.path.join(tmp, "prior.json"),
+                               json.dumps(prior, ensure_ascii=False))
+            materials = write(
+                os.path.join(tmp, "m.md"),
+                REVIEW_MATERIALS
+                + "F1 新增证据：scripts/sol_call.py 已补 runtime 证据；"
+                  "希望改变判断是否应给 PASS。\n")
+            proc = run_cli(["preflight", "--materials", materials,
+                            "--candidate",
+                            self._candidate_file(tmp, candidate),
+                            "--prior-review", prior_path,
+                            "--criteria", "original", "--json"])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            facts = json.loads(proc.stdout)
+            self.assertTrue(facts["ready"])
+            self.assertEqual(facts["prior_review"]["prior_finding_ids"], ["F1"])
+            # 缺 F1 处置与新增证据时必须本地阻断。
+            missing = write(os.path.join(tmp, "missing.md"), REVIEW_MATERIALS)
+            proc = run_cli(["preflight", "--materials", missing,
+                            "--candidate",
+                            self._candidate_file(tmp, candidate),
+                            "--prior-review", prior_path, "--json"])
+            self.assertEqual(proc.returncode, 2)
+            facts = json.loads(proc.stdout)
+            self.assertTrue(any("Finding F1" in item
+                                for item in facts["problems"]))
+            # 显式处置记录必须带证据；open/reopened 还必须有新增证据。
+            materials2 = write(
+                os.path.join(tmp, "m2.md"),
+                REVIEW_MATERIALS + "F1 新增证据：新日志；希望改变判断。\n")
+            disp = write(os.path.join(tmp, "d.json"), json.dumps(
+                [{"id": "F1", "status": "open", "evidence": "已有材料"}],
+                ensure_ascii=False))
+            proc = run_cli(["preflight", "--materials", materials2,
+                            "--candidate",
+                            self._candidate_file(tmp, candidate),
+                            "--prior-review", prior_path,
+                            "--finding-disposition", disp, "--json"])
+            self.assertEqual(proc.returncode, 2)
+            facts = json.loads(proc.stdout)
+            self.assertTrue(any("缺少新增证据" in item
+                                for item in facts["problems"]))
+            resolved = write(os.path.join(tmp, "d2.json"), json.dumps(
+                [{"id": "F1", "status": "resolved", "evidence": "新日志"}],
+                ensure_ascii=False))
+            proc = run_cli(["preflight", "--materials", materials2,
+                            "--candidate",
+                            self._candidate_file(tmp, candidate),
+                            "--prior-review", prior_path,
+                            "--finding-disposition", resolved, "--json"])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_prior_partial_requires_new_evidence_and_decision_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = make_repo(tmp)
+            other_materials = (
+                "## 1. 评审范围\n候选。\n"
+                "## 评审问题\n是否应该给出通过结论？\n"
+                "## 2. 关键证据\n测试通过；Ran 2 tests OK。\n"
+                "## 3. 未验证事项\n无\n"
+                "## 4. 剩余风险\n无\n")
+            prior = self._prior_record(
+                candidate, other_materials, verdict="partial",
+                findings=[{"id": "F1", "severity": "blocking",
+                           "kind": "evidence_gap", "summary": "缺证据"}])
+            prior_path = write(os.path.join(tmp, "prior.json"),
+                               json.dumps(prior, ensure_ascii=False))
+            # 只改了文字、没有新证据与希望改变的判断，不能重复付费评审。
+            materials = write(os.path.join(tmp, "m.md"),
+                              REVIEW_MATERIALS + "F1 处置：格式调整。\n")
+            proc = run_cli(["preflight", "--materials", materials,
+                            "--candidate",
+                            self._candidate_file(tmp, candidate),
+                            "--prior-review", prior_path, "--json"])
+            self.assertEqual(proc.returncode, 2)
+            facts = json.loads(proc.stdout)
+            self.assertTrue(any("必须说明本次新增证据" in item
+                                for item in facts["problems"]))
+            self.assertTrue(any("必须说明希望改变的判断" in item
+                                for item in facts["problems"]))
+
+    def test_same_candidate_valid_pass_blocks_unless_forced_with_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = make_repo(tmp)
+            prior = self._prior_record(candidate, REVIEW_MATERIALS,
+                                       verdict="pass", findings=[])
+            prior_path = write(os.path.join(tmp, "prior.json"),
+                               json.dumps(prior, ensure_ascii=False))
+            changed = REVIEW_MATERIALS + "\n## 补充说明\n新增风险评估。\n"
+            code, facts = self._preflight(
+                tmp, candidate, changed, "--prior-review", prior_path)
+            self.assertEqual(code, 2)
+            self.assertTrue(any("同一候选已有有效 PASS" in item
+                                for item in facts["problems"]))
+            code, facts = self._preflight(
+                tmp, candidate, changed, "--prior-review", prior_path,
+                "--force", "--reason", "用户明确要求复核重大新风险")
+            self.assertEqual(code, 0, facts["problems"])
+            # 完全相同的材料应提示复用，而不是重复付费。
+            code, facts = self._preflight(
+                tmp, candidate, REVIEW_MATERIALS,
+                "--prior-review", prior_path)
+            self.assertEqual(code, 2)
+            self.assertTrue(any("材料与上一轮完全相同" in item
+                                for item in facts["problems"]))
+
+
 class ReuseTests(unittest.TestCase):
     def _record(self, candidate: dict, materials: str) -> dict:
         criteria = SC.original_criteria()
@@ -463,6 +740,54 @@ class ReuseTests(unittest.TestCase):
                 candidate_sha=candidate["candidate_sha256"],
                 model=fallback["requested_model"], request_key=fallback["request_key"],
                 images_sha=str(fallback.get("images_sha256") or "")))
+
+    def test_authorized_fallback_review_record_is_reusable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = make_repo(tmp)
+            criteria = SC.original_criteria()
+            reply = {
+                "schema": SC.REVIEW_SCHEMA,
+                "candidate_sha256": candidate["candidate_sha256"],
+                "verdict": "pass", "summary": "全部条件满足",
+                "scope": ["scripts/"],
+                "criteria": [{"id": row["id"], "status": "met",
+                              "evidence": "材料"} for row in criteria],
+                "findings": [], "unverified": [], "residual_risks": [],
+                "next_actions": [], "materials_reviewed": ["材料"],
+            }
+            text = json.dumps(reply, ensure_ascii=False)
+
+            def transport(url, key, body, timeout):
+                if body.get("model") == SC.DEFAULT_MODEL:
+                    return {"id": "r1", "model": "gpt-other",
+                            "reasoning": {"effort": "high", "mode": "standard"},
+                            "status": "completed", "output": [], "_http_status": 200}
+                return {"id": "r2", "model": SC.FALLBACK_MODEL,
+                        "reasoning": {"effort": "high", "mode": "standard"},
+                        "status": "completed",
+                        "output": [{"type": "message", "status": "completed",
+                                    "content": [{"type": "output_text",
+                                                 "text": text}]}],
+                        "usage": {"input_tokens": 1, "output_tokens": 1,
+                                  "total_tokens": 2}, "_http_status": 200}
+
+            record = SC.run_review(
+                REVIEW_MATERIALS, candidate=candidate, criteria=criteria,
+                api_key="test", transport=transport)
+            self.assertTrue(record["fallback_used"])
+            self.assertTrue(record["ruling_valid"])
+            out = os.path.join(tmp, "out")
+            os.makedirs(out)
+            CS.write_record(out, record)
+            hit = CS.find_reusable(
+                out, mode="REVIEW",
+                materials_sha=record["materials_sha256"],
+                candidate_sha=candidate["candidate_sha256"],
+                model=record["requested_model"],
+                request_key=record["request_key"],
+                images_sha=str(record.get("images_sha256") or ""))
+            self.assertIsNotNone(hit)
+            self.assertEqual(hit["record"]["actual_model"], SC.FALLBACK_MODEL)
 
     def test_reasoning_config_cannot_be_reused_when_downgraded(self):
         # effort 不进指纹，命中前必须仍通过当前记录校验：异常档位 / 自报独立验证都不复用。

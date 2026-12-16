@@ -26,7 +26,7 @@ import stat
 import sys
 import tempfile
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 try:  # 仅本机 POSIX 锁；Windows 没有 flock 时显式拒绝绑定，不退化成无锁。
     import fcntl
@@ -36,7 +36,7 @@ except ImportError:  # pragma: no cover - 本技能只在 POSIX 运行
 import candidate_identity as CI
 import sol_call as SC
 
-__version__ = "11.13.0"
+__version__ = "11.15.0"
 
 DEFAULT_OUT = ".copilot-sol"
 TIMEOUT_DEFAULT = SC.DEFAULT_TIMEOUT
@@ -147,6 +147,10 @@ def read_json(path: str, label: str) -> dict:
 PARTIAL_EVENT_SCHEMA = "copilot-partial-event/v1"
 PARTIAL_EVENT_REQUIRED = ("task_id", "event_time", "trigger_source",
                           "finding_id", "evidence", "status_transition")
+PARTIAL_EVENT_OPTIONAL = ("consult_attempted", "session_id",
+                          "source_message_id", "source_message",
+                          "partial_kind", "corrections")
+PARTIAL_EVENT_KINDS = ("engineering", "evidence_gap")
 PARTIAL_EVENT_TRIGGERS = ("zcode", "review", "test", "consult", "user", "other")
 # 正式状态转换表：只承认任务执行态进入结果态 PARTIAL。当前现场唯一的正式转换
 # 是 `in_progress → PARTIAL`；其他来源（PASS/BLOCKED/未知状态）不是首次进入，
@@ -194,7 +198,7 @@ def load_partial_event(path: str) -> dict | None:
     if missing:
         raise CliUsageError("--partial-event 缺少必填字段：" + "、".join(missing))
     unknown = sorted(set(event) - set(PARTIAL_EVENT_REQUIRED)
-                     - {"consult_attempted"})
+                     - set(PARTIAL_EVENT_OPTIONAL))
     if unknown:
         raise CliUsageError("--partial-event 含未知字段：" + "、".join(unknown))
     stamp_raw = str(event["event_time"]).strip()
@@ -204,6 +208,22 @@ def load_partial_event(path: str) -> dict | None:
         raise CliUsageError("--partial-event.event_time 必须是 ISO 8601 时间")
     if parsed.tzinfo is None:
         raise CliUsageError("--partial-event.event_time 必须带时区（如 +08:00 或 Z）")
+    # 事件时间应不晚于实际收到事件的时刻（允许少量时钟偏差），防止预填未来时间
+    # 或事后倒填出“先于确认”的假时间线；更早的历史事件仍保留原时间并如实记录延迟。
+    received_dt = datetime.now(timezone.utc)
+    if parsed.astimezone(timezone.utc) > received_dt.astimezone(timezone.utc) \
+            + timedelta(minutes=5):
+        raise CliUsageError(
+            "--partial-event.event_time 晚于当前实际时间超过 5 分钟："
+            "事件必须使用实际生成时间，不得预填/伪造未来时间")
+    partial_kind = str(event.get("partial_kind") or "engineering").strip().lower()
+    if partial_kind not in PARTIAL_EVENT_KINDS:
+        raise CliUsageError(
+            "--partial-event.partial_kind 只能是 engineering / evidence_gap")
+    if partial_kind == "evidence_gap":
+        raise CliUsageError(
+            "--partial-event.partial_kind=evidence_gap 表示材料/证据缺口，"
+            "不是首次真实工程 PARTIAL；不得用它触发强制 CONSULT")
     source = str(event["trigger_source"]).strip().lower()
     source = _TRIGGER_ALIASES.get(source, source)
     if source not in PARTIAL_EVENT_TRIGGERS:
@@ -226,6 +246,52 @@ def load_partial_event(path: str) -> dict | None:
     consulted = event.get("consult_attempted", True)
     if not isinstance(consulted, bool):
         raise CliUsageError("--partial-event.consult_attempted 必须是布尔值")
+    corrections = event.get("corrections")
+    normalized_corrections: list[dict] = []
+    if corrections is not None:
+        if not isinstance(corrections, list):
+            raise CliUsageError("--partial-event.corrections 必须是数组")
+        for index, item in enumerate(corrections, start=1):
+            if not isinstance(item, dict):
+                raise CliUsageError(
+                    f"--partial-event.corrections 第 {index} 项必须是对象")
+            required_corr = ("corrected_at", "reason", "field",
+                             "previous", "current")
+            missing_corr = [key for key in required_corr
+                            if key not in item]
+            if missing_corr:
+                raise CliUsageError(
+                    f"--partial-event.corrections 第 {index} 项缺少："
+                    + "、".join(missing_corr))
+            corr_time = str(item.get("corrected_at") or "").strip()
+            try:
+                corr_dt = datetime.fromisoformat(
+                    corr_time.replace("Z", "+00:00"))
+            except ValueError:
+                raise CliUsageError(
+                    f"--partial-event.corrections 第 {index} 项 corrected_at "
+                    "必须是 ISO 8601 时间")
+            if corr_dt.tzinfo is None:
+                raise CliUsageError(
+                    f"--partial-event.corrections 第 {index} 项 corrected_at "
+                    "必须带时区")
+            if corr_dt.astimezone(timezone.utc) > received_dt + timedelta(minutes=5):
+                raise CliUsageError(
+                    f"--partial-event.corrections 第 {index} 项 corrected_at "
+                    "晚于实际当前时间，不得伪造未来更正时间")
+            if not str(item.get("reason") or "").strip() or \
+                    not str(item.get("field") or "").strip():
+                raise CliUsageError(
+                    f"--partial-event.corrections 第 {index} 项必须写明 "
+                    "field 与 reason")
+            normalized_corrections.append({
+                "corrected_at": corr_time,
+                "corrected_at_utc": corr_dt.astimezone(timezone.utc).isoformat(),
+                "field": str(item["field"]).strip(),
+                "previous": item["previous"],
+                "current": item["current"],
+                "reason": str(item["reason"]).strip(),
+            })
     normalized = {
         "task_id": str(event["task_id"]).strip(),
         "event_time": stamp_raw,
@@ -236,8 +302,27 @@ def load_partial_event(path: str) -> dict | None:
         # 等义箭头统一成同一规范表示，避免 `->` 与 `→` 产生两个事件身份。
         "status_transition": PARTIAL_TRANSITION_CANONICAL,
         "consult_attempted": consulted,
+        "partial_kind": partial_kind,
+        "event_received_at": received_dt.astimezone().isoformat(
+            timespec="seconds"),
     }
-    canonical = json.dumps(normalized, ensure_ascii=False, sort_keys=True,
+    for key in ("session_id", "source_message_id", "source_message"):
+        if event.get(key) is not None and str(event.get(key)).strip():
+            normalized[key] = str(event.get(key)).strip()
+    if normalized_corrections:
+        normalized["corrections"] = normalized_corrections
+    # 事件身份沿用原字段集合；只有显式提供的新增来源字段进入身份，旧事件 SHA 不变。
+    # corrections 是审计元数据，不改变原事件身份。
+    canonical_obj = {key: normalized[key] for key in
+                     ("task_id", "event_time", "event_time_utc",
+                      "trigger_source", "finding_id", "evidence",
+                      "status_transition", "consult_attempted")}
+    if "partial_kind" in event:
+        canonical_obj["partial_kind"] = partial_kind
+    for key in ("session_id", "source_message_id", "source_message"):
+        if key in normalized:
+            canonical_obj[key] = normalized[key]
+    canonical = json.dumps(canonical_obj, ensure_ascii=False, sort_keys=True,
                            separators=(",", ":"))
     normalized["event_sha256"] = hashlib.sha256(
         canonical.encode("utf-8")).hexdigest()
@@ -257,10 +342,16 @@ def partial_event_facts(event: dict, *, request_key: str, actual_model: str,
     `consult_journal_status`，`consult_state` 只由这些事实派生，不凭结果猜测。
     """
     facts = {key: event[key] for key in PARTIAL_EVENT_REQUIRED}
+    for key in ("session_id", "source_message_id", "source_message",
+                "corrections"):
+        if event.get(key):
+            facts[key] = event[key]
     facts.update({
         "schema": PARTIAL_EVENT_SCHEMA,
         "consult_attempted": bool(event.get("consult_attempted", True)),
+        "partial_kind": event.get("partial_kind", "engineering"),
         "event_time_utc": event.get("event_time_utc", ""),
+        "event_received_at": event.get("event_received_at", ""),
         "event_sha256": event.get("event_sha256", ""),
         "original_event_sha256": (binding or {}).get(
             "original_event_sha256", event.get("event_sha256", "")),
@@ -281,6 +372,24 @@ def partial_event_facts(event: dict, *, request_key: str, actual_model: str,
     if binding and binding.get("record_path"):
         facts["record_path"] = binding["record_path"]
     facts["recorded_at"] = _stamp()
+    facts["recorded_at_utc"] = datetime.now(timezone.utc).astimezone().isoformat(
+        timespec="seconds")
+    facts["source_trace"] = {
+        "task_id": facts.get("task_id", ""),
+        "session_id": facts.get("session_id", ""),
+        "finding_id": facts.get("finding_id", ""),
+        "source_message_id": facts.get("source_message_id", ""),
+        "source_message": facts.get("source_message", ""),
+    }
+    try:
+        event_dt = datetime.fromisoformat(
+            str(facts.get("event_time") or "").replace("Z", "+00:00"))
+        received_dt = datetime.fromisoformat(
+            str(facts.get("event_received_at") or ""))
+        facts["event_confirmation_to_receipt_seconds"] = round(
+            (received_dt - event_dt).total_seconds(), 3)
+    except (TypeError, ValueError):
+        facts["event_confirmation_to_receipt_seconds"] = None
     return facts
 
 
@@ -1216,6 +1325,7 @@ def write_failure(out_dir: str, *, mode: str, exc: Exception,
         "fallback_used": fallback_used,
         "fallback_allowed": bool(getattr(exc, "fallback_allowed", False)),
         "fallback_reason": str(getattr(exc, "fallback_reason", "") or ""),
+        "response_valid": False,
         "attempts": attempts,
         "error": str(getattr(exc, "code", "") or type(exc).__name__),
         "error_class": str(getattr(exc, "error_class", "") or ""),
@@ -1226,6 +1336,7 @@ def write_failure(out_dir: str, *, mode: str, exc: Exception,
         "request_key": request_key,
         "copilot_version": __version__,
         "failed_at": _stamp(),
+        **SC.runtime_provenance(os.path.abspath(__file__)),
     }
     reply_text = getattr(exc, "reply_text", "")
     if isinstance(reply_text, str) and reply_text:
@@ -1243,29 +1354,50 @@ def write_failure(out_dir: str, *, mode: str, exc: Exception,
         "actual_model": actual,
         "fallback_used": fallback_used,
         "identity_valid": None,
+        "response_valid": False,
         "reply_sha256": str(record.get("reply_sha256") or ""),
     }
     for key, value in (extra or {}).items():
         if value is not None:
             record.setdefault(key, value)
     stem = f"{_stamp()}-{mode.lower()}-failed-{record['materials_sha256'][:8]}"
-    path = os.path.join(out_dir, unique_stem(out_dir, stem) + ".json")
+    payload = json.dumps(record, ensure_ascii=False, indent=1,
+                         sort_keys=True) + "\n"
+    index = 0
+    while True:
+        candidate = stem if index == 0 else f"{stem}-{index}"
+        path = os.path.join(out_dir, candidate + ".json")
+        try:
+            _write_exclusive(path, payload)
+            return path
+        except FileExistsError:
+            # 并发/同秒冲突：换下一个唯一名字，绝不覆盖既有失败记录。
+            index += 1
+            continue
+        except OSError as exc:
+            raise CliFsError(f"失败记录写入失败：{path}：{exc}") from None
+
+
+def _write_exclusive(path: str, text: str) -> None:
+    """排他创建并写入完整内容；路径已存在抛出 FileExistsError，不覆盖历史。"""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    created = True
     try:
-        with open(path, "w", encoding="utf-8") as handle:
-            json.dump(record, handle, ensure_ascii=False, indent=1,
-                      sort_keys=True)
-            handle.write("\n")
-    except OSError as exc:
-        raise CliFsError(f"失败记录写入失败：{path}：{exc}") from None
-    return path
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        created = False
+    finally:
+        if created:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
 
 
 def unique_stem(out_dir: str, stem: str) -> str:
-    """同一秒内的重复记录不能互相覆盖：冲突时追加序号。
-
-    失败重试与同一请求的多条事件记录都必须并存，否则“失败记录不被覆盖”
-    无法成立，也会让唯一性对账失去证据。
-    """
+    """兼容查询：返回当前未被占用的自动记录名（真正写入仍用排他创建）。"""
     candidate = stem
     index = 1
     while os.path.exists(os.path.join(out_dir, candidate + ".json")):
@@ -1278,24 +1410,47 @@ def write_record(out_dir: str, record: dict, *, name: str = "") -> tuple[str, st
     mode = str(record.get("mode") or "consult").lower()
     digest = str(record.get("prompt_sha256")
                  or record.get("materials_sha256") or "")[:8]
-    stem = name or f"{_stamp()}-{mode}-{digest}"
-    if not name:
-        stem = unique_stem(out_dir, stem)
+    base_stem = name or f"{_stamp()}-{mode}-{digest}"
     # 记录自报调用器版本：历史记录与当前制品的证据要能区分（例如三态夹具）。
     record.setdefault("copilot_version", __version__)
-    json_path = os.path.join(out_dir, stem + ".json")
-    md_path = os.path.join(out_dir, stem + ".md")
-    try:
-        with open(json_path, "w", encoding="utf-8") as handle:
-            json.dump(record, handle, ensure_ascii=False, indent=1,
-                      sort_keys=True)
-            handle.write("\n")
-        with open(md_path, "w", encoding="utf-8") as handle:
-            handle.write(render_markdown(record))
-    except OSError as exc:
-        # 写入失败不是成功：调用方据此返回 7，且不把 journal 标成 completed。
-        raise CliFsError(f"调用记录写入失败：{exc}") from None
-    return json_path, md_path
+    # O10：由实际写记录的 CLI 入口覆盖为当前脚本字节摘要，不保存绝对路径。
+    record.update(SC.runtime_provenance(os.path.abspath(__file__)))
+    payload = json.dumps(record, ensure_ascii=False, indent=1,
+                         sort_keys=True) + "\n"
+    markdown = render_markdown(record)
+    index = 0
+    while True:
+        stem = base_stem if index == 0 else f"{base_stem}-{index}"
+        json_path = os.path.join(out_dir, stem + ".json")
+        md_path = os.path.join(out_dir, stem + ".md")
+        try:
+            _write_exclusive(json_path, payload)
+        except FileExistsError:
+            if name:
+                # 显式同名：明确拒绝覆盖，不静默改写历史记录。
+                raise CliFsError(
+                    f"调用记录已存在，拒绝覆盖：{json_path}") from None
+            index += 1
+            continue
+        except OSError as exc:
+            # 记录写入失败不是成功：调用方据此返回 7，且不把 journal 标成 completed。
+            raise CliFsError(f"调用记录写入失败：{json_path}：{exc}") from None
+        try:
+            _write_exclusive(md_path, markdown)
+        except FileExistsError:
+            try:
+                os.unlink(json_path)
+            except OSError:
+                pass
+            raise CliFsError(
+                f"调用报告已存在，拒绝覆盖：{md_path}") from None
+        except OSError as exc:
+            try:
+                os.unlink(json_path)
+            except OSError:
+                pass
+            raise CliFsError(f"调用记录写入失败：{md_path}：{exc}") from None
+        return json_path, md_path
 
 
 def _bullets(items: list[str], empty: str = "（无）") -> list[str]:
@@ -1305,8 +1460,8 @@ def _bullets(items: list[str], empty: str = "（无）") -> list[str]:
 def _invalid_reasons(record: dict) -> list[str]:
     """无效裁定的可见原因（只用于人读报告标题与结论行，不改变记录字段）。"""
     reasons: list[str] = []
-    if record.get("fallback_used"):
-        reasons.append("兜底结果")
+    if record.get("response_valid") is False:
+        reasons.append("响应无效")
     if record.get("identity_valid") is False:
         reasons.append("模型身份不符")
     drift = record.get("candidate_drift")
@@ -1356,8 +1511,6 @@ def render_markdown(record: dict) -> str:
                 title += "（" + "、".join(reasons) + "）"
     else:
         title = "# CONSULT（建议，不是审批）"
-        if record.get("fallback_used"):
-            title += " — 兜底结果（不是主模型结论）"
     identity_lines = [
         f"- 结束时间：{record.get('completed_at') or ''}",
         "## MODEL_IDENTITY",
@@ -1367,6 +1520,11 @@ def render_markdown(record: dict) -> str:
     ]
     if "identity_valid" in record:
         identity_lines.append(f"- 身份有效：{record.get('identity_valid')}")
+    if "response_valid" in record:
+        identity_lines.append(f"- 响应有效：{record.get('response_valid')}")
+    if record.get("fallback_used"):
+        identity_lines.append("- 结果来源：授权备用模型（fallback）成功接管，"
+                              "不等同于主模型回复")
     lines = [title, "", *identity_lines,
              *_reasoning_lines(record),
              f"- 零工具：{record.get('zero_tool')}",
@@ -1588,8 +1746,6 @@ def find_reusable(out_dir: str, *, mode: str, materials_sha: str,
             continue
         if str(record.get("images_sha256") or "") != images_sha:
             continue
-        if record.get("fallback_used"):
-            continue
         if SC.record_problem(record):
             continue
         return {"path": path, "record": record}
@@ -1619,7 +1775,7 @@ def find_prior_review(out_dir: str, *, candidate_sha: str,
             continue
         if str(record.get("candidate_sha256") or "") != candidate_sha:
             continue
-        if record.get("fallback_used") or not record.get("ruling_valid"):
+        if not record.get("ruling_valid"):
             continue
         if SC.record_problem(record):
             continue
@@ -1700,7 +1856,9 @@ def print_summary(record: dict, paths: tuple[str, str]) -> None:
             print(f"visual_review: satisfied={visual.get('satisfied')} "
                   f"images={visual.get('image_count', 0)}")
         if record.get("fallback_used"):
-            print("fallback: 本次 CONSULT 由备用模型兜底，结论无效。")
+            print("fallback: 本次 CONSULT 由授权备用模型成功接管"
+                  f"（actual={record.get('actual_model')}）；"
+                  "字段如实保留，未被冒充为主模型。")
         steps_key = "next_actions" if v2 else "next_steps"
         if record.get(steps_key):
             print(f"{steps_key}:")
@@ -2126,12 +2284,14 @@ def cmd_consult(args: argparse.Namespace) -> int:
                 actual_model=str(record.get("actual_model") or ""),
                 fallback_used=bool(record.get("fallback_used")),
                 result=("ok" if record.get("identity_valid")
+                        and record.get("response_valid") is not False
                         else "invalid_identity"),
                 transport_entered=bool(record.get("request_attempted", True)),
                 response_received=True,
                 journal_status=JOURNAL_COMPLETED,
                 binding={**binding_fact, "state": (
                     "ok" if record.get("identity_valid")
+                    and record.get("response_valid") is not False
                     else "invalid_identity")})
         if prior_consult is not None or feedback_text:
             # 记录只留引用与摘要，不复制父记录或反馈原文；原文已随本次请求发送。
@@ -2165,8 +2325,10 @@ def cmd_consult(args: argparse.Namespace) -> int:
                 update_binding_attempt(
                     task_id, int(binding_entry["attempt"]),
                     state=("ok" if record.get("identity_valid")
+                           and record.get("response_valid") is not False
                            else "invalid_identity"),
                     consult_result=("ok" if record.get("identity_valid")
+                                    and record.get("response_valid") is not False
                                     else "invalid_identity"),
                     record_path=paths[0], error="",
                     transport_entered=True, response_received=True)
@@ -2198,11 +2360,13 @@ def cmd_consult(args: argparse.Namespace) -> int:
         print(json.dumps(record, ensure_ascii=False, indent=1))
     else:
         print_summary(record, paths)
-    if not record.get("identity_valid"):
-        # 身份不成立（兜底、回显不符等）就不是指定主模型的结论：CONSULT 也必须
-        # 按无效结果返回非零，不能因为“CONSULT 没有裁定”就让无效输出以 0 退出。
-        print("身份无效（identity_valid=false，fallback_used="
-              f"{record.get('fallback_used')}）：不是指定主模型的 CONSULT 结论，"
+    if not record.get("identity_valid") or record.get("response_valid") is False:
+        # 真正无效（授权模型身份/关联失败、响应不可核对）才拒绝消费；授权备用模型
+        # 的合法 fallback 结果不再被误判为无效。
+        print("身份或响应无效（identity_valid="
+              f"{record.get('identity_valid')}，response_valid="
+              f"{record.get('response_valid')}，fallback_used="
+              f"{record.get('fallback_used')}）：不是可用的 Copilot CONSULT 结论，"
               "不得作为 Copilot 建议使用。", file=sys.stderr)
         return 9
     return 0
@@ -2331,6 +2495,7 @@ def _review_locked(args: argparse.Namespace, *, materials: str,
                 print(f"verdict={record.get('verdict')} "
                       f"valid={record.get('ruling_valid')}")
             return 0 if record.get("ruling_valid") else 9
+    frozen_at = _stamp()
     journal = CallJournal(
         out_dir, request_key=request_key, mode="REVIEW",
         materials_sha256=materials_sha, candidate_sha256=candidate_sha,
@@ -2340,6 +2505,13 @@ def _review_locked(args: argparse.Namespace, *, materials: str,
             candidate_sha256=candidate_sha, model=model,
             images_sha256=images_sha, context=context, question="",
             criteria=criteria))
+    journal.state["candidate_freeze"] = {
+        "schema": "copilot-candidate-freeze/v1",
+        "frozen_at": frozen_at,
+        "candidate_sha256": candidate_sha,
+        "workspace": workspace,
+        "state": "frozen",
+    }
     journal.save()
     try:
         record = SC.run_review(
@@ -2411,13 +2583,27 @@ def _review_locked(args: argparse.Namespace, *, materials: str,
             drift = {"recorded": candidate_sha, "live": live,
                      "reason": "index-worktree-mixed",
                      "mixed": mixed_after, "at": _stamp()}
+    freeze = {
+        "schema": "copilot-candidate-freeze/v1",
+        "frozen_at": frozen_at,
+        "candidate_sha256": candidate_sha,
+        "workspace": workspace,
+        "start_verified": True,
+        "post_call_checked_at": _stamp(),
+        "end_candidate_sha256": (str((after or {}).get("candidate_sha256") or "")
+                                 if 'after' in locals() else ""),
+        "end_verified": not bool(drift),
+        "drift": drift or {},
+    }
+    record["candidate_freeze"] = freeze
     if drift:
         record["candidate_drift"] = drift
         # 候选漂移同时使工具核销的 candidate_binding 条件失效：按调用后的现场重算
         # 条件状态，再记录绑定问题，保证记录与 verify 重放同一口径。
         SC.apply_criteria_ownership(
             record, criteria, identity_valid=record.get("identity_valid"),
-            candidate_echo_ok=True, candidate_drift=True)
+            candidate_echo_ok=True, candidate_drift=True,
+            fallback_used=bool(record.get("fallback_used")))
         binding = list(record.get("criteria_problems") or [])
         if str(record.get("requested_model")) != SC.DEFAULT_MODEL:
             binding.append("model-not-primary")
@@ -2482,8 +2668,9 @@ def _review_locked(args: argparse.Namespace, *, materials: str,
         print(json.dumps(drift, ensure_ascii=False, indent=1), file=sys.stderr)
         return 9
     if not record.get("ruling_valid"):
-        reasons = ", ".join(record.get("binding_problems") or []) or (
-            "请求模型与实际模型不一致或发生了 fallback")
+        reasons = ", ".join(
+            record.get("binding_problems") or record.get("criteria_problems")
+            or []) or _invalid_reasons(record)[0]
         print(f"裁定无效（{reasons}）：该结果不得作为 Copilot 最终评审结论。",
               file=sys.stderr)
         return 9
@@ -2542,6 +2729,347 @@ def cmd_criteria(args: argparse.Namespace) -> int:
         if problems:
             print("problems: " + ", ".join(problems))
     return 0 if not problems else 2
+
+
+_PREFLIGHT_FOCUS_HEADINGS = ("评审问题", "本次问题", "审查问题", "review_focus",
+                              "review question", "focus")
+_PREFLIGHT_DECISION_RE = re.compile(
+    r"(是否|能否|应否|改变|决策|判断|确认|核对|建议|结论|"
+    r"whether|should|decide|decision|verdict|accept|change)", re.IGNORECASE)
+_PREFLIGHT_RAW_TEST_RE = re.compile(
+    r"(Ran\s+\d+\s+tests?|pytest\s+.*(passed|failed|ok)|"
+    r"\d+\s+passed|unittest.*\b(OK|FAILED)\b|exit[_ ]?code\s*[=:]\s*\d+)",
+    re.IGNORECASE)
+_PREFLIGHT_TEST_CLAIM_RE = re.compile(
+    r"(测试通过|测试全部通过|所有测试通过|tests?\s+(all\s+)?pass(ed)?|"
+    r"test\s+suite\s+passed|回归通过)", re.IGNORECASE)
+_PREFLIGHT_NEW_EVIDENCE_RE = re.compile(
+    r"(新增证据|新证据|补充证据|new[_ ]evidence|additional evidence)",
+    re.IGNORECASE)
+_PREFLIGHT_DECISION_CHANGE_RE = re.compile(
+    r"(希望改变|改变判断|目标判断|决策变化|是否改变|reopen|decision[_ ]change|"
+    r"changes?[_ ]judgment|why.*change)", re.IGNORECASE)
+_PREFLIGHT_EVENT_LINE_RE = re.compile(
+    r"(?m)^\s*(?:[-*]\s*)?(?:事件时间|event[_ ]time)\s*[:：=]\s*([^\n]+)",
+    re.IGNORECASE)
+_PREFLIGHT_EVIDENCE_PATH_RE = re.compile(
+    r"(?im)^\s*(?:[-*]\s*)?(?:Evidence-Path|证据路径|原始证据路径)"
+    r"\s*[:：=]\s*([^\s|]+)(?:\s*[|,;]?\s*sha256\s*[:=]\s*([0-9a-fA-F]{64}))?"
+)
+_PREFLIGHT_SHA_LINE_RE = re.compile(
+    r"(?im)^\s*(?:[-*]\s*)?(?:candidate_sha256|候选摘要|候选 SHA-256)"
+    r"\s*[:：=]\s*([0-9a-fA-F]{64})\b")
+
+
+def _extract_markdown_section(materials: str, headings: tuple[str, ...]) -> str:
+    wanted = {re.sub(r"[\s_-]+", "", h).casefold() for h in headings}
+    current = None
+    level = 0
+    buf: list[str] = []
+    found: list[str] = []
+    fenced = False
+    for line in materials.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            fenced = not fenced
+            if current is not None:
+                buf.append(line)
+            continue
+        heading = None if fenced else re.match(r"^(#{1,6})\s+(.*)$", stripped)
+        if not heading:
+            if current is not None:
+                buf.append(line)
+            continue
+        this_level = len(heading.group(1))
+        label = re.sub(r"[\s_-]+", "", heading.group(2).strip()).casefold()
+        if current is not None and this_level > level:
+            buf.append(line)
+            continue
+        if current is not None:
+            found.append("\n".join(buf).strip())
+        if label in wanted:
+            current, level, buf = label, this_level, []
+        else:
+            current, level, buf = None, this_level, []
+    if current is not None:
+        found.append("\n".join(buf).strip())
+    return "\n".join(item for item in found if item).strip()
+
+
+def _preflight_self_sufficiency(
+        materials: str, *, candidate: dict | None, candidate_sha: str,
+        prior_review_path: str, disposition_path: str,
+        force: bool, reason: str) -> tuple[list[str], dict]:
+    """O2：离线可发现的自足性问题；返回 (problems, facts)。"""
+    problems: list[str] = []
+    facts: dict = {}
+    # 1) 材料中显式写的候选 SHA 必须与当前候选一致。
+    declared = sorted({m.group(1).lower() for m in
+                       _PREFLIGHT_SHA_LINE_RE.finditer(materials)})
+    facts["declared_candidate_sha256"] = declared
+    if candidate_sha:
+        mismatched = [value for value in declared if value != candidate_sha.lower()]
+        if mismatched:
+            problems.append(
+                "materials: 材料声明的 candidate_sha256 与当前候选不一致："
+                + ", ".join(mismatched))
+    # 2) 明确的原始证据路径与可选 SHA-256。
+    bases = []
+    if isinstance(candidate, dict) and candidate.get("workspace"):
+        bases.append(str(candidate["workspace"]))
+    bases.append(os.getcwd())
+    evidence_rows: list[dict] = []
+    for match in _PREFLIGHT_EVIDENCE_PATH_RE.finditer(materials):
+        raw_path = match.group(1).strip().strip("`'\"")
+        declared_sha = (match.group(2) or "").lower()
+        resolved = ""
+        if os.path.isabs(os.path.expanduser(raw_path)):
+            resolved = os.path.expanduser(raw_path)
+        else:
+            for base in bases:
+                candidate_path = os.path.join(base, raw_path)
+                if os.path.exists(candidate_path):
+                    resolved = candidate_path
+                    break
+            if not resolved:
+                resolved = os.path.join(bases[0], raw_path)
+        exists = os.path.isfile(resolved)
+        actual_sha = ""
+        if exists:
+            with open(resolved, "rb") as handle:
+                actual_sha = hashlib.sha256(handle.read()).hexdigest()
+        row = {"path": raw_path, "resolved": resolved, "exists": exists,
+               "declared_sha256": declared_sha, "actual_sha256": actual_sha}
+        evidence_rows.append(row)
+        if not exists:
+            problems.append(f"evidence: 原始证据路径不存在：{raw_path}")
+        elif declared_sha and declared_sha != actual_sha:
+            problems.append(
+                f"evidence: 原始证据 SHA-256 不一致：{raw_path}")
+    facts["evidence_paths"] = evidence_rows
+    # 3) 测试结果必须是真实执行记录；只有“测试通过”式声称没有原始记录时阻断。
+    raw_tests = bool(_PREFLIGHT_RAW_TEST_RE.search(materials))
+    test_claim = bool(_PREFLIGHT_TEST_CLAIM_RE.search(materials))
+    facts["test_evidence"] = {
+        "raw_execution_marker": raw_tests,
+        "claim_only": bool(test_claim and not raw_tests),
+    }
+    if test_claim and not raw_tests:
+        problems.append(
+            "tests: 材料声称测试通过但没有真实执行记录（需含命令输出如 "
+            "`Ran N tests OK` / exit code）")
+    # 4) REVIEW 问题必须明确且指向可能改变判断的事项。
+    focus = _extract_markdown_section(materials, _PREFLIGHT_FOCUS_HEADINGS)
+    if not focus:
+        inline = re.search(
+            r"(?im)^\s*(?:[-*]\s*)?(?:Review-Focus|评审问题|本次问题|审查问题)"
+            r"\s*[:：=]\s*(.+)$", materials)
+        focus = inline.group(1).strip() if inline else ""
+    decision_relevant = bool(focus and _PREFLIGHT_DECISION_RE.search(focus))
+    facts["review_focus"] = {
+        "text": focus,
+        "present": bool(focus),
+        "decision_relevant": decision_relevant,
+    }
+    if not focus:
+        problems.append("review: 缺少明确的评审问题（## 评审问题 或 Review-Focus）")
+    elif not decision_relevant:
+        problems.append(
+            "review: 评审问题未指向可能改变判断/决策的事项，无法确认本次评审价值")
+    # 5) 事件时间线（若材料显式给出）：必须是带时区的 ISO 时间且不晚于当前。
+    timeline: list[dict] = []
+    now = datetime.now(timezone.utc)
+    for index, match in enumerate(_PREFLIGHT_EVENT_LINE_RE.finditer(materials), 1):
+        raw = match.group(1).strip().strip("`'\",;")
+        if not re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", raw):
+            problems.append(
+                f"timeline: 事件时间不是 ISO 8601（需 YYYY-MM-DDTHH:MM[:SS]）：{raw}")
+            timeline.append({"raw": raw, "valid": False})
+            continue
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            problems.append(f"timeline: 事件时间不是 ISO 8601：{raw}")
+            timeline.append({"raw": raw, "valid": False})
+            continue
+        if parsed.tzinfo is None:
+            problems.append(f"timeline: 事件时间缺少时区：{raw}")
+            timeline.append({"raw": raw, "valid": False})
+            continue
+        future = parsed.astimezone(timezone.utc) > now + timedelta(minutes=5)
+        if future:
+            problems.append(f"timeline: 事件时间晚于当前时间：{raw}")
+        timeline.append({"raw": raw, "utc": parsed.astimezone(
+            timezone.utc).isoformat(), "future": future})
+    facts["event_timeline"] = timeline
+    # 6) 补证复审：对应上一轮 Finding、新增证据、希望改变的判断；同候选 PASS 不重复。
+    prior_path = str(prior_review_path or "").strip()
+    dispositions: list[dict] = []
+    if disposition_path:
+        try:
+            raw_disp = json.loads(read_text(disposition_path,
+                                            "--finding-disposition"))
+            if isinstance(raw_disp, dict):
+                raw_disp = raw_disp.get("findings")
+            if not isinstance(raw_disp, list):
+                problems.append("prior-review: --finding-disposition 必须是数组或含 findings 数组的对象")
+            else:
+                dispositions = [item for item in raw_disp if isinstance(item, dict)]
+        except (CliUsageError, CliFsError, ValueError) as exc:
+            problems.append(f"prior-review: --finding-disposition 无法解析：{exc}")
+    facts["finding_dispositions"] = dispositions
+    # O12：复用既有 Finding 处置结构，只在调用方提供结构化字段时校验价值证据链：
+    # GPT 建议/发现 -> ZCode 判断 -> 实际变化 -> 验证结果 -> 原问题是否解决。
+    # 普通低风险/旧格式处置保持兼容，不新增价值管理系统，也不强制所有任务填写。
+    value_trace: list[dict] = []
+    trace_fields = ("decision", "reason", "change_evidence",
+                    "verification_status", "verification_evidence",
+                    "problem_resolved")
+    for disp in dispositions:
+        if not any(key in disp for key in trace_fields):
+            continue
+        fid = str(disp.get("id") or "").upper() or "(missing-id)"
+        status = str(disp.get("status") or "").lower()
+        decision = str(disp.get("decision") or "").strip().upper()
+        reason = str(disp.get("reason") or "").strip()
+        change_evidence = str(disp.get("change_evidence") or "").strip()
+        verify_status = str(disp.get("verification_status") or "").strip().lower()
+        verify_evidence = str(disp.get("verification_evidence") or "").strip()
+        problem_resolved = str(disp.get("problem_resolved") or "").strip().lower()
+        if decision and decision not in ("ADOPTED", "MODIFIED", "REJECTED"):
+            problems.append(
+                f"value-trace: Finding {fid} decision 必须是 ADOPTED/MODIFIED/REJECTED")
+        if decision == "REJECTED" and not reason:
+            problems.append(f"value-trace: Finding {fid} 拒绝建议必须保留理由")
+        if verify_status and verify_status not in (
+                "passed", "failed", "not_verified", "not_run"):
+            problems.append(
+                f"value-trace: Finding {fid} verification_status 未知：{verify_status}")
+        if problem_resolved and problem_resolved not in (
+                "resolved", "partially_resolved", "not_resolved", "not_verified"):
+            problems.append(
+                f"value-trace: Finding {fid} problem_resolved 未知：{problem_resolved}")
+        if verify_status == "passed" and not verify_evidence:
+            problems.append(
+                f"value-trace: Finding {fid} 声明验证通过必须提供 verification_evidence")
+        if status == "resolved" and ("decision" in disp
+                                     or "verification_status" in disp
+                                     or "problem_resolved" in disp):
+            if decision in ("ADOPTED", "MODIFIED") and not change_evidence:
+                problems.append(
+                    f"value-trace: Finding {fid} 已采纳/修改必须提供实际变化证据 change_evidence")
+            if verify_status != "passed" or not verify_evidence:
+                problems.append(
+                    f"value-trace: Finding {fid} 标记 resolved 必须有实际验证通过"
+                    "（verification_status=passed 与 verification_evidence）；"
+                    "ADOPTED 不等于修复成功")
+        if problem_resolved == "resolved" and (
+                verify_status != "passed" or not verify_evidence):
+            problems.append(
+                f"value-trace: Finding {fid} problem_resolved=resolved 需要实际验证通过")
+        value_trace.append({
+            "id": fid, "status": status,
+            "decision": decision, "reason": reason,
+            "change_evidence": change_evidence,
+            "verification_status": verify_status,
+            "verification_evidence": verify_evidence,
+            "problem_resolved": problem_resolved,
+        })
+    facts["value_trace"] = value_trace
+    if prior_path:
+        try:
+            prior = read_json(prior_path, "--prior-review")
+        except (CliUsageError, CliFsError) as exc:
+            problems.append(f"prior-review: {exc}")
+            prior = None
+        if isinstance(prior, dict):
+            if str(prior.get("mode") or "").upper() != "REVIEW":
+                problems.append("prior-review: 指定记录不是 FINAL REVIEW")
+            prior_problems = SC.record_problem(prior)
+            if prior_problems:
+                problems.append(
+                    "prior-review: 上一轮记录未通过核验：" + ", ".join(prior_problems))
+            prior_candidate = str(prior.get("candidate_sha256") or "")
+            prior_findings = [item for item in prior.get("findings") or []
+                              if isinstance(item, dict)]
+            unresolved = [
+                item for item in prior_findings
+                if str(item.get("severity") or "").lower() in ("blocking", "major")
+                and str(item.get("kind") or "defect").lower() in ("defect", "evidence_gap")
+            ]
+            facts["prior_review"] = {
+                "candidate_sha256": prior_candidate,
+                "verdict": prior.get("verdict"),
+                "ruling_valid": prior.get("ruling_valid"),
+                "materials_sha256": prior.get("materials_sha256"),
+                "prior_finding_ids": [str(item.get("id") or "")
+                                      for item in unresolved],
+            }
+            if prior_candidate and candidate_sha \
+                    and prior_candidate == candidate_sha \
+                    and prior.get("verdict") == "pass" \
+                    and prior.get("ruling_valid"):
+                if not (force and str(reason or "").strip()):
+                    problems.append(
+                        "prior-review: 同一候选已有有效 PASS；PASS 后默认停止，"
+                        "只有用户明确要求或重大新风险才重开（--force --reason 说明）")
+            if (prior.get("materials_sha256")
+                    and str(prior.get("materials_sha256"))
+                    == hashlib.sha256(materials.encode("utf-8")).hexdigest()):
+                problems.append(
+                    "prior-review: 材料与上一轮完全相同；应复用既有记录，"
+                    "不得为文字/格式变化重复付费评审")
+            if unresolved:
+                if dispositions:
+                    by_id = {str(item.get("id") or "").upper(): item
+                             for item in dispositions}
+                    for item in unresolved:
+                        fid = str(item.get("id") or "").upper()
+                        disp = by_id.get(fid)
+                        if disp is None:
+                            problems.append(
+                                f"prior-review: 上一轮 Finding {fid} 缺少处置记录")
+                            continue
+                        status = str(disp.get("status") or "").lower()
+                        if status not in ("resolved", "open", "unverifiable",
+                                          "reopened"):
+                            problems.append(
+                                f"prior-review: Finding {fid} 处置状态未知：{status}")
+                        if not str(disp.get("evidence") or "").strip():
+                            problems.append(
+                                f"prior-review: Finding {fid} 处置缺少证据")
+                        if status in ("open", "reopened") and not str(
+                                disp.get("new_evidence") or "").strip():
+                            problems.append(
+                                f"prior-review: 未解决 Finding {fid} 缺少新增证据")
+                else:
+                    for item in unresolved:
+                        fid = str(item.get("id") or "").upper()
+                        if not re.search(r"(?i)\b" + re.escape(fid) + r"\b",
+                                         materials):
+                            problems.append(
+                                f"prior-review: 材料未说明上一轮 Finding {fid} 的处置")
+                    if unresolved and not _PREFLIGHT_NEW_EVIDENCE_RE.search(materials):
+                        problems.append(
+                            "prior-review: 补证复审缺少本次新增证据说明")
+                    if unresolved and not _PREFLIGHT_DECISION_CHANGE_RE.search(
+                            materials + "\n" + focus):
+                        problems.append(
+                            "prior-review: 未说明本轮希望改变的判断/决策")
+                if str(prior.get("verdict") or "").lower() in ("partial", "blocked"):
+                    if not (_PREFLIGHT_NEW_EVIDENCE_RE.search(materials)
+                            or any(str(item.get("new_evidence") or "").strip()
+                                   for item in dispositions)):
+                        problems.append(
+                            "prior-review: 上一轮 PARTIAL/BLOCKED 后的复审必须说明本次新增证据")
+                    if not (_PREFLIGHT_DECISION_CHANGE_RE.search(materials + "\n" + focus)
+                            or any(str(item.get("decision_change")
+                                        or item.get("changes_judgment") or "").strip()
+                                   for item in dispositions)):
+                        problems.append(
+                            "prior-review: 上一轮 PARTIAL/BLOCKED 后的复审必须说明希望改变的判断/决策")
+    facts["self_sufficiency_checked"] = True
+    return problems, facts
 
 
 def cmd_preflight(args: argparse.Namespace) -> int:
@@ -2686,6 +3214,21 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     facts["evidence_missing"] = [
         f"{key}（{label}）" for key, label in EVIDENCE_MARKERS.items()
         if key not in materials]
+    extra_problems, extra_facts = _preflight_self_sufficiency(
+        materials, candidate=candidate, candidate_sha=candidate_sha,
+        prior_review_path=str(getattr(args, "prior_review", "") or ""),
+        disposition_path=str(getattr(args, "finding_disposition", "") or ""),
+        force=bool(getattr(args, "force", False)),
+        reason=str(getattr(args, "reason", "") or ""))
+    problems.extend(extra_problems)
+    facts.update(extra_facts)
+    if isinstance(candidate, dict):
+        facts["candidate_diff"] = {
+            "git_head": candidate.get("git_head", ""),
+            "git_branch": candidate.get("git_branch", ""),
+            "dirty": bool(candidate.get("dirty")),
+            "changed_files": candidate.get("changed_files") or [],
+        }
     facts["capability_boundary"] = list(CAPABILITY_BOUNDARY)
     facts["ready"] = not problems
     facts["problems"] = problems
@@ -2732,8 +3275,124 @@ def cmd_evidence(args: argparse.Namespace) -> int:
     return 0
 
 
+def _file_sha256(path: str) -> str:
+    try:
+        with open(path, "rb") as handle:
+            return hashlib.sha256(handle.read()).hexdigest()
+    except OSError:
+        return ""
+
+
+def reconcile_journal(path: str) -> dict:
+    """只读对账一份现有 journal，不改写文件、不发送请求、不伪造模型响应。
+
+    返回 success / failure / UNKNOWN 三态；只有可核对终态才不是 UNKNOWN。
+    in_flight / response_lost / indeterminate / prepared / 损坏 journal 及
+    completed 但记录缺失或不可读都保留 UNKNOWN；原 journal 字节不变。
+    """
+    target = os.path.abspath(os.path.expanduser(str(path or "")))
+    before_sha = _file_sha256(target)
+    result: dict = {
+        "schema": "copilot-sol-journal-reconcile/v1",
+        "journal": target,
+        "classification": "UNKNOWN",
+        "request_key": "",
+        "sent_at": "",
+        "request_sha256": "",
+        "candidate_sha256": "",
+        "materials_sha256": "",
+        "requested_model": "",
+        "status": "",
+        "record_path": "",
+        "record_verified": None,
+        "raw_reply_sha256": "",
+        "auto_resend": 0,
+        "problems": [],
+        "journal_sha256_before": before_sha,
+    }
+    state, data, reason = _inspect_journal_file(target)
+    if state != "ok" or not isinstance(data, dict):
+        result["problems"].append(
+            "journal-absent" if state == "absent"
+            else f"journal-unusable:{reason or 'invalid'}")
+        result["journal_sha256_after"] = _file_sha256(target)
+        return result
+    status = str(data.get("status") or "")
+    result.update({
+        "request_key": str(data.get("request_key") or ""),
+        "status": status,
+        "request_sha256": str(data.get("request_sha256") or ""),
+        "candidate_sha256": str(data.get("candidate_sha256") or ""),
+        "materials_sha256": str(data.get("materials_sha256") or ""),
+        "requested_model": str(data.get("requested_model") or ""),
+        "mode": str(data.get("mode") or ""),
+        "request_inputs": data.get("request_inputs")
+        if isinstance(data.get("request_inputs"), dict) else {},
+        "created_at": str(data.get("created_at") or ""),
+        "updated_at": str(data.get("updated_at") or ""),
+    })
+    events = [item for item in data.get("events") or [] if isinstance(item, dict)]
+    send_events = [item for item in events if item.get("phase") == "send"]
+    if send_events:
+        result["sent_at"] = str(send_events[0].get("at") or "")
+    else:
+        result["sent_at"] = str(data.get("sent_at") or "")
+    if not result["request_key"]:
+        result["problems"].append("journal-request-key-missing")
+    raw = data.get("raw") if isinstance(data.get("raw"), dict) else {}
+    result["raw_reply_sha256"] = str(raw.get("reply_sha256") or "")
+    result["raw_reply_saved"] = bool(raw.get("reply_text"))
+    record_path = str(data.get("record_path") or "")
+    result["record_path"] = record_path
+    if status == "completed":
+        if not record_path or not os.path.isfile(record_path):
+            result["problems"].append(
+                "completed-record-missing" if not record_path
+                else "completed-record-not-found")
+        else:
+            try:
+                with open(record_path, encoding="utf-8") as handle:
+                    record = json.load(handle)
+            except (OSError, ValueError) as exc:
+                result["problems"].append(f"completed-record-unreadable:{exc}")
+            else:
+                if not isinstance(record, dict):
+                    result["problems"].append("completed-record-not-object")
+                else:
+                    problems = SC.record_problem(record)
+                    if str(record.get("request_key") or "") != result["request_key"]:
+                        problems.append("record-request-key-mismatch")
+                    result["record_verified"] = not problems
+                    result["record_problems"] = problems
+                    if problems:
+                        result["classification"] = "failure"
+                    else:
+                        result["classification"] = "success"
+    elif status in ("invalid", "not_sent"):
+        result["classification"] = "failure"
+    else:
+        # prepared / in_flight / response_lost / indeterminate：没有可核对终态，
+        # 保留 UNKNOWN，绝不自动重发。
+        result["classification"] = "UNKNOWN"
+    result["journal_sha256_after"] = _file_sha256(target)
+    if before_sha and result["journal_sha256_after"] != before_sha:
+        result["problems"].append("journal-changed-during-read")
+        result["classification"] = "UNKNOWN"
+    return result
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
-    record = read_json(args.record, "--record")
+    journal_arg = str(getattr(args, "journal", "") or "")
+    record_arg = str(getattr(args, "record", "") or "")
+    if journal_arg and record_arg:
+        raise CliUsageError("verify 的 --record 与 --journal 不能同时使用")
+    if not journal_arg and not record_arg:
+        raise CliUsageError("verify 必须提供 --record 或 --journal")
+    if journal_arg:
+        facts = reconcile_journal(journal_arg)
+        print(json.dumps(facts, ensure_ascii=False, indent=1))
+        return 0 if facts.get("classification") == "success" else 9
+    record = read_json(record_arg, "--record")
     stored = (record.get("candidate")
               if isinstance(record.get("candidate"), dict) else None)
     candidate = read_json(args.candidate, "--candidate") if args.candidate else stored
@@ -2762,7 +3421,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
             else:
                 problems += [f"live:{item}" for item in
                              CI.compare(candidate, current)["problems"]]
-    print(json.dumps({"record": args.record,
+    print(json.dumps({"record": record_arg,
                       "mode": record.get("mode"),
                       "verdict": record.get("verdict"),
                       "valid": not problems,
@@ -2874,6 +3533,13 @@ def build_parser() -> argparse.ArgumentParser:
                            help="与 review 一致：显式声明视觉判断")
     preflight.add_argument("--allow-text-visual", action="store_true")
     preflight.add_argument("--reason", default="")
+    preflight.add_argument("--prior-review", default="",
+                           help="上一轮 FINAL REVIEW 记录 JSON：检查 Finding 处置、"
+                                "新增证据与是否重复评审")
+    preflight.add_argument("--finding-disposition", default="",
+                           help="上一轮 Findings 处置 JSON 数组")
+    preflight.add_argument("--force", action="store_true",
+                           help="已有同候选 PASS 时显式重开（需 --reason）")
     preflight.add_argument("--json", action="store_true")
     preflight.set_defaults(func=cmd_preflight)
 
@@ -2886,7 +3552,10 @@ def build_parser() -> argparse.ArgumentParser:
     evidence.set_defaults(func=cmd_evidence)
 
     verify = sub.add_parser("verify", help="核验一条调用记录是否有效")
-    verify.add_argument("--record", required=True)
+    verify.add_argument("--record", default="")
+    verify.add_argument("--journal", default="",
+                        help="只读对账一份 journal（不改写、不发送），输出 "
+                             "success/failure/UNKNOWN")
     verify.add_argument("--workspace", default="",
                         help="工作区（默认取候选记录里的工作区，其次当前目录）")
     verify.add_argument("--candidate", default="")
