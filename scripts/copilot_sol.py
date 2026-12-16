@@ -36,7 +36,7 @@ except ImportError:  # pragma: no cover - 本技能只在 POSIX 运行
 import candidate_identity as CI
 import sol_call as SC
 
-__version__ = "12.0.0"
+__version__ = "12.1.0"
 
 DEFAULT_OUT = ".copilot-sol"
 TIMEOUT_DEFAULT = SC.DEFAULT_TIMEOUT
@@ -1312,12 +1312,21 @@ def write_failure(out_dir: str, *, mode: str, exc: Exception,
     如果失败发生在**收到回复之后**（身份不符、解析失败、候选回显不符），已收到的
     原文与摘要同样落盘：失败不销毁证据。
     """
-    attempts = getattr(exc, "attempts", []) or []
+    attempts = [item for item in (getattr(exc, "attempts", []) or [])
+                if isinstance(item, dict)]
     # 失败记录也必须如实写出“实际打到了哪个模型、是否发生兜底”：把这两个字段写死
     # 成空 / False，会让一次兜底失败看起来像一次主模型失败。
     actual = str(getattr(exc, "model_resolved", "") or "")
-    fallback_used = any(str(item.get("model") or "") != model
-                        for item in attempts if isinstance(item, dict))
+    attempted_models = [str(item.get("model") or "") for item in attempts]
+    fallback_used = any(attempted != model for attempted in attempted_models)
+    fallback_tier = getattr(exc, "fallback_tier", None)
+    if not isinstance(fallback_tier, int):
+        tiers = [item.get("fallback_tier") for item in attempts
+                 if isinstance(item.get("fallback_tier"), int)]
+        fallback_tier = (tiers[-1] if tiers
+                         else max(len(attempts) - 1, 0))
+    fallback_model = (attempted_models[-1]
+                      if fallback_used and attempted_models else "")
     record = {
         "schema": SC.SCHEMA_VERSION,
         "mode": mode,
@@ -1325,10 +1334,14 @@ def write_failure(out_dir: str, *, mode: str, exc: Exception,
         "requested_model": model,
         "actual_model": actual,
         "fallback_used": fallback_used,
+        "fallback_model": fallback_model,
+        "fallback_tier": int(fallback_tier),
         "fallback_allowed": bool(getattr(exc, "fallback_allowed", False)),
         "fallback_reason": str(getattr(exc, "fallback_reason", "") or ""),
         "response_valid": False,
         "attempts": attempts,
+        "attempts_count": len(attempts),
+        "model_attempt_order": attempted_models,
         "error": str(getattr(exc, "code", "") or type(exc).__name__),
         "error_class": str(getattr(exc, "error_class", "") or ""),
         "http_status": getattr(exc, "http_status", None),
@@ -1613,6 +1626,14 @@ def render_markdown(record: dict) -> str:
         f"- 实际模型：{record.get('actual_model') or ''}",
         f"- fallback：{record.get('fallback_used')}",
     ]
+    if record.get("fallback_used"):
+        identity_lines.append(
+            f"- 回退层级：第 {record.get('fallback_tier', '?')} 级备用"
+            f"（{record.get('fallback_model') or record.get('requested_model') or ''}）")
+    attempt_order = record.get("model_attempt_order")
+    if isinstance(attempt_order, list) and attempt_order:
+        identity_lines.append(
+            "- 尝试顺序：" + " → ".join(str(item) for item in attempt_order))
     if "identity_valid" in record:
         identity_lines.append(f"- 身份有效：{record.get('identity_valid')}")
     if "response_valid" in record:
@@ -1928,9 +1949,12 @@ def find_prior_review(out_dir: str, *, candidate_sha: str,
 
 def print_summary(record: dict, paths: tuple[str, str]) -> None:
     mode = str(record.get("mode") or "CONSULT")
+    tier = record.get("fallback_tier")
+    tier_text = (f" fallback_tier={tier}"
+                 if isinstance(tier, int) and record.get("fallback_used") else "")
     print(f"mode={mode} MODEL_IDENTITY requested={record.get('requested_model')} "
           f"actual={record.get('actual_model')} "
-          f"fallback={record.get('fallback_used')} "
+          f"fallback={record.get('fallback_used')}{tier_text} "
           f"attempts={record.get('attempts_count')} "
           f"latency={record.get('latency_ms')}ms")
     evidence = record.get("reasoning_evidence")
@@ -3708,11 +3732,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "provider": SC.PROVIDER,
         "models": list(SC.SUPPORTED_MODELS),
         "default_model": SC.resolve_model(""),
+        "default_effort": SC.effort_for_model(SC.DEFAULT_MODEL),
+        "fallback_models": list(SC.FALLBACK_MODELS),
         "fallback_model": SC.FALLBACK_MODEL,
         "fallback_enabled": SC.fallback_enabled(),
+        "fallback_efforts": [SC.effort_for_model(item)
+                             for item in SC.FALLBACK_MODELS],
+        "max_model_attempts": SC.MAX_MODEL_ATTEMPTS,
+        "model_aliases": dict(SC.MODEL_ALIASES),
         "legacy_primary_model": SC.LEGACY_PRIMARY_MODEL,
         "primary_model_history": [
-            {"since": "11.8.0", "model": SC.DEFAULT_MODEL}],
+            {"since": "12.1.0", "model": SC.DEFAULT_MODEL},
+            {"since": "11.8.0", "model": SC.ASTRA_MODEL}],
         "reasoning": {"effort": SC.REASONING_EFFORT,
                       "model_efforts": dict(SC.MODEL_REASONING_EFFORTS),
                       "mode": SC.REASONING_MODE,

@@ -10,6 +10,38 @@
 已确认 = 当前执行依据；建议 = 尚未采纳，需要用户授权；待决 = 需要业务或授权决定。
 本文件不把建议或规划写成既成事实。
 
+## v12.1.0 新增决策（2026-12-16，默认模型切换与有序三级故障回退）
+
+1. **正式调用统一有序三级模型路由。** 所有 CONSULT / CHALLENGE / REVIEW 及其他正式 GPT 调用
+   路径默认主模型 `gpt-6.3-astra-medium`（`reasoning.effort=medium`）→ 第一备用
+   `gpt-6.3-astra`（`medium`）→ 第二备用 `gpt-6.2-sol`（`high`），复用既有模型配置、故障分类、
+   超时与尝试结构；仅当前一级发生可归因的模型级/传输级故障时调用下一级，每级最多一次，任一
+   级成功且通过有效性校验后立即停止，不循环、不重复重试、不无意义等待。依据：用户任务书明确
+   指定该三级顺序与约束；本机 CPA `/v1/models` 与配置核实三者可用，`gpt-6.3-astra-medium`
+   是 CPA 提供的完整模型 ID，配置中为 `gpt-6.3-astra` 的 alias 且 payload override 固定
+   `reasoning.effort=medium`。不修改 CPA/OAuth/账号池/全局模型路由。
+2. **严格别名白名单与身份核验。** `MODEL_ALIASES = {gpt-6.3-astra-medium: gpt-6.3-astra}`；
+   请求主模型时只接受本名或 canonical `gpt-6.3-astra` 回显，其他回显仍判身份不符并触发合规
+   回退。授权回退记录要求请求为主模型、实际模型属于对应级授权链、attempts 恰有一个成功行且
+   回显一致、存在主模型失败行、尝试序列恰好覆盖到成功级；V12.1.0+ fallback 记录缺 attempts
+   判无效。回退不绕过身份/参数/候选绑定/候选冻结等安全约束；CPA 已知 `gpt-6.3-astra-medium`
+   与 `gpt-6.3-astra` 共用同一上游模型与故障域，`gpt-6.2-sol` 为不同上游模型但共用本机
+   CPA/OAuth 账号池，这些共享故障域如实披露、不视为完全独立容灾。
+3. **两级备用均为正式授权来源，正常业务结果不触发回退。** 备用成功接管且身份/响应/候选绑定
+   核实通过时结果有效，不要求重调主模型；业务判断 PARTIAL、评审不通过、证据不足等正常有效
+   回复不是故障，不触发回退；认证、凭据冷却、请求构造 4xx、额度/支付、无法归因 429、解析/
+   质量问题等不可回退错误保留原失败。
+4. **记录、指纹与历史兼容。** 成功与失败记录保留初始请求模型、实际回显模型、请求/实际推理
+   强度、`attempt_index`、`fallback_tier`、`fallback_reason`、`fallback_decision`、
+   `model_attempt_order`、`attempts_count` 与两级备用配置；请求指纹仍以初始 `requested_model`
+   与主请求 effort 生成，新旧模型请求不复用；版本化历史路由：>=12.1.0 以
+   `gpt-6.3-astra-medium` 为主模型并允许两级备用，11.8.0–12.0.x 以 `gpt-6.3-astra` 为主模型
+   且只允许 `gpt-6.2-sol` 备用，<11.8.0 以 `gpt-6.2-sol` 为主模型；旧记录按原版本继续
+   `verify`，不改写历史。
+5. **保留 V12.0.0 协作机制。** CONSULT/REVIEW 触发规则、CHALLENGE、角色权责、证据要求、
+   候选绑定与历史接口名（`copilot-sol-*`、`sol_call.py`、`COPILOT_SOL_*`、`.copilot-sol/`）
+   保持不变；最小充分，不做无关重构。
+
 ## v12.0.0 新增决策（2026-12-16，现场问题解决与持续认知协作）
 
 1. **REVIEW→CONSULT 单向只读投影。** 新增 `consult --prior-review <有效 REVIEW 记录>`，

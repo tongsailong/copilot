@@ -1,11 +1,11 @@
 ---
 name: copilot
-description: "Copilot v12.0.0。GPT-6.3 Astra 高级问题解决顾问/按需独立评审：CONSULT 五类强制（首次真实工程 PARTIAL、复杂根因、架构/重大技术取舍、重大技术风险/实质性重大方案分歧、用户明确要求），不设认知收益门槛，既往结论不能替代；建议与评审不构成审批。REVIEW 区分范围/阻断、聚合根因、注入上轮上下文并给退出建议；CONSULT 可最小复用有效 REVIEW；普通开发、Bug 修复、UI、常规重构、性能优化、测试失败修复不因任务规模、复杂度或关键词触发。"
+description: "Copilot v12.1.0。GPT-6.3 Astra 高级问题解决顾问/按需独立评审：CONSULT 五类强制（首次真实工程 PARTIAL、复杂根因、架构/重大技术取舍、重大技术风险/实质性重大方案分歧、用户明确要求），不设认知收益门槛，既往结论不能替代；建议与评审不构成审批。REVIEW 区分范围/阻断、聚合根因、注入上轮上下文并给退出建议；CONSULT 可最小复用有效 REVIEW；普通开发、Bug 修复、UI、常规重构、性能优化、测试失败修复不因任务规模、复杂度或关键词触发。"
 when_to_use: >
   ①用户明确要求「问 Copilot」「找 Copilot 咨询」「让 Copilot 挑战方案」「让 Copilot 终审」，或 ChatGPT 在用户明确委托及授权范围内转达该要求 → 加载并执行；②五类强制 CONSULT（首次真实工程 PARTIAL、复杂根因、架构设计/重大技术取舍、重大技术风险或实质性技术判断分歧、用户明确要求独立技术咨询）任一满足时发起；③用户明确要求独立评审（含 ChatGPT 在明确委托及授权范围内转达）须执行，其余由 ZCode 按审查价值按需发起；④未命中强制项、无明确要求且无按需价值时，普通开发、根因明确的 Bug 修复、常规 UI/布局/交互、常规重构、明确路径的性能优化、根因明确的测试失败修复不加载；不因规模/复杂度/关键词/阶段触发，仅提及或复述历史也不加载；ChatGPT 自主建议不构成用户明确要求。触发与免调以全局 AGENTS.md 为准。
 ---
 
-# copilot：Astra 高级问题解决顾问与按需独立评审（v12.0.0）
+# copilot：Astra 高级问题解决顾问与按需独立评审（v12.1.0）
 
 **GPT 负责想清楚，ZCode 负责做好，Copilot 负责让两者形成高效闭环。**
 
@@ -361,9 +361,11 @@ REVIEW 的 PASS / PARTIAL / BLOCKED 只是独立评审意见，也是评审范�
 evidence gap → partial；`owner=tool` 条件由工具核销，模型自报存 `model_status` 不参与裁定；
 `owner=executor` 声明 met 必须带调用方依据，模型文本不能冒充执行者依据。身份与响应有效性
 按 V11.14.0 语义区分：`requested_model` / `actual_model` / `fallback_used` 如实保留；
-**授权备用模型** `gpt-6.2-sol` 成功接管（`fallback_used=true`、`actual_model=gpt-6.2-sol`）
-且上游身份、原始响应与候选绑定核实通过时，`identity_valid=true` / `response_valid=true` /
-`ruling_valid=true`，是有效裁定（不冒充 Astra）；只有实际模型身份无法核实、不属于授权配置、
+**授权备用模型**（第一级 `gpt-6.3-astra`、第二级 `gpt-6.2-sol`）成功接管
+（`fallback_used=true`、`actual_model` 为首级/次级授权备用回显、`fallback_tier` 与
+`model_attempt_order` 可核对）、且上游身份、原始响应与候选绑定核实通过时，
+`identity_valid=true` / `response_valid=true` / `ruling_valid=true`，是有效裁定
+（不冒充主模型）；只有实际模型身份无法核实、不属于授权配置、越序/缺证据的回退、
 请求响应关联错误、原始响应损坏/不完整、候选绑定不一致、必要条件不满足或上游失败无有效响应
 时才算无效。真正无效时 `ruling_valid=false`，不得当作有效裁定。旧候选 PASS 不沿用；候选变化
 **不自动等于必须再次 REVIEW**，按触及行为、依赖、配置与强制条件判断验证范围。PASS 不产生
@@ -379,18 +381,27 @@ evidence gap → partial；`owner=tool` 条件由工具核销，模型自报存 
 
 ## 5. 模型身份与调用纪律
 
-- 主认知模型 `gpt-6.3-astra`；备用模型 `gpt-6.2-sol` 只在可明确归因的模型级/传输级故障时
-  单次接管（fallback），是正式授权的容灾来源；授权备用模型成功调用且身份/响应/绑定核实通过
-  时结果有效（不因 `fallback_used=true` 自动无效、不冒充 Astra，字段如实透明），不得因此默认
-  重调主模型。`copilot-sol-*`、脚本名、`COPILOT_SOL_*` 与 `.copilot-sol/` 是保留的兼容接口。
+- **有序三级模型路由（V12.1.0）**：默认主模型 `gpt-6.3-astra-medium`（`reasoning.effort=medium`）；
+  第一备用 `gpt-6.3-astra`（`medium`）；第二备用 `gpt-6.2-sol`（`high`）。前一级发生可明确
+  归因的模型级/传输级故障时才按顺序调用下一级，每级最多一次，任一级成功且通过身份/响应/绑定
+  核实即停止；业务判断为 PARTIAL、评审不通过、证据不足等有效回复不是故障，不触发回退。
+  两级备用都是正式授权来源，成功接管且核实通过时结果有效（不因 `fallback_used=true` 自动无效、
+  不冒充主模型，字段与尝试序列如实透明），不得因此默认重调主模型。CPA 已确认
+  `gpt-6.3-astra-medium` 是 `gpt-6.3-astra` 的别名，上游可能回显 canonical 名
+  `gpt-6.3-astra`；只接受严格白名单别名，其他不一致仍拒绝。`copilot-sol-*`、脚本名、
+  `COPILOT_SOL_*` 与 `.copilot-sol/` 是保留的兼容接口。
 - **调用成本授权 ≠ 对外传输授权**：材料只限任务必需且不超出数据边界（不含凭据、无关隐私、
   其他项目资料）；**超出边界须另行取得**用户授权。要求零外发/零写入时不发起受限调用，改为
   本地分析，并如实记录未发送原因。
-- 每次正式调用核验 `requested_model` / `actual_model` / `fallback_used` / `identity_valid` /
-  `response_valid` / `ruling_valid` 与原始结果，依据上游回显而非配置名或自述：主模型直接成功
-  要求 `requested==actual` 且未 fallback；授权 fallback 成功要求请求为主模型、实际为授权备用
-  模型且尝试记录可证；未授权模型、身份无法核实、响应损坏或关联错误即无效。推理强度按模型钉死：主模型
-  `gpt-6.3-astra` 使用 `medium`，授权备用 `gpt-6.2-sol` 保持 `high`；均显式 `mode=standard`，不自动升档或依赖默认值。记录区分 `request` / `request+echo`，回显不等于上游算力验证；V11.18.0 前的历史 `high` 记录保留原样并可继续 `verify`，新旧请求指纹不同、不复用。
+- 每次正式调用核验 `requested_model` / `actual_model` / `fallback_used` / `fallback_tier` /
+  `model_attempt_order` / `identity_valid` / `response_valid` / `ruling_valid` 与原始结果，依据
+  上游回显而非配置名或自述：主模型直接成功要求未 fallback 且回显为请求模型或其严格白名单
+  canonical 别名；授权 fallback 成功要求请求为主模型、实际为对应级授权备用模型且尝试记录
+  可证主模型/前序备用失败与当前备用成功；未授权模型、越序/无尝试证据的回退、身份无法核实、
+  响应损坏或关联错误即无效。推理强度按模型钉死：`gpt-6.3-astra-medium` 与 `gpt-6.3-astra`
+  使用 `medium`，`gpt-6.2-sol` 保持 `high`；均显式 `mode=standard`，不自动升档或依赖默认值。
+  记录区分 `request` / `request+echo`，回显不等于上游算力验证；V11.18.0 前的历史 `high`
+  记录保留原样并可继续 `verify`，新旧请求指纹不同、不复用。
 - 原始回复全文与 `sha256` 必须落盘；journal 先于解析（`in_flight`/`response_lost` 时退出码 9，
   不自动重发）。失败如实记录 `ok=false`、无 verdict，保留已收原文与逐次尝试。
 - journal 只有“确实不存在”才允许新调用：损坏/截断/不可读/归属不明/`completed` 但记录缺失

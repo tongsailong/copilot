@@ -131,11 +131,11 @@ def consult_v5_data(**overrides) -> dict:
 
 class VersionTests(unittest.TestCase):
     def test_source_and_skill_versions_match(self):
-        self.assertEqual(CS.__version__, "12.0.0")
-        self.assertIn("Copilot v12.0.0", read("SKILL.md"))
+        self.assertEqual(CS.__version__, "12.1.0")
+        self.assertIn("Copilot v12.1.0", read("SKILL.md"))
 
     def test_project_rules_version_is_current(self):
-        self.assertIn("v12.0.0", read("AGENTS.md"))
+        self.assertIn("v12.1.0", read("AGENTS.md"))
         self.assertNotIn("v11.2.0", read("AGENTS.md"))
 
     def test_pass_stop_and_pass_after_default_stop_rules_documented(self):
@@ -158,7 +158,7 @@ class VersionTests(unittest.TestCase):
         self.assertIn("条件清单可为空，但空清单不能 PASS", agents)
         self.assertNotIn("缺 `candidate_sha256` 或条件清单直接拒绝发送", agents)
         for rel in ("SKILL.md", "AGENTS.md", "docs/PROJECT-CHARTER.md", "README.md"):
-            self.assertIn("v12.0.0", read(rel), rel)
+            self.assertIn("v12.1.0", read(rel), rel)
 
     def test_interface_baseline_is_v60_and_v111(self):
         """三方接口基线是 ChatGPT V6.0 / ZCode V11.1.0，不再停留在 V5.4/V10.8.0。"""

@@ -1,17 +1,17 @@
-# 项目章程：Copilot × ZCode 协作系统（v12.0.0）
+# 项目章程：Copilot × ZCode 协作系统（v12.1.0）
 
 本文件固定协作职责，不随阶段推进变化；能力与进度见 `ROADMAP.md`、`STATUS.md`。
 现行协作基线是用户要求、ChatGPT 自定义指令 V6.0 与用户级 `AGENTS.md` V16.0.0（接口字段沿用
 V11.1.0 兼容基线）；本仓库不保存其副本、不维护版本映射，只按其中的接口字段适配（见 `SKILL.md` §1）。
 
-## 角色分工（v12.0.0）
+## 角色分工（v12.1.0）
 
 | 角色 | 负责 | 边界 |
 |---|---|---|
 | **用户** | **产品方向**、业务目标、优先级、重大取舍与**全部操作授权** | 最终业务接受权；授权只来自用户 |
 | **ChatGPT（用户侧）** | 在用户确定的产品方向内，负责需求与市场研究、产品与业务判断、目标与完成条件定义、方案与风险判断、传达用户已授予的授权，并按 PRODUCT ACCEPTANCE 七项（STATUS / TASK / CANDIDATE / ACCEPTANCE_RESULTS / EVIDENCE_ASSESSMENT / REMAINING / DECISION，参考结构）做产品验收；判断是否需要额外独立技术审查 | 不自行改变产品方向；不假装拥有本地执行能力；不包办工程技术步骤；产品验收不冒充测试或独立审查；GOAL / PRODUCT RULES / BOUNDARIES / ACCEPTANCE 四项按需使用，不强制固定模板 |
 | **ZCode 主代理** | **唯一工程执行者与技术决策主体**：自主整体规划、连续执行、现场调查、方案选择、实施、调试、测试、修复、验证、交付；对技术路线与结果负责；按用户级 AGENTS.md 当前规则发起五类强制 CONSULT（不设认知收益门槛）并核验调用身份 | 不改变业务目标与规则；不扩大授权；高风险动作须授权；普通任务自主验证并整理工作回报 |
-| **Copilot（`gpt-6.3-astra`）** | 高级问题解决顾问与按需独立评审者：CONSULT（主动发现、根因、可执行方案、CHALLENGE）与可选 FINAL REVIEW；材料组织、候选与请求绑定、模型身份 / fallback / 推理强度核验、原始结果与 SHA-256 留存、重复调用去重由实现层完成 | 零工具、单轮；不执行工程、不接管技术决策、不写任务状态、不产生授权；不是审批节点；对 ZCode 发起的有效 CONSULT 请求不增加风险门槛或人工审批；不承担任务治理 |
+| **Copilot（默认 `gpt-6.3-astra-medium`，两级授权备用）** | 高级问题解决顾问与按需独立评审者：CONSULT（主动发现、根因、可执行方案、CHALLENGE）与可选 FINAL REVIEW；材料组织、候选与请求绑定、模型身份 / fallback / 推理强度核验、原始结果与 SHA-256 留存、重复调用去重由实现层完成 | 零工具、单轮；不执行工程、不接管技术决策、不写任务状态、不产生授权；不是审批节点；对 ZCode 发起的有效 CONSULT 请求不增加风险门槛或人工审批；不承担任务治理 |
 
 **能力，不是角色**：
 
@@ -21,8 +21,10 @@ V11.1.0 兼容基线）；本仓库不保存其副本、不维护版本映射，
 | **CHALLENGE** | 技术挑战：挑战隐含假设、指出证据缺口与边界条件、反向论证、比较更简单的替代 | 是 CONSULT 的工作方式，复用同一次调用与 `challenges` 字段；不新增调用类型、审批阶段或门禁 |
 | **FINAL REVIEW（可选）** | 按需独立评审：用户明确要求（含 ChatGPT 在用户明确委托及授权范围内转达的用户决定）时执行；其余由 ZCode 按实际风险与审查价值按需发起，风险线索不自动构成强制。以五段 REVIEW_REQUEST 绑定最终候选身份与完成条件，输出九项 REVIEW_RESPONSE（`status` / `review_scope` / `candidate` / `findings` / `must_fix` / `recommendations` / `not_verified` / `residual_risks` / `MODEL_IDENTITY`；历史键名 `SOL_IDENTITY` 仍可读，V11.19.0 另有可选 `findings[].scope`、`root_cause_analysis` 与 `next_step`），只出 `PASS`/`PARTIAL`/`BLOCKED` | 不是普通任务默认门禁；未发起即无 Copilot 裁定；不替代测试/构建/真机证据；`PASS` 不产生 COMMIT/PUSH/PR/MERGE/RELEASE/DEPLOY 授权；`MODEL_IDENTITY` 由工具记录，模型自述不作身份证据；范围字段不降低重大缺陷/证据缺口阻断效力，退出建议仅为认知指引 |
 
-**模型与角色分离**：Copilot 是协作角色与能力入口；`gpt-6.3-astra` 是当前主认知模型；
-`gpt-6.2-sol` 只在可明确归因的模型级/传输级故障时作为内部单次兜底，不再是独立协作角色。
+**模型与角色分离**：Copilot 是协作角色与能力入口；V12.1.0 起所有正式调用统一为有序三级
+模型路由：默认主模型 `gpt-6.3-astra-medium`（`reasoning.effort=medium`），第一备用
+`gpt-6.3-astra`（`medium`），第二备用 `gpt-6.2-sol`（`high`）。两级备用均为正式授权模型，
+只在可明确归因的模型级/传输级故障时按序回退、每级最多一次、成功即停，不再是独立协作角色。
 `copilot-sol-*` schema、`sol_call.py` / `copilot_sol.py`、`COPILOT_SOL_*` 环境变量与
 `.copilot-sol/` 目录名是保留的底层兼容接口，不改名、不迁移。
 
@@ -62,13 +64,16 @@ ChatGPT 做产品验收。
 3. FINAL REVIEW 是可选能力，不是普通任务默认门禁；发起时只对实际审查的候选、范围与条件
    有效，候选实质变化后旧 PASS 不沿用；候选变化不自动要求重新评审，是否复审按任务是否仍
    需要裁定与审查价值判断；没有发起就没有 Copilot 裁定。
-4. 模型身份以运行期回显与正式校验为准：授权主模型与授权备用模型（`gpt-6.2-sol`）均可为正式
-   认知来源；授权备用成功接管且身份、响应、候选绑定等全项校验通过时结果有效，记录及实际身份
-   如实标注、不冒充 Astra、不自动无效；`fallback_used=true` 本身不证明成功或失败。不得用模型
-   自述、配置名或旧记录冒充主模型调用。
-5. 推理强度按模型钉死：主模型 `gpt-6.3-astra` 为 `reasoning.effort=medium`，授权备用
-   `gpt-6.2-sol` 保持 `high`，均显式 `mode=standard`，CONSULT 与 FINAL REVIEW 全部正式路径一致：
-   出站请求显式携带并在构造层、传输前各校验一次；不自动升档、降档或依赖默认值。证据分层
+4. 模型身份以运行期回显与正式校验为准：主模型与两级授权备用（`gpt-6.3-astra`、`gpt-6.2-sol`）
+   均可为正式认知来源；CPA 已确认 `gpt-6.3-astra-medium` 是 `gpt-6.3-astra` 的别名，只接受
+   严格白名单 canonical 回显，其他不一致仍拒绝。授权备用成功接管且身份、响应、候选绑定、
+   尝试序列等全项校验通过时结果有效，记录及实际身份/层级/尝试顺序如实标注、不冒充主模型、
+   不自动无效；`fallback_used=true` 本身不证明成功或失败。回退只由可归因模型级/传输级故障
+   触发，业务 PARTIAL、评审不通过、证据不足等有效回复不触发，且不绕过任何安全约束。不得用
+   模型自述、配置名或旧记录冒充主模型调用。
+5. 推理强度按模型钉死：`gpt-6.3-astra-medium` 与 `gpt-6.3-astra` 为 `reasoning.effort=medium`，
+   `gpt-6.2-sol` 保持 `high`，均显式 `mode=standard`，CONSULT、CHALLENGE、REVIEW 全部正式路径
+   一致：出站请求显式携带并在构造层、传输前各校验一次；不自动升档、降档或依赖默认值。证据分层
    记录为 `request`（请求参数已验证）或 `request+echo`（上游回显一致），回显与 reasoning
    tokens 都不构成对上游实际算力的独立验证，`actual_effort_independently_verified` 恒为 False。
    V11.18.0 前的历史 `high` 记录保留原文并按版本继续可验证，不被 medium 请求复用。

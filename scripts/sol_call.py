@@ -59,30 +59,38 @@ CONSULT_SCHEMAS = (CONSULT_SCHEMA, CONSULT_SCHEMA_V1)
 REVIEW_SCHEMAS = (REVIEW_SCHEMA, REVIEW_SCHEMA_V1)
 # 记录版本达到该值后按 V5.4 接口契约生成与校验；更早的记录按 v1 契约重放。
 INTERFACE_V5_SINCE = (11, 5, 0)
-# 模型身份只在本模块定义：v11.8.0 起默认主模型是 GPT-6.3 Astra；旧主模型
-# GPT-6.2 Sol 退为唯一单次兜底目标，并保留为历史记录复验时的“当时主模型”。
+# 模型身份只在本模块定义。V12.1.0 起正式调用统一按有序三级路由：
+#   主模型 gpt-6.3-astra-medium -> 第一备用 gpt-6.3-astra -> 第二备用 gpt-6.2-sol。
+# 前两级是同一上游模型的别名关系（CPA 回显 canonical 名 gpt-6.3-astra），
+# 第三级是历史主模型、仍作为正式授权备用参与历史记录复验。
 PROVIDER = "codex"
-DEFAULT_MODEL = "gpt-6.3-astra"
+ASTRA_MODEL = "gpt-6.3-astra"
+DEFAULT_MODEL = "gpt-6.3-astra-medium"
 LEGACY_PRIMARY_MODEL = "gpt-6.2-sol"
-EXPLICIT_MODELS = (LEGACY_PRIMARY_MODEL,)
+FALLBACK_MODELS = (ASTRA_MODEL, LEGACY_PRIMARY_MODEL)
+EXPLICIT_MODELS = FALLBACK_MODELS
 SUPPORTED_MODELS = (DEFAULT_MODEL,) + EXPLICIT_MODELS
 MODEL = DEFAULT_MODEL
-FALLBACK_MODEL = LEGACY_PRIMARY_MODEL
+# 兼容旧单一备用常量：指向第一备用模型；完整有序回退链见 FALLBACK_MODELS。
+FALLBACK_MODEL = FALLBACK_MODELS[0]
+# 严格白名单别名：仅允许 CPA 已确认的规范化回显，不接受任意模型名。
+MODEL_ALIASES = {DEFAULT_MODEL: ASTRA_MODEL}
 FALLBACK_ENV = "COPILOT_SOL_FALLBACK"
-MAX_MODEL_ATTEMPTS = 2
+MAX_MODEL_ATTEMPTS = 1 + len(FALLBACK_MODELS)
 MODEL_ENV = "COPILOT_SOL_MODEL"
 BASE_URL = "http://127.0.0.1:8317/v1"
 # 地址覆盖只认本机 CPA；旧名保留兼容，新名优先。
 BASE_URL_ENVS = ("COPILOT_SOL_BASE_URL", "COPILOT_COGNITION_BASE_URL")
 ENDPOINT = "/responses"
-# V11.18.0：主模型 Astra 统一 medium，授权备用模型 sol 保持 high；两者都显式携带
-# reasoning.mode=standard，不依赖上游默认值。推理强度按模型固定，主/备用不共享参数。
+# V11.18.0：Astra 系列固定 medium，授权备用 sol 保持 high；所有模型都显式携带
+# reasoning.mode=standard，不依赖上游默认值。推理强度按模型固定，不共享参数。
 REASONING_EFFORT = "medium"
 FALLBACK_REASONING_EFFORT = "high"
 LEGACY_REASONING_EFFORT = "high"
 MODEL_REASONING_EFFORTS = {
     DEFAULT_MODEL: REASONING_EFFORT,
-    FALLBACK_MODEL: FALLBACK_REASONING_EFFORT,
+    ASTRA_MODEL: REASONING_EFFORT,
+    LEGACY_PRIMARY_MODEL: FALLBACK_REASONING_EFFORT,
 }
 EFFORT_CHANGE_VERSION = (11, 18, 0)
 REASONING_MODE = "standard"
@@ -420,17 +428,35 @@ def fallback_enabled() -> bool:
     return value not in ("off", "0", "false", "no")
 
 
-def fallback_model(requested: str = "") -> str:
-    """本次请求在合格故障发生时接管的模型；不可回退时返回空串。
+def allowed_response_models(model: str) -> tuple[str, ...]:
+    """某次请求允许上游回显的模型名集合（本名 + 严格白名单别名 canonical 名）。"""
+    name = str(model or "").strip()
+    if not name:
+        return ()
+    values = [name]
+    canonical = MODEL_ALIASES.get(name)
+    if canonical and canonical not in values:
+        values.append(canonical)
+    return tuple(values)
+
+
+def fallback_models(requested: str = "") -> tuple[str, ...]:
+    """本次请求在合格故障发生时按顺序接管的备用模型；不可回退时返回空元组。
 
     只有“实际请求的是默认模型且兜底未关闭”才成立：显式选择备用模型
-    （`COPILOT_SOL_MODEL`）时不再反向回退，避免绕圈。
+    （`COPILOT_SOL_MODEL`）时不再反向回退，避免绕圈。每级最多一次、顺序固定。
     """
     if not fallback_enabled():
-        return ""
+        return ()
     if resolve_model(requested) != DEFAULT_MODEL:
-        return ""
-    return FALLBACK_MODEL
+        return ()
+    return tuple(FALLBACK_MODELS)
+
+
+def fallback_model(requested: str = "") -> str:
+    """第一备用模型（兼容旧调用）；完整有序链由 `fallback_models()` 返回。"""
+    chain = fallback_models(requested)
+    return chain[0] if chain else ""
 
 
 def fallback_decision(exc: object) -> dict:
@@ -786,7 +812,7 @@ def validate_materials(materials: object, mode: str = "CONSULT") -> str:
 
 
 def effort_for_model(model: str = "") -> str:
-    """模型固定的推理强度：Astra 为 medium，授权备用 sol 保持 high。"""
+    """模型固定的推理强度：Astra 系列（含主模型别名）为 medium，sol 保持 high。"""
     name = str(model or DEFAULT_MODEL).strip() or DEFAULT_MODEL
     if name not in MODEL_REASONING_EFFORTS:
         raise CognitionUsageError(
@@ -1945,10 +1971,11 @@ def normalize_mode(mode: str) -> str:
 def resolve_model(model: str = "") -> str:
     """模型解析：显式参数 > `COPILOT_SOL_MODEL` > 默认主模型；拒绝注册表外模型。
 
-    默认主模型是 `gpt-6.3-astra`。显式通道只为兼容旧环境变量/CLI 保留：解析出
-    `gpt-6.2-sol` 后仍会在正式调用入口被拒绝（不是另一种意见）。主模型发生可
-    归因故障时由调用层用 `FALLBACK_MODEL`（`gpt-6.2-sol`）接管**同一次**调用，
-    不写默认值、不切换 Provider；显式选择兜底模型时不存在反向回退。
+    默认主模型是 `gpt-6.3-astra-medium`。显式通道只为兼容旧环境变量/CLI 保留：
+    解析出备用模型后仍会在正式调用入口被拒绝（不是另一种意见）。主模型发生可
+    归因故障时由调用层按 `FALLBACK_MODELS` 顺序接管**同一次**调用：先
+    `gpt-6.3-astra`，再 `gpt-6.2-sol`；不写默认值、不切换 Provider；每级最多
+    一次，显式选择备用模型时不存在反向回退。
     """
     value = str(model or "").strip()
     if not value:
@@ -2490,9 +2517,12 @@ def extract_prior_consult(record: object) -> dict:
         identity, _identity_problems = authorized_model_identity(
             requested, actual, record.get("fallback_used"),
             record.get("attempts") if isinstance(record.get("attempts"), list)
-            else None)
+            else None, record_version=record.get("copilot_version"))
         identity = bool(identity and record.get("identity_valid") is not False)
         if record.get("response_valid") is not True:
+            identity = False
+        # 父记录同样受版本化主模型约束，历史版本不能把新默认模型冒充为当时主模型。
+        if identity and primary_model_problems(record, requested):
             identity = False
     else:
         # 历史记录（v11.14.0 前）按当时口径读取；历史文件不被改写。
@@ -5983,7 +6013,11 @@ def _usage_summary(usage: object) -> dict | None:
     return summary
 
 # ── 一次调用（含一次可归因兜底） ───────────────────────────────────────────
-def _attempt_facts(exc: object, model: str) -> dict:
+def _attempt_facts(exc: object, model: str, *, attempt_index: int | None = None,
+                   fallback_tier: int | None = None,
+                   reasoning_effort: str = "",
+                   fallback_reason: str = "",
+                   fallback_decision_facts: dict | None = None) -> dict:
     """单次尝试的事实快照：失败也要带出已收到的原文与身份回显。
 
     兜底接管时前一次尝试的回复必须留在最终记录里，否则「首轮拿到过什么」只有
@@ -6004,6 +6038,16 @@ def _attempt_facts(exc: object, model: str) -> dict:
         "response_id": str(getattr(exc, "response_id", "") or ""),
         "reply_source": str(getattr(exc, "reply_source", "") or ""),
     }
+    if attempt_index is not None:
+        facts["attempt_index"] = int(attempt_index)
+    if fallback_tier is not None:
+        facts["fallback_tier"] = int(fallback_tier)
+    if reasoning_effort:
+        facts["reasoning_effort"] = str(reasoning_effort)
+    if fallback_reason:
+        facts["fallback_reason"] = str(fallback_reason)
+    if isinstance(fallback_decision_facts, dict):
+        facts["fallback_decision"] = dict(fallback_decision_facts)
     latency_ms = getattr(exc, "latency_ms", None)
     if isinstance(latency_ms, int) and latency_ms >= 0:
         facts["latency_ms"] = latency_ms
@@ -6206,8 +6250,9 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
     raw_sha = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
     text = raw_text.strip()
     model_resolved = response.get("model")
+    allowed_echoes = allowed_response_models(model)
     identity_ok = (isinstance(model_resolved, str)
-                   and model_resolved.strip() == model)
+                   and model_resolved.strip() in allowed_echoes)
     usage_raw = (response.get("usage")
                  if isinstance(response.get("usage"), dict) else None)
     usage = _usage_summary(usage_raw)
@@ -6280,8 +6325,8 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
     if not identity_ok:
         _reject(CognitionIdentityError(
             "cognition_model_identity_mismatch",
-            f"请求模型 {model!r}，上游回显 "
-            f"{_safe_detail(model_resolved, 200)!r}；该回复不得被消费。"))
+            f"请求模型 {model!r}（允许回显 {', '.join(allowed_echoes)}），"
+            f"上游回显 {_safe_detail(model_resolved, 200)!r}；该回复不得被消费。"))
     # 回显缺失不拒绝消费：如实落 `reasoning_evidence.level="request"`，只证明
     # “请求携带钉死档位”，从不冒充上游实际算力已验证。回显存在但不一致才拒绝。
     if echo_present and echoed_effort != resolved_effort:
@@ -6333,6 +6378,7 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
         "model": model,
         "model_key": model_key(model),
         "model_resolved": model_resolved,
+        "model_alias": MODEL_ALIASES.get(model, ""),
         "reasoning_effort": resolved_effort,
         "reasoning_mode": REASONING_MODE,
         "reasoning_resolved": reasoning_resolved,
@@ -6499,57 +6545,62 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
                           goal_increment_pending=bool(
                               goal_context.get("goal_increment_pending")))
     attempts: list[dict] = []
-    fallback = fallback_model(requested)
+    fallback_chain = fallback_models(requested)
+    model_attempts = [requested, *fallback_chain]
     primary_effort = validate_effort(
         effort if effort is not None else effort_for_model(requested),
         model=requested)
     call_started = time.monotonic()
-    try:
-        result = _attempt(requested, prompt, mode=resolved_mode,
-                          images=images, timeout=timeout, transport=transport,
-                          api_key=api_key, base_url=base_url,
-                          instructions=instructions,
-                          max_output_tokens=max_output_tokens,
-                          effort=primary_effort,
-                          expected_criteria=expected_criteria,
-                          problem_type=resolved_problem_type,
-                          needs_comparison=needs_comparison,
-                          journal_hook=journal_hook)
-    except CognitionError as first:
-        attempts.append(_attempt_facts(first, requested))
-        decision = fallback_decision(first)
-        reason = str(decision.get("reason") or "")
-        if not fallback or not decision.get("allow"):
-            first.attempts = attempts
-            first.fallback_allowed = False
-            first.fallback_reason = reason
-            raise
+    result = None
+    success_index = 0
+    last_reason = ""
+    for attempt_index, attempt_model in enumerate(model_attempts):
+        attempt_effort = (primary_effort if attempt_index == 0
+                          else effort_for_model(attempt_model))
         try:
-            result = _attempt(fallback, prompt, mode=resolved_mode,
+            result = _attempt(attempt_model, prompt, mode=resolved_mode,
                               images=images, timeout=timeout,
                               transport=transport, api_key=api_key,
                               base_url=base_url, instructions=instructions,
                               max_output_tokens=max_output_tokens,
-                              effort=effort_for_model(fallback),
+                              effort=attempt_effort,
                               expected_criteria=expected_criteria,
                               problem_type=resolved_problem_type,
                               needs_comparison=needs_comparison,
                               journal_hook=journal_hook)
-        except CognitionError as second:
-            attempts.append(_attempt_facts(second, fallback))
-            second.attempts = attempts
-            second.fallback_allowed = True
-            second.fallback_reason = reason
-            raise
-        result["fallback_used"] = True
-        result["fallback_reason"] = reason
-    else:
-        result["fallback_used"] = False
-        result["fallback_reason"] = ""
+        except CognitionError as exc:
+            decision = fallback_decision(exc)
+            reason = str(decision.get("reason") or "")
+            facts = _attempt_facts(
+                exc, attempt_model, attempt_index=attempt_index + 1,
+                fallback_tier=attempt_index, reasoning_effort=attempt_effort,
+                fallback_reason=last_reason,
+                fallback_decision_facts={"allow": bool(decision.get("allow")),
+                                         "reason": reason})
+            attempts.append(facts)
+            has_next = attempt_index + 1 < len(model_attempts)
+            if not has_next or not decision.get("allow"):
+                exc.attempts = attempts
+                exc.fallback_allowed = bool(attempt_index > 0)
+                exc.fallback_reason = reason
+                exc.fallback_tier = attempt_index
+                raise
+            last_reason = reason
+            continue
+        success_index = attempt_index
+        break
+    fallback_used = success_index > 0
+    result["fallback_used"] = fallback_used
+    result["fallback_reason"] = last_reason if fallback_used else ""
+    result["fallback_tier"] = success_index
+    result["fallback_model"] = result["model"] if fallback_used else ""
     result["materials_sha256"] = hashlib.sha256(
         materials.encode("utf-8")).hexdigest()
     attempts.append({
+        "attempt_index": success_index + 1,
+        "fallback_tier": success_index,
         "model": result["model"],
+        "model_alias": str(result.get("model_alias") or ""),
         "ok": True,
         "response_id": result["response_id"],
         "latency_ms": result["latency_ms"],
@@ -6559,10 +6610,16 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
         "reply_sha256": str(result.get("reply_sha256") or ""),
         "reply_source": str(result.get("reply_source") or ""),
         "reply_chars": len(str(result.get("reply_text") or "")),
+        "reasoning_effort": str(result.get("reasoning_effort") or ""),
+        "fallback_reason": str(result.get("fallback_reason") or ""),
         "reasoning_config": result.get("reasoning_config"),
     })
     result["requested_model"] = requested
+    result["requested_effort"] = effort_for_model(requested)
     result["actual_model"] = str(result.get("model_resolved") or "")
+    result["model_attempt_order"] = [str(item.get("model") or "")
+                                    for item in attempts]
+    result["configured_fallback_models"] = list(fallback_chain)
     result["ok"] = True
     result["attempts"] = attempts
     result["attempts_count"] = len(attempts)
@@ -6752,17 +6809,20 @@ def _version_tuple(value: str) -> tuple[int, ...]:
 
 
 # 主模型切换点：记录按自身 `copilot_version` 选择“当时的主模型”，历史记录不因
-# 默认模型升级而被判成非主模型；版本缺失时口径未知，两种已登记主模型都接受。
+# 默认模型升级而被判成非主模型；版本缺失时口径未知，三种已登记主模型都接受。
 # 只做读取兼容，不产生新的有效裁定，也不放宽身份/兜底检查。
-PRIMARY_MODEL_HISTORY = (((11, 8, 0), DEFAULT_MODEL),)
+PRIMARY_MODEL_HISTORY = (
+    ((12, 1, 0), DEFAULT_MODEL),
+    ((11, 8, 0), ASTRA_MODEL),
+)
 
 
 def record_expected_effort(record: dict, model: str) -> str:
     """按记录版本与模型判定应有的推理强度；历史记录保持 high 不改写。
 
-    V11.18.0 起主模型 Astra 为 medium、授权备用 sol 保持 high；更早记录（以及
-    没有版本且请求指纹未含 reasoning_effort 的旧记录）主/备均为 high。
-    未知/未授权模型返回空串，由模型身份与主模型检查报错。
+    V11.18.0 起 Astra 系列（含主模型别名）为 medium、授权备用 sol 保持 high；
+    更早记录（以及没有版本且请求指纹未含 reasoning_effort 的旧记录）主/备均为
+    high。未知/未授权模型返回空串，由模型身份与主模型检查报错。
     """
     parsed = _version_tuple(record.get("copilot_version"))
     if parsed and parsed < EFFORT_CHANGE_VERSION:
@@ -6791,25 +6851,48 @@ def primary_model_for_version(value: object) -> str:
 
 
 def primary_model_problems(record: dict, requested: str) -> list[str]:
-    """主模型检查：按记录版本判定，版本缺失时接受两种已登记主模型。"""
+    """主模型检查：按记录版本判定，版本缺失时接受已登记主模型。"""
     if not requested:
         return []
     expected = primary_model_for_version(record.get("copilot_version"))
-    known_primary = {DEFAULT_MODEL, LEGACY_PRIMARY_MODEL}
+    known_primary = {DEFAULT_MODEL, ASTRA_MODEL, LEGACY_PRIMARY_MODEL}
     if expected:
         return [] if requested == expected else ["model-not-primary"]
     return [] if requested in known_primary else ["model-not-primary"]
 
 
+def _route_version(value: object) -> tuple[int, ...]:
+    if isinstance(value, tuple):
+        return value
+    return _version_tuple(str(value or ""))
+
+
+def authorized_fallback_models(requested: str,
+                               record_version: object = "") -> tuple[str, ...]:
+    """该请求在记录版本下允许的有序备用链（不含主模型）；不适用返回空元组。"""
+    req = _text(requested)
+    parsed = _route_version(record_version)
+    if req == DEFAULT_MODEL:
+        if parsed and parsed < (12, 1, 0):
+            return ()
+        return tuple(FALLBACK_MODELS)
+    if req == ASTRA_MODEL:
+        if parsed and parsed >= (12, 1, 0):
+            return ()
+        return (LEGACY_PRIMARY_MODEL,)
+    return ()
+
+
 def authorized_model_identity(requested: str, actual: str,
                               fallback_used: object,
-                              attempts: list | None = None) -> tuple[bool, list[str]]:
-    """授权主模型/备用模型的身份判定（V11.14.0）。
+                              attempts: list | None = None, *,
+                              record_version: object = "") -> tuple[bool, list[str]]:
+    """授权主模型/备用模型的身份判定（V12.1.0 三级路由）。
 
-    fallback 是正常容灾路径，不再把 ``requested != actual`` 直接判成身份无效：
-    只有请求与实际上游回显一致地表示「授权主模型」或「授权主模型经可归因故障
-    由授权备用模型接管」，且尝试序列与该结论一致时，身份才算核实通过。
-    其它模型、未知 fallback 标志或冒充主模型的尝试一律失败关闭。
+    fallback 是正常容灾路径：请求名与上游回显允许严格白名单别名（主模型
+    `gpt-6.3-astra-medium` 回显 canonical `gpt-6.3-astra`）；备用接管只接受
+    记录版本对应的有序备用链前缀，且尝试序列、成功行模型与回显必须一致。
+    其它模型、未知 fallback 标志、越级/乱序/冒充主模型的尝试一律失败关闭。
     """
     req = _text(requested)
     act = _text(actual)
@@ -6820,34 +6903,50 @@ def authorized_model_identity(requested: str, actual: str,
         problems.append(f"model-identity-unauthorized:{act}")
     if not isinstance(fallback_used, bool):
         return False, problems + ["fallback-flag-invalid"]
+    rows = [item for item in attempts or [] if isinstance(item, dict)]
     if fallback_used:
-        if req != DEFAULT_MODEL or act != FALLBACK_MODEL:
-            problems.append(
-                f"fallback-model-mismatch:{req}->{act}")
-        rows = [item for item in attempts or [] if isinstance(item, dict)]
+        chain = authorized_fallback_models(req, record_version)
+        allowed_actual = {echo for model in chain
+                          for echo in allowed_response_models(model)}
+        if act not in allowed_actual:
+            problems.append(f"fallback-model-mismatch:{req}->{act}")
         if rows:
             ok_rows = [item for item in rows if item.get("ok") is True]
-            if not any(
-                    _text(item.get("model")) == act == FALLBACK_MODEL
-                    and _text(item.get("model_resolved")) == act
-                    for item in ok_rows):
+            sequence = [_text(item.get("model")) for item in rows]
+            success_model = ""
+            if len(ok_rows) != 1:
                 problems.append("fallback-attempt-not-verified")
+            else:
+                ok = ok_rows[0]
+                ok_model = _text(ok.get("model"))
+                ok_echo = _text(ok.get("model_resolved"))
+                if (ok_model not in chain or ok_echo != act
+                        or ok_echo not in allowed_response_models(ok_model)):
+                    problems.append("fallback-attempt-not-verified")
+                else:
+                    success_model = ok_model
             if not any(_text(item.get("model")) == req
                        and item.get("ok") is False for item in rows):
                 problems.append("fallback-primary-attempt-missing")
+            if success_model and chain:
+                expected = [req] + list(
+                    chain[:chain.index(success_model) + 1])
+                if sequence != expected:
+                    problems.append("fallback-attempt-sequence-mismatch")
+        elif _route_version(record_version) >= (12, 1, 0):
+            problems.append("fallback-attempt-missing")
     else:
-        if req != act:
+        if act not in allowed_response_models(req):
             problems.append(f"model-identity-mismatch:{req}!={act}")
-        rows = [item for item in attempts or [] if isinstance(item, dict)]
         if rows:
             ok_rows = [item for item in rows if item.get("ok") is True]
             if ok_rows and not all(
                     _text(item.get("model")) == req
                     and _text(item.get("model_resolved")) == act
+                    and act in allowed_response_models(req)
                     for item in ok_rows):
                 problems.append("attempt-model-echo-mismatch")
     return not problems, problems
-
 
 def _record_is_typed(record: dict) -> bool:
     """记录是否属于类型化契约（v11.3.0 起）。
@@ -6914,13 +7013,13 @@ def consult_result_validity(record: object) -> dict:
             problems.append("response-invalid")
             reasons.append("响应无效")
         authorized, identity_problems = authorized_model_identity(
-            requested, actual, fallback_value, attempts)
+            requested, actual, fallback_value, attempts,
+            record_version=record.get("copilot_version"))
         if not authorized:
             problems.extend(identity_problems or ["identity-not-authorized"])
             reasons.append("模型身份或授权备用校验失败")
         if fallback_value is True and not (
-                requested == DEFAULT_MODEL and actual == FALLBACK_MODEL
-                and authorized
+                authorized
                 and record.get("identity_valid") is True
                 and record.get("response_valid") is True):
             problems.append("fallback-not-authorized")
@@ -6996,7 +7095,6 @@ def consult_result_validity(record: object) -> dict:
         "problems": problems,
         "authorized_fallback_success": bool(
             valid and fallback_value is True and authorized
-            and requested == DEFAULT_MODEL and actual == FALLBACK_MODEL
             and record.get("identity_valid") is True
             and record.get("response_valid") is True),
     })
@@ -7043,7 +7141,8 @@ def record_problem(record: dict, *, candidate: dict | None = None,
             problems.append("model-identity-missing")
         elif isinstance(fallback_value, bool):
             identity_authorized, identity_problems = authorized_model_identity(
-                requested, actual, fallback_value, attempts_rows)
+                requested, actual, fallback_value, attempts_rows,
+                record_version=record.get("copilot_version"))
             problems.extend(identity_problems)
     else:
         if not requested or not actual:

@@ -9,6 +9,61 @@
 > 仍没有 `--model` 开关。历史段落里的旧名只作事实与审计记录，不代表当前角色、模型、命令或
 > 默认配置。
 
+## v12.1.0 现场（2026-12-16，默认模型切换与有序三级故障回退）
+
+- **状态**：工程 PASS（本地验证）。源码、文档、测试、baseline 与官方运行时已一致同步到
+  `12.1.0`；未 COMMIT/PUSH/PR/MERGE/RELEASE/DEPLOY，未修改 CPA/OAuth/账号池/全局模型路由，
+  未修改其他 Skill 或用户级全局规范。等待 Git 交付授权。
+- **模型路由（所有 CONSULT / CHALLENGE / REVIEW 正式路径）**：
+  `gpt-6.3-astra-medium`（`reasoning.effort=medium`）→ `gpt-6.3-astra`（`medium`）→
+  `gpt-6.2-sol`（`high`）。仅可归因模型级/传输级故障按序回退，每级最多一次、成功即停；
+  业务 PARTIAL/证据不足/评审不通过等有效结果与不可回退错误不触发回退；回退不绕过身份、
+  参数、候选绑定/冻结等安全约束。两级备用均为正式授权来源，成功且核实通过的结果有效。
+- **CPA 真实调用及别名核验**：
+  - 最终候选正式默认调用（`consult`），记录
+    `.copilot-sol/verify-v12.1.0/final-default-route.json`（历史先行取证记录为
+    `consult-default-route.json`，最终候选重验前已保留）：
+    `requested_model=gpt-6.3-astra-medium`、上游回显 `actual_model=gpt-6.3-astra`（CPA 已确认
+    的严格白名单 canonical 别名）、`requested_effort=medium`、`reasoning_effort=medium`、
+    `reasoning_evidence.level=request+echo` 且回显一致、`fallback_used=false`、
+    `fallback_tier=0`、`attempts_count=1`、`model_attempt_order=["gpt-6.3-astra-medium"]`、
+    `identity_valid=true`、`response_valid=true`，`response_id=resp_073019972a78cdf9016b22715afc4087d296805af7ef1b65fc`；
+    未调用任何备用模型。`verify` 结果 `valid=true`、`problems=[]`。
+  - 隔离故障注入验证（仅由受控进程在发送前对指定前序模型抛模拟 `client_timeout`，
+    真实传输层调用当前备用；未破坏 CPA、未制造账号异常）：第一备用记录
+    `.copilot-sol/verify-v12.1.0/final-inject-tier1-real-astra.json`，
+    `model_attempt_order=["gpt-6.3-astra-medium","gpt-6.3-astra"]`、`fallback_tier=1`、
+    `actual_model=gpt-6.3-astra`、effort `medium`、
+    `response_id=resp_06cd4c9ed0340a48016b22715e444487d0beef288c4a949fa5`；第二备用记录
+    `.copilot-sol/verify-v12.1.0/final-inject-tier2-real-sol.json`，
+    `model_attempt_order=["gpt-6.3-astra-medium","gpt-6.3-astra","gpt-6.2-sol"]`、
+    `fallback_tier=2`、`actual_model=gpt-6.2-sol`、effort `high`、
+    `response_id=resp_0909ff567174006a016b22716237b487d08d2803a807042856`。两条记录
+    `identity_valid=true`、`response_valid=true`、`record_problem=[]`，CLI `verify` 均
+    `valid=true`、`problems=[]`；两级的模拟前序失败与真实备用调用已在记录的
+    `verification_classification` 中明确区分。
+  - 现场核实：`GET /v1/models` 与真实直接探针确认三者可用；CPA 配置中
+    `gpt-6.3-astra-medium` 是 `gpt-6.3-astra` 的 alias 且 payload override 固定
+    `reasoning.effort=medium`。`gpt-6.3-astra-medium` 与 `gpt-6.3-astra` 共用同一上游模型与
+    故障域；`gpt-6.2-sol` 是不同上游模型但仍共用本机 CPA/Provider/OAuth 账号池，传输/CPA/
+    账号冷却等故障共享，仅模型级容量/限流故障可能不同。
+- **其余验收覆盖**：全失败不循环与失败记录（C5）、正常 PARTIAL/证据不足及认证/额度/4xx/
+  解析失败不回退（C6）、越序/缺 attempts/错误版本回退身份拒绝、历史 v12.0 路线与指纹不复用
+  （C7）、回退不绕过候选绑定与推理强度校验均由 `test_sol_call.py` /
+  `test_sol_cli.py` 定向与全量单元测试覆盖；故障注入证据与真实上游证据分列。
+- **测试与同步**：`python3 -m compileall -q scripts` 通过；全量
+  `python3 -B -m unittest discover -s tests -p 'test_*.py'` **664 tests OK**。版本 `12.1.0`；
+  官方运行时 `~/.zcode/skills/copilot` 升级前已备份到
+  `~/.zcode/backups/copilot-v12.0.0-20261216T110631-before-v12.1.0`；
+  `sync_runtime --apply --allow-dirty` 写入 4 个变更分发文件（`SKILL.md`、
+  `references/runtime.md`、`scripts/copilot_sol.py`、`scripts/sol_call.py`），运行时版本
+  `12.1.0`，缺失 0、不同 0（4 个运行时非分发多出文件保留未动），`--baseline` 写入 13 个
+  跟踪分发文件摘要，`--verify-baseline` 通过；运行时 `doctor` 输出默认模型/两级备用/
+  effort/严格别名与历史路由均与源码一致。
+- **未验证 / 残余限制**：未对真实 CPA 制造上游故障来验证真实故障转移（按任务约束仅做隔离
+  故障注入；真实备用模型可调用性已由上述真实上游调用证实）；未测试或改动 CPA 账号池内部
+  状态；未在新 GUI 会话中重新加载 Skill；未 COMMIT/PUSH。
+
 ## v12.0.0 现场（2026-12-16，现场问题解决与持续认知协作重构）
 
 - 最终工程状态（2026-12-16 状态纠正）：**PASS（本地工程验收）**。原任务强制条件由本地实现、

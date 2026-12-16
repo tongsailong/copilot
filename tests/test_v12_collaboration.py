@@ -583,13 +583,15 @@ class ValidityRegressionTests(unittest.TestCase):
                       SC.consult_result_validity(tampered)["problems"])
         # 完整链路生成的授权备用成功接管仍是有效结果，并明确标注来源。
         def fallback_transport(url, key, body, timeout):
+            model = ("gpt-other" if body.get("model") == SC.DEFAULT_MODEL
+                     else SC.FALLBACK_MODELS[0])
             return _transport(consult_json(),
-                              model=SC.FALLBACK_MODEL)(url, key, body, timeout)
+                              model=model)(url, key, body, timeout)
         fallback = SC.run_consult(
             "## 本次问题\n下一步怎么走？\n",
             api_key="test", transport=fallback_transport)
         self.assertEqual(fallback["requested_model"], SC.DEFAULT_MODEL)
-        self.assertEqual(fallback["actual_model"], SC.FALLBACK_MODEL)
+        self.assertEqual(fallback["actual_model"], SC.FALLBACK_MODELS[0])
         self.assertTrue(fallback["fallback_used"])
         self.assertEqual(SC.record_problem(fallback), [])
         status = SC.consult_result_validity(fallback)
@@ -601,12 +603,19 @@ class ValidityRegressionTests(unittest.TestCase):
         # 完整的历史（<11.14）无 response_valid 主模型记录保持兼容有效。
         legacy = copy.deepcopy(record)
         legacy["copilot_version"] = "11.13.0"
+        legacy["requested_model"] = SC.ASTRA_MODEL
+        legacy["actual_model"] = SC.ASTRA_MODEL
+        for item in legacy.get("attempts") or []:
+            if isinstance(item, dict):
+                item["model"] = SC.ASTRA_MODEL
+                item["model_resolved"] = SC.ASTRA_MODEL
         legacy["reasoning_effort"] = "high"
         legacy.pop("response_valid", None)
         legacy.pop("reasoning_evidence", None)
         legacy.pop("model_identity", None)
         legacy["reasoning_resolved"] = {"effort": "high", "mode": "standard"}
         inputs = dict(legacy["request_inputs"])
+        inputs["model"] = SC.ASTRA_MODEL
         inputs.pop("reasoning_effort", None)
         legacy["request_inputs"] = inputs
         legacy["request_key"] = SC.request_key_from_inputs(inputs)

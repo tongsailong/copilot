@@ -369,22 +369,34 @@ class PayloadTests(unittest.TestCase):
         self.assertEqual(SC.validate_effort("medium"), "medium")
         self.assertEqual(SC.validate_effort(" MEDIUM "), "medium")
         self.assertEqual(SC.effort_for_model(SC.DEFAULT_MODEL), "medium")
-        self.assertEqual(SC.effort_for_model(SC.FALLBACK_MODEL), "high")
-        self.assertEqual(SC.validate_effort("high", model=SC.FALLBACK_MODEL),
+        self.assertEqual(SC.effort_for_model(SC.ASTRA_MODEL), "medium")
+        self.assertEqual(SC.effort_for_model(SC.FALLBACK_MODELS[0]), "medium")
+        self.assertEqual(SC.effort_for_model(SC.LEGACY_PRIMARY_MODEL), "high")
+        self.assertEqual(SC.effort_for_model(SC.FALLBACK_MODELS[1]), "high")
+        self.assertEqual(SC.validate_effort("high",
+                                           model=SC.LEGACY_PRIMARY_MODEL),
                          "high")
         with self.assertRaises(SC.CognitionUsageError):
-            SC.validate_effort("medium", model=SC.FALLBACK_MODEL)
+            SC.validate_effort("medium", model=SC.LEGACY_PRIMARY_MODEL)
 
     def test_model_registry(self):
-        self.assertEqual(SC.DEFAULT_MODEL, "gpt-6.3-astra")
-        self.assertEqual(SC.FALLBACK_MODEL, "gpt-6.2-sol")
-        self.assertEqual(SC.resolve_model(""), "gpt-6.3-astra")
+        self.assertEqual(SC.DEFAULT_MODEL, "gpt-6.3-astra-medium")
+        self.assertEqual(SC.ASTRA_MODEL, "gpt-6.3-astra")
+        self.assertEqual(SC.FALLBACK_MODELS,
+                         ("gpt-6.3-astra", "gpt-6.2-sol"))
+        self.assertEqual(SC.MAX_MODEL_ATTEMPTS, 3)
+        self.assertEqual(SC.resolve_model(""), "gpt-6.3-astra-medium")
+        self.assertEqual(SC.resolve_model("gpt-6.3-astra"), "gpt-6.3-astra")
         self.assertEqual(SC.resolve_model("gpt-6.2-sol"), "gpt-6.2-sol")
         with self.assertRaises(SC.CognitionUsageError):
             SC.resolve_model("gpt-6.2-astra")
         with self.assertRaises(SC.CognitionUsageError):
             SC.resolve_model("gpt-5")
-        self.assertEqual(SC.primary_model_identity(), "gpt-6.3-astra")
+        self.assertEqual(SC.primary_model_identity(), "gpt-6.3-astra-medium")
+        self.assertEqual(SC.allowed_response_models(SC.DEFAULT_MODEL),
+                         ("gpt-6.3-astra-medium", "gpt-6.3-astra"))
+        self.assertEqual(SC.allowed_response_models(SC.ASTRA_MODEL),
+                         ("gpt-6.3-astra",))
 
     def test_local_route_only(self):
         self.assertTrue(SC._is_local_cpa_url("http://127.0.0.1:8317/v1"))
@@ -771,7 +783,10 @@ class FallbackDecisionTests(unittest.TestCase):
 
     def test_explicit_fallback_model_does_not_fall_back(self):
         self.assertEqual(SC.fallback_model("gpt-6.2-sol"), "")
-        self.assertEqual(SC.fallback_model(""), "gpt-6.2-sol")
+        self.assertEqual(SC.fallback_model(""), SC.FALLBACK_MODELS[0])
+        self.assertEqual(SC.fallback_models(""), SC.FALLBACK_MODELS)
+        self.assertEqual(SC.fallback_models("gpt-6.3-astra"), ())
+        self.assertEqual(SC.fallback_models("gpt-6.2-sol"), ())
 
     def test_fallback_can_be_disabled(self):
         os.environ["COPILOT_SOL_FALLBACK"] = "off"
@@ -807,7 +822,7 @@ class TransportContractTests(unittest.TestCase):
         def transport(url, key, body, timeout):
             if body["model"] == SC.DEFAULT_MODEL:
                 return response(text, model="gpt-other")
-            return response(text, model=SC.FALLBACK_MODEL, effort="high")
+            return response(text, model=SC.FALLBACK_MODELS[0], effort="medium")
 
         result = SC.run_consult("材料", question="如何修？", api_key="test", transport=transport)
         first = result["attempts"][0]
@@ -842,7 +857,7 @@ class TransportContractTests(unittest.TestCase):
         def transport(url, key, body, timeout):
             if body["model"] == SC.DEFAULT_MODEL:
                 return response(text, model="gpt-other")
-            return response(text, model=SC.FALLBACK_MODEL, effort="high")
+            return response(text, model=SC.FALLBACK_MODELS[0], effort="medium")
 
         result = SC.run_consult("材料", question="如何修？", api_key="test", transport=transport)
         self.assertTrue(result["fallback_used"])
@@ -860,7 +875,7 @@ class TransportContractTests(unittest.TestCase):
         def transport(url, key, body, timeout):
             if body.get("model") == SC.DEFAULT_MODEL:
                 return response(text, model="gpt-other")
-            return response(text, model=SC.FALLBACK_MODEL, effort="high")
+            return response(text, model=SC.FALLBACK_MODELS[0], effort="medium")
 
         record = SC.run_review(
             REVIEW_MATERIALS, candidate={"candidate_sha256": "abc123"},
@@ -876,8 +891,12 @@ class TransportContractTests(unittest.TestCase):
         self.assertEqual(record["model_identity"]["response_valid"], True)
 
     def test_authorized_model_identity_rules(self):
+        # 主模型别名回显 canonical 名是合法成功，不需要回退。
         ok, problems = SC.authorized_model_identity(
-            SC.DEFAULT_MODEL, SC.FALLBACK_MODEL, False, [])
+            SC.DEFAULT_MODEL, SC.ASTRA_MODEL, False, [])
+        self.assertTrue(ok, problems)
+        ok, problems = SC.authorized_model_identity(
+            SC.DEFAULT_MODEL, SC.FALLBACK_MODELS[1], False, [])
         self.assertFalse(ok)
         self.assertTrue(any("model-identity-mismatch" in p for p in problems))
         ok, problems = SC.authorized_model_identity(
@@ -885,17 +904,17 @@ class TransportContractTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(any("unauthorized" in p for p in problems))
         ok, problems = SC.authorized_model_identity(
-            SC.DEFAULT_MODEL, SC.FALLBACK_MODEL, True,
+            SC.DEFAULT_MODEL, SC.FALLBACK_MODELS[0], True,
             [{"model": SC.DEFAULT_MODEL, "ok": False},
-             {"model": SC.FALLBACK_MODEL, "ok": True,
-              "model_resolved": SC.FALLBACK_MODEL}])
+             {"model": SC.FALLBACK_MODELS[0], "ok": True,
+              "model_resolved": SC.FALLBACK_MODELS[0]}])
         self.assertTrue(ok, problems)
         ok, problems = SC.authorized_model_identity(
-            SC.DEFAULT_MODEL, SC.FALLBACK_MODEL, True,
+            SC.DEFAULT_MODEL, SC.FALLBACK_MODELS[0], True,
             [{"model": SC.DEFAULT_MODEL, "ok": True,
-              "model_resolved": SC.DEFAULT_MODEL},
-             {"model": SC.FALLBACK_MODEL, "ok": True,
-              "model_resolved": SC.FALLBACK_MODEL}])
+              "model_resolved": SC.ASTRA_MODEL},
+             {"model": SC.FALLBACK_MODELS[0], "ok": True,
+              "model_resolved": SC.FALLBACK_MODELS[0]}])
         self.assertFalse(ok)
         self.assertIn("fallback-primary-attempt-missing", problems)
 
@@ -926,7 +945,7 @@ class TransportContractTests(unittest.TestCase):
                 raise SC.CognitionTimeoutError("cognition_timeout", "timeout",
                                                error_class="client_timeout")
             self.assertEqual(body["model"], SC.FALLBACK_MODEL)
-            return response(text, model=SC.FALLBACK_MODEL, effort="high")
+            return response(text, model=SC.FALLBACK_MODELS[0], effort="medium")
 
         result = SC.run_consult("材料", question="如何修？", api_key="test", transport=transport)
         self.assertEqual(calls["n"], 2)
@@ -936,14 +955,18 @@ class TransportContractTests(unittest.TestCase):
         self.assertFalse(result["ruling_valid"])  # CONSULT 没有裁定
         self.assertEqual(len(result["attempts"]), 2)
 
-    def test_no_third_attempt(self):
+    def test_all_three_attempts_then_stop(self):
+        seen = []
+
         def transport(url, key, body, timeout):
+            seen.append(body["model"])
             raise SC.CognitionTimeoutError("cognition_timeout", "timeout",
                                            error_class="client_timeout")
 
         with self.assertRaises(SC.CognitionTimeoutError) as ctx:
             SC.run_consult("材料", question="如何修？", api_key="test", transport=transport)
-        self.assertEqual(len(ctx.exception.attempts), 2)
+        self.assertEqual(seen, list((SC.DEFAULT_MODEL,) + SC.FALLBACK_MODELS))
+        self.assertEqual(len(ctx.exception.attempts), 3)
         self.assertEqual(ctx.exception.code, "cognition_timeout")
 
 
@@ -1234,6 +1257,17 @@ class RecordProblemTests(unittest.TestCase):
         """V11.18.0 前的 Astra high 记录保持真实可复核，不得被要求改成 medium。"""
         record = as_legacy_effort(self._record())
         record["copilot_version"] = "11.17.3"
+        record["requested_model"] = SC.ASTRA_MODEL
+        record["actual_model"] = SC.ASTRA_MODEL
+        record["request_inputs"]["model"] = SC.ASTRA_MODEL
+        record["request_key"] = SC.request_key_from_inputs(
+            record["request_inputs"])
+        record["model_identity"]["requested_model"] = SC.ASTRA_MODEL
+        record["model_identity"]["actual_model"] = SC.ASTRA_MODEL
+        for item in record.get("attempts") or []:
+            if isinstance(item, dict):
+                item["model"] = SC.ASTRA_MODEL
+                item["model_resolved"] = SC.ASTRA_MODEL
         self.assertEqual(SC.record_problem(record), [])
         self.assertTrue(record["ruling_valid"])
         # 同一份现代记录若把版本改成新版本但保留 high，则失败关闭。
@@ -1898,18 +1932,20 @@ class ReasoningConfigTests(unittest.TestCase):
 
         def transport(url, key, body, timeout):
             seen.append(json.loads(json.dumps(body)))
-            if body["model"] == SC.DEFAULT_MODEL:
+            if body["model"] in (SC.DEFAULT_MODEL, SC.ASTRA_MODEL):
                 return response(text, model="gpt-other")
-            return response(text, model=SC.FALLBACK_MODEL, effort="high")
+            return response(text, model=SC.LEGACY_PRIMARY_MODEL, effort="high")
 
         result = SC.run_consult("材料", question="如何修？", api_key="test",
                                 transport=transport)
         self.assertTrue(result["fallback_used"])
-        self.assertEqual(len(seen), 2)
+        self.assertEqual(len(seen), 3)
         self.assertEqual(seen[0]["model"], SC.DEFAULT_MODEL)
         self.assertEqual(seen[0]["reasoning"], {"effort": "medium"})
-        self.assertEqual(seen[1]["model"], SC.FALLBACK_MODEL)
-        self.assertEqual(seen[1]["reasoning"], {"effort": "high"})
+        self.assertEqual(seen[1]["model"], SC.ASTRA_MODEL)
+        self.assertEqual(seen[1]["reasoning"], {"effort": "medium"})
+        self.assertEqual(seen[2]["model"], SC.LEGACY_PRIMARY_MODEL)
+        self.assertEqual(seen[2]["reasoning"], {"effort": "high"})
         for body in seen:
             self.assertNotIn("reasoning_effort", body)
         self.assertEqual(result["reasoning_config"]["serialized_effort"],
@@ -1918,10 +1954,16 @@ class ReasoningConfigTests(unittest.TestCase):
         self.assertEqual(result["reasoning_effort"], "high")
         self.assertEqual(result["attempts"][0]["reasoning_config"][
             "serialized_effort"], "medium")
-        # V11.14.0：授权备用模型结果有效，且仍如实标明 fallback。
+        self.assertEqual(result["attempts"][1]["reasoning_config"][
+            "serialized_effort"], "medium")
+        # 授权备用模型结果有效，且仍如实标明 fallback 与回退层级。
         self.assertTrue(result["identity_valid"])
         self.assertTrue(result["response_valid"])
-        self.assertEqual(result["actual_model"], SC.FALLBACK_MODEL)
+        self.assertEqual(result["actual_model"], SC.LEGACY_PRIMARY_MODEL)
+        self.assertEqual(result["fallback_tier"], 2)
+        self.assertEqual(result["model_attempt_order"],
+                         [SC.DEFAULT_MODEL, SC.ASTRA_MODEL,
+                          SC.LEGACY_PRIMARY_MODEL])
         self.assertEqual(SC.record_problem(result), [])
         self.assertEqual(result["request_inputs"]["reasoning_effort"], "medium")
 
@@ -1931,7 +1973,7 @@ class ReasoningConfigTests(unittest.TestCase):
         def transport(url, key, body, timeout):
             if body["model"] == SC.DEFAULT_MODEL:
                 return response(text, model="gpt-other")
-            return response(text, model=SC.FALLBACK_MODEL, effort="high")
+            return response(text, model=SC.FALLBACK_MODELS[0], effort="medium")
 
         result = SC.run_consult("材料", question="如何修？", api_key="test",
                                 transport=transport)
@@ -1948,6 +1990,371 @@ class ReasoningConfigTests(unittest.TestCase):
         self.assertEqual(len(config["request_sha256"]), 64)
         self.assertNotEqual(config["request_sha256"],
                             result["request_sha256"])
+
+
+class ThreeTierRoutingTests(unittest.TestCase):
+    """V12.1.0：默认主模型别名、有序三级回退与不误回退的回归契约。"""
+
+    def _consult_text(self):
+        return json.dumps(CONSULT_OK, ensure_ascii=False)
+
+    def test_c1_c2_default_primary_uses_alias_identity_and_no_fallback(self):
+        text = self._consult_text()
+        seen = []
+
+        def transport(url, key, body, timeout):
+            seen.append(json.loads(json.dumps(body)))
+            return response(text, model=SC.ASTRA_MODEL, effort="medium")
+
+        result = SC.run_consult("材料", question="如何修？", api_key="test",
+                                transport=transport)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["model"], "gpt-6.3-astra-medium")
+        self.assertEqual(seen[0]["reasoning"], {"effort": "medium"})
+        self.assertFalse(result["fallback_used"])
+        self.assertEqual(result["requested_model"], "gpt-6.3-astra-medium")
+        self.assertEqual(result["actual_model"], "gpt-6.3-astra")
+        self.assertEqual(result["fallback_tier"], 0)
+        self.assertEqual(result["model_attempt_order"],
+                         ["gpt-6.3-astra-medium"])
+        self.assertEqual(result["attempts_count"], 1)
+        self.assertEqual(result["attempts"][0]["model"],
+                         "gpt-6.3-astra-medium")
+        self.assertEqual(result["attempts"][0]["model_resolved"],
+                         "gpt-6.3-astra")
+        self.assertEqual(result["attempts"][0]["reasoning_effort"], "medium")
+        self.assertTrue(result["identity_valid"])
+        self.assertTrue(result["response_valid"])
+        self.assertEqual(result["request_inputs"]["model"],
+                         "gpt-6.3-astra-medium")
+        self.assertEqual(result["request_inputs"]["reasoning_effort"], "medium")
+        self.assertEqual(SC.record_problem(result), [])
+
+    def test_c3_primary_fault_falls_back_to_gpt_6_3_astra_medium(self):
+        text = self._consult_text()
+        seen = []
+
+        def transport(url, key, body, timeout):
+            seen.append((body["model"], body["reasoning"]))
+            if body["model"] == SC.DEFAULT_MODEL:
+                raise SC.CognitionTimeoutError(
+                    "cognition_timeout", "timeout",
+                    error_class="client_timeout")
+            return response(text, model=SC.ASTRA_MODEL, effort="medium")
+
+        result = SC.run_consult("材料", question="如何修？", api_key="test",
+                                transport=transport)
+        self.assertEqual(seen, [(SC.DEFAULT_MODEL, {"effort": "medium"}),
+                                (SC.ASTRA_MODEL, {"effort": "medium"})])
+        self.assertTrue(result["fallback_used"])
+        self.assertEqual(result["fallback_tier"], 1)
+        self.assertEqual(result["fallback_model"], SC.ASTRA_MODEL)
+        self.assertEqual(result["model_attempt_order"],
+                         [SC.DEFAULT_MODEL, SC.ASTRA_MODEL])
+        self.assertEqual(result["actual_model"], SC.ASTRA_MODEL)
+        self.assertTrue(result["fallback_reason"].startswith("allowed:"))
+        first, second = result["attempts"]
+        self.assertFalse(first["ok"])
+        self.assertEqual(first["error"], "cognition_timeout")
+        self.assertEqual(first["reasoning_effort"], "medium")
+        self.assertEqual(first["fallback_tier"], 0)
+        self.assertEqual(first["fallback_decision"]["allow"], True)
+        self.assertTrue(second["ok"])
+        self.assertEqual(second["reasoning_effort"], "medium")
+        self.assertEqual(second["fallback_tier"], 1)
+        self.assertEqual(second["fallback_reason"], result["fallback_reason"])
+        self.assertTrue(result["identity_valid"])
+        self.assertTrue(result["response_valid"])
+        self.assertEqual(SC.record_problem(result), [])
+
+    def test_c4_two_faults_fall_back_to_gpt_6_2_sol_high(self):
+        text = json.dumps(REVIEW_OK, ensure_ascii=False)
+        seen = []
+
+        def transport(url, key, body, timeout):
+            seen.append((body["model"], body["reasoning"]))
+            if body["model"] in (SC.DEFAULT_MODEL, SC.ASTRA_MODEL):
+                raise SC.CognitionTimeoutError(
+                    "cognition_timeout", "timeout",
+                    error_class="client_timeout")
+            return response(text, model=SC.LEGACY_PRIMARY_MODEL, effort="high")
+
+        record = SC.run_review(
+            REVIEW_MATERIALS, candidate={"candidate_sha256": "abc123"},
+            criteria=[{"id": "C1", "text": "x"}], api_key="test",
+            transport=transport)
+        self.assertEqual(seen, [
+            (SC.DEFAULT_MODEL, {"effort": "medium"}),
+            (SC.ASTRA_MODEL, {"effort": "medium"}),
+            (SC.LEGACY_PRIMARY_MODEL, {"effort": "high"}),
+        ])
+        self.assertTrue(record["fallback_used"])
+        self.assertEqual(record["fallback_tier"], 2)
+        self.assertEqual(record["fallback_model"], SC.LEGACY_PRIMARY_MODEL)
+        self.assertEqual(record["model_attempt_order"],
+                         [SC.DEFAULT_MODEL, SC.ASTRA_MODEL,
+                          SC.LEGACY_PRIMARY_MODEL])
+        self.assertEqual(record["actual_model"], SC.LEGACY_PRIMARY_MODEL)
+        self.assertEqual(record["reasoning_effort"], "high")
+        self.assertEqual(record["attempts"][0]["reasoning_effort"], "medium")
+        self.assertEqual(record["attempts"][1]["reasoning_effort"], "medium")
+        self.assertEqual(record["attempts"][2]["reasoning_effort"], "high")
+        self.assertEqual([item["fallback_tier"] for item in record["attempts"]],
+                         [0, 1, 2])
+        self.assertEqual([item["ok"] for item in record["attempts"]],
+                         [False, False, True])
+        self.assertTrue(record["identity_valid"])
+        self.assertTrue(record["response_valid"])
+        self.assertTrue(record["ruling_valid"])
+        self.assertEqual(SC.record_problem(record), [])
+
+    def test_c5_all_fail_reports_failure_without_loop_or_false_success(self):
+        seen = []
+
+        def transport(url, key, body, timeout):
+            seen.append(body["model"])
+            raise SC.CognitionTimeoutError("cognition_timeout", "timeout",
+                                           error_class="client_timeout")
+
+        with self.assertRaises(SC.CognitionTimeoutError) as ctx:
+            SC.run_consult("材料", question="如何修？", api_key="test",
+                           transport=transport)
+        self.assertEqual(seen, [SC.DEFAULT_MODEL, SC.ASTRA_MODEL,
+                                SC.LEGACY_PRIMARY_MODEL])
+        attempts = ctx.exception.attempts
+        self.assertEqual([item["model"] for item in attempts], seen)
+        self.assertEqual([item["fallback_tier"] for item in attempts],
+                         [0, 1, 2])
+        self.assertTrue(all(item["ok"] is False for item in attempts))
+        self.assertEqual([item["reasoning_effort"] for item in attempts],
+                         ["medium", "medium", "high"])
+        self.assertTrue(ctx.exception.fallback_allowed)
+        self.assertEqual(ctx.exception.fallback_tier, 2)
+        self.assertEqual(ctx.exception.code, "cognition_timeout")
+
+    def test_c6_business_partial_and_evidence_gaps_never_fall_back(self):
+        seen = []
+        consult = json.dumps({
+            "schema": SC.CONSULT_SCHEMA,
+            "assessment": "现有证据不足以给出确定结论",
+            "evidence_gaps": ["缺少真实调用证据"],
+            "next_actions": ["先补真实调用证据"],
+        }, ensure_ascii=False)
+
+        def transport(url, key, body, timeout):
+            seen.append(body["model"])
+            return response(consult, model=SC.ASTRA_MODEL, effort="medium")
+
+        result = SC.run_consult("材料", question="能否下结论？", api_key="test",
+                                transport=transport)
+        self.assertEqual(seen, [SC.DEFAULT_MODEL])
+        self.assertFalse(result["fallback_used"])
+        self.assertEqual(SC.record_problem(result), [])
+
+        seen.clear()
+
+        def partial_transport(url, key, body, timeout):
+            seen.append(body["model"])
+            return response(json.dumps({**REVIEW_OK, "verdict": "partial",
+                                        "next_actions": ["补齐 C1"]},
+                                       ensure_ascii=False),
+                            model=SC.ASTRA_MODEL, effort="medium")
+
+        record = SC.run_review(
+            REVIEW_MATERIALS, candidate={"candidate_sha256": "abc123"},
+            criteria=[{"id": "C1", "text": "x"}], api_key="test",
+            transport=partial_transport)
+        self.assertEqual(seen, [SC.DEFAULT_MODEL])
+        self.assertFalse(record["fallback_used"])
+        self.assertEqual(record["verdict"], "partial")
+        self.assertEqual(record["attempts_count"], 1)
+
+    def test_c6_non_fallback_errors_do_not_trigger_fallback(self):
+        cases = [
+            (SC.CognitionAuthError("cognition_upstream_auth", "auth",
+                                   error_class=SC.UPSTREAM_AUTH),
+             SC.UPSTREAM_AUTH),
+            (SC.CognitionQuotaError(
+                "cognition_quota", "quota",
+                error_class=SC.UPSTREAM_RATE_LIMIT,
+                upstream_code="usage_limit_reached"),
+             SC.UPSTREAM_RATE_LIMIT),
+            (SC.CognitionUpstreamClientError(
+                "cognition_upstream_client_error", "bad request",
+                error_class=SC.UPSTREAM_CLIENT), SC.UPSTREAM_CLIENT),
+        ]
+        for exc, label in cases:
+            seen = []
+
+            def transport(url, key, body, timeout, _exc=exc):
+                seen.append(body["model"])
+                raise _exc
+
+            with self.subTest(label=label):
+                with self.assertRaises(type(exc)):
+                    SC.run_consult("材料", question="如何修？", api_key="test",
+                                   transport=transport)
+                self.assertEqual(seen, [SC.DEFAULT_MODEL])
+
+        # 回复质量问题/解析失败不是通道故障，同样不得换模型掩盖。
+        seen = []
+
+        def bad_reply_transport(url, key, body, timeout):
+            seen.append(body["model"])
+            return response("not-json-at-all", model=SC.ASTRA_MODEL,
+                            effort="medium")
+
+        with self.assertRaises(SC.CognitionResponseError):
+            SC.run_consult("材料", question="如何修？", api_key="test",
+                           transport=bad_reply_transport)
+        self.assertEqual(seen, [SC.DEFAULT_MODEL])
+
+    def test_c7_historical_v12_route_verifies_and_new_fingerprint_differs(self):
+        import copy
+        text = self._consult_text()
+        current = SC.run_consult(
+            "材料", question="如何修？", api_key="test",
+            transport=transport_for(text, model=SC.ASTRA_MODEL,
+                                    effort="medium"))
+        legacy = copy.deepcopy(current)
+        legacy["copilot_version"] = "12.0.0"
+        legacy["requested_model"] = SC.ASTRA_MODEL
+        legacy["actual_model"] = SC.ASTRA_MODEL
+        legacy["request_inputs"]["model"] = SC.ASTRA_MODEL
+        legacy["request_key"] = SC.request_key_from_inputs(
+            legacy["request_inputs"])
+        legacy["model_identity"]["requested_model"] = SC.ASTRA_MODEL
+        legacy["model_identity"]["actual_model"] = SC.ASTRA_MODEL
+        for item in legacy["attempts"]:
+            item["model"] = SC.ASTRA_MODEL
+            item["model_resolved"] = SC.ASTRA_MODEL
+        self.assertEqual(SC.record_problem(legacy), [])
+        self.assertTrue(SC.consult_result_validity(legacy)["valid"])
+        self.assertNotEqual(legacy["request_key"], current["request_key"])
+
+        # v12.0 的合法 old fallback（astra -> sol）继续可验证；新请求不会复用其指纹。
+        fallback_record = SC.run_consult(
+            "材料", question="如何修？", api_key="test",
+            transport=lambda url, key, body, timeout: (
+                (_ for _ in ()).throw(SC.CognitionTimeoutError(
+                    "cognition_timeout", "timeout",
+                    error_class="client_timeout"))
+                if body["model"] in (SC.DEFAULT_MODEL, SC.ASTRA_MODEL)
+                else response(text, model=SC.LEGACY_PRIMARY_MODEL,
+                              effort="high")))
+        self.assertTrue(fallback_record["fallback_used"])
+        old_fallback = copy.deepcopy(fallback_record)
+        old_fallback["copilot_version"] = "12.0.0"
+        old_fallback["requested_model"] = SC.ASTRA_MODEL
+        old_fallback["request_inputs"]["model"] = SC.ASTRA_MODEL
+        old_fallback["request_key"] = SC.request_key_from_inputs(
+            old_fallback["request_inputs"])
+        old_fallback["model_identity"]["requested_model"] = SC.ASTRA_MODEL
+        old_fallback["attempts"] = old_fallback["attempts"][1:]
+        old_fallback["attempts_count"] = 2
+        for item in old_fallback["attempts"]:
+            item["attempt_index"] = old_fallback["attempts"].index(item) + 1
+            item["fallback_tier"] = old_fallback["attempts"].index(item)
+        old_fallback["fallback_tier"] = 1
+        old_fallback["model_attempt_order"] = [SC.ASTRA_MODEL,
+                                              SC.LEGACY_PRIMARY_MODEL]
+        self.assertEqual(SC.record_problem(old_fallback), [])
+        self.assertTrue(SC.consult_result_validity(old_fallback)["valid"])
+        self.assertNotEqual(old_fallback["request_key"],
+                            current["request_key"])
+
+        # 历史版本记录不能把 V12.1 新默认模型冒充为当时主模型，也不能作为父记录复用。
+        forged = copy.deepcopy(current)
+        forged["copilot_version"] = "12.0.0"
+        self.assertIn("model-not-primary", SC.record_problem(forged))
+        self.assertFalse(SC.consult_result_validity(forged)["valid"])
+        with self.assertRaises(SC.CognitionUsageError):
+            SC.extract_prior_consult(forged)
+
+    def test_c7_fallback_identity_rejects_skipped_tier_missing_attempts_and_wrong_version(self):
+        # 越序：主模型失败后直接成功在第二备用，但缺少第一备用尝试证据。
+        ok, problems = SC.authorized_model_identity(
+            SC.DEFAULT_MODEL, SC.LEGACY_PRIMARY_MODEL, True,
+            [{"model": SC.DEFAULT_MODEL, "ok": False},
+             {"model": SC.LEGACY_PRIMARY_MODEL, "ok": True,
+              "model_resolved": SC.LEGACY_PRIMARY_MODEL}])
+        self.assertFalse(ok)
+        self.assertIn("fallback-attempt-sequence-mismatch", problems)
+
+        # v12.1+ fallback 记录缺少 attempts 不得判有效。
+        ok, problems = SC.authorized_model_identity(
+            SC.DEFAULT_MODEL, SC.ASTRA_MODEL, True, [],
+            record_version="12.1.0")
+        self.assertFalse(ok)
+        self.assertIn("fallback-attempt-missing", problems)
+
+        # v12.0 记录不能把新默认模型当作当时主模型，也不能使用两级回退链。
+        self.assertEqual(
+            SC.primary_model_problems({"copilot_version": "12.0.0"},
+                                      SC.DEFAULT_MODEL),
+            ["model-not-primary"])
+        ok, problems = SC.authorized_model_identity(
+            SC.DEFAULT_MODEL, SC.ASTRA_MODEL, True,
+            [{"model": SC.DEFAULT_MODEL, "ok": False},
+             {"model": SC.ASTRA_MODEL, "ok": True,
+              "model_resolved": SC.ASTRA_MODEL}],
+            record_version="12.0.0")
+        self.assertFalse(ok)
+        self.assertIn(
+            "fallback-model-mismatch:gpt-6.3-astra-medium->gpt-6.3-astra",
+            problems)
+
+        # v12.1+ 不允许把 gpt-6.3-astra 作为主模型走 sol 回退。
+        ok, problems = SC.authorized_model_identity(
+            SC.ASTRA_MODEL, SC.LEGACY_PRIMARY_MODEL, True,
+            [{"model": SC.ASTRA_MODEL, "ok": False},
+             {"model": SC.LEGACY_PRIMARY_MODEL, "ok": True,
+              "model_resolved": SC.LEGACY_PRIMARY_MODEL}],
+            record_version="12.1.0")
+        self.assertFalse(ok)
+        self.assertIn("fallback-model-mismatch:gpt-6.3-astra->gpt-6.2-sol",
+                      problems)
+
+    def test_c6_c4_review_candidate_binding_and_reasoning_guard_survive_fallback(self):
+        # 回退成功但候选回显不符仍必须失败，不能借换模型绕过候选绑定。
+        text = json.dumps({**REVIEW_OK, "candidate_sha256": "0" * 64},
+                          ensure_ascii=False)
+        seen = []
+
+        def transport(url, key, body, timeout):
+            seen.append((body["model"], body["reasoning"]))
+            if body["model"] == SC.DEFAULT_MODEL:
+                raise SC.CognitionTimeoutError(
+                    "cognition_timeout", "timeout",
+                    error_class="client_timeout")
+            return response(text, model=SC.ASTRA_MODEL, effort="medium")
+
+        with self.assertRaises(SC.CognitionResponseError):
+            SC.run_review(REVIEW_MATERIALS,
+                          candidate={"candidate_sha256": "abc123"},
+                          criteria=[{"id": "C1", "text": "x"}],
+                          api_key="test", transport=transport)
+        self.assertEqual(seen, [
+            (SC.DEFAULT_MODEL, {"effort": "medium"}),
+            (SC.ASTRA_MODEL, {"effort": "medium"}),
+        ])
+
+        # 回退到第一备用但上游回显 effort 不匹配，仍拒绝且不再继续回退。
+        seen.clear()
+
+        def wrong_effort(url, key, body, timeout):
+            seen.append(body["model"])
+            if body["model"] == SC.DEFAULT_MODEL:
+                raise SC.CognitionTimeoutError(
+                    "cognition_timeout", "timeout",
+                    error_class="client_timeout")
+            return response(self._consult_text(), model=SC.ASTRA_MODEL,
+                            effort="high")
+
+        with self.assertRaises(SC.CognitionReasoningError):
+            SC.run_consult("材料", question="如何修？", api_key="test",
+                           transport=wrong_effort)
+        self.assertEqual(seen, [SC.DEFAULT_MODEL, SC.ASTRA_MODEL])
 
 
 if __name__ == "__main__":
