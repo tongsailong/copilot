@@ -12,6 +12,13 @@ import sys
 import tempfile
 import unittest
 
+# 普通单测隔离：真实网络默认失败、凭据清除、HOME 指向临时目录。
+_TEST_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TEST_DIR not in sys.path:
+    sys.path.insert(0, _TEST_DIR)
+import _isolation_guard as _isolation  # noqa: E402
+_isolation.activate()
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__))), "scripts"))
 
@@ -156,6 +163,36 @@ class PriorConsultTests(unittest.TestCase):
         record = dict(PRIOR_RECORD, fallback_used=True)
         with self.assertRaises(SC.CognitionUsageError):
             SC.extract_prior_consult(record)
+
+    def test_accepts_authorized_fallback_record_with_response_valid(self):
+        record = dict(
+            PRIOR_RECORD,
+            fallback_used=True,
+            actual_model=SC.FALLBACK_MODEL,
+            identity_valid=True,
+            response_valid=True,
+            copilot_version="11.14.0",
+            attempts=[{"model": SC.DEFAULT_MODEL, "ok": False},
+                      {"model": SC.FALLBACK_MODEL, "ok": True,
+                       "model_resolved": SC.FALLBACK_MODEL}])
+        prior = SC.extract_prior_consult(record)
+        self.assertEqual(prior["actual_model"], SC.FALLBACK_MODEL)
+        self.assertEqual(prior["request_key"], "rk_prior")
+
+    def test_rejects_unauthorized_or_response_invalid_fallback(self):
+        base = dict(
+            PRIOR_RECORD, fallback_used=True,
+            actual_model=SC.FALLBACK_MODEL, identity_valid=True,
+            response_valid=True, copilot_version="11.14.0")
+        for overrides in (
+            {"actual_model": "gpt-unauthorized"},
+            {"response_valid": False},
+            {"identity_valid": False},
+        ):
+            record = dict(base, **overrides)
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(SC.CognitionUsageError):
+                    SC.extract_prior_consult(record)
 
     def test_rejects_identity_invalid_record(self):
         record = dict(PRIOR_RECORD, identity_valid=False)

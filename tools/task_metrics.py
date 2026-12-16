@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import os
 import platform
@@ -713,6 +714,697 @@ def render(report: dict, limit: int) -> str:
     return "\n".join(lines)
 
 
+# ── O11：Copilot 调用分层统计与 CPA 对账（只读；不改变调用行为） ───────────
+CALL_SCHEMA = "copilot-call-usage/v1"
+CALL_VERDICTS = ("partial", "pass", "blocked")
+CALL_NONFORMAL_SCOPES = ("validation", "test", "nonformal", "non_task")
+
+
+def _canonical_digest(value: object) -> str:
+    return hashlib.sha256(json.dumps(
+        value, ensure_ascii=False, sort_keys=True,
+        separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _parse_iso_utc(value: str | None) -> datetime | None:
+    """解析 ISO 时间并归一到 UTC；CPA 纳秒小数按微秒截断，不丢时区。"""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        text += "T00:00:00+00:00"
+    text = text.replace("Z", "+00:00")
+    text = re.sub(r"(\.\d{6})\d+", r"\1", text)
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def _in_window(moment: datetime | None, since: datetime | None,
+               until: datetime | None) -> bool:
+    if moment is None:
+        return True
+    if since is not None and moment < since:
+        return False
+    if until is not None and moment >= until:
+        return False
+    return True
+
+
+def _is_call_record(obj: object) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    mode = str(obj.get("mode") or "").upper()
+    if mode not in ("CONSULT", "REVIEW"):
+        return False
+    schema = str(obj.get("schema") or "")
+    if "journal" in schema.lower():
+        return False
+    if not ("ok" in obj or "reply_text" in obj or "verdict" in obj):
+        return False
+    return (schema.startswith("copilot-sol") or "request_key" in obj
+            or "attempts" in obj)
+
+
+def _load_call_records(dirs: list[str], record_class: str,
+                       since: datetime | None,
+                       until: datetime | None) -> tuple[list[dict], dict]:
+    """读取调用记录并按逻辑调用去重（同一 request_key 的副本只计一次）。"""
+    entries: list[dict] = []
+    broken = 0
+    files = 0
+    undated = 0
+    for raw_dir in dirs:
+        root = os.path.abspath(os.path.expanduser(str(raw_dir)))
+        if not os.path.isdir(root):
+            continue
+        for path in sorted(glob.glob(os.path.join(root, "**", "*.json"),
+                                     recursive=True)):
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    obj = json.load(fh)
+            except (OSError, ValueError):
+                broken += 1
+                continue
+            if not _is_call_record(obj):
+                continue
+            stamp = None
+            for key in ("completed_at", "failed_at", "created_at", "timestamp"):
+                stamp = _parse_iso_utc(obj.get(key))
+                if stamp is not None:
+                    break
+            if stamp is None:
+                undated += 1
+            elif not _in_window(stamp, since, until):
+                continue
+            files += 1
+            entries.append({"record": obj, "path": path, "class": record_class,
+                            "content_sha256": _canonical_digest(obj),
+                            "timestamp": stamp})
+    groups: dict[str, list[dict]] = {}
+    for entry in entries:
+        rec = entry["record"]
+        key = str(rec.get("request_key") or "").strip()
+        gid = f"request_key:{key}" if key else f"content:{entry['content_sha256']}"
+        groups.setdefault(gid, []).append(entry)
+    canonical: list[dict] = []
+    duplicate_copies = 0
+    conflicts = 0
+    for gid, group in groups.items():
+        group.sort(key=lambda item: (str(item["record"].get("completed_at")
+                                         or item["record"].get("failed_at") or ""),
+                                     item["path"]))
+        representative = group[0]
+        copies = len(group) - 1
+        duplicate_copies += copies
+        distinct = sorted({item["content_sha256"] for item in group})
+        if len(distinct) > 1:
+            conflicts += 1
+        item = dict(representative)
+        item["logical_id"] = gid
+        item["duplicate_copies"] = copies
+        item["conflicting_copies"] = max(len(distinct) - 1, 0)
+        # 记录自身的类别/范围字段优先（只对显式枚举生效）。
+        scope = str(representative["record"].get("record_class")
+                    or representative["record"].get("scope") or "").lower()
+        if scope in CALL_NONFORMAL_SCOPES:
+            item["class"] = "nonformal"
+        canonical.append(item)
+    facts = {"files_scanned": files, "canonical": len(canonical),
+             "duplicate_copies": duplicate_copies,
+             "conflicting_groups": conflicts, "broken_json": broken,
+             "undated_records": undated}
+    return canonical, facts
+
+
+def _load_task_map(path: str) -> dict:
+    if not str(path or "").strip():
+        return {}
+    try:
+        with open(os.path.expanduser(path), encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    mapping: dict[str, str] = {}
+    for group_key in ("by_request_key", "by_record", "by_record_name", "records"):
+        part = raw.get(group_key)
+        if isinstance(part, dict):
+            mapping.update({str(k): str(v) for k, v in part.items()})
+    for key, value in raw.items():
+        if key not in ("by_request_key", "by_record", "by_record_name",
+                       "records") and isinstance(value, str):
+            mapping[str(key)] = value
+    return mapping
+
+
+def _record_attempts(record: dict) -> list[dict]:
+    rows = record.get("attempts")
+    if isinstance(rows, list) and rows:
+        return [item for item in rows if isinstance(item, dict)]
+    # 旧记录/手写记录没有 attempts：按顶层事实合成一条，不丢记录。
+    synth = {
+        "model": record.get("actual_model") or record.get("model")
+        or record.get("requested_model") or "",
+        "ok": bool(record.get("ok")),
+        "request_attempted": record.get("request_attempted"),
+        "send_observed": record.get("send_observed") or "",
+        "latency_ms": record.get("latency_ms"),
+        "usage": record.get("usage"),
+    }
+    return [synth]
+
+
+def _attempt_sent(attempt: dict) -> bool:
+    if "request_attempted" in attempt:
+        return bool(attempt.get("request_attempted"))
+    observed = str(attempt.get("send_observed") or "")
+    return observed in ("sent", "response_received", "send_unknown")
+
+
+def _normalize_call_verdict(value: object) -> str:
+    value = str(value or "").strip().lower()
+    return "partial" if value == "continue" else value
+
+
+def _record_facts(entry: dict, task_map: dict) -> dict:
+    rec = entry["record"]
+    attempts = _record_attempts(rec)
+    http_requests = sum(1 for attempt in attempts if _attempt_sent(attempt))
+    successful = sum(1 for attempt in attempts if attempt.get("ok") is True)
+    response_received = sum(
+        1 for attempt in attempts
+        if str(attempt.get("send_observed") or "") == "response_received")
+    sent = before = None
+    sent = any(_attempt_sent(attempt) for attempt in attempts)
+    if not sent and rec.get("request_attempted") is True:
+        sent = True
+    requested_model = str(rec.get("requested_model") or "")
+    actual_model = str(rec.get("actual_model") or "")
+    fallback_used = bool(rec.get("fallback_used"))
+    mode = str(rec.get("mode") or "").upper()
+    ok = bool(rec.get("ok"))
+    ruling_valid = bool(mode == "REVIEW" and ok and rec.get("ruling_valid") is True
+                        and _normalize_call_verdict(rec.get("verdict"))
+                        in CALL_VERDICTS)
+    verdict = _normalize_call_verdict(rec.get("verdict")) if ruling_valid else ""
+    # Token/耗时只取顶层汇总（不把 attempts 再次累加），耗时优先逐次尝试相加
+    # 是因为 fallback 前失败的尝试也有真实耗时。
+    usage = rec.get("usage") if isinstance(rec.get("usage"), dict) else {}
+    token_keys = ("input_tokens", "output_tokens", "reasoning_tokens",
+                  "total_tokens")
+    tokens = {key: usage.get(key) for key in token_keys
+              if isinstance(usage.get(key), (int, float))
+              and not isinstance(usage.get(key), bool)}
+    latencies = [attempt.get("latency_ms") for attempt in attempts
+                 if isinstance(attempt.get("latency_ms"), (int, float))
+                 and not isinstance(attempt.get("latency_ms"), bool)]
+    latency = sum(latencies) if latencies else (
+        rec.get("latency_ms")
+        if isinstance(rec.get("latency_ms"), (int, float))
+        and not isinstance(rec.get("latency_ms"), bool) else None)
+    # 任务组默认取记录显式字段；否则查 --task-map；无法归组则 unassigned。
+    task_group = str(rec.get("task_group") or rec.get("task_id") or "").strip()
+    if not task_group:
+        task_group = str(task_map.get(str(rec.get("request_key") or ""))
+                         or task_map.get(os.path.basename(entry["path"]))
+                         or task_map.get(entry["path"]) or "").strip()
+    if not task_group:
+        task_group = "unassigned"
+    return {
+        "logical_id": entry["logical_id"],
+        "path": entry["path"],
+        "class": entry["class"],
+        "task_group": task_group,
+        "mode": mode,
+        "ok": ok,
+        "sent": bool(sent),
+        "http_requests": http_requests,
+        "successful_responses": successful,
+        "responses_received": response_received,
+        "additional_attempts": max(len(attempts) - 1, 0),
+        "fallback_used": fallback_used,
+        "fallback_attempts": sum(
+            1 for index, attempt in enumerate(attempts)
+            if index > 0 and str(attempt.get("model") or "") != requested_model),
+        "retry_attempts": sum(
+            1 for index, attempt in enumerate(attempts)
+            if index > 0 and str(attempt.get("model") or "") == requested_model),
+        "requested_model": requested_model,
+        "actual_model": actual_model,
+        "valid_ruling": ruling_valid,
+        "verdict": verdict,
+        "tokens": tokens,
+        "latency_ms": latency,
+        "duplicate_copies": entry.get("duplicate_copies", 0),
+        "conflicting_copies": entry.get("conflicting_copies", 0),
+    }
+
+
+def _aggregate_call_facts(rows: list[dict]) -> dict:
+    task_groups = sorted({row["task_group"] for row in rows
+                          if row["task_group"] != "unassigned"})
+    totals = {
+        "records": len(rows),
+        "task_groups": len(task_groups),
+        "task_group_ids": task_groups,
+        "unassigned_records": sum(1 for row in rows
+                                   if row["task_group"] == "unassigned"),
+        "sent_records": sum(1 for row in rows if row["sent"]),
+        "pre_send_rejected_records": sum(1 for row in rows if not row["sent"]),
+        "http_requests": sum(row["http_requests"] for row in rows),
+        "successful_responses": sum(row["successful_responses"] for row in rows),
+        "responses_received": sum(row["responses_received"] for row in rows),
+        "additional_attempts": sum(row["additional_attempts"] for row in rows),
+        "retry_attempts": sum(row["retry_attempts"] for row in rows),
+        "fallback_records": sum(1 for row in rows if row["fallback_used"]),
+        "fallback_attempts": sum(row["fallback_attempts"] for row in rows),
+        "fallback_success_records": sum(
+            1 for row in rows if row["fallback_used"] and row["ok"]),
+        "valid_rulings": sum(1 for row in rows if row["valid_ruling"]),
+        "valid_rulings_by_verdict": {
+            verdict: sum(1 for row in rows
+                         if row["valid_ruling"] and row["verdict"] == verdict)
+            for verdict in CALL_VERDICTS},
+        "consult_records": sum(1 for row in rows if row["mode"] == "CONSULT"),
+        "review_records": sum(1 for row in rows if row["mode"] == "REVIEW"),
+        "ok_records": sum(1 for row in rows if row["ok"]),
+        "failed_records": sum(1 for row in rows if not row["ok"]),
+        "duplicate_copies": sum(row["duplicate_copies"] for row in rows),
+        "conflicting_copies": sum(row["conflicting_copies"] for row in rows),
+        "successful_by_actual_model": {},
+        "valid_rulings_by_actual_model": {},
+        "tokens": {},
+        "token_coverage": {"records_with_total_tokens": 0,
+                           "records_with_usage": 0},
+        "latency_coverage": {"records_with_latency": 0},
+        "latency_ms": 0,
+        "latency_by_model": {},
+    }
+    for row in rows:
+        if row["successful_responses"]:
+            model = row["actual_model"] or "(unknown)"
+            totals["successful_by_actual_model"][model] = (
+                totals["successful_by_actual_model"].get(model, 0) + 1)
+        if row["valid_ruling"]:
+            model = row["actual_model"] or "(unknown)"
+            totals["valid_rulings_by_actual_model"][model] = (
+                totals["valid_rulings_by_actual_model"].get(model, 0) + 1)
+        if row["tokens"]:
+            totals["token_coverage"]["records_with_usage"] += 1
+            for key, value in row["tokens"].items():
+                totals["tokens"][key] = totals["tokens"].get(key, 0) + value
+            if "total_tokens" in row["tokens"]:
+                totals["token_coverage"]["records_with_total_tokens"] += 1
+        if row["latency_ms"] is not None:
+            totals["latency_coverage"]["records_with_latency"] += 1
+            totals["latency_ms"] += row["latency_ms"]
+            model = row["actual_model"] or "(unknown)"
+            totals["latency_by_model"][model] = (
+                totals["latency_by_model"].get(model, 0) + row["latency_ms"])
+    return totals
+
+
+def _cpa_events(db_path: str, model_prefix: str, since: datetime | None,
+                until: datetime | None) -> tuple[dict, list[dict]]:
+    resolved = os.path.abspath(os.path.expanduser(str(db_path)))
+    if not os.path.isfile(resolved):
+        return {"available": False, "reason": "cpa-db-not-found"}, []
+    try:
+        conn = sqlite3.connect(f"file:{resolved}?mode=ro", uri=True, timeout=5)
+    except sqlite3.Error as exc:
+        return {"available": False, "reason": f"cpa-db-open-failed:{exc}"}, []
+    columns = ("timestamp", "model", "reasoning_effort", "endpoint",
+               "request_id", "failed", "total_tokens")
+    try:
+        rows = conn.execute(
+            "select timestamp, model, reasoning_effort, endpoint, request_id, "
+            "failed, total_tokens from usage_events").fetchall()
+    except sqlite3.Error as exc:
+        conn.close()
+        return {"available": False, "reason": f"cpa-db-query-failed:{exc}"}, []
+    finally:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+    events = []
+    for raw in rows:
+        timestamp, model, effort, endpoint, request_id, failed, tokens = raw
+        if model_prefix and not str(model or "").startswith(model_prefix):
+            continue
+        stamp = _parse_iso_utc(timestamp)
+        if not _in_window(stamp, since, until):
+            continue
+        events.append({"timestamp": timestamp, "time": stamp,
+                       "model": model, "reasoning_effort": effort or "",
+                       "endpoint": endpoint or "",
+                       "request_id": request_id or "",
+                       "failed": bool(failed), "total_tokens": tokens or 0})
+    return {"available": True, "path": resolved,
+            "model_prefix": model_prefix, "events": len(events)}, events
+
+
+def _record_trace_ids(record: dict) -> set[str]:
+    ids: set[str] = set()
+    pattern = re.compile(
+        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+        r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+    for key in ("trace_id", "request_id", "response_id"):
+        value = str(record.get(key) or "")
+        for match in pattern.findall(value):
+            ids.add(match.lower())
+    attempt_rows = record.get("attempts")
+    if isinstance(attempt_rows, list):
+        for attempt in attempt_rows:
+            if isinstance(attempt, dict):
+                for key in ("trace_id", "request_id"):
+                    for match in pattern.findall(str(attempt.get(key) or "")):
+                        ids.add(match.lower())
+    return ids
+
+
+def _cpa_reconcile(events: list[dict], canonical: list[dict]) -> dict:
+    responses = [e for e in events if e["endpoint"] == "POST /v1/responses"]
+    chat = [e for e in events
+            if e["endpoint"] == "POST /v1/chat/completions"]
+    other_events = [e for e in events
+                    if e["endpoint"] not in (
+                        "POST /v1/responses", "POST /v1/chat/completions")]
+    def _block(items: list[dict], **extra) -> dict:
+        failed = sum(1 for e in items if e["failed"])
+        return {"count": len(items), "success": len(items) - failed,
+                "failed": failed,
+                "total_tokens": sum(int(e["total_tokens"] or 0)
+                                    for e in items), **extra}
+    formal_ids = set()
+    nonformal_ids = set()
+    for entry in canonical:
+        ids = _record_trace_ids(entry["record"])
+        if entry["class"] == "formal":
+            formal_ids |= ids
+        else:
+            nonformal_ids |= ids
+    matched_formal = [e for e in responses
+                      if e["request_id"].lower() in formal_ids]
+    matched_nonformal = [e for e in responses
+                         if e["request_id"].lower() in nonformal_ids
+                         and e["request_id"].lower() not in formal_ids]
+    matched_ids = {e["request_id"].lower() for e in matched_formal} | {
+        e["request_id"].lower() for e in matched_nonformal}
+    unlinked = [e for e in responses
+                if e["request_id"].lower() not in matched_ids]
+    response_block = _block(
+        responses,
+        unique_request_ids=len({e["request_id"] for e in responses
+                                if e["request_id"]}),
+        duplicate_event_rows=len(responses) - len({
+            e["request_id"] for e in responses if e["request_id"]}))
+    chat_block = _block(
+        chat, classification="non_copilot_auxiliary_traffic",
+        note=("Copilot 只请求 POST /v1/responses；/v1/chat/completions 不计入 "
+              "Copilot 调用层，也不是模型路由降级。"))
+    return {
+        "responses_endpoint": response_block,
+        "chat_completions_endpoint": chat_block,
+        "other_endpoints": _block(other_events),
+        "gpt6_endpoint_total": len(events),
+        "related_http_traffic_total": {
+            "value": len(responses) + len(chat),
+            "formula": "responses_endpoint.count + chat_completions_endpoint.count",
+            "note": ("这是同模型前缀下两个端点的相关 HTTP 总量，不是 Copilot 调用数；"
+                     "Copilot 只走 /v1/responses。"),
+        },
+        "record_linked": {
+            "formal_responses": len(matched_formal),
+            "nonformal_responses": len(matched_nonformal),
+            "formal_success": sum(1 for e in matched_formal if not e["failed"]),
+            "formal_failed": sum(1 for e in matched_formal if e["failed"]),
+            "nonformal_success": sum(
+                1 for e in matched_nonformal if not e["failed"]),
+        },
+        "unlinked_responses": {
+            "count": len(unlinked),
+            "success": sum(1 for e in unlinked if not e["failed"]),
+            "failed": sum(1 for e in unlinked if e["failed"]),
+            "classification": "probe_other_or_unrecorded_traffic",
+        },
+    }
+
+
+def _metric(value: object, *, objective: str, denominator: str, source: str,
+            dedup: str, relation: str, kind: str = "measured") -> dict:
+    return {"value": value, "kind": kind, "object": objective,
+            "denominator": denominator, "source": source, "dedup": dedup,
+            "relation": relation}
+
+
+def build_call_report(*, records: list[str], nonformal_records: list[str],
+                      task_map_path: str = "", cpa_db: str = "",
+                      since: str = "", until: str = "",
+                      cpa_model_prefix: str = "gpt-6") -> dict:
+    """O11：把调用记录与 CPA 原始事件分层计数，每项带口径元数据。"""
+    since_dt = _parse_iso_utc(since)
+    until_dt = _parse_iso_utc(until)
+    task_map = _load_task_map(task_map_path)
+    formal_entries, formal_scan = _load_call_records(
+        records, "formal", since_dt, until_dt)
+    nonformal_entries, nonformal_scan = _load_call_records(
+        nonformal_records, "nonformal", since_dt, until_dt)
+    # 同一条记录即使出现在两个目录，也按 request_key 归并，formal 优先。
+    formal_rows = [_record_facts(entry, task_map)
+                   for entry in formal_entries
+                   if entry["class"] == "formal"]
+    nonformal_rows = [_record_facts(entry, task_map)
+                      for entry in nonformal_entries]
+    # 跨正式/非正式入口也按逻辑调用去重：同一 request_key 只保留一条，formal 优先。
+    merged: dict[str, dict] = {}
+    cross_duplicates = 0
+    for entry in formal_entries + nonformal_entries:
+        key = entry["logical_id"]
+        if key not in merged:
+            merged[key] = dict(entry)
+            continue
+        kept = merged[key]
+        cross_duplicates += 1 + int(entry.get("duplicate_copies") or 0)
+        if kept["class"] != "formal" and entry["class"] == "formal":
+            replacement = dict(entry)
+            replacement["duplicate_copies"] = (
+                int(replacement.get("duplicate_copies") or 0)
+                + int(kept.get("duplicate_copies") or 0) + 1)
+            merged[key] = replacement
+        else:
+            kept["duplicate_copies"] = (
+                int(kept.get("duplicate_copies") or 0)
+                + int(entry.get("duplicate_copies") or 0) + 1)
+        if kept["content_sha256"] != entry["content_sha256"]:
+            kept["conflicting_copies"] = int(
+                kept.get("conflicting_copies") or 0) + 1
+    move_entries = [entry for entry in merged.values()
+                    if entry["class"] == "nonformal"
+                    and entry in formal_entries]
+    formal_rows = [_record_facts(entry, task_map)
+                   for entry in merged.values()
+                   if entry["class"] == "formal"]
+    nonformal_rows = [_record_facts(entry, task_map)
+                      for entry in merged.values()
+                      if entry["class"] == "nonformal"]
+    moved = [entry for entry in move_entries]
+    formal = _aggregate_call_facts(formal_rows)
+    nonformal = _aggregate_call_facts(nonformal_rows)
+    cpa_meta, cpa_events = ({"available": False, "reason": "not-requested"}, [])
+    if str(cpa_db or "").strip():
+        cpa_meta, cpa_events = _cpa_events(
+            cpa_db, str(cpa_model_prefix or ""), since_dt, until_dt)
+    reconcile = (_cpa_reconcile(cpa_events, list(merged.values()))
+                 if cpa_events else {})
+    token_total = formal["tokens"].get("total_tokens")
+    latency_total = formal["latency_ms"]
+    metrics = {
+        "task_groups": _metric(
+            formal["task_groups"],
+            objective="正式任务记录的任务组去重计数",
+            denominator="正式 canonical 记录（task_group/task_id 或 --task-map）",
+            source="调用记录显式字段与可选 --task-map",
+            dedup="按 task_group 去重；unassigned 不虚构任务组",
+            relation="仅 formal 层；unassigned_records="
+                     f"{formal['unassigned_records']}，不代表没有任务"),
+        "canonical_records": _metric(
+            formal["records"],
+            objective="正式 canonical 原始记录数",
+            denominator="扫描到的正式调用记录文件",
+            source="调用 JSON 记录",
+            dedup=("同一 request_key 的多份副本折叠为一条；无 request_key 时按"
+                   "内容 SHA-256 折叠；duplicate_copies="
+                   f"{formal['duplicate_copies']}，conflicts="
+                   f"{formal['conflicting_copies']}"),
+            relation="每条 canonical 记录对应一次可核验命令结果；被覆盖/孤儿命令无法恢复"),
+        "call_commands": _metric(
+            formal["records"],
+            objective="调用命令数（有记录可证的命令）",
+            denominator="正式 canonical 记录",
+            source="调用 JSON 记录",
+            dedup="与 canonical_records 同一去重口径",
+            relation=("记录持久化成功时一次命令一条记录；无记录命令（历史同名覆盖/孤"
+                      "儿）不计入，保持 NOT VERIFIED")),
+        "actual_sent": _metric(
+            formal["sent_records"],
+            objective="至少有一次实际传输尝试的正式调用数",
+            denominator="正式 canonical 记录",
+            source="记录 attempts[].request_attempted / request_attempted",
+            dedup="按 canonical 记录计，重试不新增调用数",
+            relation=f"pre_send_rejected_records={formal['pre_send_rejected_records']}"),
+        "http_requests": _metric(
+            formal["http_requests"],
+            objective="实际 HTTP 请求次数",
+            denominator="正式 canonical 记录的 attempts[]",
+            source="记录 attempts[].request_attempted",
+            dedup="同一尝试只计一次；重试/fallback 是额外 HTTP 请求，但不是额外任务或记录",
+            relation=("http_requests >= actual_sent；"
+                      f"additional_attempts={formal['additional_attempts']}")),
+        "successful_responses": _metric(
+            formal["successful_responses"],
+            objective="上游返回成功的响应次数（attempt.ok=true）",
+            denominator="正式 canonical 记录的 attempts[]",
+            source="记录 attempts[].ok",
+            dedup="按尝试计；失败尝试不计成功；successful_responses<=http_requests",
+            relation=f"responses_received={formal['responses_received']}（含被拒收但已收到的响应）"),
+        "valid_cognitive_rulings": _metric(
+            formal["valid_rulings"],
+            objective="有效认知裁定数（REVIEW 且 ruling_valid=true 且 verdict 有效）",
+            denominator="正式 REVIEW canonical 记录",
+            source="记录 ruling_valid / verdict / ok",
+            dedup="按 canonical REVIEW 记录计；CONSULT 建议与失败记录不是裁定",
+            relation=("不等同于记录数或成功响应数；按裁定词分布="
+                      f"{formal['valid_rulings_by_verdict']}；按实际模型="
+                      f"{formal['valid_rulings_by_actual_model']}")),
+        "nonformal_records": _metric(
+            nonformal["records"],
+            objective="测试/验证及其他非正式任务流量记录数",
+            denominator="显式 --nonformal-records 目录或 scope=validation/test/nonformal 的记录",
+            source="非正式记录目录/记录 scope 字段",
+            dedup="与正式层同一 request_key/内容去重；正式入口中的非正式 scope 不双计",
+            relation=("单独成层，不混入正式任务组/裁定/Token；"
+                      f"HTTP requests={nonformal['http_requests']}")),
+        "retries_and_fallbacks": _metric(
+            {"http_retries": formal["retry_attempts"],
+             "fallback_records": formal["fallback_records"],
+             "fallback_attempts": formal["fallback_attempts"],
+             "fallback_success_records": formal["fallback_success_records"]},
+            objective="重试及 fallback 计数",
+            denominator="正式 canonical 记录的额外 attempts",
+            source="记录 attempts[]、fallback_used",
+            dedup="重试/兜底按额外尝试计，不从任务/记录/裁定中重复增加",
+            relation=("fallback 成功单独列在 fallback_success_records 与实际模型分布，"
+                      "不与主模型成功混同")),
+        "tokens_total": _metric(
+            token_total,
+            objective="记录 usage.total_tokens 总和",
+            denominator=(f"含 usage.total_tokens 的正式记录 "
+                         f"{formal['token_coverage']['records_with_total_tokens']}/"
+                         f"{formal['records']}"),
+            source="记录顶层 usage（不累加 attempts）",
+            dedup="每 canonical 记录只取一次顶层 usage",
+            relation=(f"缺失记录的 Token 不推测；full usage="
+                      f"{formal['tokens']}；覆盖={formal['token_coverage']}"),
+        ),
+        "latency_ms_total": _metric(
+            latency_total,
+            objective="记录层真实耗时合计（毫秒）",
+            denominator=(f"含 latency_ms 的正式记录 "
+                         f"{formal['latency_coverage']['records_with_latency']}/"
+                         f"{formal['records']}"),
+            source="逐次 attempts[].latency_ms 相加；缺失逐次值时用顶层 latency_ms",
+            dedup="每尝试只计一次；fallback/重试耗时包含在尝试耗时中，不重复算任务",
+            relation=f"按实际模型={formal['latency_by_model']}"),
+    }
+    limitations = [
+        "任务组数依赖显式 task_group/task_id 或 --task-map；未提供映射时记 unassigned，不猜测分组",
+        "canonical 记录去重按 request_key；没有 request_key 的历史/手写记录按内容摘要去重",
+        "调用命令数只能覆盖有落盘记录的命令；同名覆盖/孤儿命令无法从记录恢复",
+        "Token/耗时是记录自报覆盖集合统计，缺失不算 0；不能替代 CPA 原始账单",
+        "CPA /v1/chat/completions 属于同模型前缀的其他流量，不是 Copilot /responses 调用",
+        "HTTP 重试/fallback 不新增任务、记录或有效裁定；fallback 实际模型单列",
+    ]
+    if moved:
+        limitations.append(f"{len(moved)} 条记录按自身 scope 归入非正式桶，未重复计入正式层")
+    if cross_duplicates:
+        limitations.append(
+            f"正式/非正式目录间有 {cross_duplicates} 份重复副本，已按 request_key 折叠")
+    if since_dt is None and since:
+        limitations.append(f"since 无法解析：{since}")
+    if until_dt is None and until:
+        limitations.append(f"until 无法解析：{until}")
+    return {
+        "schema": CALL_SCHEMA,
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "window": {"since": since, "until": until,
+                   "semantics": "[since, until)；无时区按 UTC；since/until 可空"},
+        "sources": {
+            "formal_record_dirs": [os.path.abspath(os.path.expanduser(x))
+                                   for x in records],
+            "nonformal_record_dirs": [os.path.abspath(os.path.expanduser(x))
+                                      for x in nonformal_records],
+            "task_map": os.path.abspath(os.path.expanduser(task_map_path))
+            if task_map_path else "",
+            "cpa_db": cpa_meta.get("path", ""),
+        },
+        "coverage": {
+            "formal_files": formal_scan["files_scanned"],
+            "nonformal_files": nonformal_scan["files_scanned"],
+            "formal_scan": formal_scan,
+            "nonformal_scan": nonformal_scan,
+            "cpa": cpa_meta,
+        },
+        "metrics": metrics,
+        "formal": formal,
+        "nonformal": nonformal,
+        "cpa_reconciliation": reconcile,
+        "limitations": limitations,
+    }
+
+
+def render_call_report(report: dict) -> str:
+    metrics = report["metrics"]
+    def _val(name: str) -> object:
+        return metrics[name]["value"]
+    lines = [
+        "Copilot 调用分层统计（只读；不改变调用行为）",
+        f"窗口：{report['window']['since'] or '(all)'} → "
+        f"{report['window']['until'] or '(all)'}",
+        f"任务组 {_val('task_groups')} · Canonical 记录 {_val('canonical_records')} · "
+        f"调用命令 {_val('call_commands')} · 实际发送 {_val('actual_sent')} · "
+        f"HTTP 请求 {_val('http_requests')} · 成功响应 {_val('successful_responses')}",
+        f"有效认知裁定 {_val('valid_cognitive_rulings')} · 非正式记录 "
+        f"{_val('nonformal_records')} · Token {_val('tokens_total')} · "
+        f"耗时 {_val('latency_ms_total')} ms",
+        f"重试/fallback：{_val('retries_and_fallbacks')}",
+    ]
+    cpa = report.get("cpa_reconciliation") or {}
+    if cpa:
+        lines += [
+            "",
+            "CPA 端点对账：",
+            f"  /v1/responses: {cpa['responses_endpoint']}",
+            f"  /v1/chat/completions: {cpa['chat_completions_endpoint']}",
+            f"  相关 HTTP 总量: {cpa['related_http_traffic_total']}",
+            f"  记录关联: {cpa['record_linked']}",
+            f"  未关联 /responses: {cpa['unlinked_responses']}",
+        ]
+    lines += ["", "口径："]
+    for name, item in metrics.items():
+        lines.append(f"  - {name}: {item['value']} | object={item['object']} | "
+                     f"denominator={item['denominator']} | source={item['source']} | "
+                     f"dedup={item['dedup']} | relation={item['relation']}")
+    lines += ["", "limitations:"] + [f"  - {x}" for x in report["limitations"]]
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="任务级效率归因（只读）")
     parser.add_argument("--workspace", default=os.getcwd(), help="含 .copilot-tasks 的工作区")
@@ -728,7 +1420,30 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--jobs", type=int, default=8,
                         help="投影时参考的并行分片数（仅记录，不参与计算）")
     parser.add_argument("--json", action="store_true", help="输出 JSON")
+    parser.add_argument("--copilot-usage", action="store_true",
+                        help="O11：输出 Copilot 调用分层统计与 CPA 对账（只读）")
+    parser.add_argument("--records", action="append", default=[],
+                        help="正式 Copilot 调用记录目录，可重复")
+    parser.add_argument("--nonformal-records", action="append", default=[],
+                        help="测试/验证/其他非正式记录目录，可重复")
+    parser.add_argument("--task-map", default="",
+                        help="可选 JSON：request_key/记录文件名 -> 任务组")
+    parser.add_argument("--cpa-db", default="",
+                        help="CPA usage.db（只读对账；不写、不读凭据）")
+    parser.add_argument("--since", default="", help="窗口起点 ISO（含）")
+    parser.add_argument("--until", default="", help="窗口终点 ISO（不含）")
+    parser.add_argument("--cpa-model-prefix", default="gpt-6",
+                        help="CPA 模型前缀过滤（默认 gpt-6）")
     args = parser.parse_args(argv)
+    if args.copilot_usage:
+        report = build_call_report(
+            records=args.records, nonformal_records=args.nonformal_records,
+            task_map_path=args.task_map, cpa_db=args.cpa_db,
+            since=args.since, until=args.until,
+            cpa_model_prefix=args.cpa_model_prefix)
+        print(json.dumps(report, ensure_ascii=False, indent=2)
+              if args.json else render_call_report(report))
+        return 0
     if args.days < 1:
         print("错误：--days 必须 >= 1", file=sys.stderr)
         return 2

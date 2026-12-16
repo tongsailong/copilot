@@ -29,6 +29,8 @@ CONSULT 不自动升级 REVIEW。未发起 REVIEW 不豁免工程验证、证据
 延期，不因它们延长评审循环。不因普通修复自动发起第二次 REVIEW；只有原 REVIEW 的关键判断
 因新证据失效，或出现重大安全、数据完整性风险需要独立确认时，才发起针对性复核。不得为追求
 形式 `PASS` 扩大修改范围；候选变化本身不自动等于必须再次 REVIEW（失效规则见 §5）。
+**PASS 后默认停止**：Minor/Improvement 原则上只记录为可选、不自动纳入当前任务；只有用户
+明确要求或出现重大新风险才重开；候选修改后按实际风险重判适用范围与验证范围。
 
 请求与回复按保留的兼容结构组织（历史 V5.4；11.5.0 起，`copilot-sol-final-review/v2`）：
 
@@ -55,18 +57,22 @@ PASS**，评审范围外的建议也不得升级为强制条件；`NOT_VERIFIED`
 |---|---|---|
 | 模式 | `review` | — |
 | 候选身份 | `candidate.candidate_sha256` 非空 | 拒绝发送（`cognition_candidate_missing`） |
-| 完成条件 | 至少一条，逐条编号，不重复 | 拒绝发送（`cognition_criteria_missing` / `_invalid` / `_duplicate`） |
+| 完成条件 | 条件清单可为空（不附加合同校验）或逐条编号、不重复；只有显式选择 `original`/`v113` 才逐字核对历史合同 | 条件不合法拒绝发送（`cognition_criteria_invalid` / `_duplicate`）；显式合同漂移退出码 2 |
 | 条件契约 | 任务书条件文件（历史 V5.4 ACCEPTANCE 的 C1..Cn 可直接使用）；`--criteria v113`（历史 V11.3.0 合同，只用于历史任务复验）或 `--criteria original`（历史合同，仅历史复验）；只有显式选择 `original`/`v113` 时正文才与对应合同逐字一致且不得混用 | 显式合同漂移退出码 2（`criteria_contract_mismatch`）；自定义文件按任务书解析 |
 | 模型 | **指定主模型**（`gpt-6.3-astra`） | 发送前拒绝（`cognition_model_not_primary`；CONSULT 同样适用） |
 | 候选现场 | 传入的候选 JSON 必须与 `workspace` 现场重采集一致 | 拒绝发送（`candidate-changed`，退出码 9） |
 | 材料小节 | 必须含「评审范围 / 关键证据 / 未验证事项 / 剩余风险」四个标题且有实质内容 | 拒绝发送（`cognition_materials_incomplete`，退出码 2） |
-| 调用期间现场 | 返回后再次重采集，并重跑完整 `index_worktree_mixed`（子模块递归与隐藏标志）；摘要漂移或门禁非空即该裁定对当前候选无效 | 记录保留、`ruling_valid=false`、退出码 9（`candidate-drift-during-call` / `candidate-index-mixed-during-call`） |
+| 候选冻结（调用窗口） | 发送前在 journal 写入 `candidate_freeze`（schema `copilot-candidate-freeze/v1`、`frozen_at`、`candidate_sha256`、`workspace`）；返回后再次重采集并重跑完整 `index_worktree_mixed`（子模块递归与隐藏标志），记录 `start_verified`/`end_verified`/`drift`/`end_candidate_sha256` | 摘要漂移或门禁非空即该裁定对当前候选无效：记录保留、`ruling_valid=false`、退出码 9（`candidate-drift-during-call` / `candidate-index-mixed-during-call`）；不新增监控或自动中断 |
 | 工具 | 零工具、单轮；出站显式 `effort=high`、`mode=standard`（构造层与传输前各校验一次，不依赖默认值、不允许经适配层丢失） | 构造/传输前缺失或降级即拒绝发送（`cognition_reasoning_missing` / `_effort_lost` / `_mode_invalid`）；上游回显存在但不符即拒绝消费（`_effort_mismatch` / `_mode_mismatch`）；无回显不拒绝，记录层降为 `reasoning_evidence.level="request"` |
 
-显式请求兜底模型 `gpt-6.2-sol` 做正式调用（CONSULT 或 REVIEW）不会发出请求：备用模型的结果
-永远不是有效裁定，也不冒充 Copilot 的判断。
-兜底路径只用于**已发起的主模型调用**发生可归因故障时的单次接续，且结果标 `fallback_used=true`、
-`ruling_valid=false`。
+显式请求备用模型 `gpt-6.2-sol` 做正式调用（CONSULT 或 REVIEW）不会发出请求
+（`cognition_model_not_primary`）；但在**已发起的主模型调用**发生可明确归因的模型级/传输级
+故障时，`gpt-6.2-sol` 作为正式授权的备用模型可单次接管（`fallback_used=true`、
+`actual_model=gpt-6.2-sol`）。只要上游身份、原始响应与候选绑定核实通过，记录为
+`identity_valid=true`、`response_valid=true`、`ruling_valid=true`，结果可用于决策，不因
+fallback 自动无效、不冒充 Astra，亦不得因此默认重调主模型。真正无效仅限：实际模型身份
+无法核实或未授权、请求/响应关联错误、原始响应损坏或不完整、候选绑定不一致、必要条件不满足、
+上游失败无有效响应。
 
 REVIEW 与 CONSULT 共用调用日志：发送前登记、原文先落盘；同一请求上一次调用未收敛时拒绝自动
 重发（退出码 9），确认无有效结果后用 `--force --reason "..."` 重试并留档旧日志。状态机见
@@ -143,14 +149,44 @@ python3 scripts/copilot_sol.py preflight --materials review.md \
 ```
 
 `--criteria` 用当前任务实际使用的条件来源（任务书条件文件）；`v113` / `original` 只用于历史
-任务复验。注意 `review` **必须**有非空条件清单，缺省会以 `cognition_criteria_missing` 拒绝；
-`preflight` 缺省 `--criteria` 只做「无条件」自检，`ready=true` 不代表 `review` 会接受。
+任务复验。`review` 与 `preflight` 的 `--criteria` 缺省口径一致：不传时不附加任何合同条件
+（`criteria.mode=none`、`count=0`），`request_key` 相同；只有显式传合同或条件文件才参与
+条件对账与合同校验。
 
-它检查：候选 JSON 是否仍等于现场（stale 即拒）、四个必需小节、条件契约、`request_inputs`
-能否复算 `request_key`；同时列出材料里已内联的原始件（`candidate_sha256`、`reply_sha256`、
-`requested_model`/`actual_model`、`fallback`、`request_key`、测试原始输出、解除条件）与评审者
-能力边界。原始件缺项只是提示评审者哪些结论无法交叉核对，**不阻止发送**；`ready=false`
-（缺小节、候选 stale、条件不合法等实质问题）时才补材料，不靠付费调用代替自检。
+V11.14.0 起 preflight 额外做**离线自足性检查**（均可本地发现、阻断 `ready=true`，避免带入
+付费 REVIEW）：
+
+- **候选/材料 SHA 绑定**：材料中显式声明的 `candidate_sha256` 必须与 live candidate 一致；
+  同时输出 `materials_sha256` 与可复算 `request_key`。
+- **关键原始证据路径与身份**：`Evidence-Path:` / `证据路径:` / `原始证据路径:` 标注的文件
+  必须存在；带 `| sha256=<64hex>` 时实际磁盘 SHA-256 必须一致；检查结果写入
+  `facts.evidence_paths`。
+- **测试结果是真实执行记录**：出现「测试通过 / tests passed」等声称但材料中没有原始执行
+  记录（如 `Ran N tests OK`、`N passed`、`exit_code=0`）时阻断 `tests:`，不能只写结论。
+- **REVIEW 问题明确且能改变决策**：材料需有 `## 评审问题` / `## 本次问题` /
+  `Review-Focus:` 或等价小节，且问题指向是否/能否/改变判断等可改变决策的事项；缺失或空泛
+  时阻断。
+- **候选差分与事件时间线**：facts 记录 `candidate_diff`（git HEAD/branch/dirty/changed_files）；
+  材料中显式 `事件时间:` / `event_time:` 必须为带时区的 ISO 8601 且不得晚于当前时间
+  （5 分钟容差），异常阻断，结果写入 `event_timeline`。
+- **上一轮 Findings 与补证复审**：`--prior-review <record.json>` 核验上轮记录本身、列出
+  上一轮 blocking/major 且 kind 为 `defect`/`evidence_gap` 的 Finding；材料或
+  `--finding-disposition <json>` 必须逐条说明处置（resolved/open/unverifiable/reopened）
+  与证据；`open`/`reopened` 必须有新增证据；存在未解决 Finding 时材料需说明本次新增证据与
+  希望改变的判断/决策。材料字节与上一轮完全相同应复用旧记录、阻断重复付费；同一候选已有
+  有效 PASS 时默认阻断，只有 `--force --reason "..."` 说明用户明确要求或重大新风险时才重开。
+  **O12 可选价值证据链**：对重大 Finding/重要决策/实际工程变化，可在 disposition 条目中复用
+  可选字段 `evidence`（原始证据）、`decision`（`ADOPTED`/`MODIFIED`/`REJECTED`）、`reason`、`change_evidence`、
+  `verification_status`（`passed`/`failed`/`not_verified`/`not_run`）、`verification_evidence`、
+  `problem_resolved`（`resolved`/`partially_resolved`/`not_resolved`/`not_verified`）。
+  `REJECTED` 必须给理由；声明 `verification_status=passed` 必须带验证证据；结构化条目标记
+  `resolved` 必须有 `ADOPTED/MODIFIED` 的变化证据与实际验证通过（`ADOPTED` 不等于修复成功）；
+  普通低风险/旧格式处置保持兼容，不新增价值管理系统。`facts.value_trace` 记录已提供的结构化
+  结果，仍区分工程结果/认知产出/产品业务结果，无基线不计算 ROI。
+
+原有检查仍保留：候选 JSON 是否等于现场（stale 即拒）、四个必需小节、条件契约、
+`request_inputs` 能否复算 `request_key`；`facts.capability_boundary` 与 `evidence_missing`
+继续列出缺少的原始件提示。`ready=false` 时先在本地补材料，不靠付费调用代替自检。
 
 评审提示词要求**同一份材料的全部 `findings`、全部 `next_actions`、全部 `unverified` 一次给出**，
 不得分批保留。零工具、单轮评审者不能执行命令、读取仓库、重算 SHA-256 或复算 HTTP 信封，
@@ -171,9 +207,13 @@ REVIEW 涉及界面/画面判断时与 CONSULT 走同一套准入（`admit_visua
 - 图片清单（图号、文件名、场景说明、格式/尺寸、sha256 前缀）与 `input_image` 块一起进入模型
   输入，`verify_payload_images` 在发送前逐块核对数量/顺序/SHA-256。
 - 记录写入 `visual_review`（`required` / `image_count` / `satisfied` / `labels_complete` /
-  `scene_descriptions` / `signals` / `downgrade_reason`）；降级或缺图时 `satisfied=false`，
-  评审不得在视觉层面给出 PASS。`visual_understanding.understanding_verified` 恒为 false，
-  带图请求成功不证明模型理解了像素。
+  `scene_descriptions` / `signals` / `downgrade_reason` / `boundaries`）；降级或缺图时
+  `satisfied=false`，评审不得在视觉层面给出 PASS。`visual_understanding.understanding_verified`
+  恒为 false，带图请求成功不证明模型理解了像素；`visual_evidence_boundaries` 分开记录图片
+  完整性、交付、视觉理解（恒 NOT VERIFIED）与产品验收（恒 NOT EVALUATED，不由模型给出）。
+- 视觉 Finding 必须写明具体图号和可观察特征/位置/状态，区分观察与推断；多图/多页对应到
+  具体页面；无法判断项写 `NOT VERIFIED`。图片 SHA、HTTP 200 或 `received_by_model` 不能代替
+  视觉理解；重要视觉结论由 ZCode 对照原图/实际渲染/用户验收核实，不得直接写成产品 PASS。
 
 ## 3. 候选回显绑定
 
@@ -225,12 +265,18 @@ CONSULT。仅为补齐评审材料而要求补充原件、且不属于任务强�
 2. 候选与验收证据一致（证据跑在该候选上）。
 3. 证据充分、可追溯、可复现。
 4. 不存在 `blocking` / `major` 的 `defect` 或 `evidence_gap`。
-5. 模型身份、fallback 状态与原始结果有效。
+5. 模型身份、响应与候选绑定有效：`identity_valid=true`、`response_valid=true` 且
+   `ruling_valid=true`；授权备用模型 fallback 成功接管并核实通过同样有效，字段如实保留
+   `requested_model`/`actual_model`/`fallback_used`，不冒充 Astra。
 
 `findings` 为空是合法的 PASS：旧问题已解决且没有新缺陷时，不要求制造新发现。
 不构成阻塞的 `process` / `improvement` / `limitation`、`minor` / `info` / `RECOMMENDATIONS`
 不得单独阻止 PASS。`NOT_VERIFIED` 不等于通过：强制条件里的 `unverified`（非工具/调用方所有）
 会把 `pass` 降级为 `partial`。
+
+**PASS 后默认停止**：有效 PASS 后不为完美继续修改；Minor/Improvement 原则记录为可选、
+不自动纳入当前任务；Blocking/Major 按实际风险处理。只有用户明确要求复核或出现重大新风险
+才重开；候选修改后重新判断原 PASS 适用范围，按实际风险决定需要重验的部分，不自动完整复评。
 
 ### BLOCKED
 
@@ -270,7 +316,7 @@ verdict == pass 且 有 blocking/major 的 defect/evidence_gap → partial（pas
 | owner | 谁能判 | 工具行为 |
 |---|---|---|
 | 缺省 / `model` | 评审模型按材料判断 | 保留模型状态；无依据会降级 PASS |
-| `tool` + `check` | 工具在调用结束后核销 | `review_identity`：身份有效且无 fallback/漂移 → met，否则 unverified；`candidate_binding`：候选回显一致且无漂移 → met，否则 not_met。模型状态存 `model_status`，不参与裁定 |
+| `tool` + `check` | 工具在调用结束后核销 | `review_identity`：授权模型身份与响应有效（含授权 fallback 成功且核实通过）且无漂移 → met，否则 unverified；`candidate_binding`：候选回显一致且无漂移 → met，否则 not_met。模型状态存 `model_status`，不参与裁定 |
 | `executor` | 调用方（ZCode） | 以调用方 `status` 与 `evidence` 为准；声明 met 必须带依据，否则发送前拒绝 |
 
 `owner=tool` 用于「评审自身身份」「候选绑定」这类评审时不可得、只能由调用工具核销的条件；
@@ -287,9 +333,12 @@ verdict == pass 且 有 blocking/major 的 defect/evidence_gap → partial（pas
 
 | 字段 | 含义 |
 |---|---|
-| `identity_valid` | `requested_model == actual_model` 且 `fallback_used=false` |
-| `binding_problems` | 条件问题 + `model-not-primary`、`candidate-drift-during-call` 等绑定问题 |
-| `ruling_valid` | `mode == REVIEW` 且 `identity_valid` 且 `verdict` 合法 且 `binding_problems` 为空 |
+| `requested_model` / `actual_model` / `fallback_used` | 如实保留请求模型、上游实际回显模型与是否授权 fallback，不因有效性判定而改写或冒充 |
+| `identity_valid` | 授权模型身份核实通过：主模型 `requested==actual` 且未 fallback；或授权 fallback（请求 Astra、实际 Sol、尝试记录可证）。不再因 `fallback_used=true` 自动为 false |
+| `response_valid` | 响应有效：上游成功、原始回复非空、`reply_sha256` 与原文一致且身份有效；V11.14.0 记录显式保存，历史记录按旧口径兼容 |
+| `binding_problems` | 条件问题 + `model-not-primary`、`candidate-drift-during-call`、冻结核验失败等绑定问题 |
+| `ruling_valid` | `mode == REVIEW` 且 `identity_valid` 且 `response_valid` 且 `verdict` 合法 且 `binding_problems` 为空 且无候选漂移/冻结失败 |
+| `candidate_freeze` | 调用前冻结记录与返回后核对：`schema`/`frozen_at`/`candidate_sha256`/`workspace`/`start_verified`/`post_call_checked_at`/`end_candidate_sha256`/`end_verified`/`drift` |
 | `verdict_adjusted` | 被工具降级的项（空表示未降级） |
 | `verdict_original` | 模型原始回复的裁词（降级后仍保留，供人读报告如实标注） |
 | `request_key` | 复用指纹：模式 + 材料 + 候选 + 模型 + 图片 + 现场/问题 + 条件 |
@@ -301,8 +350,10 @@ verdict == pass 且 有 blocking/major 的 defect/evidence_gap → partial（pas
 
 11.5.0 起的新记录另存历史 V5.4 字段别名：`must_fix`（= `next_actions`）、
 `not_verified`（= `unverified`）、`recommendations`、`review_scope`（= `scope`）；
-`MODEL_IDENTITY` 由 `requested_model` / `actual_model` / `fallback_used` / `reply_sha256`
-四项组成，任何一项缺失或矛盾都不是有效主模型裁定。历史记录的 `SOL_IDENTITY` 按同一语义读取。
+`MODEL_IDENTITY` 保留 `requested_model` / `actual_model` / `fallback_used` / `reply_sha256`
+及 `identity_valid` / `response_valid`；任何身份或响应字段缺失/矛盾都不是有效裁定；授权
+fallback 成功且核实通过是有效裁定（`ruling_valid=true`），不是冒充主模型也不是失败。
+历史记录的 `SOL_IDENTITY` 按旧名与旧版本口径继续读取。
 
 **重放规则**：`verify` 用记录里的 `criteria_requested` 重新解析 `reply_text`，再按与 `review`
 相同的归属规则重算 `criteria`、`history` 与裁定。11.10.0 之前没有 `owner` 的记录按三项
@@ -323,7 +374,10 @@ CLI 次级输出同样受限：`summary` 改标为 `original_summary（无效，
 `identity_valid` / `ruling_valid` 与 `binding_problems`（记录里自说「有效」不作数）。REVIEW 记录
 里没有候选时报 `record:no-candidate`，不会静默跳过现场核验（CONSULT 的候选是可选的，缺失属
 正常形态）；记录带 `candidate_drift` 时报 `candidate-drift-during-call`，
-`candidate_drift.reason == "index-worktree-mixed"` 时报 `candidate-index-mixed-during-call`。
+`candidate_drift.reason == "index-worktree-mixed"` 时报 `candidate-index-mixed-during-call`；
+`candidate_freeze.end_verified=false` 或 freeze 核验失败同样判无效。中断遗留的 journal 用
+`verify --journal <path>` 只读对账（见 `references/runtime.md`）：不改写原 journal、保留
+UNKNOWN、自动重发 0 次。
 
 降级发生在硬化阶段，因此 **PARTIAL 的 `next_actions` 要求对降级结果同样生效**：一个因条件或
 finding 被降级的 `pass` 如果没有 `next_actions`，整条回复被拒绝消费，而不是变成「无下一步的
@@ -364,7 +418,7 @@ partial」。
 | 反例 | 为什么无效 |
 |---|---|
 | 「测试都过了，所以 PASS」 | 测试结果不是独立验证；还需条件逐项对照与候选绑定 |
-| 「Copilot 说没问题」但记录 `ruling_valid=false` | 身份或 fallback 无效，裁定不可消费 |
+| 「Copilot 说没问题」但记录 `ruling_valid=false` | 身份、响应或绑定无效，裁定不可消费 |
 | 用执行报告顶替评审 | 执行报告是 ZCode 自述，不是独立判断 |
 | 候选改了但沿用旧裁定 | 旧裁定只对旧候选有效 |
 | 有 `unverified` 条件仍判 PASS | 未验证≠通过，工具会硬化为 PARTIAL |

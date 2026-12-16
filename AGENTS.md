@@ -17,9 +17,24 @@ Copilot 是 GPT-6.3 Astra 驱动的**现场高级技术顾问与独立评审者*
 它不登记任务、不维护状态机、不做计划与进度管理、不执行工程、不做技术决策、不替代用户授权、
 不发外部消息、不启动浏览器、不保存聊天记录。Copilot 不拥有第二套治理系统。
 
-当前基线 **v11.13.0**（三方协作接口 ChatGPT V6.0 / ZCode V11.1.0 + Astra 高级问题解决顾问
-与按需独立评审 + 六项能力 + 按需触发 + 统一三态 + 执行反馈闭环 + 调用日志 + 候选身份加固
-+ 认知效率与轮次收敛 + 现场视觉证据直达）。v11.13.0 只补现场视觉感知的最小缺口（模型、
+当前基线 **v11.15.0**（三方协作接口 ChatGPT V6.0 / ZCode V11.1.0 + Astra 高级问题解决顾问
+与按需独立评审 + O9–O12 视觉证据与使用效能度量整改（四层视觉边界与图号/可观察特征输出规则、
+`runtime_source`/`runtime_script_sha256` 实际执行脚本来源、`tools/task_metrics.py --copilot-usage`
+只读分层统计与 CPA 端点对账、Finding disposition 可选结构化价值证据链）+ 认知调用治理与工程可靠性 O1–O8：①授权主模型与授权备用模型均为正式认知
+来源，记录区分 `requested_model`/`actual_model`/`fallback_used`/`identity_valid`/
+`response_valid`/`ruling_valid`，fallback 成功且核实通过为有效结果、不冒充 Astra 也不自动
+重调主模型；历史记录按版本/字段兼容旧口径。②preflight 离线自足性：候选/材料 SHA、证据
+路径与 SHA、真实测试执行记录、明确且可改变决策的评审问题、候选差分/事件时间线、上一轮
+Finding 处置/新增证据/决策变化与同候选 PASS 重复评审阻断。③PASS 后默认停止，Minor/
+Improvement 仅记录可选，仅用户明确要求或重大新风险重开。④调用记录与失败记录排他创建
+（`O_EXCL`），自动命名冲突递增后缀、显式同名拒绝覆盖。⑤REVIEW 调用前 journal 冻结候选
+`candidate_freeze`，返回后复核，漂移保持 `ruling_valid=false`。⑥首次 PARTIAL 事件拒绝
+未来/倒填时间，区分 `engineering`/`evidence_gap`（后者不得绑定），可追溯 session/来源消息，
+`corrections` 保留原值与修改时间/理由。⑦普通单测默认隔离真实网络/CPA 凭据/HOME，未 mock
+发送在连接前失败，真实集成测试须显式放行。⑧`verify --journal` 只读对账中断 journal，
+保留 `UNKNOWN`、不改写原文件、自动重发 0 次。以下为 v11.13.0 及承接的既有基线说明：v11.13.0 与按需独立评审 + 六项能力 + 按需触发 +
+统一三态 + 执行反馈闭环 + 调用日志 + 候选身份加固 + 认知效率与轮次收敛 + 现场视觉证据直达。
+v11.13.0 只补现场视觉感知的最小缺口（模型、
 Provider、推理强度、零工具、schema 与既有请求身份不变）：①图片清单（图号、文件名、场景
 说明、格式/尺寸、SHA-256 前缀）与实际 `input_image` 块一起进入模型输入，场景说明不再只
 存在于本地审计记录；②CONSULT 与 FINAL REVIEW 共用同一视觉准入：`--visual` 显式声明、

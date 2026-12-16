@@ -1,6 +1,6 @@
 ---
 name: copilot
-description: "Copilot v11.13.0。GPT-6.3 Astra 高级问题解决顾问/按需评审：主动发现、根因分析、可执行方案、挑战假设、持续咨询、证据分析、执行反馈修订；CONSULT 按需，首次真实工程 PARTIAL 强制一次（来源不限，既往结论不能替代），用户明确要求或实质性不确定性、重大方案分歧可咨询；REVIEW 非门禁；建议与评审不构成审批。普通开发、Bug 修复、UI、常规重构、性能优化、测试失败修复不因任务规模、复杂度或关键词触发。"
+description: "Copilot v11.15.0。GPT-6.3 Astra 高级问题解决顾问/按需评审：主动发现、根因分析、可执行方案、挑战假设、持续咨询、证据分析、执行反馈修订；CONSULT 按需，首次真实工程 PARTIAL 强制一次（来源不限，既往结论不能替代），用户明确要求或实质性不确定性、重大方案分歧可咨询；REVIEW 非门禁；建议与评审不构成审批。普通开发、Bug 修复、UI、常规重构、性能优化、测试失败修复不因任务规模、复杂度或关键词触发。"
 when_to_use: >
   ①用户或 ChatGPT 明确要求「问 Copilot」「找 Copilot 咨询」「让 Copilot 挑战这个方案」
   「让 Copilot 终审」→ 加载；
@@ -14,7 +14,7 @@ when_to_use: >
   阶段 → 不加载，由 ZCode 自主处理；只是提及 Copilot/SOL 或复述历史也不加载。
 ---
 
-# copilot：Astra 高级问题解决顾问与按需独立评审（v11.13.0）
+# copilot：Astra 高级问题解决顾问与按需独立评审（v11.15.0）
 
 **GPT 负责想清楚，ZCode 负责做好，Copilot 负责让两者形成高效闭环。**
 
@@ -116,8 +116,9 @@ python3 scripts/copilot_sol.py consult --materials now.md --question "上一轮�
     --prior-consult .copilot-sol/consult-*.json --feedback .copilot-sol/exec-result.md
 ```
 
-- `--prior-consult`：上一条有效 CONSULT 记录（身份有效、未兜底、有 `request_key` 与
-  `reply_sha256`）。工具压缩为最小摘要并绑定本次请求，不复制父记录；父摘要按字段与总量限额
+- `--prior-consult`：上一条有效 CONSULT 记录（授权模型身份与响应有效，**包含授权备用模型
+  成功接管且 `fallback_used=true` 的记录**（`identity_valid=true` / `response_valid=true` /
+  `ruling_valid=true`），有 `request_key` 与 `reply_sha256`）。工具压缩为最小摘要并绑定本次请求，不复制父记录；父摘要按字段与总量限额
   （单字段 900 / 总量 4,000 字符，截断写入记录），并提示父版本可能早于当前候选、不得直接复用。
   REVIEW 记录或无效记录在发送前拒绝（`cognition_prior_consult_invalid`）。
 - `--feedback`：ZCode 的真实执行结果、变化点与新证据。按 EXECUTED / REPORTED / INFERENCE /
@@ -169,9 +170,15 @@ python3 scripts/copilot_sol.py consult --materials now.md --question "上一轮�
 不按关键词强制比较；未知类型发送前拒绝。缺本类型必填字段拒绝消费；篇幅与问题规模匹配。
 
 采纳纪律：结论是 advisory，ZCode 核实后对每条重要建议记录 `ADOPTED` / `MODIFIED` /
-`REJECTED` 及理由与验证结果。发起后继续干活，不等待、不阻塞；**调用失败也不构成执行门禁**，
-记录原因后继续**不受影响的其他授权内工作**。视觉问题（界面/画面判断）必须带真实图片；
-纯文字咨询需显式 `--allow-text-visual --reason`，且不算视觉评审。
+`REJECTED` 及理由与验证结果。**GPT 建议不等于工程事实，Finding 不等于真实缺陷，ADOPTED
+不等于修复成功，工程 PASS 不等于业务 PASS**；只有实际验证通过才记为已验证，拒绝建议保留
+理由。普通低风险咨询不必填写繁琐价值记录；只对重大 Finding、重要决策或实际工程变化建立
+必要关联（Finding/建议 → 原始证据 → ZCode 判断及理由 → 实际变化证据 → 验证结果 → 原问题
+是否解决），复用 `--finding-disposition` 的可选结构化字段，不新建价值管理系统。无优化前基线
+时不计算虚构节省工时或缺陷率下降比例，不以 Token/调用次数/Finding 数替代业务价值。发起后
+继续干活，不等待、不阻塞；**调用失败也不构成执行门禁**，记录原因后继续
+**不受影响的其他授权内工作**。视觉问题（界面/画面判断）必须带真实图片；纯文字咨询需显式
+`--allow-text-visual --reason`，且不算视觉评审。
 
 **视觉证据（CONSULT 与 FINAL REVIEW 同一口径）**：
 
@@ -184,10 +191,18 @@ python3 scripts/copilot_sol.py consult --materials now.md --question "上一轮�
 - `--visual` 显式声明本次是视觉判断：没有真实图片就拒绝发送（`cognition_visual_images_required`）；
   确实只能纯文字时用 `--allow-text-visual --reason` 明确降级，记录里
   `visual_review.satisfied=false`，**不算视觉评审**。
+- **四层边界（O9/V11.15.0）**：`IMAGE INTEGRITY`（文件字节/完整性）→ `IMAGE DELIVERY`（请求
+  附着并被上游接受）→ `VISUAL UNDERSTANDING`（模型具体视觉判断）→ `PRODUCT ACCEPTANCE`
+  （实际产品/业务验收）严格分开，记录 `visual_review.boundaries` 与成功带图记录的
+  `visual_evidence_boundaries`；图片 SHA、HTTP 200 或 `received_by_model` 都不能代替视觉理解，
+  模型视觉判断也不能直接升级为产品 PASS。
+- 视觉输出必须写明具体图号和可观察特征/位置/状态，区分实际观察与模型推断；多图/多页对应到
+  具体页面；看不清或被裁切/压缩导致无法判断时写「无法判断」/ `NOT VERIFIED`。模型提示词中的
+  图片清单同时携带这些规则。
 - 区分「已采集」「已随请求发送」「上游接受并返回回复」「模型确实理解画面」四件事：前三者
   都不自动证明第四件。记录中 `visual_understanding.understanding_verified` **恒为 false**；
   要证明视觉理解，必须让模型指出可由原图核实的具体特征（可见文本、按钮、页面状态、布局位置），
-  再由 ZCode 对照原图独立核对。
+  再由 ZCode 对照原图独立核对；无独立验证证据时保留 `NOT VERIFIED`。
 
 ### 3.5 首次工程 PARTIAL 事件记录
 
@@ -203,10 +218,23 @@ python3 scripts/copilot_sol.py consult --materials now.md --question "上一轮�
 }
 ```
 
-工具校验必填字段、`event_time` 带时区、`status_transition` 必须**整串**等于唯一合法转换
-`in_progress → PARTIAL`（`->` 与 `→` 等义；拒绝未知来源状态、`PARTIAL → PARTIAL`、多段
-状态链、大小写变体与行尾附加文本，以及零宽字符、Unicode 格式/双向控制字符、Unicode
-连字符等伪装），并拒绝 `consult_attempted=false` 的事件绑定（发起调用本身即一次真实尝试）。
+工具校验必填字段、`event_time` 带时区且不得晚于实际当前时间（超过 5 分钟容差即拒绝，禁止
+倒填/未来时间）、`status_transition` 必须**整串**等于唯一合法转换 `in_progress → PARTIAL`
+（`->` 与 `→` 等义；拒绝未知来源状态、`PARTIAL → PARTIAL`、多段状态链、大小写变体与行尾
+附加文本，以及零宽字符、Unicode 格式/双向控制字符、Unicode 连字符等伪装），并拒绝
+`consult_attempted=false` 的事件绑定（发起调用本身即一次真实尝试）。
+
+可追溯与更正字段：
+- `partial_kind`：`engineering`（默认，首次真实工程 PARTIAL）或 `evidence_gap`。材料缺口、
+  评审过程受阻等 `evidence_gap` **不是**首次真实工程 PARTIAL，工具直接拒绝绑定；不得把
+  材料缺口冒充工程 PARTIAL。
+- `session_id` / `source_message_id` / `source_message`：可选真实来源标识，写入记录
+  `source_trace` 并以实际接收时间 `event_received_at` 计算确认到接收的秒数，便于按原始
+  Finding / session / 事件 / 请求重建「首次确认 → 事件生成 → CONSULT 发起」顺序；不得用
+  非真实来源字段冒充证据。
+- `corrections`：事件发布后的更正审计数组（每项含带时区 `corrected_at`、`field`、`reason`、
+  `previous`、`current`）；原值与更正历史同时保留，不覆盖原始事件身份，不改变已冻结的
+  `event_sha256`。
 
 同一 `task_id` 的首次绑定在**用户级登记区**内全局唯一，与 `--out` 无关（`COPILOT_PARTIAL_SCOPE`
 可覆盖，仅用于测试/隔离验证）：换输出目录不能绕过；并发调用由不删除的文件锁串行化，后到者
@@ -265,7 +293,8 @@ python3 scripts/copilot_sol.py consult --materials now.md --question "上一轮�
 **视觉评审与 CONSULT 同一准入**：REVIEW 涉及界面/画面判断时同样要真实图片（`--image --image-note`、
 `--image-auto` 或显式 `--visual`），准入、场景说明与降级规则见 §3.4「视觉证据」；缺图、缺场景
 说明或降级为纯文字时，评审记录 `visual_review.satisfied=false`，不得据此给出视觉层面的 PASS，
-也不得把「上游接受图片并返回回复」写成模型已理解画面。
+也不得把「上游接受图片并返回回复」写成模型已理解画面；模型视觉发现必须是可由 ZCode 对照原图/
+实际渲染/用户验收核实的可观察特征，无法核实项保留 `NOT VERIFIED`，不得直接写成产品业务 PASS。
 
 
 **只审最终稳定候选。** 不审中间候选，不为每次修改重发 REVIEW。REVIEW 发现问题时，ZCode
@@ -282,22 +311,37 @@ python3 scripts/copilot_sol.py consult --materials now.md --question "上一轮�
 `recommendations` 不阻止 PASS。PARTIAL 必须有可执行 `must_fix`。工具单向硬化（只降不升）：
 条件漏项/重复/清单外/无依据、任一模型或调用方条件非 met、存在 blocking/major 的 defect 或
 evidence gap → partial；`owner=tool` 条件由工具核销，模型自报存 `model_status` 不参与裁定；
-`owner=executor` 声明 met 必须带调用方依据，模型文本不能冒充执行者依据。身份无效或 fallback
-时 `ruling_valid=false`，不得当作有效裁定。旧候选 PASS 不沿用；候选变化**不自动等于必须再次
-REVIEW**。PASS 不产生任何交付授权。完整判定表与失效规则见 `references/final-review.md`。
+`owner=executor` 声明 met 必须带调用方依据，模型文本不能冒充执行者依据。身份与响应有效性
+按 V11.14.0 语义区分：`requested_model` / `actual_model` / `fallback_used` 如实保留；
+**授权备用模型** `gpt-6.2-sol` 成功接管（`fallback_used=true`、`actual_model=gpt-6.2-sol`）
+且上游身份、原始响应与候选绑定核实通过时，`identity_valid=true` / `response_valid=true` /
+`ruling_valid=true`，是有效裁定（不冒充 Astra）；只有实际模型身份无法核实、不属于授权配置、
+请求响应关联错误、原始响应损坏/不完整、候选绑定不一致、必要条件不满足或上游失败无有效响应
+时才算无效。真正无效时 `ruling_valid=false`，不得当作有效裁定。旧候选 PASS 不沿用；候选变化
+**不自动等于必须再次 REVIEW**，按触及行为、依赖、配置与强制条件判断验证范围。PASS 不产生
+任何交付授权。
+
+**PASS 后默认停止（V11.14.0）**：Blocking/Major 按实际风险处理；Minor/Improvement 原则上
+记录为可选、不自动纳入当前任务；得到有效 PASS 后默认停止，不为追求完美继续修改。只有用户
+明确要求复核，或出现重大新风险/候选实质变化，才重开评审；候选变化后重新判断原 PASS 的
+适用范围与需重验部分。
 
 未发起 REVIEW 时，ZCode 只能报告自身的工程结果状态 `PASS`、`PARTIAL` 或 `BLOCKED`；不得把
 工程自评写成 Copilot 裁定，也不得虚构 Copilot 评审。
 
 ## 5. 模型身份与调用纪律
 
-- 主认知模型 `gpt-6.3-astra`；`gpt-6.2-sol` 只在可明确归因的模型级/传输级故障时单次兜底，
-  不算有效裁定。`copilot-sol-*`、脚本名、`COPILOT_SOL_*` 与 `.copilot-sol/` 是保留的兼容接口。
+- 主认知模型 `gpt-6.3-astra`；备用模型 `gpt-6.2-sol` 只在可明确归因的模型级/传输级故障时
+  单次接管（fallback），是正式授权的容灾来源；授权备用模型成功调用且身份/响应/绑定核实通过
+  时结果有效（不因 `fallback_used=true` 自动无效、不冒充 Astra，字段如实透明），不得因此默认
+  重调主模型。`copilot-sol-*`、脚本名、`COPILOT_SOL_*` 与 `.copilot-sol/` 是保留的兼容接口。
 - **调用成本授权 ≠ 对外传输授权**：材料只限任务必需且不超出数据边界（不含凭据、无关隐私、
   其他项目资料）；**超出边界须另行取得**用户授权。要求零外发/零写入时不发起受限调用，改为
   本地分析，并如实记录未发送原因。
-- 每次正式调用核验 `requested_model` / `actual_model` / `fallback` / 原始结果；有效调用要求
-  `requested == actual` 且 `fallback == false`，依据上游回显而非配置名或自述。推理强度固定
+- 每次正式调用核验 `requested_model` / `actual_model` / `fallback_used` / `identity_valid` /
+  `response_valid` / `ruling_valid` 与原始结果，依据上游回显而非配置名或自述：主模型直接成功
+  要求 `requested==actual` 且未 fallback；授权 fallback 成功要求请求为主模型、实际为授权备用
+  模型且尝试记录可证；未授权模型、身份无法核实、响应损坏或关联错误即无效。推理强度固定
   `high`、`mode=standard`，记录区分 `request` / `request+echo`，回显不等于上游算力验证。
 - 原始回复全文与 `sha256` 必须落盘；journal 先于解析（`in_flight`/`response_lost` 时退出码 9，
   不自动重发）。失败如实记录 `ok=false`、无 verdict，保留已收原文与逐次尝试。
@@ -313,7 +357,13 @@ REVIEW**。PASS 不产生任何交付授权。完整判定表与失效规则见 
 配置与强制条件时可复用有效证据；触及关键行为、架构、安全或原审假设时旧裁定失效。`verify`
 按记录中的候选重新采集（Git / APK / 显式文件），报告 `candidate-changed` /
 `materials-changed` / `live:*` / 调用期间漂移与混合态，并重放原文核对 verdict、criteria、
-身份与绑定；手工改记录会被判无效。未验证事项标 `NOT_VERIFIED`，未实现不得宣称已实现。
+身份与绑定；手工改记录会被判无效。REVIEW 调用期间冻结候选：调用前固定候选 SHA（journal
+`candidate_freeze`），返回后核对并记录 `start_verified` / `end_verified` / `drift` /
+`end_candidate_sha256`；期间候选漂移保留 `ruling_valid=false`，不得用漂移期间无效裁定放行，
+不新增常驻监控或自动中断。中断留下的 `in_flight`/`indeterminate` journal 可用只读
+`verify --journal <journal.json>` 对账：输出 request_key、原发送时间、请求/候选摘要与
+`success`/`failure`/`UNKNOWN` 分类，保留 UNKNOWN、不改写原 journal、不自动重发，自动重发次数为 0。
+未验证事项标 `NOT_VERIFIED`，未实现不得宣称已实现。
 
 ## 7. 命令速查
 
@@ -340,15 +390,17 @@ python3 scripts/copilot_sol.py review --materials review.md \
 python3 scripts/copilot_sol.py consult --materials site.md --question "..." \
     --visual --allow-text-visual --reason "现场无可用截图" --out .copilot-sol
 
-# 最终裁定（可选；先跑 preflight；必须带候选与完成条件）
+# 最终裁定（可选；先跑 preflight；必须带候选；条件按任务提供）
 python3 scripts/copilot_sol.py preflight --materials review.md \
-    --candidate .copilot-sol/candidate.json --criteria criteria.json
+    --candidate .copilot-sol/candidate.json --criteria criteria.json \
+    [--prior-review .copilot-sol/review-*.json] [--finding-disposition disp.json]
 python3 scripts/copilot_sol.py review --materials review.md \
     --candidate .copilot-sol/candidate.json --criteria criteria.json --out .copilot-sol
 
 # 条件 / 记录核验 / 配置自检（均不联网）
 python3 scripts/copilot_sol.py criteria [--contract v113] [--file criteria.json --json]
 python3 scripts/copilot_sol.py verify --record .copilot-sol/review-*.json
+python3 scripts/copilot_sol.py verify --journal .copilot-sol/journal/<key>.json
 python3 scripts/copilot_sol.py doctor
 ```
 
@@ -359,9 +411,14 @@ python3 scripts/copilot_sol.py doctor
 ## 8. 持久化
 
 产物写入 Git 忽略的 `.copilot-sol/`：调用记录 `<name>.json/.md`（原始回复、身份回显、尝试、
-耗时、摘要、`reply_source`；失败也落 `ok=false` 且无 verdict）；`journal/<request_key前32位>.json`
-（发送前登记请求指纹、候选/材料摘要、模型、逐次尝试与已收原文，阻止中断后盲重发；
-同键 `flock` 串行化、唯一临时文件 + fsync + 目录 fsync 原子落盘；旧 journal 按内容复制留档）。
+耗时、摘要、`reply_source`；失败也落 `ok=false` 且无 verdict；写入用排他创建 `O_EXCL`，
+自动命名冲突递增后缀、显式同名拒绝覆盖，写入失败退出 7 且不标 journal completed）；
+`journal/<request_key前32位>.json`（发送前登记请求指纹、候选/材料摘要、模型、逐次尝试与
+已收原文，阻止中断后盲重发；同键 `flock` 串行化、唯一临时文件 + fsync + 目录 fsync 原子落盘；
+旧 journal 按内容复制留档；REVIEW 另存 `candidate_freeze`）。
+成功与失败记录均带 `runtime_source`（`installed_runtime` / `workspace_source` /
+`test_fixture`）与 `runtime_script_sha256`（实际执行脚本字节 SHA-256，不保存绝对路径）；
+同一版本不同脚本可区分，历史记录无这两个字段仍兼容复核。
 `request_inputs` 存请求摘要而不抄材料正文，可选含 `problem_type` 与 `feedback_sha256`；
 带反馈的 CONSULT 记录另有 `feedback`（父记录 `request_key`/`reply_sha256`、反馈摘要、
 文件引用），不复制原文。历史记录逐字保留，`verify` 按实际 schema 重放。

@@ -12,6 +12,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock as mock
+
+# 普通单测隔离：真实网络默认失败、凭据清除、HOME 指向临时目录。
+_TEST_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TEST_DIR not in sys.path:
+    sys.path.insert(0, _TEST_DIR)
+import _isolation_guard as _isolation  # noqa: E402
+_isolation.activate()
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "scripts")
@@ -25,7 +33,8 @@ PNG_1X1 = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01
 
 # 终审材料的必需小节：缺任一项都应被拒绝发送（与 sol_call.validate_materials 同口径）。
 REVIEW_MATERIALS = ("## 1. 评审范围\n候选工作区。\n"
-                    "## 2. 关键证据\n测试通过。\n"
+                    "## 评审问题\n本轮是否满足条件并应给出什么结论？\n"
+                    "## 2. 关键证据\n测试通过；Ran 1 test OK。\n"
                     "## 3. 未验证事项\n无\n"
                     "## 4. 剩余风险\n无\n")
 
@@ -544,10 +553,92 @@ class PartialEventTests(unittest.TestCase):
             self.assertEqual(len(records), 2)
 
 
-class ConsultFallbackTests(unittest.TestCase):
-    """兜底 CONSULT 不是主模型结论：必须非零退出并在报告里标明。"""
+    def test_future_event_time_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            materials = self._materials(tmp)
+            event = self._event(tmp, event_time="2099-01-01T00:00:00+00:00")
+            proc = run_cli(["consult", "--materials", materials,
+                            "--question", "根因为何？",
+                            "--partial-event", event,
+                            "--out", os.path.join(tmp, "out")])
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("晚于当前实际时间", proc.stderr.decode("utf-8"))
+            self.assertFalse(os.path.isdir(os.path.join(tmp, "out"))
+                             and os.listdir(os.path.join(tmp, "out")))
 
-    def test_fallback_consult_exits_9(self):
+    def test_evidence_gap_kind_cannot_trigger_engineering_partial_consult(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            materials = self._materials(tmp)
+            event = self._event(tmp, partial_kind="evidence_gap")
+            proc = run_cli(["consult", "--materials", materials,
+                            "--question", "根因为何？",
+                            "--partial-event", event,
+                            "--out", os.path.join(tmp, "out")])
+            self.assertEqual(proc.returncode, 2)
+            text = proc.stderr.decode("utf-8")
+            self.assertIn("evidence_gap", text)
+            self.assertIn("不是首次真实工程 PARTIAL", text)
+            self.assertFalse(os.path.isdir(os.path.join(tmp, "out"))
+                             and os.listdir(os.path.join(tmp, "out")))
+
+    def test_source_trace_and_corrections_are_preserved(self):
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import copilot_sol as CLImod
+            import sol_call as SC
+        finally:
+            sys.path.pop(0)
+        original = SC.run_consult
+        SC.run_consult = lambda *args, **kwargs: dict(self._record())
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                materials = self._materials(tmp)
+                event = self._event(
+                    tmp,
+                    session_id="sess-raw-01",
+                    source_message_id="msg-42",
+                    source_message="ZCode 确认测试失败导致实质工程 PARTIAL",
+                    partial_kind="engineering",
+                    corrections=[{
+                        "corrected_at": "2026-12-13T21:40:00+08:00",
+                        "field": "finding_id",
+                        "previous": "REVIEW-1/F9",
+                        "current": "REVIEW-1/F9 corrected",
+                        "reason": "补充原始 Finding 标识",
+                    }])
+                out = os.path.join(tmp, "out")
+                self.assertEqual(self._run(CLImod, materials, out, event), 0)
+                files = [name for name in os.listdir(out)
+                         if name.endswith(".json")]
+                with open(os.path.join(out, files[0]),
+                          encoding="utf-8") as fh:
+                    record = json.load(fh)
+                block = record["partial_event"]
+                self.assertEqual(block["partial_kind"], "engineering")
+                trace = block["source_trace"]
+                self.assertEqual(trace["session_id"], "sess-raw-01")
+                self.assertEqual(trace["source_message_id"], "msg-42")
+                self.assertIn("实质工程 PARTIAL", trace["source_message"])
+                self.assertEqual(trace["finding_id"], "REVIEW-1/F9")
+                self.assertTrue(block["event_received_at"])
+                self.assertGreaterEqual(
+                    block["event_confirmation_to_receipt_seconds"], 0)
+                # 更正保留原值、修改时间与理由，并规范化 UTC 时间。
+                self.assertEqual(block["finding_id"], "REVIEW-1/F9")
+                corr = block["corrections"][0]
+                self.assertEqual(corr["previous"], "REVIEW-1/F9")
+                self.assertEqual(corr["current"], "REVIEW-1/F9 corrected")
+                self.assertEqual(corr["corrected_at_utc"],
+                                 "2026-12-13T13:40:00+00:00")
+                self.assertIn("补充原始 Finding", corr["reason"])
+        finally:
+            SC.run_consult = original
+
+
+class ConsultFallbackTests(unittest.TestCase):
+    """V11.14.0：授权备用模型成功接管是有效结果，仍透明标注来源。"""
+
+    def test_fallback_consult_is_valid_and_exits_0(self):
         sys.path.insert(0, SCRIPTS)
         try:
             import copilot_sol as CLImod
@@ -555,8 +646,9 @@ class ConsultFallbackTests(unittest.TestCase):
         finally:
             sys.path.pop(0)
         record = {
-            "mode": "CONSULT", "requested_model": "gpt-6.2-sol",
-            "actual_model": "gpt-6.2-astra", "fallback_used": True,
+            "mode": "CONSULT", "requested_model": SC.DEFAULT_MODEL,
+            "actual_model": SC.FALLBACK_MODEL, "fallback_used": True,
+            "identity_valid": True, "response_valid": True,
             "attempts_count": 2, "latency_ms": 1,
             "materials_sha256": "m" * 64, "reply_text": "{}",
             "judgment": "兜底判断", "essence": "本质",
@@ -573,15 +665,49 @@ class ConsultFallbackTests(unittest.TestCase):
                 code = CLImod.main(["consult", "--materials", materials,
                                     "--question", "根因为何？",
                                     "--out", out])
-                self.assertEqual(code, 9)
+                self.assertEqual(code, 0)
                 files = [name for name in os.listdir(out)
                          if name.endswith(".json")]
                 with open(os.path.join(out, files[0]), encoding="utf-8") as fh:
                     written = json.load(fh)
                 self.assertTrue(written["fallback_used"])
+                self.assertTrue(written["identity_valid"])
+                self.assertTrue(written["response_valid"])
                 md = files[0][:-5] + ".md"
                 with open(os.path.join(out, md), encoding="utf-8") as fh:
-                    self.assertIn("兜底结果", fh.read())
+                    text = fh.read()
+                self.assertIn("授权备用模型", text)
+                self.assertNotIn("不是主模型结论", text)
+        finally:
+            SC.run_consult = original
+
+    def test_unauthorized_fallback_identity_still_exits_9(self):
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import copilot_sol as CLImod
+            import sol_call as SC
+        finally:
+            sys.path.pop(0)
+        record = {
+            "mode": "CONSULT", "requested_model": SC.DEFAULT_MODEL,
+            "actual_model": "gpt-unauthorized", "fallback_used": True,
+            "identity_valid": False, "response_valid": False,
+            "attempts_count": 2, "latency_ms": 1,
+            "materials_sha256": "m" * 64, "reply_text": "{}",
+            "judgment": "判断", "essence": "本质",
+            "root_cause": "根因", "next_steps": ["做 A"], "risks": ["风险"],
+        }
+        original = SC.run_consult
+        SC.run_consult = lambda *args, **kwargs: dict(record)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                materials = os.path.join(tmp, "m.md")
+                with open(materials, "w", encoding="utf-8") as fh:
+                    fh.write("材料")
+                code = CLImod.main(["consult", "--materials", materials,
+                                    "--question", "根因为何？",
+                                    "--out", os.path.join(tmp, "out")])
+                self.assertEqual(code, 9)
         finally:
             SC.run_consult = original
 
@@ -707,6 +833,27 @@ class ReviewDriftTests(unittest.TestCase):
             self.assertIn("candidate-drift-during-call",
                           written["binding_problems"])
             self.assertEqual(written["candidate_drift"]["recorded"], sha)
+            freeze = written["candidate_freeze"]
+            self.assertEqual(freeze["schema"], "copilot-candidate-freeze/v1")
+            self.assertEqual(freeze["candidate_sha256"], sha)
+            self.assertEqual(freeze["frozen_at"], freeze["frozen_at"])  # 非空
+            self.assertTrue(freeze["frozen_at"])
+            self.assertTrue(freeze["start_verified"])
+            self.assertFalse(freeze["end_verified"])
+            self.assertEqual(freeze["end_candidate_sha256"], "f" * 64)
+            self.assertTrue(freeze["drift"])
+            journal_dir = os.path.join(out, "journal")
+            journal_name = [name for name in os.listdir(journal_dir)
+                            if name.endswith(".json")][0]
+            with open(os.path.join(journal_dir, journal_name),
+                      encoding="utf-8") as fh:
+                journal = json.load(fh)
+            journal_freeze = journal["candidate_freeze"]
+            self.assertEqual(journal_freeze["schema"],
+                             "copilot-candidate-freeze/v1")
+            self.assertEqual(journal_freeze["candidate_sha256"], sha)
+            self.assertEqual(journal_freeze["workspace"], root)
+            self.assertEqual(journal_freeze["state"], "frozen")
 
 
 def _review_record(candidate_sha: str, criteria_ids: list[str]) -> dict:
@@ -859,6 +1006,12 @@ class PostCallGateTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(written["ruling_valid"])
         self.assertNotIn("candidate_drift", written)
+        freeze = written["candidate_freeze"]
+        self.assertTrue(freeze["start_verified"])
+        self.assertTrue(freeze["end_verified"])
+        self.assertFalse(freeze["drift"])
+        self.assertEqual(freeze["end_candidate_sha256"],
+                         written["candidate_sha256"])
 
 
 class RequestKeyParityTests(unittest.TestCase):
@@ -1238,6 +1391,43 @@ class VerifyTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 9)
         problems = json.loads(proc.stdout)["problems"]
         self.assertTrue(any("fallback" in item for item in problems))
+
+    def test_freeze_not_verified_invalid(self):
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import sol_call as SC
+        finally:
+            sys.path.pop(0)
+        record = self._record()
+        sha = record["candidate_sha256"]
+        record["candidate_freeze"] = {
+            "schema": "copilot-candidate-freeze/v1",
+            "frozen_at": "2026-12-16T00:00:00+00:00",
+            "candidate_sha256": sha,
+            "workspace": self.workspace,
+            "start_verified": True,
+            "post_call_checked_at": "2026-12-16T00:01:00+00:00",
+            "end_candidate_sha256": sha,
+            "end_verified": True,
+            "drift": {},
+        }
+        self.assertEqual(SC.record_problem(record), [],
+                         "有效冻结核验不应引入问题")
+        record["candidate_freeze"]["end_verified"] = False
+        proc = self._verify(record)
+        self.assertEqual(proc.returncode, 9)
+        problems = json.loads(proc.stdout)["problems"]
+        self.assertIn("candidate-freeze-not-verified", problems)
+        self.assertIn("ruling-flag-not-recomputed", problems)
+
+    def test_response_valid_false_invalid(self):
+        record = self._record()
+        record["response_valid"] = False
+        record["model_identity"]["response_valid"] = False
+        proc = self._verify(record)
+        self.assertEqual(proc.returncode, 9)
+        problems = json.loads(proc.stdout)["problems"]
+        self.assertIn("response-flag-not-valid", problems)
 
     def test_fake_pass_without_raw_reply_invalid(self):
         proc = self._verify(self._record(reply_text="", reply_sha256=""))
@@ -3475,6 +3665,255 @@ class JournalFailCloseTests(unittest.TestCase):
         finally:
             SC.run_consult = original_run
             CLI._fsync_dir = original_fsync_dir
+
+
+class RecordPersistenceTests(unittest.TestCase):
+    """V11.14.0 O4：排他创建，不覆盖历史记录与失败记录。"""
+
+    def setUp(self):
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import copilot_sol as CS
+            import sol_call as SC
+        finally:
+            sys.path.pop(0)
+        self.CS = CS
+        self.SC = SC
+
+    def _record(self, text: str = "原始回复") -> dict:
+        return {
+            "mode": "CONSULT", "ok": True,
+            "requested_model": self.SC.DEFAULT_MODEL,
+            "actual_model": self.SC.DEFAULT_MODEL,
+            "fallback_used": False, "identity_valid": True,
+            "response_valid": True,
+            "materials_sha256": "a" * 64,
+            "candidate_sha256": "",
+            "request_key": "b" * 64,
+            "reply_text": text,
+            "reply_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            "copilot_version": self.CS.__version__,
+        }
+
+    def test_explicit_name_refuses_overwrite_and_keeps_both_sha(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            original = self._record("第一版")
+            json_path, md_path = self.CS.write_record(
+                tmp, original, name="same")
+            with open(json_path, "rb") as fh:
+                before_json = fh.read()
+            with open(md_path, "rb") as fh:
+                before_md = fh.read()
+            with self.assertRaises(self.CS.CliFsError):
+                self.CS.write_record(tmp, self._record("第二版"), name="same")
+            with open(json_path, "rb") as fh:
+                self.assertEqual(fh.read(), before_json)
+            with open(md_path, "rb") as fh:
+                self.assertEqual(fh.read(), before_md)
+            stored = json.loads(before_json.decode("utf-8"))
+            self.assertEqual(
+                stored["reply_sha256"],
+                hashlib.sha256(stored["reply_text"].encode("utf-8")).hexdigest())
+
+    def test_auto_named_concurrent_writes_never_overwrite(self):
+        import concurrent.futures
+        with tempfile.TemporaryDirectory() as tmp:
+            def write(index: int) -> str:
+                record = self._record(f"回复-{index}")
+                path, _ = self.CS.write_record(tmp, record)
+                return path
+            with mock.patch.object(
+                    self.CS, "_stamp", return_value="20261216T000000Z"):
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                    paths = list(pool.map(write, range(4)))
+            self.assertEqual(len(set(paths)), 4)
+            for index, path in enumerate(paths):
+                with open(path, encoding="utf-8") as fh:
+                    stored = json.load(fh)
+                self.assertEqual(stored["reply_text"], f"回复-{index}")
+                self.assertEqual(
+                    stored["reply_sha256"],
+                    hashlib.sha256(stored["reply_text"].encode("utf-8"))
+                    .hexdigest())
+
+    def test_failure_records_coexist_without_overwrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exc = self.SC.CognitionUpstreamError("upstream_failed", "失败")
+            exc.reply_text = "原始错误回复"
+            exc.reply_sha256 = hashlib.sha256(
+                exc.reply_text.encode("utf-8")).hexdigest()
+            with mock.patch.object(
+                    self.CS, "_stamp", return_value="20261216T000000Z"):
+                p1 = self.CS.write_failure(
+                    tmp, mode="CONSULT", exc=exc, materials="材料",
+                    candidate=None, model=self.SC.DEFAULT_MODEL,
+                    request_key="c" * 64)
+                p2 = self.CS.write_failure(
+                    tmp, mode="CONSULT", exc=exc, materials="材料二",
+                    candidate=None, model=self.SC.DEFAULT_MODEL,
+                    request_key="c" * 64)
+            self.assertNotEqual(p1, p2)
+            self.assertTrue(os.path.isfile(p1))
+            self.assertTrue(os.path.isfile(p2))
+            with open(p1, encoding="utf-8") as fh:
+                stored = json.load(fh)
+            self.assertEqual(stored["reply_sha256"],
+                             hashlib.sha256(stored["reply_text"].encode("utf-8"))
+                             .hexdigest())
+
+
+class JournalReconcileTests(unittest.TestCase):
+    """V11.14.0 O8：journal 中断后的只读对账。"""
+
+    def _write(self, path: str, payload) -> str:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            if isinstance(payload, str):
+                fh.write(payload)
+            else:
+                json.dump(payload, fh, ensure_ascii=False, indent=1)
+        return path
+
+    def _journal(self, tmp: str, **overrides) -> str:
+        state = {
+            "schema": "copilot-sol-call-journal/v1",
+            "request_key": "d" * 64,
+            "mode": "CONSULT",
+            "materials_sha256": "e" * 64,
+            "candidate_sha256": "f" * 64,
+            "requested_model": "gpt-6.3-astra",
+            "request_inputs": {},
+            "status": "in_flight",
+            "attempts": 1,
+            "request_sha256": "1" * 64,
+            "raw": None,
+            "events": [{"at": "2026-12-16T01:02:03+00:00",
+                        "phase": "send", "model": "gpt-6.3-astra"}],
+            "created_at": "2026-12-16T01:02:00+00:00",
+            "updated_at": "2026-12-16T01:02:03+00:00",
+        }
+        state.update(overrides)
+        return self._write(os.path.join(tmp, "journal", "j.json"), state)
+
+    def _reconcile(self, path: str) -> tuple[int, dict, bytes]:
+        with open(path, "rb") as fh:
+            before = fh.read()
+        proc = run_cli(["verify", "--journal", path])
+        with open(path, "rb") as fh:
+            after = fh.read()
+        self.assertEqual(after, before)
+        return proc.returncode, json.loads(proc.stdout), before
+
+    def test_in_flight_is_unknown_readonly_and_never_resends(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._journal(tmp)
+            code, facts, before = self._reconcile(path)
+            self.assertEqual(code, 9)
+            self.assertEqual(facts["classification"], "UNKNOWN")
+            self.assertEqual(facts["request_key"], "d" * 64)
+            self.assertEqual(facts["sent_at"], "2026-12-16T01:02:03+00:00")
+            self.assertEqual(facts["request_sha256"], "1" * 64)
+            self.assertEqual(facts["candidate_sha256"], "f" * 64)
+            self.assertEqual(facts["auto_resend"], 0)
+            self.assertEqual(facts["journal_sha256_before"],
+                             facts["journal_sha256_after"])
+            with open(path, "rb") as fh:
+                self.assertEqual(fh.read(), before)
+            self.assertFalse(os.path.exists(os.path.join(tmp, "out")))
+
+    def test_indeterminate_prepared_and_corrupt_stay_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for status in ("indeterminate", "prepared", "response_lost"):
+                with self.subTest(status=status):
+                    path = self._journal(
+                        os.path.join(tmp, status), status=status)
+                    code, facts, before = self._reconcile(path)
+                    self.assertEqual(code, 9)
+                    self.assertEqual(facts["classification"], "UNKNOWN")
+                    self.assertEqual(facts["auto_resend"], 0)
+                    with open(path, "rb") as fh:
+                        self.assertEqual(fh.read(), before)
+            bad = self._write(os.path.join(tmp, "bad", "journal", "j.json"),
+                              "{not-json")
+            code, facts, before = self._reconcile(bad)
+            self.assertEqual(code, 9)
+            self.assertEqual(facts["classification"], "UNKNOWN")
+            self.assertTrue(any("journal-unusable" in item
+                                for item in facts["problems"]))
+            with open(bad, "rb") as fh:
+                self.assertEqual(fh.read(), before)
+
+    def test_invalid_and_not_sent_are_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for status in ("invalid", "not_sent"):
+                with self.subTest(status=status):
+                    path = self._journal(
+                        os.path.join(tmp, status), status=status)
+                    code, facts, _ = self._reconcile(path)
+                    self.assertEqual(code, 9)
+                    self.assertEqual(facts["classification"], "failure")
+                    self.assertEqual(facts["auto_resend"], 0)
+
+    def test_completed_with_missing_record_is_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._journal(
+                tmp, status="completed",
+                record_path=os.path.join(tmp, "missing.json"))
+            code, facts, _ = self._reconcile(path)
+            self.assertEqual(code, 9)
+            self.assertEqual(facts["classification"], "UNKNOWN")
+            self.assertIn("completed-record-not-found", facts["problems"])
+
+    def test_completed_with_valid_record_is_success(self):
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import copy
+            import copilot_sol as CS
+            import sol_call as SC
+        finally:
+            sys.path.pop(0)
+        text = json.dumps(CONSULT_MIN, ensure_ascii=False)
+
+        def transport(url, key, body, timeout):
+            return {
+                "id": "resp_ok", "model": body.get("model"),
+                "reasoning": {"effort": "high", "mode": "standard"},
+                "status": "completed",
+                "output": [{"type": "message", "status": "completed",
+                            "content": [{"type": "output_text", "text": text}]}],
+                "usage": {"input_tokens": 1, "output_tokens": 1,
+                          "total_tokens": 2}, "_http_status": 200,
+            }
+        record = SC.run_consult("材料", question="为什么？", api_key="test",
+                                transport=transport)
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir)
+            record_path, _ = CS.write_record(out_dir, record)
+            path = self._journal(
+                tmp, status="completed",
+                request_key=record["request_key"],
+                materials_sha256=record["materials_sha256"],
+                candidate_sha256=record.get("candidate_sha256", ""),
+                request_sha256=record.get("request_sha256", ""),
+                record_path=record_path)
+            code, facts, before = self._reconcile(path)
+            self.assertEqual(code, 0, facts)
+            self.assertEqual(facts["classification"], "success")
+            self.assertTrue(facts["record_verified"])
+            self.assertEqual(facts["auto_resend"], 0)
+            with open(path, "rb") as fh:
+                self.assertEqual(fh.read(), before)
+
+    def test_verify_rejects_missing_and_conflicting_selectors(self):
+        proc = run_cli(["verify"])
+        self.assertEqual(proc.returncode, 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            record = self._write(os.path.join(tmp, "r.json"), {})
+            journal = self._journal(tmp)
+            proc = run_cli(["verify", "--record", record,
+                            "--journal", journal])
+            self.assertEqual(proc.returncode, 2)
 
 
 if __name__ == "__main__":

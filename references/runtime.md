@@ -29,8 +29,9 @@
 Provider  : codex（固定）
 Base URL  : http://127.0.0.1:8317/v1（本机 CPA；非该地址直接拒绝）
 Endpoint  : POST /responses（OpenAI Responses API）
-模型      : gpt-6.3-astra（默认，也是 CONSULT / REVIEW 唯一可用的正式模型）
-             gpt-6.2-sol（仅作为可归因故障时的单次兜底目标；显式请求正式调用会被拒绝）
+模型      : gpt-6.3-astra（默认，CONSULT / REVIEW 的请求模型）
+             gpt-6.2-sol（正式授权的备用模型，仅在已发起主模型调用可归因故障时单次 fallback 接管；
+             显式请求它做正式调用会被拒绝；成功接管且核实通过的结果有效，不冒充主模型）
 推理      : reasoning.effort = "high"（出站请求显式携带；构造层、最终序列化层、传输前各校验一次）
             reasoning.mode = "standard"（固定期望值，不可降级；未显式序列化时记录为 null，
             不把默认值冒充为已发送字段）
@@ -92,8 +93,11 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
 `record_problem` 判 `reasoning-independent-claim-invalid`。旧记录没有
 `reasoning_evidence` 且无回显时仍按 `reasoning-echo-missing` 失败关闭。
 
-`actual_model` 取上游回显的模型名，`requested_model` 取本次请求的模型名。二者相等且
-`fallback_used=false` 才构成有效主模型调用。
+`actual_model` 取上游回显的模型名，`requested_model` 取本次请求的模型名。有效模型身份由
+`authorized_model_identity` 判定：未 fallback 时要求 `requested == actual` 且属于授权模型；
+授权 fallback 时要求 `requested=gpt-6.3-astra`、`actual=gpt-6.2-sol` 且 attempts 可证主模型
+失败与备用模型成功回显一致。`fallback_used=true` 不自动判身份无效。V11.14.0 另以
+`response_valid` 标记上游成功、原始回复非空、`reply_sha256` 与原文一致且身份有效。
 
 `reply_sha256` 按**收到的原始字节**计算（先不 strip）；`reply_normalized_sha256` 是 strip 后
 供解析的摘要。失败时已收到的原文、摘要、`response_id` 与实际回显模型都会随异常带出，写入失败
@@ -121,8 +125,13 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
   解析/质量问题。
 - 兜底最多 1 次，使用**同一材料、同一问题、同一强度、零工具**；不再换第三个模型，
   不换 Provider，不写默认模型。
-- 兜底结果 `fallback_used=true`，`verify` 判为无效裁定；CONSULT 的兜底结果同样以退出码 9
-  返回，报告标题标明「兜底结果」，不得当作 Copilot 建议。`COPILOT_SOL_FALLBACK=off` 可整体关闭兜底。
+- 授权备用模型 fallback 成功接管且身份/响应/候选绑定核实通过时，记录
+  `fallback_used=true`、`actual_model=gpt-6.2-sol`、`identity_valid=true`、
+  `response_valid=true`、`ruling_valid=true`，是有效结果：CONSULT 退出 0、REVIEW 可有效裁定，
+  可用于 context / feedback / prior-consult 与 ZCode 采纳/修改/拒绝；不得因 fallback 默认
+  重调主模型，也不冒充 Astra（报告保留 requested/actual/fallback 并注明授权备用模型接管）。
+  真正无效仅限身份无法核实/未授权、关联错误、响应损坏/不完整、候选不一致、必要 REVIEW 条件
+  不满足或上游失败无有效响应。`COPILOT_SOL_FALLBACK=off` 可整体关闭兜底。
 
 ## 5. 退出码
 
@@ -136,7 +145,7 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
 | 6 | 响应形态/解析失败 |
 | 7 | 审计/记录写入失败；**文件系统 I/O 错误**（输入文件不存在或权限不足、输出目录不可写、journal 与记录/失败记录写入失败） |
 | 8 | 额度问题 |
-| 9 | 身份不符、fallback、原文缺失或不符、裁定无效、候选/材料已变化、同名调用未收敛（journal 保护）、绑定登记损坏或发送结果未定 |
+| 9 | 身份无法核实/未授权、原文缺失或不符、响应或裁定无效、候选/材料已变化或冻结漂移、同名调用未收敛（journal 保护）、绑定登记损坏或发送结果未定（授权 fallback 成功接管不在此列） |
 
 失败时 stderr 输出 `sol-error: <code>: <detail>`（脱敏并限长），能落盘时同时写一条
 `ok=false` 记录（失败记录自身写不进去时按 7 报告，不伪造记录）。
@@ -185,6 +194,7 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
   "model_identity": {"requested_model": "gpt-6.3-astra",
                      "actual_model": "gpt-6.3-astra",
                      "fallback_used": false, "identity_valid": true,
+                     "response_valid": true,
                      "reply_sha256": "<sha256>"},
   "attempts": [{"model": "gpt-6.3-astra", "ok": true, "latency_ms": 12345,
                 "request_attempted": true, "send_observed": "response_received",
@@ -248,7 +258,8 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
 - 记录保存 `request_inputs`（指纹摘要；显式 `--problem-type` 时多一项 `problem_type`），
   `request_key` 必须能由它重算出来；复用判定与 `verify`
   走同一条校验路径（`record_problem`），不会出现「复用放行、复核拒绝」两套口径。
-- 命中且记录有效（`ok=true`、身份有效、非 fallback、请求指纹自洽）时直接复用并打印记录路径。
+- 命中且记录有效（`ok=true`、授权模型身份与响应有效（含授权 fallback 成功）、
+  `ruling_valid` 未被判无效、请求指纹自洽）时直接复用并打印记录路径。
 - `--force` 忽略复用重新调用；材料、候选、现场、问题或条件变化都不会命中，因此无需 `--force`。
 
 ### 7.1 调用日志（journal）
@@ -258,7 +269,10 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
 中断或解析失败，还能不能安全重发」：
 
 - 发送前写 `prepared`：请求指纹、`request_inputs`、`materials_sha256`、`candidate_sha256`、
-  `requested_model`、模式与 `problem_type`。
+  `requested_model`、模式与 `problem_type`；REVIEW 另写 `candidate_freeze`
+  （`copilot-candidate-freeze/v1`：`frozen_at`、`candidate_sha256`、`workspace`、`state`），
+  调用返回后把起始/结束核验、漂移与最终 SHA 写入记录 `candidate_freeze`，漂移一律
+  `ruling_valid=false`。
 - 交给传输函数时转 `in_flight` 并计一次尝试——它只证明“已进入传输”，不证明请求已经写出
   （连接建立前的 DNS/拒绝连接同样停在这里）；**原文先落盘**再解析（`raw`：`reply_text`、
   `reply_sha256`、`response_id`、`model_resolved`、`http_status`、`reasoning`、`usage`）。
@@ -298,6 +312,25 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
   “未发送”。`raw` / `attempt_failed` 阶段的记录失败仍
   只吞掉——远程结果已发生，不能因本地记录失败掩盖。不保存 API Key、`Authorization` 或任何凭据。
 
+### 7.1.1 只读对账与中断恢复（V11.14.0）
+
+`verify --journal <journal.json>`（与 `--record` 互斥，均不联网、不写任何文件）读取中断遗留
+journal 并按证据分类：
+
+- 输出 `copilot-sol-journal-reconcile/v1`：`request_key`、原发送时间 `sent_at`、
+  `request_sha256`、`candidate_sha256`、`materials_sha256`、`requested_model`、`status`、
+  `record_path`、`record_verified`、`classification`、`auto_resend: 0`、读取前后 journal
+  SHA-256 等。
+- 分类：`completed` 且记录存在、通过 `record_problem` 且 request_key 匹配 → `success`；
+  `invalid` / `not_sent` → `failure`；`prepared` / `in_flight` / `response_lost` /
+  `indeterminate` / 损坏 / 缺失 / 读取期间 journal 变化 → `UNKNOWN`。
+- 无可靠终态必须保留 `UNKNOWN`，不伪造模型响应、不覆盖或改写原 journal、不自动重发
+  （自动重发次数 0）。只读性由读取前后文件 SHA-256 一致核对；`success` 返回 0，其他返回 9。
+
+同名调用记录写入使用排他创建（`O_CREAT|O_EXCL`）：自动命名冲突递增 `-1/-2…` 后缀、显式同名
+直接以 `CliFsError` 拒绝覆盖（退出 7），失败记录同样排他写入并与历史记录并存；写入后 response/
+request SHA 可独立核验。
+
 ### 7.2 首次 PARTIAL 绑定登记区
 
 `--partial-event` 的同一 `task_id` 唯一性由用户级登记区保证，与 `--out` 解耦：
@@ -322,17 +355,29 @@ JSON（`copilot-partial-bindings/v1`），旁边 `.locks/<sha256(task_id)>.lock`
 `consult_journal_status` 与派生 `consult_state`；`consult_attempted` 保持原义“已尝试发起”，
 不因传输失败被改写，也不单独证明请求已发出。身份不符等已收到回复的拒绝记 `responded`。
 
+V11.14.0 事件追溯扩展：`event_time` 带时区且不得晚于当前实际时间（>5 分钟拒绝，禁止未来/
+倒填）；`partial_kind` 仅 `engineering`（默认）可绑定，`evidence_gap` 明确拒绝（材料缺口不得
+冒充首次真实工程 PARTIAL）；可选 `session_id` / `source_message_id` / `source_message` 进入
+记录 `source_trace`；工具在实际接收时记录 `event_received_at` 与 `recorded_at_utc` 并计算
+`event_confirmation_to_receipt_seconds`；`corrections` 数组保留原始值、修正时间（带时区）、
+理由与当前值，规范化写 `corrected_at_utc`，不覆盖原值与已冻结事件身份（`event_sha256`
+仅由原字段集合 + 显式来源字段 + 显式 `partial_kind` 计算，保持旧事件兼容）。
+
 ## 8. verify 的判定
 
-`sol_call.record_problem` 只做确定性核对：模式合法、模型身份、`fallback_used` **严格等于布尔
-`false`**（`0`/`"false"`/`null` 都不算）、推理强度与回显、原文摘要、裁定存在性、是否主模型、
-逐字回显是否一致、条件问题，以及**重新解析记录里的原文**核对 `verdict` 与每行 `criteria`
+`sol_call.record_problem` 只做确定性核对：模式合法、模型身份（V11.14.0 起按版本与
+`response_valid` 字段选择新/旧口径：新口径要求 `fallback_used` 为布尔、授权主/备用模型身份
+核实、`identity_valid` 与 `response_valid` 标记自洽且 response_valid 有原始摘要支撑；历史
+<11.14.0 或无 response_valid 记录继续按旧口径要求 `fallback_used` 严格 false、
+`requested==actual`）、推理强度与回显、原文摘要、裁定存在性、是否主模型、逐字回显是否一致、
+条件问题、`candidate_freeze` 起始/结束核验与漂移，以及**重新解析记录里的原文**核对 `verdict` 与每行 `criteria`
 （id/status/evidence）是否确实由该原文推出：用 `criteria_requested`（原请求清单）重放，
 要求回显出现在原文里（`candidate-echo-not-from-reply`）、条件行覆盖原请求
 （`criteria-not-matching-request`），并按与 `review` 相同的规则重算 `identity_valid` 与
 `ruling_valid`（`*-not-recomputed`）；记录带 `candidate_drift` 时报
 `candidate-drift-during-call`，`candidate_drift.reason == "index-worktree-mixed"` 时报
-`candidate-index-mixed-during-call`。给出候选或材料参数时还会重新采集候选（含 APK/显式文件）并比对。`copilot_sol.py
+`candidate-index-mixed-during-call`；新口径还会核对 `candidate_freeze` 的冻结核验与
+`response_valid` 原文摘要。给出候选或材料参数时还会重新采集候选（含 APK/显式文件）并比对。`copilot_sol.py
 verify` 在此之上强制现场重采集：REVIEW 记录里没有 `candidate` 时报 `record:no-candidate`，
 有候选但没有 `workspace` 时报 `live:workspace-missing`，不静默跳过（CONSULT 的候选可选，
 缺失属正常形态）。它**不**重新判断工程质量，也不把记录升级为通过。
@@ -375,7 +420,11 @@ python3 scripts/copilot_sol.py doctor
 文字作为场景说明。图片存在时 `_payload_input` 在 `input_text` 末尾追加「图片清单」（图号、
 文件名、场景说明、格式/尺寸、sha256 前缀），再按同一顺序附 `input_image` 块——场景说明因此
 真正进入模型输入，不只是本地审计字段。成功记录写 `visual_understanding`
-（`understanding_verified` 恒 false），不把上游接受图片当作模型已理解像素。
+（`understanding_verified` 恒 false）与 `visual_evidence_boundaries`（IMAGE INTEGRITY /
+IMAGE DELIVERY / VISUAL UNDERSTANDING 恒 NOT VERIFIED / PRODUCT ACCEPTANCE 恒 NOT
+EVALUATED），`visual_review` 也带 admission 版 `boundaries`；不把上游接受图片当作模型已理解
+像素，如图看不清/被裁切时模型应写「无法判断」或 `NOT VERIFIED`。视觉输出必须写图号、可观察
+特征/位置/状态，区分观察与推断，多页对应页面；模型视觉判断不直接升级为产品业务 PASS。
 图片最多 6 张、单张 8 MB、合计 24 MB，仅 PNG / JPEG / WebP。除魔术字节与尺寸外，每张图还要通过 Pillow 解码校验（读遍整份文件，
 捕获截断/结构损坏，`cognition_image_integrity_failed`）；Pillow 缺失时失败关闭，不放行
 未校验的像素。
@@ -429,7 +478,7 @@ python3 scripts-sync/sync_runtime.py --check
   多实例并发保存后仍为合法 JSON 且无 `.tmp.` 残留；
   `--force --reason` 重试时旧日志留档、解析失败标 `invalid` 且保留原文、`not_sent` 不阻塞。
 - `test_feedback_loop.py`：问题解析（显式问题/材料小节/空）、CLI 与记录 `request_key` 一致、
-  显式 `problem_type` 真正进入提示词、父记录校验（REVIEW/兜底/身份无效/缺摘要）、反馈块顺序与
+  显式 `problem_type` 真正进入提示词、父记录校验（REVIEW/真正无效/缺摘要；授权 fallback 成功接受）、反馈块顺序与
   修订要求、反馈摘要稳定性、`feedback_sha256` 进入指纹与记录、REVIEW 拒绝反馈、执行者条件
   不采信模型文本、CLI 入口写入反馈关联与发送前拒绝无效父记录。
 - `test_candidate_identity.py`：Git 候选稳定性、工作区/未跟踪改动、文件模式进入摘要、
@@ -443,11 +492,64 @@ python3 scripts-sync/sync_runtime.py --check
   不误判。
 - `test_sol_cli.py`：失败不产生裁定、失败记录保留兜底与原文、缺候选被拒、未知模型被拒、
   CONSULT 身份无效退出 9、CONSULT 优先级渲染、verify 三态（含 `record:no-candidate`）、
-  旧候选发送前被拒、视觉问题无图拒绝与文字降级留证、兜底 CONSULT 以 9 退出、调用期间候选漂移
+  旧候选发送前被拒、视觉问题无图拒绝与文字降级留证、授权 fallback CONSULT 有效退出 0，未授权 fallback 退出 9、调用期间候选漂移
   判无效、图片完整性、doctor、evidence、无 Dot 依赖、分发集合恰为 Copilot 分发层。
 - `test_contract_preflight.py`：原始合同编号/顺序/摘要、C9 不含历史叙述、条件漂移/缺失/多出/
   重排检测、`A{n}` 自有编号放行、空白折叠不算漂移、`critical`→`blocking`、提示词含一次性与
   能力边界、`criteria` CLI、`--force` 缺理由退出 2、`preflight` 的 ready/小节/旧候选/原件披露、
-  复用命中与上下文变化、兜底记录不复用。
+  复用命中与上下文变化、真正无效记录不复用（授权 fallback 成功可复用）。
 - `test_sync_runtime.py`：分发范围、漂移检测、原子写入、未受管文件写前后不变（含篡改注入中止）、
   `--prune` 必须给旧受管清单、只删已核验的旧受管退役文件、防降级与脏源守卫、基线一致。
+
+
+## 9. 测试隔离（V11.14.0）
+
+普通单测默认不接触真实网络、真实 CPA 或本机凭据：`tests/_isolation_guard.py` 在每个测试模块
+导入项目脚本前设置 `COPILOT_SOL_TEST_ISOLATION=1`、删除显式真实网络/本地 HTTP 放行变量、
+清除 Provider API Key 环境变量，并把 `HOME` / `XDG_STATE_HOME` 指向临时目录（隔离本机凭据与
+状态）。`sol_call._post_once` 在调用网络层前检查该守卫：未 mock 的发送一律以
+`cognition_test_network_blocked` 在建立连接前失败；仅本地 loopback 非 8317 端口的测试 HTTP
+服务器可通过 `_isolation_guard.allow_local_test_http()` 上下文临时放行；真实集成测试必须显式
+设置 `COPILOT_SOL_ALLOW_REAL_NETWORK=1` 才解锁。不得用真实模型请求验证普通单测隔离。
+
+
+## 13. 运行来源与使用效能口径（V11.15.0 / O10–O12）
+
+**O10 运行来源**：成功与失败调用记录都写 `runtime_source`（`installed_runtime` /
+`workspace_source` / `test_fixture` / `unknown`）、`runtime_script_sha256`（实际执行脚本字节
+SHA-256）与脚本 basename `runtime_script`，**不保存绝对路径**。版本号相同但脚本字节不同可由
+SHA-256 区分；`record_problem` 对存在字段的新记录校验格式，历史记录无字段仍兼容、不改写。
+来源只证实际执行文件，不冒充独立验证。
+
+**O11 统一分层统计（只读）**：
+
+```bash
+python3 -B tools/task_metrics.py --copilot-usage --json \
+  --records .copilot-sol --nonformal-records <validation-dir> \
+  --task-map <task-map.json> --cpa-db ~/.local/opt/EasyCLIProxyAPI/usage-records/usage.db \
+  --since 2026-12-12T00:00:00+08:00 --until 2026-12-16T00:00:00+08:00
+```
+
+输出 schema `copilot-call-usage/v1`，每个指标带 `object` / `denominator` / `source` / `dedup` /
+`relation`：任务组、canonical 记录、调用命令、实际发送、HTTP 请求、成功响应、有效认知裁定、
+非正式流量、重试/fallback、Token/耗时。口径要点：
+
+- canonical 记录按 `request_key`（无则内容 SHA-256）折叠重复副本；记录文件数不等于有效裁定数；
+- `call_commands` 只覆盖有落盘记录的命令，历史同名覆盖/孤儿命令保持不可恢复；`valid_cognitive_rulings`
+  只计 `REVIEW` 且 `ruling_valid=true`、有效 verdict 的记录，CONSULT 建议与失败不是裁定；
+- HTTP 重试/fallback 是额外 attempts，不新增任务/记录/裁定；fallback 成功单独列出并按
+  `actual_model` 区分，绝不与主模型成功混同；
+- `--nonformal-records` 与 `scope=validation/test/nonformal` 单独成层，不混入正式任务/裁定；
+- CPA 只读白名单列，按 `--cpa-model-prefix`（默认 `gpt-6`）与 `[since, until)` 过滤：
+  `POST /v1/responses` 是 Copilot 传输候选，`POST /v1/chat/completions` 全部归
+  `non_copilot_auxiliary_traffic`（不是 Copilot 调用或路由降级）；`related_http_traffic_total
+  = responses + chat_completions`（历史 184+142=326 的关系，326 不是 Copilot 调用数）；
+  以记录 `trace_id`/`request_id` 的 request UUID 关联 CPA `request_id`，区分 formal、nonformal
+  与 unlinked（探针/其他/无记录流量）；CPA 失败不计成功响应；
+- 该工具仅读取记录与 SQLite `mode=ro`，不修改记录/CPA、不改变调用行为。
+
+**O12 结果追踪**：复用现有 CONSULT/REVIEW/Finding/REPORT 记录与 `preflight --finding-disposition`
+可选结构化字段（见 `references/final-review.md`），不新建价值管理系统。报告区分认知产出 /
+工程执行 / 产品业务结果；GPT 建议不等于工程事实，Finding 不等于真实缺陷，ADOPTED 不等于修复
+成功，工程 PASS 不等于业务 PASS；无优化前基线不计算 ROI、节省工时或缺陷率下降比例，只报告
+可验证的实际变化并区分因果与相关。
