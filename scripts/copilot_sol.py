@@ -36,7 +36,7 @@ except ImportError:  # pragma: no cover - 本技能只在 POSIX 运行
 import candidate_identity as CI
 import sol_call as SC
 
-__version__ = "11.18.0"
+__version__ = "11.19.0"
 
 DEFAULT_OUT = ".copilot-sol"
 TIMEOUT_DEFAULT = SC.DEFAULT_TIMEOUT
@@ -2386,6 +2386,32 @@ def cmd_consult(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_review_context(prior_path: str, disposition_path: str,
+                         current_candidate_sha: str) -> dict | None:
+    """读取上一轮 REVIEW 记录与 Finding 处置，构建工具校验过的增量上下文。"""
+    prior_path = str(prior_path or "").strip()
+    disposition_path = str(disposition_path or "").strip()
+    if not prior_path:
+        if disposition_path:
+            raise CliUsageError(
+                "--finding-disposition 必须与 --prior-review 一起使用")
+        return None
+    prior = read_json(prior_path, "--prior-review")
+    dispositions = None
+    if disposition_path:
+        text = read_text(disposition_path, "--finding-disposition")
+        try:
+            dispositions = json.loads(text)
+        except ValueError as exc:
+            raise CliUsageError(
+                f"--finding-disposition 不是合法 JSON：{exc}") from None
+    try:
+        return SC.build_review_context(
+            prior, dispositions, current_candidate_sha=current_candidate_sha)
+    except SC.CognitionUsageError as exc:
+        raise CliUsageError(f"{exc.code}: {exc.detail}") from None
+
+
 def cmd_review(args: argparse.Namespace) -> int:
     require_force_reason(args)
     materials = read_materials(args.materials)
@@ -2446,11 +2472,16 @@ def cmd_review(args: argparse.Namespace) -> int:
     images, visual, images_sha = admission
     materials_sha = hashlib.sha256(materials.encode("utf-8")).hexdigest()
     candidate_sha = str(candidate.get("candidate_sha256") or "")
+    review_context = _load_review_context(
+        str(getattr(args, "prior_review", "") or ""),
+        str(getattr(args, "finding_disposition", "") or ""), candidate_sha)
+    review_context_sha = str((review_context or {}).get("sha256") or "")
     request_key = SC.request_identity(
         mode="REVIEW", materials_sha256=materials_sha,
         candidate_sha256=candidate_sha, model=model, images_sha256=images_sha,
         context=context, question="", criteria=criteria,
-        reasoning_effort=SC.effort_for_model(model))
+        reasoning_effort=SC.effort_for_model(model),
+        review_context_sha256=review_context_sha)
     out_dir = _out_dir(args.out)
     journal_lock = acquire_journal_lock(journal_path(out_dir, request_key))
     if journal_lock is None:
@@ -2465,7 +2496,7 @@ def cmd_review(args: argparse.Namespace) -> int:
             context=context, materials_sha=materials_sha,
             candidate_sha=candidate_sha, images_sha=images_sha,
             out_dir=out_dir, request_key=request_key, workspace=workspace,
-            visual=visual)
+            visual=visual, review_context=review_context)
     finally:
         release_journal_lock(journal_lock)
 
@@ -2474,7 +2505,8 @@ def _review_locked(args: argparse.Namespace, *, materials: str,
                    model: str, images: list[dict], context: str,
                    materials_sha: str, candidate_sha: str, images_sha: str,
                    out_dir: str, request_key: str, workspace: str,
-                   visual: dict | None = None) -> int:
+                   visual: dict | None = None,
+                   review_context: dict | None = None) -> int:
     """review 后半段：在 journal 锁内完成检查、发送、终态提交与漂移复核。"""
     prior_call = unresolved_call(out_dir, request_key)
     if prior_call is not None and (prior_call.get("broken") or not args.force):
@@ -2520,7 +2552,8 @@ def _review_locked(args: argparse.Namespace, *, materials: str,
             candidate_sha256=candidate_sha, model=model,
             images_sha256=images_sha, context=context, question="",
             criteria=criteria,
-            reasoning_effort=SC.effort_for_model(model)))
+            reasoning_effort=SC.effort_for_model(model),
+            review_context_sha256=str((review_context or {}).get("sha256") or "")))
     journal.state["candidate_freeze"] = {
         "schema": "copilot-candidate-freeze/v1",
         "frozen_at": frozen_at,
@@ -2534,7 +2567,7 @@ def _review_locked(args: argparse.Namespace, *, materials: str,
             materials, candidate=candidate, criteria=criteria,
             context=context, model=model,
             timeout=args.timeout, images=images,
-            journal_hook=journal.hook)
+            journal_hook=journal.hook, review_context=review_context)
     except SC.CognitionError as exc:
         try:
             path = write_failure(out_dir, mode="REVIEW", exc=exc,
@@ -2993,18 +3026,40 @@ def _preflight_self_sufficiency(
         })
     facts["value_trace"] = value_trace
     if prior_path:
+        prior = None
+        prior_problems: list[str] = []
         try:
             prior = read_json(prior_path, "--prior-review")
         except (CliUsageError, CliFsError) as exc:
             problems.append(f"prior-review: {exc}")
-            prior = None
         if isinstance(prior, dict):
             if str(prior.get("mode") or "").upper() != "REVIEW":
                 problems.append("prior-review: 指定记录不是 FINAL REVIEW")
-            prior_problems = SC.record_problem(prior)
+                prior_problems.append("mode-invalid")
+            prior_problems.extend(SC.record_problem(prior))
             if prior_problems:
                 problems.append(
                     "prior-review: 上一轮记录未通过核验：" + ", ".join(prior_problems))
+            if not prior_problems:
+                try:
+                    context_obj = SC.build_review_context(
+                        prior, dispositions or None,
+                        current_candidate_sha=candidate_sha)
+                except SC.CognitionUsageError as exc:
+                    problems.append(
+                        f"prior-review: {exc.code}: {exc.detail}")
+                else:
+                    facts["review_context"] = {
+                        "sha256": context_obj["sha256"],
+                        "round": context_obj["round"],
+                        "candidate_relation": context_obj[
+                            "candidate_relation"],
+                        "unresolved_prior_findings": context_obj[
+                            "unresolved_prior_findings"],
+                        "missing_dispositions": context_obj[
+                            "missing_dispositions"],
+                    }
+                    facts["review_context_sha256"] = context_obj["sha256"]
             prior_candidate = str(prior.get("candidate_sha256") or "")
             prior_findings = [item for item in prior.get("findings") or []
                               if isinstance(item, dict)]
@@ -3217,15 +3272,6 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     facts["materials_sha256"] = materials_sha
     facts["materials_chars"] = len(materials)
     facts["model"] = model
-    if model and materials:
-        facts["request_inputs"] = SC.request_input_facts(
-            mode="REVIEW", materials_sha256=materials_sha,
-            candidate_sha256=candidate_sha, model=model,
-            images_sha256=images_sha,
-            context=context, question="", criteria=criteria,
-            reasoning_effort=SC.effort_for_model(model))
-        facts["request_key"] = SC.request_key_from_inputs(
-            facts["request_inputs"])
     facts["evidence_presence"] = {
         key: (key in materials) for key in EVIDENCE_MARKERS}
     facts["evidence_missing"] = [
@@ -3239,6 +3285,18 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         reason=str(getattr(args, "reason", "") or ""))
     problems.extend(extra_problems)
     facts.update(extra_facts)
+    # 与 review 同一请求身份：上一轮增量上下文摘要纳入可选指纹字段。
+    if model and materials:
+        facts["request_inputs"] = SC.request_input_facts(
+            mode="REVIEW", materials_sha256=materials_sha,
+            candidate_sha256=candidate_sha, model=model,
+            images_sha256=images_sha,
+            context=context, question="", criteria=criteria,
+            reasoning_effort=SC.effort_for_model(model),
+            review_context_sha256=str(
+                facts.get("review_context_sha256") or ""))
+        facts["request_key"] = SC.request_key_from_inputs(
+            facts["request_inputs"])
     if isinstance(candidate, dict):
         facts["candidate_diff"] = {
             "git_head": candidate.get("git_head", ""),
@@ -3518,6 +3576,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help="强制完成条件：`original`（历史合同 C1–C10）、"
                              "`v113`（V11.3.0 版本化合同）或条件文件"
                              "（JSON 或逐行 `A1: 文本`；保留编号须逐字一致）")
+    review.add_argument("--prior-review", default="",
+                        help="上一轮有效 FINAL REVIEW 记录 JSON：由工具抽取最小"
+                             "增量上下文注入本次请求（旧判断不是新证据）")
+    review.add_argument("--finding-disposition", default="",
+                        help="上一轮 Finding 处置 JSON 数组（需配 --prior-review；"
+                             "resolved 以证据为准，open/reopened 需新证据）")
     review.set_defaults(func=cmd_review)
 
     criteria_cmd = sub.add_parser(

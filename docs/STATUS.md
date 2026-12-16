@@ -9,6 +9,31 @@
 > 仍没有 `--model` 开关。历史段落里的旧名只作事实与审计记录，不代表当前角色、模型、命令或
 > 默认配置。
 
+## v11.19.0 现场（2026-12-16，评审收敛与根因决策能力）
+
+- 版本升到 `11.19.0`（源码仓库 `main` 工作区，未 COMMIT/PUSH/PR/MERGE/TAG/RELEASE/DEPLOY）。
+- 15 次真实 REVIEW 复盘（v15_1 7 次 high / v15_2 8 次 medium，全部 partial）：F60→F72→F76
+  是手写逐行正则/状态机处理通用敏感内容与 YAML 的同一方案边界反复局部修补；V11.18.0
+  `review` CLI 无 `--prior-review`/`--finding-disposition`，实际 preflight 未带入历史上下文；
+  定向材料重复嵌全文且曾遗漏原始摘录；GPT/ZCode/协议/原任务各自承担部分责任，不能全归因于
+  模型或轮次。原有 15 份记录只读保留。
+- 实现：REVIEW 可选 `findings[].scope`（仅归类，不降低阻断）、`root_cause_analysis`、
+  `next_step`；`review --prior-review --finding-disposition` 构建并注入压缩增量上下文
+  `copilot-review-context/v1`（旧判断非新证据、旧新候选区分、处置/轮次链），摘要以可选
+  `review_context_sha256` 进入请求指纹，记录 `review_context` 可 `verify`；不传参数/旧记录
+  指纹与校验兼容。提示词加入范围/阻断、首轮完整性、根因聚合、定向收敛、退出建议与 1+1 后
+  自验的认知指引（无硬轮次门禁/自动调度/重试）；CONSULT 可复用 REVIEW findings 但不替代
+  强制触发。模型路由、Astra medium/Sol high、Provider、超时/重试/兜底、零工具、视觉与身份/
+  候选绑定不变。
+- 本地验证：`python3 -m compileall -q scripts` 通过；全量 `Ran 630 tests OK`；只读历史回放
+  15/15 旧 REVIEW 记录 `record_problem` 0 问题且可构建/渲染上下文；官方运行时先备份到
+  `~/.zcode/backups/copilot-runtime-v11.18.0-pre-v11.19.0-20261216`，经 `sync_runtime.py --apply --allow-dirty`
+  同步到 11.19.0，`--check` 缺失 0/不同 0（4 个既有未受管文件保留未动），`--verify-baseline`
+  通过；真实独立 REVIEW 与最终报告按下文实际结果披露；长期评审轮次/质量/任务提速无生产样本，
+  保持 `NOT VERIFIED`。
+- 集中真实 CONSULT（`gpt-6.3-astra` medium，valid，fallback=false）记录位于
+  `.copilot-sol/v11.19/consult/out/`；仅作认知输入，不等同真实 REVIEW 行为验证。
+
 ## v11.18.0 现场（2026-12-16，Astra medium 统一与复盘效率收敛）
 
 - 版本升到 `11.18.0`（源码仓库 `main` 工作区，未 COMMIT/PUSH/PR/MERGE/TAG/RELEASE/DEPLOY）。

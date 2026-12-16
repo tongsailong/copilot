@@ -137,8 +137,15 @@ CRITERION_CHECKS = ("review_identity", "candidate_binding")
 # process（评审流程/后续动作要求）、improvement、limitation 不阻止任何裁定。
 FINDING_KINDS = ("defect", "evidence_gap", "process", "improvement", "limitation")
 FINDING_KINDS_BLOCKING = ("defect", "evidence_gap")
+# 发现的范围标记只是归类，不是降级开关：blocking/major 的 defect/evidence_gap
+# 无论 scope 为何都仍参与 pass 硬化（当前改动回归与重大安全风险不能被范围字段放过）。
+FINDING_SCOPES = ("in_scope", "adjacent_risk", "out_of_scope")
+# 退出建议：PARTIAL 不自动意味着再 REVIEW；仅认知建议，不是门禁。
+NEXT_STEP_ACTIONS = ("stop", "self_verify", "targeted_rereview",
+                     "rethink_approach", "split_followup", "user_decision")
 # 历史问题核销状态：reopened 必须给出新证据，否则不得重开。
 HISTORY_STATUSES = ("resolved", "open", "unverifiable", "reopened")
+REVIEW_CONTEXT_SCHEMA = "copilot-review-context/v1"
 RUNTIME_SOURCES = ("installed_runtime", "workspace_source", "test_fixture",
                    "unknown")
 
@@ -1768,6 +1775,10 @@ CONSULT_INSTRUCTIONS = """你是 Copilot 的高级问题解决顾问（CONSULT�
   不重复仍成立的历史判断；复杂问题仍保留充分推理，不设机械字数上限。有父咨询/执行反馈时
   只报决策增量（仍成立/被推翻/修订/下一步）。
 - CONSULT 是建议，不是审批，不产生授权；ZCode 核实后自主决定采纳、修改或拒绝。
+- 与 REVIEW 的衔接：CONSULT 负责问题本质、根因、方案与挑战假设；若材料给出历史
+  REVIEW findings、演进或修复/执行反馈，可复用为背景识别重复根因与方案方向，但旧
+  findings 并非新证据，也不重复输出 REVIEW 裁定。REVIEW 不替代首次真实工程 PARTIAL
+  的强制 CONSULT，本咨询不改变任何强制触发规则。
 
 JSON 结构（字段名与 CONSULT_RESPONSE 一致；核心九项必须出现，不适用的数组用空数组；
 `discoveries` 与 `solution` 是本次扩展的可选字段，有内容时必须使用）：
@@ -1810,9 +1821,30 @@ REVIEW_INSTRUCTIONS = """你是 Copilot 的独立评审者（FINAL REVIEW），�
   （不阻塞的建议）；非阻塞建议不得单独阻止 pass，也不得把评审范围外的建议升级为
   强制完成条件。同一轮一次性给出全部适用 MUST_FIX，不逐轮挤牙膏；非阻塞建议简短列出，
   不反复复述材料原文。
-- **定向复审按范围收敛**：材料给出上一轮未解决项、实际修复差异或明确复审范围时，只核销
-  未解决项、检查修复差异及其关联风险与必要新增证据；范围外问题仅在重大安全或数据完整性
-  风险时提出，不借复审扩大审查范围，不重新展开已解决且无新证据的问题。
+- **范围与阻断判定**：按原始目标/最新决定/当前授权、强制验收条件、候选 diff 与已确认
+  业务安全规则判断。findings 可标 `scope`（`in_scope`/`adjacent_risk`/`out_of_scope`），
+  但它只是归类、不是降级开关：当前改动引入的回归、破坏原目标直接依赖、有证据的重大
+  安全/隐私/数据完整性风险必须如实阻断，不因范围字段放过；范围外/可选/复杂边缘问题
+  不自动升级为 MUST_FIX，超出授权的重大风险只披露，不得扩权。必须阻断的项要说明影响
+  的目标/条件、证据、实际影响与最小必要修复及验证；区分旧问题与本轮新问题。
+- **首轮完整性与根因聚合**：首轮主动找反例、遗漏、关联失败路径、边界与系统性问题，
+  同类机制缺陷一次成组给出，说明机制理解、适用边界与最小必要验证，不追逐无限边界覆盖。
+  若同一模块/问题反复局部修补或修复引出邻接边界，先识别共同根因，评估是继续局部修复、
+  改技术方案/设计、收窄范围/定义边界还是拆分独立问题；用 `root_cause_analysis` 给出
+  证据、适用限制/系统局限、局部修补收益成本、建议动作与最小验证，不只列零散症状。
+- **定向复审按范围收敛**：工具提供的“上一轮评审上下文”包含旧候选的发现、处置与候选
+  关系；它是旧判断/调用方报告，不是本轮新证据。优先核销上一轮未解决项、检查实际修复
+  差异及其关联风险与本轮必要新增证据，继承已解决且未受影响项；无本轮新证据不得重开
+  resolved 项，重大安全或数据完整性新风险仍须披露。新 finding 请说明与修复/新证据/
+  原遗漏/共同根因的关系。不要把每轮定向复审变成全量重审。
+- **退出与循环判断**：用 `next_step` 给出下一步建议（`stop`/`self_verify`/
+  `targeted_rereview`/`rethink_approach`/`split_followup`/`user_decision`）及理由；
+  PARTIAL 不自动意味着继续 REVIEW。若建议 `targeted_rereview`，必须说明为什么自验不足、
+  下轮要判断的具体问题、最小需要证据与停止条件。默认一次完整独立 REVIEW + 可选一次定向
+  复审，其后由 ZCode 自判/自验；连续两轮不收敛时评估共同根因、范围扩张、关键上下文、
+  材料有效性、自验收准备与修复方案，第三轮起不默认推荐同一复审（重大新风险、候选实质
+  变化或用户明确要求时除外）。这是认知指引，不是硬门禁；保留真实 verdict，PASS 不是
+  交付门禁。
 - 必须逐字复制材料“候选身份”中的 candidate_sha256；不一致的审查无效。
 - 不要声称自己的模型身份、调用参数或 fallback 状态：MODEL_IDENTITY 由调用工具按上游
   回显记录，不来自你的自述。
@@ -1835,6 +1867,7 @@ JSON 结构（字段名与 REVIEW_RESPONSE 一致；所有字段都必须出现�
   "findings": [
     {"id": "F1", "kind": "defect" | "evidence_gap" | "process" | "improvement" | "limitation",
      "severity": "blocking" | "major" | "minor" | "info",
+     "scope": "in_scope" | "adjacent_risk" | "out_of_scope",
      "file": "相对路径", "line": 123,
      "summary": "问题", "evidence": "材料中的依据", "suggestion": "修复建议",
      "impact": "blocked 时问题的影响（blocking 发现必填）",
@@ -1844,7 +1877,23 @@ JSON 结构（字段名与 REVIEW_RESPONSE 一致；所有字段都必须出现�
   "recommendations": ["不阻塞的建议（process/improvement/limitation 或 minor/info 优化）"],
   "not_verified": ["无法从材料确认、但不属于强制条件的观察"],
   "residual_risks": ["剩余风险（不阻止 pass 的也列在这里）"],
-  "materials_reviewed": ["实际读过的材料章节"]
+  "materials_reviewed": ["实际读过的材料章节"],
+  "root_cause_analysis": [
+    {"cause": "共同根因（可选字段；发现重复或系统性机制问题时给出）",
+     "related_findings": ["F1"],
+     "evidence": "证据", "applicability_limits": "适用限制/系统局限",
+     "local_fix_tradeoff": "局部修补收益与成本",
+     "recommended_action": "local_fix | change_design | narrow_scope | define_boundary | split_followup",
+     "rationale": "理由", "verification": "最小必要验证"}
+  ],
+  "next_step": {
+    "action": "stop | self_verify | targeted_rereview | rethink_approach | split_followup | user_decision",
+    "reason": "为什么建议这一步",
+    "why_self_verify_insufficient": "targeted_rereview 时必填",
+    "rereview_focus": "targeted_rereview 时必填",
+    "minimal_evidence": "targeted_rereview 时必填",
+    "stop_condition": "targeted_rereview 时必填"
+  }
 }
 
 判定口径（统一三态，不得使用 continue / accept 等旧词）：
@@ -2301,7 +2350,8 @@ REQUEST_INPUT_FIELDS = ("mode", "materials_sha256", "candidate_sha256", "model",
 # 可选指纹字段：存在才参与重算（历史记录没有它们，必须仍能算出原 request_key）。
 # reasoning_effort 自 V11.18.0 起进入请求身份：历史 high 请求（无该字段）与新的
 # medium 请求即使其它输入相同，指纹也不同，绝不复用旧记录。
-OPTIONAL_INPUT_FIELDS = ("problem_type", "feedback_sha256", "reasoning_effort")
+OPTIONAL_INPUT_FIELDS = ("problem_type", "feedback_sha256", "reasoning_effort",
+                         "review_context_sha256")
 
 
 def request_input_facts(*, mode: str, materials_sha256: str,
@@ -2310,7 +2360,8 @@ def request_input_facts(*, mode: str, materials_sha256: str,
                         question: str = "", criteria: list[dict] | None = None,
                         problem_type: str = "",
                         feedback_sha256: str = "",
-                        reasoning_effort: str = "") -> dict:
+                        reasoning_effort: str = "",
+                        review_context_sha256: str = "") -> dict:
     """把一次请求的全部输入折成可持久化的字段（不含原文，只留摘要）。
 
     背景与问题是材料之外的判断条件：同一份材料换了问题就是另一个请求。
@@ -2339,6 +2390,9 @@ def request_input_facts(*, mode: str, materials_sha256: str,
     effort_value = str(reasoning_effort or "").strip().lower()
     if effort_value:
         facts["reasoning_effort"] = effort_value
+    context_sha = str(review_context_sha256 or "").strip().lower()
+    if context_sha:
+        facts["review_context_sha256"] = context_sha
     return facts
 
 
@@ -2641,13 +2695,438 @@ def feedback_digest(prior: dict | None = None, feedback: str = "") -> str:
     return hashlib.sha256(block.encode("utf-8")).hexdigest() if block else ""
 
 
+def _context_text(value: object, limit: int = 600) -> str:
+    """把上下文里的字符串/数组压成有界文本；不改变原文证据。"""
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        text = "；".join(str(item).strip() for item in value
+                         if str(item).strip())
+    else:
+        text = str(value).strip()
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _compact_finding(item: dict) -> dict:
+    row = {
+        "id": str(item.get("id") or "").upper(),
+        "kind": str(item.get("kind") or "defect").lower(),
+        "severity": str(item.get("severity") or "").lower(),
+    }
+    for key in ("scope", "file", "line", "summary", "evidence", "impact",
+                "suggestion"):
+        value = item.get(key)
+        if value not in (None, ""):
+            row[key] = _context_text(value, 500 if key == "evidence" else 300)
+    conditions = item.get("release_conditions")
+    if conditions:
+        row["release_conditions"] = [
+            _context_text(value, 240) for value in conditions
+            if _context_text(value, 240)]
+    return row
+
+
+def extract_prior_review(record: dict) -> dict:
+    """把上一轮有效 REVIEW 记录压成最小上下文；无效记录拒绝作为上下文。"""
+    if not isinstance(record, dict):
+        raise CognitionUsageError("cognition_prior_review_invalid",
+                                  "上一轮 REVIEW 记录必须是 JSON 对象")
+    if str(record.get("mode") or "").strip().upper() != "REVIEW":
+        raise CognitionUsageError("cognition_prior_review_invalid",
+                                  "指定记录不是 FINAL REVIEW")
+    problems = record_problem(record)
+    if problems:
+        raise CognitionUsageError(
+            "cognition_prior_review_invalid",
+            "上一轮 REVIEW 记录未通过核验：" + ", ".join(problems))
+    verdict = normalize_verdict(record.get("verdict"))
+    if not verdict:
+        raise CognitionUsageError("cognition_prior_review_invalid",
+                                  "上一轮 REVIEW 记录缺少合法裁定")
+    findings = [_compact_finding(item) for item in record.get("findings") or []
+                if isinstance(item, dict)]
+    history = [{"id": str(item.get("id") or "").upper(),
+                "status": str(item.get("status") or "").lower(),
+                "basis": _context_text(item.get("basis"), 300)}
+               for item in record.get("history") or []
+               if isinstance(item, dict)]
+    root_causes = []
+    for item in record.get("root_cause_analysis") or []:
+        if not isinstance(item, dict):
+            continue
+        root_causes.append({
+            key: _context_text(item.get(key), 400)
+            for key in ("cause", "related_findings", "evidence",
+                        "applicability_limits", "systemic_limitations",
+                        "local_fix_tradeoff", "recommended_action",
+                        "rationale", "verification")
+            if item.get(key) not in (None, "")
+        })
+    next_step = record.get("next_step")
+    if isinstance(next_step, dict):
+        next_step = {key: _context_text(value, 300)
+                     for key, value in next_step.items()
+                     if value not in (None, "")}
+    else:
+        next_step = {}
+    return {
+        "request_key": str(record.get("request_key") or ""),
+        "reply_sha256": str(record.get("reply_sha256") or ""),
+        "candidate_sha256": str(record.get("candidate_sha256") or ""),
+        "materials_sha256": str(record.get("materials_sha256") or ""),
+        "verdict": verdict,
+        "verdict_original": str(record.get("verdict_original") or verdict),
+        "copilot_version": str(record.get("copilot_version") or ""),
+        "actual_model": str(record.get("actual_model") or ""),
+        "fallback_used": bool(record.get("fallback_used")),
+        "ruling_valid": bool(record.get("ruling_valid")),
+        "summary": _context_text(record.get("summary"), 500),
+        "findings": findings,
+        "must_fix": [_context_text(item, 300)
+                     for item in record.get("must_fix")
+                     or record.get("next_actions") or []][:20],
+        "not_verified": [_context_text(item, 300)
+                         for item in record.get("not_verified")
+                         or record.get("unverified") or []][:12],
+        "residual_risks": [_context_text(item, 300)
+                           for item in record.get("residual_risks") or []][:12],
+        "history": history,
+        "root_cause_analysis": root_causes,
+        "next_step": next_step,
+        "review_context": (record.get("review_context")
+                           if isinstance(record.get("review_context"), dict)
+                           else {}),
+    }
+
+
+def normalize_review_dispositions(value: object,
+                                  prior: dict) -> list[dict]:
+    """校验调用方提供的上一轮 Finding 处置；不接受无依据的 resolved。"""
+    if value is None:
+        return []
+    if isinstance(value, dict):
+        value = value.get("findings")
+    if not isinstance(value, list):
+        raise CognitionUsageError(
+            "cognition_finding_disposition_invalid",
+            "--finding-disposition 必须是数组或含 findings 数组的对象")
+    known = {str(item.get("id") or "").upper()
+             for item in prior.get("findings") or [] if isinstance(item, dict)}
+    known |= {str(item.get("id") or "").upper()
+              for item in prior.get("history") or [] if isinstance(item, dict)}
+    rows: list[dict] = []
+    seen: set[str] = set()
+    for index, item in enumerate(value, start=1):
+        if not isinstance(item, dict):
+            raise CognitionUsageError(
+                "cognition_finding_disposition_invalid",
+                f"处置第 {index} 项不是对象")
+        fid = _text(item.get("id")).upper()
+        if not fid:
+            raise CognitionUsageError(
+                "cognition_finding_disposition_invalid",
+                f"处置第 {index} 项缺少 Finding id")
+        if fid in seen:
+            raise CognitionUsageError(
+                "cognition_finding_disposition_invalid",
+                f"处置中 Finding {fid} 重复")
+        if fid not in known:
+            raise CognitionUsageError(
+                "cognition_finding_disposition_invalid",
+                f"处置引用了上一轮不存在的 Finding {fid}")
+        seen.add(fid)
+        status = _text(item.get("status")).lower()
+        if status not in HISTORY_STATUSES:
+            raise CognitionUsageError(
+                "cognition_finding_disposition_invalid",
+                f"Finding {fid} 处置状态未知：{status or '(missing)'}")
+        evidence = _context_text(item.get("evidence"), 600)
+        if not evidence:
+            raise CognitionUsageError(
+                "cognition_finding_disposition_invalid",
+                f"Finding {fid} 处置缺少证据（evidence）")
+        new_evidence = _context_text(item.get("new_evidence"), 600)
+        if status in ("open", "reopened") and not new_evidence:
+            raise CognitionUsageError(
+                "cognition_finding_disposition_invalid",
+                f"未解决 Finding {fid} 缺少新增证据（new_evidence）")
+        row = {"id": fid, "status": status, "evidence": evidence}
+        if new_evidence:
+            row["new_evidence"] = new_evidence
+        decision = _text(item.get("decision")).upper()
+        if "decision" in item and decision not in ("ADOPTED", "MODIFIED",
+                                                   "REJECTED"):
+            raise CognitionUsageError(
+                "cognition_finding_disposition_invalid",
+                f"Finding {fid} decision 必须是 ADOPTED/MODIFIED/REJECTED")
+        if decision:
+            row["decision"] = decision
+        reason = _context_text(item.get("reason"), 400)
+        if reason:
+            row["reason"] = reason
+        if decision == "REJECTED" and not reason:
+            raise CognitionUsageError(
+                "cognition_finding_disposition_invalid",
+                f"Finding {fid} 拒绝建议必须保留理由")
+        change = _context_text(item.get("change_evidence"), 500)
+        if change:
+            row["change_evidence"] = change
+        verify_status = _text(item.get("verification_status")).lower()
+        if verify_status and verify_status not in (
+                "passed", "failed", "not_verified", "not_run"):
+            raise CognitionUsageError(
+                "cognition_finding_disposition_invalid",
+                f"Finding {fid} verification_status 未知：{verify_status}")
+        verify_evidence = _context_text(item.get("verification_evidence"), 500)
+        if verify_status:
+            row["verification_status"] = verify_status
+        if verify_evidence:
+            row["verification_evidence"] = verify_evidence
+        if verify_status == "passed" and not verify_evidence:
+            raise CognitionUsageError(
+                "cognition_finding_disposition_invalid",
+                f"Finding {fid} 声明验证通过必须提供 verification_evidence")
+        problem_resolved = _text(item.get("problem_resolved")).lower()
+        if problem_resolved and problem_resolved not in (
+                "resolved", "partially_resolved", "not_resolved", "not_verified"):
+            raise CognitionUsageError(
+                "cognition_finding_disposition_invalid",
+                f"Finding {fid} problem_resolved 未知：{problem_resolved}")
+        if problem_resolved:
+            row["problem_resolved"] = problem_resolved
+        if problem_resolved == "resolved" and (
+                verify_status != "passed" or not verify_evidence):
+            raise CognitionUsageError(
+                "cognition_finding_disposition_invalid",
+                f"Finding {fid} problem_resolved=resolved 需要实际验证通过")
+        for key in ("decision_change", "changes_judgment"):
+            text = _context_text(item.get(key), 300)
+            if text:
+                row[key] = text
+        rows.append(row)
+    return rows
+
+
+def review_context_digest(context: dict) -> str:
+    payload = {key: value for key, value in (context or {}).items()
+               if key != "sha256"}
+    return hashlib.sha256(
+        _canonical_text(payload).encode("utf-8")).hexdigest()
+
+
+def build_review_context(prior_record: dict, dispositions: object = None,
+                         *, current_candidate_sha: str = "") -> dict:
+    """构建可注入 REVIEW 的最小增量上下文；返回带 sha256 的对象。
+
+    只保存上一轮判断的压缩摘要、调用方处置、候选关系与轮次链；不做独立验证，
+    不替换当前材料。缺处置只标注不阻断。
+    """
+    prior = extract_prior_review(prior_record)
+    prior_context = prior.get("review_context") or {}
+    prior_round = prior_context.get("round")
+    round_no = (prior_round + 1
+                if isinstance(prior_round, int) and prior_round >= 1 else 2)
+    chain = list(prior_context.get("history_chain") or [])
+    chain = [item for item in chain if isinstance(item, dict)]
+    chain.append({
+        "round": round_no - 1,
+        "request_key": prior["request_key"],
+        "verdict": prior["verdict"],
+        "candidate_sha256": prior["candidate_sha256"],
+        "materials_sha256": prior["materials_sha256"],
+        "finding_ids": [item["id"] for item in prior["findings"]],
+    })
+    chain = chain[-4:]
+    rows = normalize_review_dispositions(dispositions, prior)
+    by_id = {item["id"]: item for item in rows}
+    unresolved: list[str] = []
+    for item in prior["findings"]:
+        if (item.get("kind") in FINDING_KINDS_BLOCKING
+                and item.get("severity") in ("blocking", "major")):
+            unresolved.append(item["id"])
+    for item in prior["history"]:
+        if item.get("status") in ("open", "reopened", "unverifiable"):
+            if item["id"] not in unresolved:
+                unresolved.append(item["id"])
+    missing = [fid for fid in unresolved if fid not in by_id]
+    current = str(current_candidate_sha or "").strip()
+    if not current or not prior["candidate_sha256"]:
+        relation = "unknown"
+    elif current == prior["candidate_sha256"]:
+        relation = "same_candidate"
+    else:
+        relation = "new_candidate"
+    payload = {
+        "schema": REVIEW_CONTEXT_SCHEMA,
+        "round": round_no,
+        "prior": prior,
+        "current_candidate_sha256": current,
+        "candidate_relation": relation,
+        "dispositions": rows,
+        "unresolved_prior_findings": unresolved,
+        "missing_dispositions": missing,
+        "history_chain": chain,
+    }
+    payload["sha256"] = review_context_digest(payload)
+    return payload
+
+
+def validate_review_context(context: dict, candidate_sha: str) -> str:
+    """校验工具构建的增量上下文身份；返回其 SHA-256。"""
+    if not isinstance(context, dict) or \
+            context.get("schema") != REVIEW_CONTEXT_SCHEMA:
+        raise CognitionUsageError(
+            "cognition_review_context_invalid",
+            "review_context 必须是工具生成的 copilot-review-context/v1 对象")
+    stored = str(context.get("sha256") or "")
+    computed = review_context_digest(context)
+    if not stored or stored != computed:
+        raise CognitionUsageError(
+            "cognition_review_context_invalid",
+            "review_context 摘要缺失或不匹配（被修改或结构不完整）")
+    expected = str(candidate_sha or "").strip()
+    current = str(context.get("current_candidate_sha256") or "").strip()
+    if current != expected:
+        raise CognitionUsageError(
+            "cognition_review_context_candidate_mismatch",
+            f"review_context 的当前候选 {current!r} 与请求候选 {expected!r} 不一致")
+    return stored
+
+
+def _render_cycle_guidance(round_no: int) -> list[str]:
+    rows = [
+        "- 默认路径：一次完整独立 REVIEW + 可选一次定向复审；其后由 ZCode 自判/自验，"
+        "PARTIAL 不自动意味着继续 REVIEW。",
+    ]
+    if round_no >= 3:
+        rows.append(
+            "- 已是第 %d 轮：先评估共同根因、范围扩张、关键上下文缺失、材料有效性、"
+            "修复方案与自验收准备；第三轮起不默认再推荐同一复审，只有重大新风险、"
+            "候选实质变化或用户明确要求时才建议继续，并说明价值与停止条件。" % round_no)
+    elif round_no == 2:
+        rows.append(
+            "- 这是定向复审：优先核销上一轮未解决 finding、检查实际修复差异与新增必要证据，"
+            "并检查修复是否引入回归；已解决且未受影响的项直接继承，不无证据重开。")
+    return rows
+
+
+def render_review_context(context: dict) -> str:
+    """把增量上下文渲染成确定性 Markdown（有总量上限，避免重新灌入全文）。"""
+    if not isinstance(context, dict) or \
+            context.get("schema") != REVIEW_CONTEXT_SCHEMA:
+        return ""
+    prior = context.get("prior") or {}
+    lines = [
+        "## 上一轮评审上下文（工具生成）",
+        "",
+        f"- 当前轮次：{context.get('round')}",
+        "- 适用性声明：上一轮判断不是本轮新证据；旧候选的结论不能直接当作当前候选的"
+        "事实；本轮以当前材料为准，不假设未提供的 diff。",
+        f"- 上一轮来源：request_key={prior.get('request_key')}；"
+        f"reply_sha256={prior.get('reply_sha256')}；"
+        f"version={prior.get('copilot_version') or '(未知)'}；"
+        f"model={prior.get('actual_model') or '(未知)'}；"
+        f"fallback_used={prior.get('fallback_used')}；verdict={prior.get('verdict')}。",
+        f"- 候选关系：{context.get('candidate_relation')}；上一轮候选="
+        f"{prior.get('candidate_sha256') or '(缺失)'}；当前候选="
+        f"{context.get('current_candidate_sha256') or '(未提供)'}。",
+    ]
+    lines += _render_cycle_guidance(int(context.get("round") or 1))
+    earlier = [item for item in context.get("history_chain") or []
+               if isinstance(item, dict)][:-1]
+    if earlier:
+        lines += ["", "### 更早轮次摘要（只用于识别重复根因与演进）"]
+        for item in earlier:
+            lines.append(
+                f"- 第 {item.get('round')} 轮：verdict={item.get('verdict')}；"
+                f"request_key={item.get('request_key')}；"
+                f"findings={', '.join(item.get('finding_ids') or []) or '无'}；"
+                f"candidate={item.get('candidate_sha256')}")
+    lines += ["", "### 上一轮发现与退出建议"]
+    if prior.get("summary"):
+        lines.append(f"- 摘要：{prior.get('summary')}")
+    findings = prior.get("findings") or []
+    if not findings:
+        lines.append("- findings：无")
+    for item in findings:
+        loc = ""
+        if item.get("file"):
+            loc = f" @ {item.get('file')}" + (
+                f":{item.get('line')}" if item.get("line") else "")
+        lines.append(
+            f"- {item.get('id')} [{item.get('severity')}/{item.get('kind')}"
+            + (f"/{item.get('scope')}" if item.get("scope") else "")
+            + f"]{loc}: {item.get('summary')}")
+        if item.get("evidence"):
+            lines.append(f"  - 依据：{item.get('evidence')}")
+        if item.get("impact"):
+            lines.append(f"  - 影响：{item.get('impact')}")
+        if item.get("suggestion"):
+            lines.append(f"  - 建议：{item.get('suggestion')}")
+        if item.get("release_conditions"):
+            lines.append("  - 解除条件：" + "；".join(
+                item.get("release_conditions") or []))
+    if prior.get("must_fix"):
+        lines.append("- must_fix：" + "；".join(prior.get("must_fix") or []))
+    for item in prior.get("root_cause_analysis") or []:
+        lines.append(
+            "- 上轮根因聚合："
+            + "；".join(f"{key}={value}" for key, value in item.items()))
+    if prior.get("next_step"):
+        lines.append(
+            "- 上轮 next_step："
+            + "；".join(f"{key}={value}"
+                       for key, value in prior.get("next_step").items()))
+    if prior.get("residual_risks"):
+        lines.append("- 上轮剩余风险：" + "；".join(
+            prior.get("residual_risks") or []))
+    if prior.get("not_verified"):
+        lines.append("- 上轮未验证：" + "；".join(
+            prior.get("not_verified") or []))
+    dispositions = context.get("dispositions") or []
+    lines += ["", "### 调用方处置（REPORTED，不是你的独立验证）"]
+    if not dispositions:
+        lines.append("- 未提供处置记录。")
+    for item in dispositions:
+        lines.append(
+            f"- {item.get('id')}: status={item.get('status')}；"
+            f"evidence={item.get('evidence')}"
+            + (f"；new_evidence={item['new_evidence']}"
+               if item.get("new_evidence") else "")
+            + (f"；decision={item['decision']}"
+               if item.get("decision") else "")
+            + (f"；reason={item['reason']}" if item.get("reason") else "")
+            + (f"；change_evidence={item['change_evidence']}"
+               if item.get("change_evidence") else "")
+            + (f"；verification_status={item['verification_status']}"
+               if item.get("verification_status") else "")
+            + (f"；verification_evidence={item['verification_evidence']}"
+               if item.get("verification_evidence") else "")
+            + (f"；problem_resolved={item['problem_resolved']}"
+               if item.get("problem_resolved") else ""))
+    if context.get("unresolved_prior_findings"):
+        lines.append("- 上轮未解决项（需逐条核销）："
+                     + ", ".join(context["unresolved_prior_findings"]))
+    if context.get("missing_dispositions"):
+        lines.append("- 缺少处置的未解决项："
+                     + ", ".join(context["missing_dispositions"])
+                     + "（不得仅因缺处置就无证据重开；按当前材料判断）")
+    lines += [
+        "- 新 finding 请在 summary/evidence 中说明它与上一轮项、修复差异、新证据、"
+        "原遗漏或共同根因的关系；不得无新证据重开已 resolved 项。",
+        "",
+    ]
+    return "\n".join(lines)
+
+
 def build_prompt(materials: str, *, mode: str = "CONSULT",
                  question: str = "", candidate: dict | None = None,
                  criteria: list[dict] | None = None,
                  context: str = "", problem_type: str = "",
                  needs_comparison: bool | None = None,
-                 feedback: str = "") -> str:
-    """拼装一次完整上下文：背景 + 候选 + 材料 + 执行反馈 + 本次问题。"""
+                 feedback: str = "",
+                 review_context: dict | None = None) -> str:
+    """拼装一次完整上下文：背景 + 候选 + 上一轮评审上下文 + 材料 + 反馈 + 问题。"""
     resolved = normalize_mode(mode)
     lines = [f"# Copilot {resolved} 材料", ""]
     if str(context or "").strip():
@@ -2655,6 +3134,10 @@ def build_prompt(materials: str, *, mode: str = "CONSULT",
     lines += candidate_lines(candidate)
     if resolved == "REVIEW":
         lines += criteria_lines(criteria)
+        rendered_context = render_review_context(review_context) \
+            if review_context else ""
+        if rendered_context:
+            lines += [rendered_context, ""]
         lines += [
             "## 主代理提交的最终候选材料",
             "",
@@ -2679,9 +3162,18 @@ def build_prompt(materials: str, *, mode: str = "CONSULT",
             "不要写成要求下一轮证明的 finding。",
             "",
             "**一次评审给全**：请在本次回复里一次性给出裁定、全部发现与全部下一步，"
-            "不要把这份材料已经能判断的问题留到下一轮“逐步发现”。只有材料本身缺少"
-            "可供独立核验的原始件时，才把它写进 `not_verified` 或 `evidence_gap` 并"
-            "明确指出缺什么，不得据此推断“已验证”，也不得据此虚构 blocking 之外的新证据。",
+            "覆盖目标关键不变量、代表性失败路径、相互作用与最小必要验证，不要把握有的"
+            "问题留到下一轮“逐步发现”；不要求无界追边角。只有材料本身缺少可供独立核验的"
+            "原始件时，才把它写进 `not_verified` 或 `evidence_gap` 并明确指出缺什么，"
+            "不得据此推断“已验证”，也不得据此虚构 blocking 之外的新证据。",
+            "",
+            "**范围、根因与退出**：区分必修缺陷、证据缺口、邻接风险、范围外问题与可选建议；"
+            "范围外/可选不自动成为 MUST_FIX，但当前改动回归、原目标直接依赖破坏和有证据的"
+            "重大安全/隐私/数据风险仍须阻断。同一机制重复或局部修复引出邻接边界时，用"
+            "`root_cause_analysis` 聚合共同根因并评估改方案/收窄边界/拆分。用 `next_step`"
+            "给出退出建议；PARTIAL 不自动意味着再 REVIEW；默认一次完整 REVIEW + 可选一次"
+            "定向复审后由 ZCode 自验，第三轮起不默认推荐同一复审（重大新风险/候选实质变化/"
+            "用户明确要求除外）。这是认知指引，不是硬门禁。",
             "",
             REVIEW_OUTPUT_CONTRACT,
             "",
@@ -3116,9 +3608,16 @@ REVIEW_RESPONSE 九项一致：
   `reopened` 必须在 `basis` 写明本轮新证据，没有新证据不得重开
 - `criteria`（对象数组，必填）：**与上方条件清单逐项对应**，
   `{"id": "C1", "status": "met|not_met|unverified", "evidence": "依据"}`
-- `findings`（对象数组）：`{"id": "F1", "kind": "defect|evidence_gap|process|improvement|limitation", "severity": "blocking|major|minor|info", "file": "...", "line": 0, "summary": "...", "evidence": "...", "suggestion": "...", "impact": "blocking 时的影响", "release_conditions": ["解除条件"]}`；
+- `findings`（对象数组）：`{"id": "F1", "kind": "defect|evidence_gap|process|improvement|limitation", "severity": "blocking|major|minor|info", "scope": "in_scope|adjacent_risk|out_of_scope", "file": "...", "line": 0, "summary": "...", "evidence": "...", "suggestion": "...", "impact": "blocking 时的影响", "release_conditions": ["解除条件"]}`；
   只有 `defect` / `evidence_gap` 的 blocking/major 会影响裁定，`process` /
-  `improvement` / `limitation` 不阻止 pass
+  `improvement` / `limitation` 不阻止 pass；`scope` 只是归类，不降低 blocking/major
+  缺陷或证据缺口的阻断效力
+- `root_cause_analysis`（对象数组，可选）：同机制重复/系统性问题的共同根因聚合，
+  `{"cause": "...", "related_findings": ["F1"], "evidence": "...", "applicability_limits": "...", "local_fix_tradeoff": "...", "recommended_action": "local_fix|change_design|narrow_scope|define_boundary|split_followup", "rationale": "...", "verification": "..."}`；
+  引用 finding 必须存在
+- `next_step`（对象，可选）：下一步建议 `{"action": "stop|self_verify|targeted_rereview|rethink_approach|split_followup|user_decision", "reason": "..."}`；
+  `targeted_rereview` 时还须给 `why_self_verify_insufficient`、`rereview_focus`、
+  `minimal_evidence`、`stop_condition`；PARTIAL 不自动意味着继续 REVIEW
 - `must_fix`（字符串数组，MUST_FIX）：`partial` 时**必须**给出可执行修复方向；`blocked` 时必须列出需要用户决定或提供的事项
 - `recommendations`（字符串数组）：不阻塞的建议（minor/info 级优化）
 - `not_verified`（字符串数组，NOT_VERIFIED）：无法验证的事项
@@ -3145,7 +3644,9 @@ evidence_gap 才可 `pass`；`minor`/`info`、`process`/`improvement`/`limitatio
 `blocking|major|minor|info`（`critical` 按 blocking 处理）。
 
 一次给全：同一份材料的全部发现、全部 `must_fix` 与全部 `not_verified` 必须在
-本次回复内一次性给出，不得分批保留。"""
+本次回复内一次性给出，不得分批保留；覆盖关键不变量、代表性失败路径与必要验证，
+但不要求无界追边界。工具提供的上一轮上下文只用于核销与识别重复根因，旧判断不是
+本轮新证据；已 resolved 项无本轮新证据不得重开。"""
 
 
 def prompt_digest(prompt: str) -> str:
@@ -3583,6 +4084,15 @@ def normalize_review(data: dict, *, expected_ids: list[str] | None = None,
             raise CognitionResponseError(
                 "cognition_finding_kind_invalid",
                 f"{item.get('id') or index}: kind={kind!r} 不在 {FINDING_KINDS}")
+        scope_value = item.get("scope")
+        scope_label = ""
+        if scope_value not in (None, ""):
+            scope_label = _text(scope_value).lower()
+            if scope_label not in FINDING_SCOPES:
+                raise CognitionResponseError(
+                    "cognition_finding_scope_invalid",
+                    f"{item.get('id') or index}: scope={scope_label!r} "
+                    f"不在 {FINDING_SCOPES}")
         finding_id = _text(raw_id).upper() or f"F{index}"
         if finding_id in used_ids:
             suffix = 1
@@ -3592,7 +4102,7 @@ def normalize_review(data: dict, *, expected_ids: list[str] | None = None,
                 candidate = f"F{index}-{suffix}"
             finding_id = candidate
         used_ids.add(finding_id)
-        findings.append({
+        finding_row = {
             "id": finding_id,
             "kind": kind,
             "severity": severity,
@@ -3604,7 +4114,10 @@ def normalize_review(data: dict, *, expected_ids: list[str] | None = None,
             "suggestion": _optional_string(item, "suggestion", finding_id),
             "release_conditions": _string_list(
                 item.get("release_conditions"), "release_conditions"),
-        })
+        }
+        if scope_label:
+            finding_row["scope"] = scope_label
+        findings.append(finding_row)
     findings.sort(key=lambda item: SEVERITIES.index(item["severity"]))
     criteria = _criteria_normalize(data.get("criteria"))
     history = _history_normalize(data.get("history"))
@@ -3722,7 +4235,97 @@ def normalize_review(data: dict, *, expected_ids: list[str] | None = None,
         result["must_fix"] = list(next_actions)
         result["not_verified"] = list(result["unverified"])
         result["recommendations"] = list(recommendations or [])
+    # 可选扩展字段：仅当回复提供时才输出，旧记录与旧回复的字面结构不变。
+    if data.get("root_cause_analysis") is not None:
+        result["root_cause_analysis"] = _normalize_root_causes(
+            data.get("root_cause_analysis"), used_ids)
+    if data.get("next_step") is not None:
+        result["next_step"] = _normalize_next_step(data.get("next_step"))
     return result
+
+
+def _normalize_root_causes(value: object,
+                           finding_ids: set[str]) -> list[dict]:
+    if not isinstance(value, list):
+        raise CognitionResponseError(
+            "cognition_root_cause_invalid",
+            "root_cause_analysis 必须是对象数组")
+    rows: list[dict] = []
+    for index, item in enumerate(value, start=1):
+        if not isinstance(item, dict):
+            raise CognitionResponseError(
+                "cognition_root_cause_invalid",
+                f"root_cause_analysis 第 {index} 项不是对象")
+        cause = _context_text(item.get("cause"), 1200)
+        if not cause:
+            raise CognitionResponseError(
+                "cognition_root_cause_invalid",
+                f"root_cause_analysis 第 {index} 项缺少 cause")
+        raw_related = item.get("related_findings")
+        if isinstance(raw_related, str):
+            raw_related = [raw_related]
+        if not isinstance(raw_related, list):
+            raise CognitionResponseError(
+                "cognition_root_cause_invalid",
+                f"root_cause_analysis 第 {index} 项 related_findings 必须是数组")
+        related = []
+        for ref in raw_related:
+            fid = _text(ref).upper()
+            if not fid or fid not in finding_ids:
+                raise CognitionResponseError(
+                    "cognition_root_cause_invalid",
+                    f"root_cause_analysis 引用了不存在的 finding：{ref!r}")
+            if fid not in related:
+                related.append(fid)
+        if not related:
+            raise CognitionResponseError(
+                "cognition_root_cause_invalid",
+                f"root_cause_analysis 第 {index} 项 related_findings 不能为空")
+        evidence = _context_text(item.get("evidence"), 1200)
+        if not evidence:
+            raise CognitionResponseError(
+                "cognition_root_cause_invalid",
+                f"root_cause_analysis 第 {index} 项缺少 evidence")
+        row = {"cause": cause, "related_findings": related,
+               "evidence": evidence}
+        for key in ("applicability_limits", "systemic_limitations",
+                    "local_fix_tradeoff", "recommended_action",
+                    "rationale", "verification"):
+            text = _context_text(item.get(key), 900)
+            if text:
+                row[key] = text
+        rows.append(row)
+    return rows
+
+
+def _normalize_next_step(value: object) -> dict:
+    if not isinstance(value, dict):
+        raise CognitionResponseError(
+            "cognition_next_step_invalid", "next_step 必须是对象")
+    action = _text(value.get("action")).lower()
+    if action not in NEXT_STEP_ACTIONS:
+        raise CognitionResponseError(
+            "cognition_next_step_invalid",
+            f"next_step.action={action!r} 不在 {NEXT_STEP_ACTIONS}")
+    reason = _context_text(value.get("reason"), 900)
+    if not reason:
+        raise CognitionResponseError(
+            "cognition_next_step_invalid", "next_step 缺少 reason")
+    row = {"action": action, "reason": reason}
+    for key in ("why_self_verify_insufficient", "rereview_focus",
+                "minimal_evidence", "stop_condition"):
+        text = _context_text(value.get(key), 900)
+        if text:
+            row[key] = text
+    if action == "targeted_rereview":
+        missing = [key for key in ("why_self_verify_insufficient",
+                                   "rereview_focus", "minimal_evidence",
+                                   "stop_condition") if not row.get(key)]
+        if missing:
+            raise CognitionResponseError(
+                "cognition_next_step_invalid",
+                "next_step.action=targeted_rereview 必须说明：" + ", ".join(missing))
+    return row
 
 
 def parse_review_output(text: str,
@@ -4499,7 +5102,8 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
             api_key: str | None = None, base_url: str | None = None,
             instructions: str = "", images: list[dict] | None = None,
             problem_type: str = "", journal_hook=None,
-            prior_consult: dict | None = None, feedback: str = "") -> dict:
+            prior_consult: dict | None = None, feedback: str = "",
+            review_context: dict | None = None) -> dict:
     """发起一次 Copilot 调用（CONSULT 或 REVIEW）；任何异常都显式失败。
 
     REVIEW 额外要求候选身份、逐项对账的条件清单与**指定主模型**：没有
@@ -4549,6 +5153,7 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
             "cognition_feedback_not_consult",
             "执行反馈只用于 CONSULT；FINAL REVIEW 不接受 --feedback/--prior-consult，"
             "未发送请求。")
+    review_context_sha = ""
     expected_criteria: list[str] = []
     if resolved_mode == "REVIEW":
         expected = str((candidate or {}).get("candidate_sha256") or "").strip()
@@ -4556,13 +5161,21 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
             raise CognitionUsageError(
                 "cognition_candidate_missing",
                 "最终裁定必须绑定候选身份（candidate_sha256）；未提供候选，未发送请求。")
+        if review_context is not None:
+            review_context_sha = validate_review_context(
+                review_context, expected)
         criteria = validate_criteria(criteria)
         expected_criteria = list(criteria)
+    elif review_context is not None:
+        raise CognitionUsageError(
+            "cognition_review_context_not_review",
+            "上一轮评审上下文只用于 FINAL REVIEW；未发送请求。")
     prompt = build_prompt(materials, mode=resolved_mode, question=question,
                           candidate=candidate, criteria=criteria,
                           context=context, problem_type=resolved_problem_type,
                           needs_comparison=needs_comparison,
-                          feedback=feedback_text)
+                          feedback=feedback_text,
+                          review_context=review_context)
     attempts: list[dict] = []
     fallback = fallback_model(requested)
     primary_effort = validate_effort(
@@ -4671,6 +5284,8 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
              ("id", "text", "status", "owner", "check", "evidence")
              if item.get(key)}
             for item in criteria or []]
+        if review_context is not None:
+            result["review_context"] = review_context
     elif candidate:
         result["candidate"] = candidate
         result["candidate_sha256"] = str(
@@ -4739,7 +5354,8 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
         # 历史记录没有该字段，指纹仍需按原八项重算。执行反馈同理：只有提供时才
         # 进入指纹，历史记录与普通 CONSULT 保持原指纹。
         problem_type=problem_type, feedback_sha256=feedback_sha,
-        reasoning_effort=effort_for_model(requested))
+        reasoning_effort=effort_for_model(requested),
+        review_context_sha256=review_context_sha)
     result["request_key"] = request_key_from_inputs(result["request_inputs"])
     result.update(runtime_provenance())
     return result
@@ -5063,6 +5679,25 @@ def record_problem(record: dict, *, candidate: dict | None = None,
             if requested_rows and str(inputs.get("criteria_sha256") or "") != \
                     criteria_identity(requested_rows):
                 problems.append("criteria-request-not-fingerprinted")
+        # 可选增量上下文：有则必须结构/摘要/候选匹配，并与请求指纹一致；
+        # 历史记录没有该字段时不做任何要求。
+        stored_context = record.get("review_context")
+        input_context_sha = (str(inputs.get("review_context_sha256") or "")
+                             if isinstance(inputs, dict) else "")
+        if stored_context is not None or input_context_sha:
+            if not isinstance(stored_context, dict) or \
+                    stored_context.get("schema") != REVIEW_CONTEXT_SCHEMA:
+                problems.append("review-context-invalid")
+            else:
+                stored_sha = str(stored_context.get("sha256") or "")
+                if not stored_sha or stored_sha != review_context_digest(
+                        stored_context):
+                    problems.append("review-context-digest-mismatch")
+                if str(stored_context.get("current_candidate_sha256") or "") \
+                        != str(record.get("candidate_sha256") or ""):
+                    problems.append("review-context-candidate-mismatch")
+                if not input_context_sha or input_context_sha != stored_sha:
+                    problems.append("review-context-not-fingerprinted")
         replayed_problems: list[str] | None = None
         # 存储的裁定必须来自存储的原文，而且必须是对**原请求条件清单**的回复：
         # 用记录里的 criteria_requested 重放；重放得到的绑定问题还要和记录逐条
@@ -5126,6 +5761,25 @@ def record_problem(record: dict, *, candidate: dict | None = None,
                         (item["id"], item["status"], item["basis"])
                         for item in reparsed.get("history") or []]:
                     problems.append("history-not-derived-from-reply")
+                for optional_key, problem_code in (
+                        ("root_cause_analysis",
+                         "root-cause-not-derived-from-reply"),
+                        ("next_step", "next-step-not-derived-from-reply")):
+                    if optional_key in record and record.get(optional_key) != \
+                            reparsed.get(optional_key):
+                        problems.append(problem_code)
+                recorded_scope = {
+                    str(item.get("id") or "").upper():
+                    str(item.get("scope") or "")
+                    for item in record.get("findings") or []
+                    if isinstance(item, dict) and item.get("scope")}
+                replayed_scope = {
+                    str(item.get("id") or "").upper():
+                    str(item.get("scope") or "")
+                    for item in reparsed.get("findings") or []
+                    if isinstance(item, dict) and item.get("scope")}
+                if recorded_scope != replayed_scope:
+                    problems.append("finding-scope-not-derived-from-reply")
                 replayed_problems = [str(item)
                                      for item in reparsed["criteria_problems"]]
                 if replayed_problems != stored_problems:
