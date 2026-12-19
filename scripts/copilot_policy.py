@@ -51,6 +51,11 @@ API_KEY_ENV = "CUSTOM_127_API_KEY"
 ZCODE_PROVIDER_FILE = os.path.expanduser("~/.zcode/v2/provider_config.json")
 REASONIX_ENV_FILE = os.path.expanduser("~/.reasonix/.env")
 DEFAULT_TIMEOUT = 300.0
+# V14：逻辑调用端到端等待预算（秒）。单次尝试仍受 DEFAULT_TIMEOUT 约束；
+# 每次尝试 timeout 取「单次上限」与「预算剩余」的较小值。510s 保留 V13 已知
+# 约 484s 的「主模型超时 → 第一备用成功」挽救链，不宣称是已证最优默认。
+DEFAULT_TOTAL_TIMEOUT = 510.0
+MIN_ATTEMPT_BUDGET = 1.0
 DEFAULT_MAX_OUTPUT_TOKENS = 24000
 MAX_MATERIALS_CHARS = 400_000
 WARN_MATERIALS_CHARS = 200_000

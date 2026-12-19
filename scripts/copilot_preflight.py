@@ -91,10 +91,98 @@ def _extract_markdown_section(materials: str, headings: tuple[str, ...]) -> str:
     return "\n".join(item for item in found if item).strip()
 
 
+def _preflight_sufficiency_guidance(
+        materials: str, *, criteria: list[dict] | None,
+        evidence_rows: list[dict], raw_tests: bool,
+        prior_review_path: str) -> dict:
+    """REVIEW 首轮材料的证据组织提示（只读、仅提示、绝不改变 ready/阻断）。
+
+    确定性违规仍由既有硬门槛处理；这里只把“可能增加补证轮次”的材料缺口变成
+    定向提示。声明/提及不等于原始证据，也不要求材料预先解决所有待评审问题。
+    """
+    warnings: list[str] = []
+    mapping: list[dict] = []
+    for item in criteria or []:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("id") or "").strip()
+        if not cid:
+            continue
+        pattern = re.compile(
+            r"(?<![A-Za-z0-9_])" + re.escape(cid) + r"(?![A-Za-z0-9_])")
+        occurrences = sum(1 for line in materials.splitlines()
+                          if pattern.search(line))
+        mapping.append({"id": cid, "occurrences": occurrences,
+                        "mentioned": occurrences > 0})
+    missing_ids = [row["id"] for row in mapping if not row["mentioned"]]
+    if missing_ids:
+        warnings.append(
+            "criteria 未在材料中出现：" + ", ".join(missing_ids)
+            + "；建议逐项给出验收映射与原始证据位置（提示，不阻断）")
+    sections = {
+        "changes_or_scope": bool(re.search(
+            r"(?i)(候选|\bdiff\b|变更|改动|changed files|git status|文件范围)",
+            materials)),
+        "raw_test_execution": bool(raw_tests),
+        "failures_or_unverified": bool(re.search(
+            r"(?i)(失败|未验证|未覆盖|未运行|FAILED|NOT[_ ]VERIFIED|not_verified|not run)",
+            materials)),
+        "authorization_or_scope": bool(re.search(
+            r"(?i)(授权|边界|范围|不得|禁止|out[_ ]of[_ ]scope|authorized)", materials)),
+        "prior_or_history": bool(prior_review_path) or bool(re.search(
+            r"(?i)(上一轮|prior[_ ]review|finding|历史|已修复|resolved)", materials)),
+    }
+    if not sections["changes_or_scope"]:
+        warnings.append(
+            "材料未识别到候选变更/文件范围说明；建议补充候选 diff 或实际改动边界（提示，不阻断）")
+    if not sections["raw_test_execution"]:
+        warnings.append(
+            "材料未识别到原始测试执行输出；若本候选不涉及测试或测试不适用，请在材料说明（提示，不阻断）")
+    if not sections["failures_or_unverified"]:
+        warnings.append(
+            "材料未识别到失败/未验证/覆盖限制说明；建议显式写出未运行与 NOT_VERIFIED 项，避免把未运行当通过（提示，不阻断）")
+    if not sections["authorization_or_scope"]:
+        warnings.append(
+            "材料未识别到授权/范围边界说明；建议写明可改范围与禁止动作（提示，不阻断）")
+    long_lines = [line.strip() for line in materials.splitlines()
+                  if len(line.strip()) >= 24]
+    unique = len(set(long_lines))
+    duplicate_ratio = (round(1.0 - unique / len(long_lines), 3)
+                       if long_lines else 0.0)
+    if duplicate_ratio >= 0.35 and len(long_lines) >= 12:
+        warnings.append(
+            f"材料长行重复率 {duplicate_ratio:.0%}（{len(long_lines) - unique}/"
+            f"{len(long_lines)}）；建议删除重复日志/上下文以降低输入成本（提示，不阻断）")
+    missing_sha = [row["path"] for row in evidence_rows
+                   if row.get("exists") and not row.get("declared_sha256")]
+    if missing_sha:
+        warnings.append(
+            "以下原始证据路径未在材料中声明 sha256：" + ", ".join(missing_sha[:5])
+            + ("…" if len(missing_sha) > 5 else "")
+            + "；建议一并声明以便复核（提示，不阻断）")
+    return {
+        "schema": "copilot-preflight-guidance/v1",
+        "advisory_only": True,
+        "warnings": warnings,
+        "criteria_mapping": mapping,
+        "sections": sections,
+        "materials_profile": {
+            "chars": len(materials),
+            "lines": len(materials.splitlines()),
+            "long_lines": len(long_lines),
+            "duplicate_long_line_ratio": duplicate_ratio,
+            "evidence_paths": len(evidence_rows),
+            "evidence_paths_existing": sum(
+                1 for row in evidence_rows if row.get("exists")),
+        },
+    }
+
+
 def _preflight_self_sufficiency(
         materials: str, *, candidate: dict | None, candidate_sha: str,
         prior_review_path: str, disposition_path: str,
-        force: bool, reason: str) -> tuple[list[str], dict]:
+        force: bool, reason: str,
+        criteria: list[dict] | None = None) -> tuple[list[str], dict]:
     """O2：离线可发现的自足性问题；返回 (problems, facts)。"""
     problems: list[str] = []
     facts: dict = {}
@@ -390,6 +478,9 @@ def _preflight_self_sufficiency(
                                    for item in dispositions)):
                         problems.append(
                             "prior-review: 上一轮 PARTIAL/BLOCKED 后的复审必须说明希望改变的判断/决策")
+    facts["sufficiency_guidance"] = _preflight_sufficiency_guidance(
+        materials, criteria=criteria, evidence_rows=evidence_rows,
+        raw_tests=raw_tests, prior_review_path=prior_path)
     facts["self_sufficiency_checked"] = True
     return problems, facts
 

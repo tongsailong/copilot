@@ -127,7 +127,7 @@ class RequestTextCanonicalizationTests(unittest.TestCase):
                 self.assertEqual(len(names), 1)
                 with open(os.path.join(out, names[0]), encoding="utf-8") as fh:
                     record = json.load(fh)
-                self.assertEqual(record["copilot_version"], "13.0.0")
+                self.assertEqual(record["copilot_version"], "14.0.0")
                 self.assertEqual(record["context_text"], "背景")
                 self.assertEqual(record["question_text"], "问题")
                 expected_key = SC.request_identity(

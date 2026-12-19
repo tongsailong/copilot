@@ -52,6 +52,7 @@ except ImportError:  # pragma: no cover - 本技能只在 POSIX 运行
 DEFAULT_OUT = ".copilot-sol"
 
 TIMEOUT_DEFAULT = SC.DEFAULT_TIMEOUT
+TOTAL_TIMEOUT_DEFAULT = SC.DEFAULT_TOTAL_TIMEOUT
 
 def load_criteria(path: str) -> list[dict]:
     """完成条件文件：JSON 数组 / `{"criteria": [...]}` / 逐行 `C1: 文本`。
@@ -121,6 +122,9 @@ def _common_call_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--model", default="",
                         help="显式模型（仅注册表内模型）")
     parser.add_argument("--timeout", type=float, default=TIMEOUT_DEFAULT)
+    parser.add_argument("--total-timeout", type=float,
+                        default=TOTAL_TIMEOUT_DEFAULT,
+                        help="逻辑调用总等待预算秒数（默认 510；每次尝试另受 --timeout 约束）")
     parser.add_argument("--force", action="store_true",
                         help="忽略相同请求指纹的已完成记录重新调用（必须配 --reason）")
     parser.add_argument("--image", action="append", default=[],
@@ -441,6 +445,7 @@ def cmd_consult(args: argparse.Namespace) -> int:
                 materials, question=question, candidate=candidate,
                 context=context, model=model,
                 timeout=args.timeout, images=images,
+                total_timeout=args.total_timeout,
                 problem_type=problem_type,
                 prior_consult=prior_consult, feedback=feedback_text,
                 consult_prior_review=prior_review_context,
@@ -827,6 +832,7 @@ def _review_locked(args: argparse.Namespace, *, materials: str,
             materials, candidate=candidate, criteria=criteria,
             context=context, model=model,
             timeout=args.timeout, images=images,
+            total_timeout=args.total_timeout,
             journal_hook=journal.hook, review_context=review_context,
             runtime_snapshot=call_runtime)
     except SC.CognitionError as exc:
@@ -1178,7 +1184,8 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         prior_review_path=str(getattr(args, "prior_review", "") or ""),
         disposition_path=str(getattr(args, "finding_disposition", "") or ""),
         force=bool(getattr(args, "force", False)),
-        reason=str(getattr(args, "reason", "") or ""))
+        reason=str(getattr(args, "reason", "") or ""),
+        criteria=rows)
     problems.extend(extra_problems)
     facts.update(extra_facts)
     # 与 review 同一请求身份：上一轮增量上下文摘要纳入可选指纹字段。
@@ -1223,6 +1230,9 @@ def cmd_preflight(args: argparse.Namespace) -> int:
             print("evidence missing: " + "; ".join(facts["evidence_missing"]))
         for item in problems:
             print(f"problem: {item}")
+        guidance = facts.get("sufficiency_guidance") or {}
+        for item in guidance.get("warnings") or []:
+            print(f"guidance: {item}")
         for item in CAPABILITY_BOUNDARY:
             print(f"boundary: {item}")
     return 0 if not problems else 2

@@ -41,7 +41,7 @@ import sqlite3
 import statistics
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 SCHEMA = "copilot-task-metrics/v1"
 DEFAULT_HOST_DB = "~/.zcode/cli/db/db.sqlite"
@@ -892,6 +892,47 @@ def _normalize_call_verdict(value: object) -> str:
     return "partial" if value == "continue" else value
 
 
+def _sha_text(value: object) -> str:
+    text = str(value or "")
+    return hashlib.sha256(text.encode("utf-8")).hexdigest() if text else ""
+
+
+def _logical_input_fingerprint(rec: dict, mode: str) -> str:
+    """分析用逻辑输入指纹；不是 request_key/授权/缓存/去重身份。
+
+    只投影输入内容（材料/候选/问题/背景/授权锚点/条件摘要），刻意排除模型、
+    版本、时间与 request_key，使跨版本/跨模型的相同输入可对照。缺关键内容时
+    返回空串，不把未知记录归成重复。
+    """
+    inputs = rec.get("request_inputs") if isinstance(
+        rec.get("request_inputs"), dict) else {}
+    materials = str(inputs.get("materials_sha256") or "")
+    candidate = str(inputs.get("candidate_sha256") or "")
+    question = str(inputs.get("question_sha256") or "")
+    context = str(inputs.get("context_sha256") or "")
+    criteria = str(inputs.get("criteria_sha256") or "")
+    # 旧记录可能没有 request_inputs，无法证明问题/背景/条件是否相同；宁可
+    # 不进入“精确重复”分组，也不把未知字段当成空串制造假重复。新记录即使
+    # 条件为空也会保存 criteria_sha256 键，因此按“键存在 + 核心摘要非空”判断。
+    if (not all(key in inputs for key in (
+            "materials_sha256", "question_sha256", "context_sha256",
+            "criteria_sha256"))
+            or not (materials and question and context)):
+        return ""
+    basis = {
+        "mode": mode,
+        "materials_sha256": materials,
+        "candidate_sha256": candidate,
+        "question_sha256": question,
+        "context_sha256": context,
+        "criteria_sha256": criteria,
+        "goal_context_sha256": str(rec.get("goal_context_sha256") or ""),
+    }
+    return hashlib.sha256(json.dumps(
+        basis, ensure_ascii=False, sort_keys=True,
+        separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
 def _record_facts(entry: dict, task_map: dict) -> dict:
     rec = entry["record"]
     attempts = _record_attempts(rec)
@@ -921,13 +962,27 @@ def _record_facts(entry: dict, task_map: dict) -> dict:
     tokens = {key: usage.get(key) for key in token_keys
               if isinstance(usage.get(key), (int, float))
               and not isinstance(usage.get(key), bool)}
-    latencies = [attempt.get("latency_ms") for attempt in attempts
-                 if isinstance(attempt.get("latency_ms"), (int, float))
-                 and not isinstance(attempt.get("latency_ms"), bool)]
-    latency = sum(latencies) if latencies else (
-        rec.get("latency_ms")
-        if isinstance(rec.get("latency_ms"), (int, float))
-        and not isinstance(rec.get("latency_ms"), bool) else None)
+    def _num(value: object) -> float | int | None:
+        return (value if isinstance(value, (int, float))
+                and not isinstance(value, bool) else None)
+
+    latencies = [_num(attempt.get("latency_ms")) for attempt in attempts]
+    latencies = [value for value in latencies if value is not None]
+    latency = sum(latencies) if latencies else _num(rec.get("latency_ms"))
+    success_attempt_latency = sum(
+        _num(attempt.get("latency_ms")) or 0 for attempt in attempts
+        if attempt.get("ok") is True and _num(attempt.get("latency_ms")) is not None)
+    failed_attempt_latency = sum(
+        _num(attempt.get("latency_ms")) or 0 for attempt in attempts
+        if attempt.get("ok") is False and _num(attempt.get("latency_ms")) is not None)
+    fallback_attempt_latency = sum(
+        _num(attempt.get("latency_ms")) or 0
+        for index, attempt in enumerate(attempts)
+        if index > 0 and str(attempt.get("model") or "") != requested_model
+        and _num(attempt.get("latency_ms")) is not None)
+    total_latency = _num(rec.get("total_latency_ms"))
+    request_wait = (total_latency if total_latency is not None
+                    else latency)
     # 任务组默认取记录显式字段；否则查 --task-map；无法归组则 unassigned。
     task_group = str(rec.get("task_group") or rec.get("task_id") or "").strip()
     if not task_group:
@@ -961,6 +1016,31 @@ def _record_facts(entry: dict, task_map: dict) -> dict:
         "verdict": verdict,
         "tokens": tokens,
         "latency_ms": latency,
+        "request_wait_ms": request_wait,
+        "success_attempt_latency_ms": success_attempt_latency,
+        "failed_attempt_latency_ms": failed_attempt_latency,
+        "fallback_attempt_latency_ms": fallback_attempt_latency,
+        "sent_failed_attempts": sum(
+            1 for attempt in attempts
+            if _attempt_sent(attempt) and attempt.get("ok") is False),
+        "sent_fallback_attempts": sum(
+            1 for index, attempt in enumerate(attempts)
+            if index > 0 and _attempt_sent(attempt)
+            and str(attempt.get("model") or "") != requested_model),
+        "budget_exhausted": bool(
+            rec.get("budget_exhausted")
+            or str(rec.get("error") or "") == "cognition_total_wait_budget_exhausted"),
+        "logical_fingerprint": _logical_input_fingerprint(rec, mode),
+        "materials_sha256": str(
+            rec.get("materials_sha256")
+            or (rec.get("request_inputs") if isinstance(
+                rec.get("request_inputs"), dict) else {}).get(
+                    "materials_sha256") or ""),
+        "candidate_sha256": str(
+            rec.get("candidate_sha256")
+            or (rec.get("request_inputs") if isinstance(
+                rec.get("request_inputs"), dict) else {}).get(
+                    "candidate_sha256") or ""),
         "duplicate_copies": entry.get("duplicate_copies", 0),
         "conflicting_copies": entry.get("conflicting_copies", 0),
     }
@@ -1005,7 +1085,22 @@ def _aggregate_call_facts(rows: list[dict]) -> dict:
         "latency_coverage": {"records_with_latency": 0},
         "latency_ms": 0,
         "latency_by_model": {},
+        "request_wait_ms_total": 0,
+        "request_wait_coverage": {"records_with_wait": 0},
+        "attempt_latency_breakdown": {
+            "success_ms": 0, "failed_ms": 0, "fallback_ms": 0},
+        "failed_attempts": {
+            "sent": 0, "latency_ms": 0, "fallback_sent": 0,
+            "records_budget_exhausted": 0},
+        "logical_fingerprints": {
+            "duplicate_groups": 0, "duplicate_records": 0,
+            "groups": []},
     }
+    fingerprint_groups: dict[str, list[dict]] = {}
+    for row in rows:
+        fp = str(row.get("logical_fingerprint") or "")
+        if fp:
+            fingerprint_groups.setdefault(fp, []).append(row)
     for row in rows:
         if row["successful_responses"]:
             model = row["actual_model"] or "(unknown)"
@@ -1027,6 +1122,61 @@ def _aggregate_call_facts(rows: list[dict]) -> dict:
             model = row["actual_model"] or "(unknown)"
             totals["latency_by_model"][model] = (
                 totals["latency_by_model"].get(model, 0) + row["latency_ms"])
+        if row.get("request_wait_ms") is not None:
+            totals["request_wait_coverage"]["records_with_wait"] += 1
+            totals["request_wait_ms_total"] += row["request_wait_ms"]
+        breakdown = totals["attempt_latency_breakdown"]
+        breakdown["success_ms"] += row.get("success_attempt_latency_ms", 0)
+        breakdown["failed_ms"] += row.get("failed_attempt_latency_ms", 0)
+        breakdown["fallback_ms"] += row.get("fallback_attempt_latency_ms", 0)
+        failed = totals["failed_attempts"]
+        failed["sent"] += row.get("sent_failed_attempts", 0)
+        failed["fallback_sent"] += row.get("sent_fallback_attempts", 0)
+        failed["latency_ms"] += row.get("failed_attempt_latency_ms", 0)
+        failed["records_budget_exhausted"] += (
+            1 if row.get("budget_exhausted") else 0)
+    duplicate_groups = [
+        {"fingerprint": fp, "records": len(group),
+         "request_keys": sorted({str(item.get("logical_id") or "")
+                                 for item in group}),
+         "modes": sorted({str(item.get("mode") or "") for item in group})}
+        for fp, group in sorted(fingerprint_groups.items())
+        if len(group) > 1]
+    totals["logical_fingerprints"] = {
+        "duplicate_groups": len(duplicate_groups),
+        "duplicate_records": sum(group["records"] for group in duplicate_groups),
+        "groups": duplicate_groups,
+    }
+    material_groups: dict[tuple[str, str, str], list[dict]] = {}
+    for row in rows:
+        material = str(row.get("materials_sha256") or "")
+        candidate = str(row.get("candidate_sha256") or "")
+        if not (material or candidate):
+            continue
+        key = (str(row.get("mode") or ""), material, candidate)
+        material_groups.setdefault(key, []).append(row)
+    same_materials = []
+    for (mode, material, candidate), group in sorted(material_groups.items()):
+        if len(group) <= 1:
+            continue
+        fingerprints = {
+            str(item.get("logical_fingerprint") or "") for item in group}
+        same_materials.append({
+            "mode": mode,
+            "materials_sha256": material,
+            "candidate_sha256": candidate,
+            "records": len(group),
+            "request_keys": sorted({str(item.get("logical_id") or "")
+                                    for item in group}),
+            "same_exact_inputs": bool(
+                fingerprints and "" not in fingerprints
+                and len(fingerprints) == 1),
+        })
+    totals["logical_fingerprints"]["same_material_groups"] = same_materials
+    totals["logical_fingerprints"]["same_material_duplicate_records"] = sum(
+        group["records"] for group in same_materials)
+    totals["logical_fingerprints"]["same_material_groups_count"] = len(
+        same_materials)
     return totals
 
 
@@ -1089,7 +1239,9 @@ def _record_trace_ids(record: dict) -> set[str]:
     return ids
 
 
-def _cpa_reconcile(events: list[dict], canonical: list[dict]) -> dict:
+def _cpa_reconcile(events: list[dict], canonical: list[dict], *,
+                   formal_entries: list[dict] | None = None,
+                   nonformal_entries: list[dict] | None = None) -> dict:
     responses = [e for e in events if e["endpoint"] == "POST /v1/responses"]
     chat = [e for e in events
             if e["endpoint"] == "POST /v1/chat/completions"]
@@ -1129,11 +1281,25 @@ def _cpa_reconcile(events: list[dict], canonical: list[dict]) -> dict:
         chat, classification="non_copilot_auxiliary_traffic",
         note=("Copilot 只请求 POST /v1/responses；/v1/chat/completions 不计入 "
               "Copilot 调用层，也不是模型路由降级。"))
+    linked_responses = len(matched_formal) + len(matched_nonformal)
+    record_with_trace = sum(
+        1 for entry in (formal_entries or []) + (nonformal_entries or [])
+        if _record_trace_ids(entry["record"]))
     return {
         "responses_endpoint": response_block,
         "chat_completions_endpoint": chat_block,
         "other_endpoints": _block(other_events),
         "gpt6_endpoint_total": len(events),
+        "link_coverage": {
+            "linked_responses": linked_responses,
+            "responses_total": len(responses),
+            "unlinked_responses": len(unlinked),
+            "linked_ratio": (round(linked_responses / len(responses), 4)
+                             if responses else None),
+            "records_with_trace_id": record_with_trace,
+            "note": ("仅唯一 trace/request ID 匹配才计入关联；未关联不是 Copilot "
+                     "专属成本，可能是探针/其他调用"),
+        },
         "related_http_traffic_total": {
             "value": len(responses) + len(chat),
             "formula": "responses_endpoint.count + chat_completions_endpoint.count",
@@ -1167,7 +1333,8 @@ def _metric(value: object, *, objective: str, denominator: str, source: str,
 def build_call_report(*, records: list[str], nonformal_records: list[str],
                       task_map_path: str = "", cpa_db: str = "",
                       since: str = "", until: str = "",
-                      cpa_model_prefix: str = "gpt-6") -> dict:
+                      cpa_model_prefix: str = "gpt-6",
+                      record_source_mode: str = "explicit") -> dict:
     """O11：把调用记录与 CPA 原始事件分层计数，每项带口径元数据。"""
     since_dt = _parse_iso_utc(since)
     until_dt = _parse_iso_utc(until)
@@ -1218,10 +1385,35 @@ def build_call_report(*, records: list[str], nonformal_records: list[str],
     formal = _aggregate_call_facts(formal_rows)
     nonformal = _aggregate_call_facts(nonformal_rows)
     cpa_meta, cpa_events = ({"available": False, "reason": "not-requested"}, [])
+    effective_since, effective_until = since_dt, until_dt
     if str(cpa_db or "").strip():
-        cpa_meta, cpa_events = _cpa_events(
-            cpa_db, str(cpa_model_prefix or ""), since_dt, until_dt)
-    reconcile = (_cpa_reconcile(cpa_events, list(merged.values()))
+        window_source = "explicit"
+        if since_dt is None and until_dt is None:
+            stamps = [entry["timestamp"]
+                      for entry in formal_entries + nonformal_entries
+                      if entry.get("timestamp") is not None]
+            if stamps:
+                # 未显式给窗口时只用已加载记录覆盖区间，绝不全时期扫描把无关
+                # gpt-6 流量算成 Copilot 成本。
+                effective_since = min(stamps)
+                effective_until = max(stamps) + timedelta(seconds=1)
+                window_source = "record_coverage"
+            else:
+                cpa_meta = {"available": False,
+                            "reason": "cpa-window-required"}
+                window_source = "unavailable"
+        if window_source != "unavailable":
+            cpa_meta, cpa_events = _cpa_events(
+                cpa_db, str(cpa_model_prefix or ""),
+                effective_since, effective_until)
+            cpa_meta["window_source"] = window_source
+            if effective_since is not None:
+                cpa_meta["effective_since"] = effective_since.isoformat()
+            if effective_until is not None:
+                cpa_meta["effective_until"] = effective_until.isoformat()
+    reconcile = (_cpa_reconcile(cpa_events, list(merged.values()),
+                                formal_entries=formal_entries,
+                                nonformal_entries=nonformal_entries)
                  if cpa_events else {})
     token_total = formal["tokens"].get("total_tokens")
     latency_total = formal["latency_ms"]
@@ -1311,8 +1503,57 @@ def build_call_report(*, records: list[str], nonformal_records: list[str],
             source="记录顶层 usage（不累加 attempts）",
             dedup="每 canonical 记录只取一次顶层 usage",
             relation=(f"缺失记录的 Token 不推测；full usage="
-                      f"{formal['tokens']}；覆盖={formal['token_coverage']}"),
+                      f"{formal['tokens']}；覆盖={formal['token_coverage']}；"
+                      f"失败且无 usage 的记录="
+                      f"{sum(1 for row in formal_rows if not row['ok'] and not row['tokens'])}"),
         ),
+        "failure_and_fallback_cost": _metric(
+            {"failed_attempts": formal["failed_attempts"]["sent"],
+             "failed_attempt_latency_ms":
+                 formal["attempt_latency_breakdown"]["failed_ms"],
+             "fallback_attempt_latency_ms":
+                 formal["attempt_latency_breakdown"]["fallback_ms"],
+             "fallback_records": formal["fallback_records"],
+             "fallback_success_records": formal["fallback_success_records"],
+             "budget_exhausted_records":
+                 formal["failed_attempts"]["records_budget_exhausted"]},
+            objective="失败尝试与回退的额外等待成本（毫秒）",
+            denominator="正式 canonical 记录的 attempts[]（含失败/回退尝试）",
+            source="记录 attempts[].ok/latency_ms/fallback_used",
+            dedup="每次尝试只计一次；失败/回退不增加逻辑调用数",
+            relation=("失败尝试延迟来自 attempts[].latency_ms；回退延迟为备用"
+                      "模型尝试耗时；未知缺失不推测")),
+        "logical_input_duplicates": _metric(
+            {"duplicate_groups":
+                 formal["logical_fingerprints"]["duplicate_groups"],
+             "duplicate_records":
+                 formal["logical_fingerprints"]["duplicate_records"],
+             "groups": formal["logical_fingerprints"]["groups"],
+             "same_material_groups_count":
+                 formal["logical_fingerprints"].get(
+                     "same_material_groups_count", 0),
+             "same_material_duplicate_records":
+                 formal["logical_fingerprints"].get(
+                     "same_material_duplicate_records", 0),
+             "same_material_groups":
+                 formal["logical_fingerprints"].get("same_material_groups", [])},
+            objective="分析用逻辑输入指纹的重复组（跨 request_key 对照）",
+            denominator="有材料/候选/问题/背景摘要的正式 canonical 记录",
+            source="记录输入摘要（材料/候选/问题/上下文/条件/目标锚点）",
+            dedup=("分析指纹排除模型、版本、时间与 request_key；只作成本/返工"
+                   "观察，绝不作为缓存、授权、去重或核验身份"),
+            relation=("重复组可能对应正当重复验证或候选未变；不能自动判为浪费，"
+                      "也不能据此免调用")),
+        "request_wait_ms_total": _metric(
+            formal["request_wait_ms_total"],
+            objective="逻辑调用端到端等待合计（毫秒，记录层）",
+            denominator=(f"含等待时间的正式记录 "
+                         f"{formal['request_wait_coverage']['records_with_wait']}/"
+                         f"{formal['records']}"),
+            source="顶层 total_latency_ms 优先；缺失时用 attempts[].latency_ms 合计",
+            dedup="每个 canonical 调用只计一次，不用未去重的 HTTP 尝试数重复计",
+            relation=("与 latency_ms_total 的旧口径（逐 attempts 相加）并列；"
+                      "两者不等说明存在重试/回退或旧记录缺字段")),
         "latency_ms_total": _metric(
             latency_total,
             objective="记录层真实耗时合计（毫秒）",
@@ -1328,6 +1569,8 @@ def build_call_report(*, records: list[str], nonformal_records: list[str],
         "canonical 记录去重按 request_key；没有 request_key 的历史/手写记录按内容摘要去重",
         "调用命令数只能覆盖有落盘记录的命令；同名覆盖/孤儿命令无法从记录恢复",
         "Token/耗时是记录自报覆盖集合统计，缺失不算 0；不能替代 CPA 原始账单",
+        "分析用逻辑输入指纹只用于发现同输入重复，不是请求身份、缓存键或授权依据",
+        "失败/回退成本只覆盖记录自报 attempts 延迟；缺失 attempts 的历史记录不推测",
         "CPA /v1/chat/completions 属于同模型前缀的其他流量，不是 Copilot /responses 调用",
         "HTTP 重试/fallback 不新增任务、记录或有效裁定；fallback 实际模型单列",
     ]
@@ -1340,11 +1583,24 @@ def build_call_report(*, records: list[str], nonformal_records: list[str],
         limitations.append(f"since 无法解析：{since}")
     if until_dt is None and until:
         limitations.append(f"until 无法解析：{until}")
+    records_configured = bool(records or nonformal_records)
+    if not records_configured:
+        limitations.append(
+            "未提供任何记录目录：canonical_records=0 是未加载占位，不是真实零调用")
     return {
         "schema": CALL_SCHEMA,
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "window": {"since": since, "until": until,
                    "semantics": "[since, until)；无时区按 UTC；since/until 可空"},
+        "source_status": {
+            "records_configured": records_configured,
+            "record_source_mode": record_source_mode,
+            "records_dirs": len(records),
+            "nonformal_records_dirs": len(nonformal_records),
+            "cpa_window_source": cpa_meta.get("window_source", ""),
+            "note": ("records_configured=false 时所有记录计数为空占位，"
+                     "不得解读为真实零；CPA 未显式给窗口时只用记录覆盖区间或拒绝"),
+        },
         "sources": {
             "formal_record_dirs": [os.path.abspath(os.path.expanduser(x))
                                    for x in records],
@@ -1373,8 +1629,12 @@ def render_call_report(report: dict) -> str:
     metrics = report["metrics"]
     def _val(name: str) -> object:
         return metrics[name]["value"]
+    status = report.get("source_status") or {}
     lines = [
         "Copilot 调用分层统计（只读；不改变调用行为）",
+        f"记录源：{'已配置' if status.get('records_configured') else '未配置（零为未加载占位）'}"
+        f"（{status.get('record_source_mode') or 'explicit'}）"
+        f" · CPA 窗口={status.get('cpa_window_source') or '未请求'}",
         f"窗口：{report['window']['since'] or '(all)'} → "
         f"{report['window']['until'] or '(all)'}",
         f"任务组 {_val('task_groups')} · Canonical 记录 {_val('canonical_records')} · "
@@ -1436,11 +1696,21 @@ def main(argv: list[str] | None = None) -> int:
                         help="CPA 模型前缀过滤（默认 gpt-6）")
     args = parser.parse_args(argv)
     if args.copilot_usage:
+        records = list(args.records)
+        source_mode = "explicit"
+        if not records:
+            default_dir = os.path.join(
+                os.path.abspath(os.path.expanduser(args.workspace)),
+                ".copilot-sol")
+            if os.path.isdir(default_dir):
+                records = [default_dir]
+                source_mode = "default_current_workspace"
         report = build_call_report(
-            records=args.records, nonformal_records=args.nonformal_records,
+            records=records, nonformal_records=args.nonformal_records,
             task_map_path=args.task_map, cpa_db=args.cpa_db,
             since=args.since, until=args.until,
-            cpa_model_prefix=args.cpa_model_prefix)
+            cpa_model_prefix=args.cpa_model_prefix,
+            record_source_mode=source_mode)
         print(json.dumps(report, ensure_ascii=False, indent=2)
               if args.json else render_call_report(report))
         return 0

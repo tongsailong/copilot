@@ -13,9 +13,10 @@
 * **单轮**：一次调用只发一次请求；失败不重试、不换 Provider。唯一例外是一次
   **可明确归因**的模型级/传输级故障（见 `fallback_decision`）由备用模型接管同
   一次调用，且结果如实标记 `fallback_used=true`，不得当作主模型裁定。
-* **模型身份硬门**：默认 `gpt-6.3-astra`，出站请求显式 `reasoning.effort="high"`
-  （`reasoning.mode="standard"` 为固定期望值）。构造层与传输前各校验一次，任何
-  丢失或降级都在发送前失败关闭（退出码 2）。上游回显的 `model` 必须与请求一致，
+* **模型身份硬门**：默认主模型 `gpt-6.3-astra-medium`（`reasoning.effort="medium"`），
+  授权备用依次为 `gpt-6.3-astra`（`medium`）与 `gpt-6.2-sol`（`high`）；
+  `reasoning.mode="standard"` 固定。构造层与传输前各校验一次，任何丢失或降级都在
+  发送前失败关闭（退出码 2）。上游回显的 `model` 接受请求模型及严格白名单别名，
   `reasoning.effort`/`mode` 若回显也必须一致，否则拒绝消费（退出码 9）。
   模型自述、配置名称都不算身份证据。
 * **推理强度证据分层**：请求携带 high 只能证明「请求参数已验证」；上游回显一致
@@ -32,7 +33,9 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import inspect
 import json
+import math
 import os
 import re
 import time
@@ -47,7 +50,7 @@ from lib_common import redact as _redact_text
 
 # V13.0.0 facade: moved responsibilities remain importable from sol_call.
 from copilot_common import (MAX_ERROR_DETAIL, _FENCE, _canonical_text, _context_text, _line, _no_duplicates, _optional_string, _sha256_json, _sha256_text, _string_list, _text, normalize_request_text)
-from copilot_policy import (ACCOUNT_QUOTA_ERROR_CODES, API_KEY_ENV, ASTRA_MODEL, AUTH_ERROR_CODES, BASE_URL, BASE_URL_ENVS, BENIGN_OUTPUT_TYPES, CALL_MODES, CLIENT_TIMEOUT, COGNITIVE_MODES, CONSULT_MAX_MATERIALS_CHARS, CONSULT_SCHEMA, CONSULT_SCHEMAS, CONSULT_SCHEMA_V1, CONSULT_WARN_MATERIALS_CHARS, CRITERION_CHECKS, CRITERION_OWNERS, CRITERION_STATUSES, CognitionAuditError, CognitionAuthError, CognitionCredentialCoolingError, CognitionError, CognitionIdentityError, CognitionOverloadedError, CognitionQuotaError, CognitionReasoningError, CognitionResponseError, CognitionStreamTimeoutError, CognitionTimeoutError, CognitionToolCallError, CognitionUpstreamClientError, CognitionUpstreamError, CognitionUsageError, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MODEL, DEFAULT_TIMEOUT, EFFORT_CHANGE_VERSION, ENDPOINT, ERROR_CLASS_CODE, ERROR_CLASS_LABEL, EXIT_AUDIT, EXIT_IDENTITY, EXIT_OK, EXIT_QUOTA, EXIT_SHAPE, EXIT_TIMEOUT, EXIT_TOOLCALL, EXIT_UPSTREAM, EXIT_USAGE, EXPLICIT_MODELS, FALLBACK_ENV, FALLBACK_ERROR_CLASSES, FALLBACK_ERROR_CODES, FALLBACK_MODEL, FALLBACK_MODELS, FALLBACK_REASONING_EFFORT, FINDING_KINDS, FINDING_KINDS_BLOCKING, FINDING_SCOPES, HISTORY_STATUSES, IMAGE_MAX_BYTES, IMAGE_MAX_COUNT, IMAGE_MAX_TOTAL_BYTES, IMAGE_MIMES, INTERFACE_V5_SINCE, LEGACY_MODE_ALIASES, LEGACY_PRIMARY_MODEL, LEGACY_REASONING_EFFORT, LEGACY_VERDICT_ALIASES, MATERIALS_LIMITS, MATERIALS_WARN, MAX_MATERIALS_CHARS, MAX_MODEL_ATTEMPTS, MODEL, MODEL_ALIASES, MODEL_ENV, MODEL_LEVEL_RATE_LIMIT_CODES, MODEL_REASONING_EFFORTS, NETWORK_ERROR, NEXT_STEP_ACTIONS, NO_FALLBACK_ERROR_CLASSES, PRIMARY_MODEL_HISTORY, PROVIDER, REASONING_EFFORT, REASONING_MODE, REASONIX_ENV_FILE, RESPONSE_INCOMPLETE, REVIEW_CONTEXT_SCHEMA, REVIEW_SCHEMA, REVIEW_SCHEMAS, REVIEW_SCHEMA_V1, SCHEMA_VERSION, SEVERITIES, SEVERITY_ALIASES, SUPPORTED_MODELS, TERMINAL_REFUSAL_ERROR_CODES, TOOL_KEYS, UNSUPPORTED_PARAMS, UPSTREAM_AUTH, UPSTREAM_CLIENT, UPSTREAM_CREDENTIAL_COOLING, UPSTREAM_OVERLOADED, UPSTREAM_RATE_LIMIT, UPSTREAM_RETRYABLE_CLASSES, UPSTREAM_SERVER, UPSTREAM_STREAM_TIMEOUT, VERDICTS, WARN_MATERIALS_CHARS, ZCODE_PROVIDER_FILE, _UPSTREAM_ERROR_CLASSES, _header_lookup, _parse_retry_after_date, _payload_error_code, _payload_error_message, _quota_signal, _retry_after_seconds, _route_version, _safe_detail, _safe_url, _upstream_failure_detail, _version_tuple, allowed_response_models, assert_reasoning_pinned, authorized_fallback_models, authorized_model_identity, classify_upstream_failure, effort_for_model, fallback_decision, fallback_enabled, fallback_model, fallback_models, model_key, normalize_mode, normalize_verdict, primary_model_for_version, primary_model_identity, primary_model_problems, reasoning_evidence, record_expected_effort, resolve_model, validate_effort)
+from copilot_policy import (ACCOUNT_QUOTA_ERROR_CODES, API_KEY_ENV, ASTRA_MODEL, AUTH_ERROR_CODES, BASE_URL, BASE_URL_ENVS, BENIGN_OUTPUT_TYPES, CALL_MODES, CLIENT_TIMEOUT, COGNITIVE_MODES, CONSULT_MAX_MATERIALS_CHARS, CONSULT_SCHEMA, CONSULT_SCHEMAS, CONSULT_SCHEMA_V1, CONSULT_WARN_MATERIALS_CHARS, CRITERION_CHECKS, CRITERION_OWNERS, CRITERION_STATUSES, CognitionAuditError, CognitionAuthError, CognitionCredentialCoolingError, CognitionError, CognitionIdentityError, CognitionOverloadedError, CognitionQuotaError, CognitionReasoningError, CognitionResponseError, CognitionStreamTimeoutError, CognitionTimeoutError, CognitionToolCallError, CognitionUpstreamClientError, CognitionUpstreamError, CognitionUsageError, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MODEL, DEFAULT_TIMEOUT, DEFAULT_TOTAL_TIMEOUT, MIN_ATTEMPT_BUDGET, EFFORT_CHANGE_VERSION, ENDPOINT, ERROR_CLASS_CODE, ERROR_CLASS_LABEL, EXIT_AUDIT, EXIT_IDENTITY, EXIT_OK, EXIT_QUOTA, EXIT_SHAPE, EXIT_TIMEOUT, EXIT_TOOLCALL, EXIT_UPSTREAM, EXIT_USAGE, EXPLICIT_MODELS, FALLBACK_ENV, FALLBACK_ERROR_CLASSES, FALLBACK_ERROR_CODES, FALLBACK_MODEL, FALLBACK_MODELS, FALLBACK_REASONING_EFFORT, FINDING_KINDS, FINDING_KINDS_BLOCKING, FINDING_SCOPES, HISTORY_STATUSES, IMAGE_MAX_BYTES, IMAGE_MAX_COUNT, IMAGE_MAX_TOTAL_BYTES, IMAGE_MIMES, INTERFACE_V5_SINCE, LEGACY_MODE_ALIASES, LEGACY_PRIMARY_MODEL, LEGACY_REASONING_EFFORT, LEGACY_VERDICT_ALIASES, MATERIALS_LIMITS, MATERIALS_WARN, MAX_MATERIALS_CHARS, MAX_MODEL_ATTEMPTS, MODEL, MODEL_ALIASES, MODEL_ENV, MODEL_LEVEL_RATE_LIMIT_CODES, MODEL_REASONING_EFFORTS, NETWORK_ERROR, NEXT_STEP_ACTIONS, NO_FALLBACK_ERROR_CLASSES, PRIMARY_MODEL_HISTORY, PROVIDER, REASONING_EFFORT, REASONING_MODE, REASONIX_ENV_FILE, RESPONSE_INCOMPLETE, REVIEW_CONTEXT_SCHEMA, REVIEW_SCHEMA, REVIEW_SCHEMAS, REVIEW_SCHEMA_V1, SCHEMA_VERSION, SEVERITIES, SEVERITY_ALIASES, SUPPORTED_MODELS, TERMINAL_REFUSAL_ERROR_CODES, TOOL_KEYS, UNSUPPORTED_PARAMS, UPSTREAM_AUTH, UPSTREAM_CLIENT, UPSTREAM_CREDENTIAL_COOLING, UPSTREAM_OVERLOADED, UPSTREAM_RATE_LIMIT, UPSTREAM_RETRYABLE_CLASSES, UPSTREAM_SERVER, UPSTREAM_STREAM_TIMEOUT, VERDICTS, WARN_MATERIALS_CHARS, ZCODE_PROVIDER_FILE, _UPSTREAM_ERROR_CLASSES, _header_lookup, _parse_retry_after_date, _payload_error_code, _payload_error_message, _quota_signal, _retry_after_seconds, _route_version, _safe_detail, _safe_url, _upstream_failure_detail, _version_tuple, allowed_response_models, assert_reasoning_pinned, authorized_fallback_models, authorized_model_identity, classify_upstream_failure, effort_for_model, fallback_decision, fallback_enabled, fallback_model, fallback_models, model_key, normalize_mode, normalize_verdict, primary_model_for_version, primary_model_identity, primary_model_problems, reasoning_evidence, record_expected_effort, resolve_model, validate_effort)
 from copilot_provenance import (RUNTIME_SOURCES, runtime_provenance as _runtime_provenance, runtime_snapshot_matches)
 from copilot_inputs import (CONSULT_QUESTION_SECTIONS, CONTRACTS, CONTRACT_MODE, CONTRACT_MODES, ORIGINAL_CONDITIONS, ORIGINAL_CONDITIONS_SHA256, ORIGINAL_CONDITION_IDS, ORIGINAL_CONDITION_TEXTS, ORIGINAL_CONDITION_TITLES, RELEASE_CONTRACT_ID, REVIEW_REQUIRED_SECTIONS, REVIEW_SECTION_ALIASES, V113_CONDITIONS, V113_CONDITIONS_SHA256, V113_CONDITION_IDS, V113_CONDITION_TEXTS, V113_CONDITION_TITLES, _PAREN_SUFFIX, _SECTION_PLACEHOLDERS, _check_review_sections, _contract_text, _find_section, _heading_label, _required_section, _section_key, _sections, apply_criteria_ownership, candidate_lines, contract_by_name, criteria_contract_problems, criteria_identity, criteria_lines, normalize_context_text, original_criteria, release_criteria, resolve_consult_question, validate_contract_criteria, validate_criteria, validate_materials)
 from copilot_visual import (IMAGE_DELIVERY_SCHEMA, IMAGE_MANIFEST_NOTE, VISUAL_BOUNDARIES_SCHEMA, _IMAGE_PATH_RE, _VISUAL_ACTIONS, _VISUAL_NOUNS, _data_url_bytes, _match_line_context, _payload_input, _visual_token_hit, auto_image_paths, image_delivery, image_manifest_lines, image_public_metadata, images_digest, payload_image_facts, probe_image_bytes, validate_images, verify_payload_images, visual_evidence_boundaries, visual_intent, visual_review_facts)
@@ -74,35 +77,6 @@ def load_images(paths: list[str], *, labels: list[str] | None = None) -> list[di
 def probe_image_bytes(data: bytes) -> tuple[str, int | None, int | None]:
     return _visual_probe_image_bytes(data)
 
-
-"""Copilot 调用客户端（历史文件名）：CONSULT（现场技术咨询）与 REVIEW（最终独立评审）。
-
-本模块是 Copilot Skill 唯一的远程调用通道。它只做三件事：构建一次零工具请求、
-发送一次请求、校验并解析回复。它不读任务状态、不写任务登记、不调用 Dot、不启动
-浏览器、不派发子代理、不做任何工程实施。
-
-硬约束（能力级，不靠提示词自律）：
-
-* **零工具**：出站请求体永不包含 `tools` / `functions` / `parallel_tool_calls`
-  等工具定义，并显式 `tool_choice="none"`；上游回复出现 message/reasoning 之外
-  的非良性条目即判安全事件，拒绝消费。
-* **单轮**：一次调用只发一次请求；失败不重试、不换 Provider。唯一例外是一次
-  **可明确归因**的模型级/传输级故障（见 `fallback_decision`）由备用模型接管同
-  一次调用，且结果如实标记 `fallback_used=true`，不得当作主模型裁定。
-* **模型身份硬门**：默认 `gpt-6.3-astra`，出站请求显式 `reasoning.effort="high"`
-  （`reasoning.mode="standard"` 为固定期望值）。构造层与传输前各校验一次，任何
-  丢失或降级都在发送前失败关闭（退出码 2）。上游回显的 `model` 必须与请求一致，
-  `reasoning.effort`/`mode` 若回显也必须一致，否则拒绝消费（退出码 9）。
-  模型自述、配置名称都不算身份证据。
-* **推理强度证据分层**：请求携带 high 只能证明「请求参数已验证」；上游回显一致
-  也只能证明服务端接受并记录了该参数，不构成对实际推理算力的独立验证，更不能用
-  reasoning tokens 反推档位。记录以 `reasoning_evidence.level` 如实区分
-  `request` / `request+echo`，`actual_effort_independently_verified` 恒为 False。
-* **原始结果完整保留**：`reply_text` 逐字节来自上游输出；记录同时保存
-  `requested_model` / `actual_model` / `fallback_used` / `reply_sha256`。
-
-本模块不写业务状态：调用记录由 `copilot_sol.py` 写到调用方指定的证据目录。
-"""
 
 def _read_env_value(path: str, key: str) -> str | None:
     try:
@@ -239,16 +213,37 @@ def __getattr__(name: str):
         return _no_redirect_class()
     raise AttributeError(name)
 
-def _read_response_body(stream) -> tuple[bytes, str]:
+def _read_response_body(stream, deadline: float | None = None) -> tuple[bytes, str]:
     """分块读取响应体；中断时返回已收到的字节与错误说明。
 
     响应读到一半中断时，已收到的字节仍要带出去：否则一次“部分回复”在失败记录里
-    只剩错误码，无法核对上游究竟返回了什么。
+    只剩错误码，无法核对上游究竟返回了什么。传入 deadline（monotonic 时间）时，
+    每块读取前检查剩余预算并尽力收紧底层 socket 超时；超出即返回明确的预算错误，
+    不把慢速滴流当成正常完成。
     """
     http_client, _, _, _ = _network()
     chunks: list[bytes] = []
+
+    def _arm() -> str:
+        if deadline is None:
+            return ""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return "WaitBudgetExceeded: total wait budget exhausted"
+        try:
+            raw = getattr(getattr(getattr(stream, "fp", None), "raw", None),
+                          "_sock", None)
+            if raw is not None and hasattr(raw, "settimeout"):
+                raw.settimeout(max(0.01, remaining))
+        except (AttributeError, OSError, ValueError):
+            pass
+        return ""
+
     try:
         while True:
+            budget_error = _arm()
+            if budget_error:
+                return b"".join(chunks), budget_error
             chunk = stream.read(65536)
             if not chunk:
                 break
@@ -259,10 +254,13 @@ def _read_response_body(stream) -> tuple[bytes, str]:
         partial = getattr(exc, "partial", b"") or b""
         if isinstance(partial, bytes) and partial:
             chunks.append(partial)
+        if deadline is not None and deadline - time.monotonic() <= 0:
+            return b"".join(chunks), "WaitBudgetExceeded: total wait budget exhausted"
         return b"".join(chunks), f"{type(exc).__name__}: {exc}"
     return b"".join(chunks), ""
 
-def _post_once(url: str, key: str, body: dict, timeout: float) -> dict:
+def _post_once(url: str, key: str, body: dict, timeout: float, *,
+               deadline: float | None = None) -> dict:
     # 普通单测默认禁止真实网络：测试进程显式设置隔离标记后，任何未被 mock 的
     # transport 都会在建立连接前失败；真实集成测试必须显式解除，且本地测试
     # HTTP 服务器（非 CPA 8317 端口）也需单独显式许可。
@@ -294,12 +292,33 @@ def _post_once(url: str, key: str, body: dict, timeout: float) -> dict:
     # 显式空 ProxyHandler：本机 CPA 请求不经过环境代理，避免凭据转发到第三方。
     opener = urllib_request.build_opener(
         urllib_request.ProxyHandler({}), _no_redirect_class())
+    effective_timeout = timeout
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CognitionTimeoutError(
+                "cognition_total_wait_budget_exhausted",
+                "总等待预算已耗尽；请求未发送。",
+                error_class=CLIENT_TIMEOUT)
+        effective_timeout = min(timeout, max(0.01, remaining))
     try:
-        with opener.open(request, timeout=timeout) as response:
-            raw, read_error = _read_response_body(response)
+        with opener.open(request, timeout=effective_timeout) as response:
+            raw, read_error = _read_response_body(response, deadline=deadline)
             status = response.status
             headers = getattr(response, "headers", None)
             if read_error:
+                if read_error.startswith("WaitBudgetExceeded"):
+                    budget_error = CognitionTimeoutError(
+                        "cognition_total_wait_budget_exhausted",
+                        "响应读取超过总等待预算；已保留已收到的部分响应。",
+                        error_class=CLIENT_TIMEOUT, response_received=True)
+                    if raw:
+                        budget_error.reply_text = raw.decode(
+                            "utf-8", errors="replace")
+                        budget_error.reply_sha256 = hashlib.sha256(
+                            budget_error.reply_text.encode("utf-8")).hexdigest()
+                        budget_error.reply_source = "http_body"
+                    raise budget_error
                 partial = CognitionUpstreamError(
                     "cognition_transport_error",
                     _safe_detail(f"响应读取中断：{read_error}"),
@@ -480,7 +499,7 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
              expected_criteria: list[dict] | None = None,
              problem_type: str = "",
              needs_comparison: bool | None = None,
-             journal_hook=None) -> dict:
+             journal_hook=None, deadline: float | None = None) -> dict:
     """发送一次请求并校验回复；任何异常都显式抛出，不静默降级。
 
     `journal_hook` 在发送前与收到原始回复后（解析/校验之前）各被调用一次。
@@ -578,7 +597,25 @@ def _attempt(model: str, prompt: str, *, mode: str, images: list[dict] | None,
                 pass
             raise
         transport_entered = True
-        response = (transport or _post_once)(url, key, payload, timeout)
+        if transport is None:
+            # 默认传输通道接收绝对 deadline：每次 socket 操作/分块读取都受
+            # min(单次 timeout, 预算剩余) 约束；被测试/调用方替换的旧四参
+            # `_post_once` 仍按原签名调用，不破坏兼容接口。
+            try:
+                params = inspect.signature(_post_once).parameters.values()
+            except (TypeError, ValueError):
+                params = ()
+            has_deadline = any(
+                item.name == "deadline"
+                or item.kind == inspect.Parameter.VAR_KEYWORD
+                for item in params)
+            if has_deadline:
+                response = _post_once(url, key, payload, timeout,
+                                      deadline=deadline)
+            else:
+                response = _post_once(url, key, payload, timeout)
+        else:
+            response = transport(url, key, payload, timeout)
         if isinstance(response, dict):
             response.setdefault("_request_attempted", True)
             response.setdefault("_send_observed", "response_received")
@@ -861,6 +898,7 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
             review_context: dict | None = None,
             consult_prior_review: dict | None = None,
             goal_replace: str = "",
+            total_timeout: float | None = DEFAULT_TOTAL_TIMEOUT,
             runtime_snapshot: dict | None = None) -> dict:
     """发起一次 Copilot 调用（CONSULT 或 REVIEW）；任何异常都显式失败。
 
@@ -953,6 +991,18 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
         raise CognitionUsageError(
             "cognition_review_context_not_review",
             "上一轮评审上下文只用于 FINAL REVIEW；未发送请求。")
+    total_budget = (DEFAULT_TOTAL_TIMEOUT if total_timeout is None
+                    else total_timeout)
+    try:
+        total_budget = float(total_budget)
+    except (TypeError, ValueError):
+        raise CognitionUsageError(
+            "cognition_total_timeout_invalid",
+            f"总等待预算必须是正数秒，收到 {total_timeout!r}；未发送请求。") from None
+    if not math.isfinite(total_budget) or total_budget <= 0:
+        raise CognitionUsageError(
+            "cognition_total_timeout_invalid",
+            f"总等待预算必须是有限正数秒，收到 {total_timeout!r}；未发送请求。")
     prompt = build_prompt(materials, mode=resolved_mode, question=question,
                           candidate=candidate, criteria=criteria,
                           context=canonical_context,
@@ -978,15 +1028,59 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
         effort if effort is not None else effort_for_model(requested),
         model=requested)
     call_started = time.monotonic()
+    deadline = call_started + total_budget
     result = None
     success_index = 0
     last_reason = ""
+    last_exception: CognitionError | None = None
+    attempt_timeout_used = timeout
     for attempt_index, attempt_model in enumerate(model_attempts):
+        remaining = deadline - time.monotonic()
+        if attempt_index > 0 and remaining < MIN_ATTEMPT_BUDGET:
+            # 剩余预算不足以进行一次有意义的尝试：不发送下一次请求，如实
+            # 保留上一个失败尝试与预算耗尽事实。此分支在上一轮
+            # remaining_after>=MIN 但进入下一轮前恰好越过阈值时触发，
+            # 必须补齐与下方失败终止路径相同的记录/核验元数据。
+            exc = last_exception
+            if exc is None:
+                exc = CognitionTimeoutError(
+                    "cognition_total_wait_budget_exhausted",
+                    "总等待预算已耗尽；未发送请求。",
+                    error_class=CLIENT_TIMEOUT)
+            remaining_ms = max(0, int(remaining * 1000))
+            exc.attempts = attempts
+            exc.fallback_allowed = bool(attempt_index > 0)
+            exc.fallback_reason = last_reason
+            exc.fallback_tier = attempt_index
+            exc.configured_fallback_models = list(fallback_chain)
+            exc.requested_effort = effort_for_model(requested)
+            exc.runtime_provenance = _finalize_runtime(runtime_start)
+            exc.budget_exhausted = True
+            note = (f"；总等待预算 {total_budget:g}s 已耗尽"
+                    f"（剩余 {remaining_ms / 1000:g}s，低于最低有效尝试 "
+                    f"{MIN_ATTEMPT_BUDGET:g}s），未发起下一层备用尝试")
+            if isinstance(getattr(exc, "detail", None), str) and note not in exc.detail:
+                exc.detail = str(exc.detail) + note
+            exc.wait_budget = {
+                "schema": "copilot-wait-budget/v1",
+                "total_ms": int(total_budget * 1000),
+                "elapsed_ms": int((time.monotonic() - call_started) * 1000),
+                "remaining_ms": remaining_ms,
+                "per_attempt_timeout_ms": int(timeout * 1000),
+                "min_attempt_budget_ms": int(MIN_ATTEMPT_BUDGET * 1000),
+                "budget_exhausted": True,
+                "attempted": len(attempts),
+                "enforcement": "per_attempt_timeout_capped_by_deadline",
+            }
+            raise exc
+        attempt_timeout = (min(timeout, max(0.001, remaining))
+                           if attempt_index > 0 or remaining < timeout else timeout)
+        attempt_timeout_used = attempt_timeout
         attempt_effort = (primary_effort if attempt_index == 0
                           else effort_for_model(attempt_model))
         try:
             result = _attempt(attempt_model, prompt, mode=resolved_mode,
-                              images=images, timeout=timeout,
+                              images=images, timeout=attempt_timeout,
                               transport=transport, api_key=api_key,
                               base_url=base_url, instructions=instructions,
                               max_output_tokens=max_output_tokens,
@@ -994,8 +1088,9 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
                               expected_criteria=expected_criteria,
                               problem_type=resolved_problem_type,
                               needs_comparison=needs_comparison,
-                              journal_hook=journal_hook)
+                              journal_hook=journal_hook, deadline=deadline)
         except CognitionError as exc:
+            last_exception = exc
             decision = fallback_decision(exc)
             reason = str(decision.get("reason") or "")
             facts = _attempt_facts(
@@ -1004,9 +1099,15 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
                 fallback_reason=last_reason,
                 fallback_decision_facts={"allow": bool(decision.get("allow")),
                                          "reason": reason})
+            facts["attempt_timeout_ms"] = int(attempt_timeout * 1000)
+            facts["budget_remaining_ms_before"] = int(max(0, remaining) * 1000)
             attempts.append(facts)
             has_next = attempt_index + 1 < len(model_attempts)
-            if not has_next or not decision.get("allow"):
+            remaining_after = deadline - time.monotonic()
+            budget_exhausted = bool(
+                has_next and decision.get("allow")
+                and remaining_after < MIN_ATTEMPT_BUDGET)
+            if not has_next or not decision.get("allow") or budget_exhausted:
                 exc.attempts = attempts
                 exc.fallback_allowed = bool(attempt_index > 0)
                 exc.fallback_reason = reason
@@ -1014,6 +1115,24 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
                 exc.configured_fallback_models = list(fallback_chain)
                 exc.requested_effort = effort_for_model(requested)
                 exc.runtime_provenance = _finalize_runtime(runtime_start)
+                exc.budget_exhausted = bool(budget_exhausted)
+                exc.wait_budget = {
+                    "schema": "copilot-wait-budget/v1",
+                    "total_ms": int(total_budget * 1000),
+                    "elapsed_ms": int((time.monotonic() - call_started) * 1000),
+                    "remaining_ms": max(0, int(remaining_after * 1000)),
+                    "per_attempt_timeout_ms": int(timeout * 1000),
+                    "min_attempt_budget_ms": int(MIN_ATTEMPT_BUDGET * 1000),
+                    "budget_exhausted": bool(budget_exhausted),
+                    "attempted": len(attempts),
+                    "enforcement": "per_attempt_timeout_capped_by_deadline",
+                }
+                if budget_exhausted:
+                    note = (f"；总等待预算 {total_budget:g}s 已耗尽"
+                            f"（剩余 {max(0, remaining_after):g}s，低于最低有效尝试 "
+                            f"{MIN_ATTEMPT_BUDGET:g}s），未发起下一层备用尝试")
+                    if isinstance(getattr(exc, "detail", None), str) and note not in exc.detail:
+                        exc.detail = str(exc.detail) + note
                 raise
             last_reason = reason
             continue
@@ -1043,6 +1162,7 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
         "reasoning_effort": str(result.get("reasoning_effort") or ""),
         "fallback_reason": str(result.get("fallback_reason") or ""),
         "reasoning_config": result.get("reasoning_config"),
+        "attempt_timeout_ms": int(attempt_timeout_used * 1000),
     })
     result["requested_model"] = requested
     result["requested_effort"] = effort_for_model(requested)
@@ -1053,7 +1173,20 @@ def run_sol(materials: str, *, mode: str = "CONSULT", question: str = "",
     result["ok"] = True
     result["attempts"] = attempts
     result["attempts_count"] = len(attempts)
-    result["total_latency_ms"] = int((time.monotonic() - call_started) * 1000)
+    elapsed_wait_ms = int((time.monotonic() - call_started) * 1000)
+    result["total_latency_ms"] = elapsed_wait_ms
+    result["wait_budget"] = {
+        "schema": "copilot-wait-budget/v1",
+        "total_ms": int(total_budget * 1000),
+        "elapsed_ms": elapsed_wait_ms,
+        "remaining_ms": max(0, int((deadline - time.monotonic()) * 1000)),
+        "per_attempt_timeout_ms": int(timeout * 1000),
+        "min_attempt_budget_ms": int(MIN_ATTEMPT_BUDGET * 1000),
+        "budget_exhausted": False,
+        "attempted": len(attempts),
+        "within_budget": elapsed_wait_ms <= int(total_budget * 1000),
+        "enforcement": "per_attempt_timeout_capped_by_deadline; stream_reads_check_deadline",
+    }
     result["schema_version"] = SCHEMA_VERSION
     result["prompt_sha256"] = prompt_digest(prompt)
     if resolved_mode == "CONSULT":

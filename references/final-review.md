@@ -170,6 +170,11 @@ V11.14.0 起 preflight 额外做**离线自足性检查**（均可本地发现�
 - **候选差分与事件时间线**：facts 记录 `candidate_diff`（git HEAD/branch/dirty/changed_files）；
   材料中显式 `事件时间:` / `event_time:` 必须为带时区的 ISO 8601 且不得晚于当前时间
   （5 分钟容差），异常阻断，结果写入 `event_timeline`。
+- **材料充分性建议（V14.0.0，非阻断）**：preflight 输出 `facts.sufficiency_guidance`
+  （schema `copilot-preflight-guidance/v1`，`advisory_only=true`）：逐条检查条件 id 是否在材料
+  中出现、是否覆盖变更/范围、原始测试执行、失败/未验证事项、授权/范围、历史/处置等小节、
+  长行重复率、证据路径是否声明 sha256。这些只写入 `warnings` 供发送前补料，不加入 `problems`、
+  不改变 `ready`、请求指纹或发送资格，也不替代模型的独立评审。
 - **上一轮 Findings 与补证复审**：`--prior-review <record.json>` 核验上轮记录本身、列出
   上一轮 blocking/major 且 kind 为 `defect`/`evidence_gap` 的 Finding；材料或
   `--finding-disposition <json>` 必须逐条说明处置（resolved/open/unverifiable/reopened）
@@ -182,7 +187,10 @@ V11.14.0 起 preflight 额外做**离线自足性检查**（均可本地发现�
   “不是新证据”，旧候选结论不当作当前候选事实；上下文摘要进入可选请求指纹
   `review_context_sha256`，记录保存 `review_context` 并由 `verify` 核验摘要与候选。不传参数
   时请求身份与旧版本一致；缺处置只标注，不伪造验证；`--finding-disposition` 不能脱离
-  `--prior-review` 使用。
+  `--prior-review` 使用。V14.0.0 起渲染上一轮 finding 时，仅当调用方处置同时给出 `status=resolved`、
+  `verification_status=passed` 且带 `verification_evidence` 时，才只保留摘要并指向处置中的
+  修复/验证证据，不再重复展开旧 evidence/impact/suggestion；仅口头/未验证的 resolved、未解决项
+  或其他状态都保留完整依据，无本轮新证据不得重开 resolved 的约束不变。
   **O12 可选价值证据链**：对重大 Finding/重要决策/实际工程变化，可在 disposition 条目中复用
   可选字段 `evidence`（原始证据）、`decision`（`ADOPTED`/`MODIFIED`/`REJECTED`）、`reason`、`change_evidence`、
   `verification_status`（`passed`/`failed`/`not_verified`/`not_run`）、`verification_evidence`、
