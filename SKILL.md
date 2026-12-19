@@ -31,7 +31,7 @@ Copilot 是由有序三级正式模型路由驱动的高级技术顾问（默认
 | ZCode | **唯一工程执行**者与技术决策主体：调查、方案、实现、测试、修复、验证、交付；按用户级 AGENTS.md 当前规则发起五类强制 CONSULT 并核验调用身份 |
 | Copilot | 独立认知与按需评审；建议是否采纳由 ZCode 判断；不承担工程与治理 |
 
-接口保持三条链（ChatGPT V6.0 / ZCode V11.1.0），不新增消息 ID、Schema、任务对象或状态机：
+接口沿用三条链的历史兼容基线（ChatGPT V6.0 / ZCode V11.1.0）；当前规则以用户级 `AGENTS.md` 与 ChatGPT 当前自定义指令为准，不把历史基线当现行规则；不新增消息 ID、Schema、任务对象或状态机：
 
 - ChatGPT → ZCode：GOAL / PRODUCT RULES / BOUNDARIES / ACCEPTANCE（非强制模板）。
 - ZCode → ChatGPT：工作回报（复杂任务参考九项：STATUS / TASK / RESULT / CANDIDATE /
@@ -338,9 +338,11 @@ REVIEW 的 PASS / PARTIAL / BLOCKED 只是独立评审意见，也是评审范�
 限制与方案动作（局部修复/改设计/收窄边界/拆分）；可选 `next_step` 给退出建议
 （`stop|self_verify|targeted_rereview|rethink_approach|split_followup|user_decision`），
 建议 `targeted_rereview` 时须说明自验为何不足、下轮焦点、最小证据与停止条件。默认一次完整
-独立 REVIEW + 可选一次定向复审，其后 ZCode 自判/自验；连续两轮不收敛评估根因/范围/上下文/
-方案，第三轮起不默认推荐同一复审（重大新风险、候选实质变化、用户明确要求除外）。这是认知
-指引，不是硬门禁；PARTIAL 不自动导出再 REVIEW，真实 verdict 保留，PASS 不是交付门禁。
+独立 REVIEW + 按实际新增风险定向复审，不设机械轮次上限；自验可解决优先自验；普通修复引起
+的候选变化不自动重开完整 REVIEW，按实际影响验证；仅用户明确要求、重大新风险或触及未审关键
+行为/依赖/关键假设的实质变化按需复审，不为取得 GPT PASS 反复改动/调用。多轮不收敛先查共同
+根因/范围/上下文/材料/方案，不降标准。这是认知指引，不是硬门禁；PARTIAL 不自动导出再
+REVIEW，真实 verdict 保留，PASS 不是交付门禁。
 `review --prior-review <record> --finding-disposition <json>` 由工具抽取上一轮最小增量上下文
 （旧候选身份/verdict/未解决 findings/处置/轮次链）注入提示词并纳入可选请求指纹
 `review_context_sha256`；旧判断不是新证据，旧候选结论不当作当前候选事实。无此参数时行为与
@@ -509,4 +511,4 @@ python3 scripts/copilot_sol.py doctor
 summary/findings/must_fix/root_cause_analysis/next_step 等结果字段防改写（缺失字段/别名冲突拒绝）。历史记录逐字保留，`verify` 按实际 schema 重放。
 
 合同与沿革：`references/conditions.md`（历史 C1–C10、V113、H1）、`references/history.md`
-（只作追溯）、`docs/DECISIONS.md`（长期决策）、`docs/STATUS.md`（当前现场）。
+（只作追溯）、`docs/DECISIONS.md`（长期决策）、仓库 `docs/STATUS.md`（当前现场，仅源码仓库提供、不随运行时下发）。
