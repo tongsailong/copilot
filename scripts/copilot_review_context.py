@@ -410,6 +410,21 @@ def render_review_context(context: dict) -> str:
     if prior.get("summary"):
         lines.append(f"- 摘要：{prior.get('summary')}")
     findings = prior.get("findings") or []
+    dispositions_by_id = {
+        str(item.get("id") or "").upper(): item
+        for item in (context.get("dispositions") or [])
+        if isinstance(item, dict) and item.get("id")
+    }
+    resolved_ids = [
+        str(item.get("id") or "").upper() for item in findings
+        if isinstance(item, dict)
+        and (dispositions_by_id.get(str(item.get("id") or "").upper()) or {})
+        .get("status") == "resolved"
+        and (dispositions_by_id.get(str(item.get("id") or "").upper()) or {})
+        .get("verification_status") == "passed"
+        and (dispositions_by_id.get(str(item.get("id") or "").upper()) or {})
+        .get("verification_evidence")
+    ]
     if not findings:
         lines.append("- findings：无")
     for item in findings:
@@ -421,6 +436,10 @@ def render_review_context(context: dict) -> str:
             f"- {item.get('id')} [{item.get('severity')}/{item.get('kind')}"
             + (f"/{item.get('scope')}" if item.get("scope") else "")
             + f"]{loc}: {item.get('summary')}")
+        if str(item.get("id") or "").upper() in resolved_ids:
+            lines.append("  - 调用方报告已 resolved；细节与验证见上方处置项；"
+                         "无本轮新证据不得重开。")
+            continue
         if item.get("evidence"):
             lines.append(f"  - 依据：{item.get('evidence')}")
         if item.get("impact"):

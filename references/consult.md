@@ -191,8 +191,10 @@ python3 scripts/copilot_sol.py consult \
   （`cognition_prior_consult_invalid`）。工具压缩为最小摘要（`assessment` /
   `root_cause` / `recommendation` / `solution` / `next_actions` / `risks` / `evidence_gaps`），
   不复制原文。
-- **父摘要限额**：按 `assessment → recommendation → next_actions → root_cause → solution →
-  risks → evidence_gaps` 优先纳入，单字段 900 字符、单项 240 字符、总量 4,000 字符封顶；
+- **父摘要限额**：V14.0.0 起优先纳入 `assessment → recommendation → evidence_gaps →
+  user_decision → challenges → next_actions → root_cause → solution → risks → discoveries`
+  （`goal_*` 锚点/增量由目标连续性机制单独处理），确保未决缺口、用户决定与已证伪假设
+  不被长根因/方案挤出；单字段 900 字符、单项 240 字符、总量 4,000 字符封顶；
   截断/跳过字段在记录计量与提示词里显式标注，完整父记录仍按 `request_key` 本地追溯。父记录
   版本可能早于当前候选，提示词固定提示「只证明当时判断，不证明适用于当前候选」。
   `next_actions` 去掉重复项，`调查[...]` 条目确定性排到前部，并在超限截断时保留条目尾部
@@ -205,6 +207,10 @@ python3 scripts/copilot_sol.py consult \
   现在要执行的单元，`next_actions` 只写尚未执行的动作（父记录中未执行的动作与仍开放的验收、
   边界验证仍要列入）；只对仍开放的判断写 falsifier；证据不足
   写 `evidence_gaps`。不把父记录重新展开成全文。
+V14.0.0 起反馈块修订要求压缩为单一简洁清单（保留仍成立/被推翻/决策增量、已完成不重写、
+未执行动作保留、falsifier、证据适用性、路线/目标连续性、无效路线与用户介入门槛等全部约束），
+且当执行反馈已包含目标锚点全文时提示词不再重复展开锚点；`build_prompt` 的 CONSULT/REVIEW
+输出契约只展开一次，提示词与契约中的重复散文要求去掉，字段类型/schema/解析不变。
 - 反馈摘要（`feedback.sha256`）进入 `request_key` 与 journal 对账；记录另存 `feedback`
   元数据（父记录 `request_key`/`reply_sha256`、反馈文件引用、反馈原文 SHA-256），不复制原文。
 - FINAL REVIEW 不接受反馈参数（`cognition_feedback_not_consult`）：评审对象是确定候选与

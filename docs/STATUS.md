@@ -9,6 +9,74 @@
 > 仍没有 `--model` 开关。历史段落里的旧名只作事实与审计记录，不代表当前角色、模型、命令或
 > 默认配置。
 
+## v14.0.0 现场（2026-12-19，认知效率与调用性能重构）
+
+- **状态**：工程 PASS（本地验收，未做 Git 正式交付）：真实早期 CONSULT 1 次、真实 V14 验证
+  CONSULT 2 次（首次 + 反馈轮）、真实首次工程 PARTIAL 强制 CONSULT 补做 1 次、真实最终独立
+  REVIEW 1 次（`PARTIAL`：F1 major/defect — `PRIOR_FIELD_ORDER` 让未决字段落后于
+  next_actions；已按 `self_verify` 建议修复并补预算边界测试，未追加付费复审）；修复后全量
+  `706 tests OK`、`compileall` 通过、源码基线一致、官方运行时 14.0.0 同步（缺失 0 / 不同 0，
+  4 个未受管文件保留）并在运行时入口 verify 通过。未 COMMIT/PUSH/PR/MERGE/RELEASE/DEPLOY，
+  未修改全局规范、其他项目、CPA/凭据/模型配置。
+- **核心改动与决策**：
+  - 总等待预算：新增 `--total-timeout`（默认 510s，保留 V13 已知约 484s 的“主模型超时→
+    第一备用成功”挽救链）；单次尝试 timeout=min(300s, 剩余预算)，剩余<1s 不发起下一级；
+    默认传输按 deadline 限制连接/流读取；不默认跳过同域 Astra、不自动重试、不改故障分类；
+    成功/失败写 `wait_budget`/`budget_exhausted`，`within_budget` 只是观测，不冒充硬墙钟上限。
+  - 提示词/上下文：输出契约只展开一次，REVIEW 说明 3404→2787 字符（-18.1%）；反馈块修订
+    要求压缩（minimal 2351→2013，-14.4%）；`PRIOR_FIELD_ORDER` 最终为 assessment→
+    recommendation→evidence_gaps→user_decision→challenges→next_actions→root_cause→solution→
+    risks→discoveries（REVIEW F1 修复）；feedback 已含目标锚点时不重复展开；定向 REVIEW 仅对
+    `status=resolved` 且 `verification_status=passed` 且带 `verification_evidence` 的旧 finding
+    压缩详情（真实 V13 r1 回放渲染 13009→9549 字符，-26.6%），未决/未验证项保留完整依据。
+  - REVIEW 预检新增 `sufficiency_guidance`（`advisory_only=true`）：条件 id 提及、关键小节、
+    长行重复率、证据 sha 声明；不加入 `problems`、不改变 `ready`/请求指纹。
+  - 统计归因：`task_metrics.py --copilot-usage` 默认当前工作区 `.copilot-sol` 记录源；未配置
+    记录明确占位≠零；CPA 无显式窗口只推导记录覆盖有界窗口（无记录拒绝全时扫描）；新增
+    `failure_and_fallback_cost`、`request_wait_ms_total`、`logical_input_duplicates`（精确逻辑
+    输入组要求新记录关键摘要齐全，旧未知不猜测；同材料+候选组仅分析，绝不作为缓存/授权/
+    `request_key`）。六项目脱敏只读实测：134 canonical 记录、130 HTTP、4,053,701 tokens、
+    端到端等待 16,078,348ms；失败尝试 6 次 555,035ms；回退延迟 565,997ms（4/4 成功）；
+    精确重复 0 组、同材料+候选组 3 组 6 条；CPA 窗口自动限定记录覆盖区间内 444 事件。
+- **真实调用与 REVIEW 证据**：
+  - 早期 CONSULT：`.copilot-sol/v14/consult/out/20261218T132823Z-consult-ea8b32e0.json`
+    （v13 记录，建议已按 ADOPTED/MODIFIED/REJECTED 记录于
+    `.copilot-sol/v14/review/materials.md` §5.6）。
+  - 真实 V14 CONSULT：`.copilot-sol/v14/consult-verify/out/20261219T004622Z-consult-dc77d8a7.json`
+    （30.8s，identity/response 有效，verify 通过）；反馈轮
+    `.copilot-sol/v14/consult-verify/feedback-out/20261219T004738Z-consult-e1231344.json`
+    （38.7s，verify 通过）。
+  - 最终独立 REVIEW：`.copilot-sol/v14/review/out/20261219T005431Z-review-349aedf9.json`
+    （候选 `0a0b9fde…`，verdict=partial，F1 major defect；next_step=self_verify）；修复后最终
+    代码候选证据 `.copilot-sol/v14/review/candidate-post-fix.json`，全量日志
+    `.copilot-sol/v14/analysis/full-tests-post-review-fix.log`。
+  - **首次真实工程 PARTIAL 强制 CONSULT 补做与披露**：F1 于 `2026-12-19T08:54:31+08:00`
+    确认，构成首次真实工程 PARTIAL；当时遗漏 `--partial-event` 绑定 CONSULT，先执行了 F1
+    修复与测试，不能据此免除或倒填及时履行。2026-12-19 定向收尾以原始 `event_time` 补做绑定：
+    `.copilot-sol/v14/consult-partial/out/20261219T010450Z-consult-d4d2885c.json`
+    （`partial_event.trigger_source=review`、`finding_id=F1`、
+    `partial_kind=engineering`、`event_time=2026-12-19T08:54:31+08:00`、
+    `event_received_at=2026-12-19T09:04:27+08:00`、确认到接收 `596s`、`binding_state=ok`、
+    verify `valid=true`；真实用 23.6s、无回退、`within_budget=true`）。用户登记区
+    `~/.local/state/copilot-sol/partial-events/5aa5503d…json` 已落盘且判定真实缺口成立；
+    CONSULT 建议停止额外复审。另披露预交付与 REVIEW 材料曾误称字段顺序已修复，实际冻结
+    候选未修复，该历史表述未被改写。
+  - **收尾核对**：按补做 CONSULT 的 P0 要求强化
+    `test_budget_boundary_keeps_unresolved_fields_before_long_sections`：在目标锚点/增量、
+    评估与推荐均为长字段的预算压力下，`evidence_gaps`/`user_decision`/`challenges` 仍保留，
+    `next_actions` 因总量上限被跳过且 `chars<=limit`；同时将 SKILL V14 说明压缩为指向
+    references 的摘要（49951→48745 字节，较 v13 48229 净增 516 字节）。另清理
+    `scripts/sol_call.py` 重复的第二份模块 docstring 与过期默认模型/推理强度说明
+    （82548→80495 字节，无行为变更）。新增 V13/V14 同输入 CONSULT 对照：5k/13k 材料的
+    general/root_cause/option_choice/architecture/security prompt 均 −44 字符（−0.5%～−0.6%）；
+    输出契约长度全部不变；反馈块 minimal −338、真实父记录块 −338（−14.4% / −6.6%）。
+    真实输出差异受问题与阶段影响，不作因果质量结论。
+- **运行时与限制**：同步前备份
+  `~/.zcode/backups/copilot-v13.0.0-20261219T085615-before-v14.0.0`；运行时 14.0.0 与源码
+  受管文件缺失 0/不同 0；真实 V14 CONSULT 记录用运行时入口 verify 通过。未验证：真实慢故障
+  510s 墙钟/流中断（未人为制造慢故障，仅合成测试与正常调用记录）、真实线上 token 与长期
+  业务收益（仅字符对照与历史聚合）、以及已审候选后的代码变化需按影响自验而非重开 REVIEW。
+
 ## v13.0.0 现场（2026-12-16，核心架构重构与认知效率优化）
 
 - **状态**：工程 PASS（本地验收）：r1 完整独立 REVIEW 与 r2 定向独立 REVIEW 均为 `PARTIAL`，

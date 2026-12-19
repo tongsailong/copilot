@@ -70,7 +70,11 @@ Endpoint  : POST /responses（OpenAI Responses API）
 工具      : 不发送 tools/functions；tool_choice = "none"
 采样参数  : 禁止 temperature / top_p / logprobs / 惩罚项等
 请求数    : 1 次（+ 至多 2 级备用各 1 次，共最多 3 次尝试；仅可归因故障触发）
-超时      : 默认 300 s（socket 读超时，不是总时长上限）
+超时      : 单次尝试默认 300 s（socket 读超时）；V14.0.0 起每次正式调用另有总等待预算
+             --total-timeout（默认 510 s，可由 CLI 显式传入；必须为正有限数，否则发送前拒绝）。
+             每次尝试的 timeout 受剩余预算约束；默认传输的流读取尝试按 deadline 限制 socket
+             超时并在每次读取前检查剩余预算；预算不足不再发起下一级。该约束是尽力执行的
+             客户端等待控制，不宣称绝对硬墙钟上限，结果/记录以 wait_budget 与实际总耗时可核对。
 输出上限  : 默认 24000 tokens
 凭据      : CUSTOM_127_API_KEY 环境变量，或 ~/.zcode/v2/provider_config.json；
             ~/.reasonix/.env 只作为本地 CPA 地址下的补充来源
@@ -175,6 +179,16 @@ porcelain 为空）；两种情况记录都保留但 `ruling_valid=false`、退�
   `identity_valid=true`、`response_valid=true`、`ruling_valid=true`，是有效结果：CONSULT 退出 0、
   REVIEW 可有效裁定，可用于 context / feedback / prior-consult 与 ZCode 采纳/修改/拒绝；
   不得因 fallback 默认重调主模型，也不冒充主模型。
+- **总等待预算（V14.0.0）**：`run_sol` 在调用开始时计算 `deadline = start + total_timeout`
+  （默认 `DEFAULT_TOTAL_TIMEOUT=510.0`；`--total-timeout` 可传）。每个 attempt 使用
+  `min(300s, remaining)` 作为 timeout；剩余预算小于 `MIN_ATTEMPT_BUDGET=1.0s` 时不再
+  发送下一级。默认传输 `_post_once` 把 deadline 传入 `_read_response_body`，逐块检查剩余
+  预算并把 socket timeout 收紧到剩余值；预算耗尽时以 `cognition_total_wait_budget_exhausted`
+  失败并保留已收到的部分原文（如有）。不改变故障分类与回退顺序，不默认跳过同域 Astra；
+  成功记录写 `total_latency_ms` 与 `wait_budget`（schema `copilot-wait-budget/v1`，含
+  total/elapsed/remaining/per_attempt_timeout/min_attempt_budget/budget_exhausted/attempted/
+  within_budget/enforcement），失败记录写 `budget_exhausted` 与 `wait_budget`；失败链与
+  `verify_failure_record` 继续严格校验。`within_budget` 只是观测值，不冒充平台级硬保证。
 - 全部失败时按最后/最外层失败记录 `ok=false`、`attempts`、`attempts_count`、
   `model_attempt_order`、`fallback_tier`、`fallback_model` 与各次原因，无 `verdict`、无虚假成功。
   真正无效仅限未授权/越序/缺尝试证据的回退、身份无法核实、关联错误、响应损坏/不完整、
@@ -669,6 +683,15 @@ python3 -B tools/task_metrics.py --copilot-usage --json \
 - HTTP 重试/fallback 是额外 attempts，不新增任务/记录/裁定；fallback 成功单独列出并按
   `actual_model` 区分，绝不与主模型成功混同；
 - `--nonformal-records` 与 `scope=validation/test/nonformal` 单独成层，不混入正式任务/裁定；
+- **V14.0.0 归因增强**：未显式给 `--records` 时，若当前工作区存在 `.copilot-sol` 则默认读取
+  并标记 `record_source_mode=default_current_workspace`；未配置任何记录时明确标注
+  `records_configured=false`，`canonical_records=0` 是未加载占位而非真实零调用。CPA 对账在
+  无显式 `--since/--until` 时只按已加载记录的 `completed_at` 推导 `[min, max+1s)` 有界窗口
+  （`cpa_window_source=record_coverage`）；无记录则返回 `cpa-window-required`，不再全时期扫描。
+  新增 `failure_and_fallback_cost`（失败尝试数与延迟、回退延迟、回退/预算耗尽记录）、
+  `request_wait_ms_total`（优先总等待，缺失按 attempts 求和）与 `logical_input_duplicates`
+  （按模式与输入摘要归组的分析信息）；逻辑输入指纹只用于发现重复，**绝不作为缓存、授权、
+  `request_key` 或校准身份**。
 - CPA 只读白名单列，按 `--cpa-model-prefix`（默认 `gpt-6`）与 `[since, until)` 过滤：
   `POST /v1/responses` 是 Copilot 传输候选，`POST /v1/chat/completions` 全部归
   `non_copilot_auxiliary_traffic`（不是 Copilot 调用或路由降级）；`related_http_traffic_total

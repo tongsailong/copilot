@@ -72,6 +72,7 @@ def write_failure(out_dir: str, *, mode: str, exc: Exception,
         "model_attempt_order": attempted_models,
         "error": str(getattr(exc, "code", "") or type(exc).__name__),
         "error_class": str(getattr(exc, "error_class", "") or ""),
+        "budget_exhausted": bool(getattr(exc, "budget_exhausted", False)),
         "http_status": getattr(exc, "http_status", None),
         "detail": str(getattr(exc, "detail", "") or ""),
         "materials_sha256": hashlib.sha256(materials.encode("utf-8")).hexdigest(),
@@ -101,6 +102,9 @@ def write_failure(out_dir: str, *, mode: str, exc: Exception,
             record["request_sha256"] = str(config.get("request_sha256"))
     if getattr(exc, "response_id", ""):
         record["response_id"] = str(exc.response_id)
+    wait_budget = getattr(exc, "wait_budget", None)
+    if isinstance(wait_budget, dict):
+        record["wait_budget"] = dict(wait_budget)
     # 中性身份块与成功记录同形；失败也如实写出打到哪个模型、是否兜底。
     record["model_identity"] = {
         "requested_model": model,

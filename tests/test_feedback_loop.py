@@ -313,7 +313,7 @@ class FeedbackBlockTests(unittest.TestCase):
                  "next_actions": ["下一步"], "evidence_gaps": ["缺口"]}
         stats = SC.feedback_stats(prior, "")
         self.assertEqual(stats["prior_fields_included"][:3],
-                         ["assessment", "recommendation", "next_actions"])
+                         ["assessment", "recommendation", "evidence_gaps"])
         self.assertEqual(stats["prior_fields_skipped"], [])
 
     def test_cross_version_prior_is_labeled(self):

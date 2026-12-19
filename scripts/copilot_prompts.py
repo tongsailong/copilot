@@ -66,9 +66,9 @@ CONSULT_INSTRUCTIONS = """你是 Copilot 的高级问题解决顾问（CONSULT�
   REVIEW 裁定。REVIEW 不替代首次真实工程 PARTIAL 的强制 CONSULT，本咨询不改变任何
   强制触发规则。
 
-JSON 输出结构由本轮上下文中的「输出契约」给出；严格使用其中字段名与 schema，只输出
-单个 JSON 对象，不要复述模板。优先写最新事实、关键证据、已证伪假设与未解决缺口；
-历史仍成立的判断只报决策增量，不重复展开。"""
+输出字段、类型与 schema 以本轮「输出契约」为准，只输出单个 JSON 对象、不复述模板。
+对仍开放且影响决策的判断写 falsifier（什么结果会推翻它）；优先最新事实、关键证据、
+已证伪假设与未解决缺口，历史仍成立处只报决策增量。"""
 REVIEW_INSTRUCTIONS = """你是 Copilot 的独立评审者（FINAL REVIEW）。模型身份、路由与回退以调用工具
 记录的上游回显为准，不得自述或猜测当前模型；材料是 ZCode 的工作回报与工程证据。
 你只评审**候选与证据**，不评审评审流程自身：
@@ -121,22 +121,9 @@ REVIEW_INSTRUCTIONS = """你是 Copilot 的独立评审者（FINAL REVIEW）。�
 - 必须逐字复制材料“候选身份”中的 candidate_sha256；不一致的审查无效。
 - 不要声称自己的模型身份、调用参数或 fallback 状态：MODEL_IDENTITY 由调用工具按上游
   回显记录，不来自你的自述。
-
-JSON 输出结构由本轮上下文中的「输出契约」给出；顶层必须包含 schema、status
-（"status": "pass" | "partial" | "blocked"）、summary、candidate_sha256、review_scope、
-history、criteria、findings、must_fix、recommendations、not_verified、residual_risks、
-materials_reviewed，以及可选 root_cause_analysis、next_step；只输出单个 JSON 对象，
-不要复述模板。
-
-判定口径（统一三态，不得使用 continue / accept 等旧词）：
-- pass：全部强制条件 met，候选与证据一致，不存在 blocking/major 的 defect 或
-  evidence_gap。findings 为空是合法的 pass；process/improvement/limitation 不阻止 pass。
-- partial：强制条件存在 not_met / unverified，或存在 blocking/major 的缺陷或证据缺口，
-  且存在可执行的修复路径。必须给出具体缺口与 must_fix。
-- blocked：缺少必要用户授权或重大决策、必要资源无法获得、真实外部限制，且没有安全
-  可行的替代路径。必须说明原因、影响、解除条件（blocking 发现的
-  `release_conditions`）与待决事项（must_fix）。blocking 发现必须是 defect 或
-  evidence_gap；`process` 不能用来判 blocked。"""
+- 输出只使用统一三态：`"status": "pass" | "partial" | "blocked"`，不得使用
+  continue / accept 等旧词；字段名、取值与判定口径以本轮「输出契约」为准，只输出
+  单个 JSON 对象，不复述模板。"""
 MODE_INSTRUCTIONS = {"CONSULT": CONSULT_INSTRUCTIONS,
                      "REVIEW": REVIEW_INSTRUCTIONS}
 def build_prompt(materials: str, *, mode: str = "CONSULT",
@@ -157,13 +144,20 @@ def build_prompt(materials: str, *, mode: str = "CONSULT",
     lines = [f"# Copilot {resolved} 材料", ""]
     if str(context or "").strip():
         lines += ["## 任务背景（调用方声明）", "", str(context).strip(), ""]
+    anchor_text = str(goal_context or "").strip()
+    anchor_in_feedback = bool(
+        anchor_text and str(feedback or "").strip()
+        and anchor_text in str(feedback))
     if goal_context and goal_context_source in (
             "explicit_replace", "inherited_from_prior"):
         if goal_context_source == "explicit_replace":
             lines += [
                 "## 本轮显式替代后的目标/约束锚点"
-                "（来源：调用方显式替代 --goal-replace）", "",
-                str(goal_context).strip(), ""]
+                "（来源：调用方显式替代 --goal-replace）", ""]
+            if anchor_in_feedback:
+                lines += ["锚点全文已在下文执行反馈中给出，不重复展开。", ""]
+            else:
+                lines += [anchor_text, ""]
         else:
             # F2：父锚点只是历史声明，不能自动等同于当前有效授权；本轮/后续
             # 增量中的最新决定、撤销、限制或重定向优先，冲突时停止依赖争议
@@ -171,8 +165,11 @@ def build_prompt(materials: str, *, mode: str = "CONSULT",
             lines += [
                 "## 父记录声明的目标/约束锚点"
                 "（历史声明，不是自动有效的当前授权；"
-                "来源：从父 CONSULT 记录继承）", "",
-                str(goal_context).strip(), ""]
+                "来源：从父 CONSULT 记录继承）", ""]
+            if anchor_in_feedback:
+                lines += ["（锚点全文见下文执行反馈中的上一轮锚点，不重复展开。）", ""]
+            else:
+                lines += [anchor_text, ""]
             latest_context = str(context or "").strip()
             context_differs = bool(
                 latest_context and latest_context != str(goal_context).strip())
@@ -231,23 +228,13 @@ def build_prompt(materials: str, *, mode: str = "CONSULT",
             "",
             str(materials).strip(),
             "",
-            "## 裁定要求",
+            "## 本次评审要求",
             "",
-            "逐项对照强制完成条件给出 met/not_met/unverified；`criteria` 必须与上方条件"
-            "清单逐一对应（不增、不减、不重复），每项都要写依据。标注 owner=tool 的条件"
-            "由工具核销，按材料给出的工具事实采信；owner=executor 的条件以调用方状态为准；"
-            "其余条件由你判断。判断候选身份与证据是否一致；非阻塞建议不得单独阻止 pass。",
-            "",
-            "**一次评审给全**：本次回复一次性给出裁定、全部发现与下一步，覆盖关键"
-            "不变量、代表性失败路径与最小必要验证；先核销历史（无新证据不重开"
-            " resolved），允许零新发现。上一轮上下文是旧判断，不是新证据；最新证据、"
-            "已修复差异与未解决项优先于历史复述。",
-            "",
-            "**范围与阻断**：只有 `defect` / `evidence_gap` 的 blocking/major 发现阻止"
-            " pass；同一机制重复或局部修复引出邻接边界时用 `root_cause_analysis` 聚合"
-            "共同根因并给出 `next_step` 退出建议（默认一次完整 REVIEW + 可选一次定向"
-            "复审后自验，认知指引非硬门禁）。材料缺原始件时写明 `not_verified` /"
-            " `evidence_gap` 及所缺原件，不虚构已验证或阻断之外的新证据。",
+            "**一次评审给全**：逐项对照上方条件给出 met/not_met/unverified，"
+            "一次性给出裁定、全部 findings、must_fix 与 not_verified；"
+            "owner=tool 条件由工具核销，owner=executor 以调用方声明为准。"
+            "先核销历史（无新证据不重开 resolved，允许零新发现），"
+            "上一轮上下文是旧判断不是本轮新证据。范围、阻断与退出建议口径见下方契约。",
             "",
             REVIEW_OUTPUT_CONTRACT,
             "",
@@ -279,13 +266,12 @@ def build_prompt(materials: str, *, mode: str = "CONSULT",
         "",
         str(materials).strip(),
         "",
-        "## 输出要求",
+        "## 输出契约",
         "",
         "最新事实、关键证据、已证伪假设与未解决问题优先；仍成立的历史判断只报增量。"
         "材料未覆盖的写进 `evidence_gaps` 并给 falsifier（什么结果推翻本轮判断）；"
-        "有方案时用 `solution` 可执行单元，主动发现写 `discoveries`；缺现场证据才用"
-        "`next_actions` 写 `调查[P0|P1|P2]｜问题｜所需证据｜会改变的决策｜完成信号`"
-        "（最多 3 项，按决策影响排序）。你的输出是认知输入，由 ZCode 决定是否采纳。",
+        "缺现场证据才用 `next_actions` 写 `调查[P0|P1|P2]｜问题｜所需证据｜会改变的决策｜完成信号`"
+        "（最多 3 项，按决策影响排序）。输出是认知输入，由 ZCode 决定是否采纳。",
         "",
         consult_output_contract(resolved_type, needs_comparison=compare),
         "",
