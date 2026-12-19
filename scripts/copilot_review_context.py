@@ -361,14 +361,16 @@ def validate_review_context(context: dict, candidate_sha: str) -> str:
     return stored
 def _render_cycle_guidance(round_no: int) -> list[str]:
     rows = [
-        "- 默认路径：一次完整独立 REVIEW + 可选一次定向复审；其后由 ZCode 自判/自验，"
+        "- 默认路径：一次完整独立 REVIEW + 按实际新增风险定向复审，不设机械轮次上限；"
+        "自验可解决优先自验；普通修复引起的候选变化不自动重开完整 REVIEW，"
         "PARTIAL 不自动意味着继续 REVIEW。",
     ]
     if round_no >= 3:
         rows.append(
-            "- 已是第 %d 轮：先评估共同根因、范围扩张、关键上下文缺失、材料有效性、"
-            "修复方案与自验收准备；第三轮起不默认再推荐同一复审，只有重大新风险、"
-            "候选实质变化或用户明确要求时才建议继续，并说明价值与停止条件。" % round_no)
+            "- 已进入第 %d 轮：先评估共同根因、范围扩张、关键上下文缺失、材料有效性、"
+            "修复方案与自验收准备；不默认例行再推荐同一复审（不设机械轮次上限），"
+            "仅在用户明确要求、重大新风险或触及未审关键行为/依赖/假设的实质变化时"
+            "按需继续，并说明价值与停止条件。" % round_no)
     elif round_no == 2:
         rows.append(
             "- 这是定向复审：优先核销上一轮未解决 finding、检查实际修复差异与新增必要证据，"
